@@ -22,6 +22,14 @@ import MLXNN
 
 enum HyV4FlashKernels {
     static let mxfp4FusedEnabled = ProcessInfo.processInfo.environment["VMLX_HY4_MXFP4_FUSED"] != "0"
+    static let mxfp4FusedMaxTokens: Int = {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_HY4_MXFP4_FUSED_MAX_T"],
+            let v = Int(raw), v >= 0
+        {
+            return v
+        }
+        return 1
+    }()
 
     #if canImport(Metal)
 
@@ -270,8 +278,8 @@ enum HyV4FlashKernels {
             const uint k_u32 = uint(K) / 8u;
 
             const size_t exp_rows = size_t(expert) * size_t(2u * uint(N)) + (sg == 0u ? 0u : size_t(N));
-            auto wbank = guw + exp_rows * k_u32;
-            auto sbank = gus + exp_rows * groups;
+            const device uint* wbank = guw + exp_rows * k_u32;
+            const device uint8_t* sbank = gus + exp_rows * groups;
             auto xrow = x + size_t(tok) * uint(K);
 
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -282,8 +290,8 @@ enum HyV4FlashKernels {
                 for (uint r = 0u; r < 4u; ++r) {
                     const uint row = row0 + r;
                     if (row < uint(N)) {
-                        const size_t woff = size_t(row) * k_u32 + g * 4u;
-                        const uint4 p = uint4(wbank[woff], wbank[woff + 1u], wbank[woff + 2u], wbank[woff + 3u]);
+                        const uint4 p = *reinterpret_cast<const device uint4*>(
+                            wbank + size_t(row) * k_u32 + g * 4u);
                         const float sf = hy4_e8m0_scale(sbank[size_t(row) * groups + g]);
                         acc[r] += hy4_fp4_dot32_regs(p, xv) * sf;
                     }
@@ -334,8 +342,8 @@ enum HyV4FlashKernels {
                 const uint expert = indices[pair];
                 const float wt = scores[pair];
                 auto xrow = act + size_t(pair) * uint(K);
-                auto wbank = dw + size_t(expert) * uint(H) * k_u32;
-                auto sbank = ds + size_t(expert) * uint(H) * groups;
+                const device uint* wbank = dw + size_t(expert) * uint(H) * k_u32;
+                const device uint8_t* sbank = ds + size_t(expert) * uint(H) * groups;
 
                 float slot_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 for (uint g = lane; g < groups; g += 32u) {
@@ -345,8 +353,8 @@ enum HyV4FlashKernels {
                     for (uint r = 0u; r < 4u; ++r) {
                         const uint row = row0 + r;
                         if (row < uint(H)) {
-                            const size_t woff = size_t(row) * k_u32 + g * 4u;
-                            const uint4 p = uint4(wbank[woff], wbank[woff + 1u], wbank[woff + 2u], wbank[woff + 3u]);
+                            const uint4 p = *reinterpret_cast<const device uint4*>(
+                                wbank + size_t(row) * k_u32 + g * 4u);
                             const float sf = hy4_e8m0_scale(sbank[size_t(row) * groups + g]);
                             slot_acc[r] += hy4_fp4_dot32_regs(p, xv) * sf;
                         }
@@ -381,63 +389,130 @@ enum HyV4FlashKernels {
             """,
         header: fp4Header)
 
-    // MARK: 5. 1-byte/param Block-128 FP8 E4M3FN GEMV (`T = 1...16`)
+    // MARK: 5. 1-byte/param Block-128 FP8 E4M3FN Multi-Row GEMV (`T = 1...16`) & Fused Prefill Dequant
 
     private static let e4m3Header = """
-        static inline float hy4_e4m3_to_float(uint b) {
-            const float sign = (b & 0x80u) ? -1.0f : 1.0f;
-            const uint exp = (b >> 3u) & 0xFu;
-            const uint mant = b & 0x7u;
-            if (exp == 0u) {
-                return sign * float(mant) * (1.0f / 512.0f);
-            }
-            if (exp == 15u && mant == 7u) {
-                return 0.0f;
-            }
-            return sign * (1.0f + float(mant) * 0.125f) * as_type<float>((exp + 120u) << 23u);
-        }
+        constant float HY4_E4M3_LUT[256] = {
+             0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+             0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+             0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+             0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+             0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+             0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+             0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+             1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+             2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+             4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+             8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+             16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+             32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+             64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+             128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+             256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
+            -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
+            -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
+            -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
+            -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+            -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
+            -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
+            -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
+            -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+            -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
+            -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
+            -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
+            -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+            -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
+            -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
+            -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
+            -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, -0.0f
+        };
         """
 
-    /// Fused Block-128 FP8 E4M3FN GEMV for `T = 1...16`.
-    /// Grid: (128, ceil(N / 4), T), TG: (128, 1, 1) (4 simdgroups, 1 row per simdgroup).
-    /// Each simdgroup processes one output row in 128-element blocks (4 elements/lane per block).
+    /// Multi-row tiled Block-128 FP8 E4M3FN GEMV (`ROWS = 1...8` per pass): reads each weight byte
+    /// ONCE from DRAM across all `ROWS` verify tokens (up to 8x less attention weight traffic during
+    /// DFly2 speculative verification!) with branchless 256-entry constant LUT decoding.
+    /// Grid: (128, ceil(N / 4), 1), TG: (128, 1, 1) (4 simdgroups, 1 output row per simdgroup).
     private static let fp8Block128GemvKernel = MLXFast.metalKernel(
-        name: "hy4_fp8_block128_gemv",
+        name: "hy4_fp8_block128_gemv_mr",
         inputNames: ["x", "w_u8", "scales"],
         outputNames: ["out"],
         source: """
             const uint sg = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
             const uint row = threadgroup_position_in_grid.y * 4u + sg;
-            const uint tok = threadgroup_position_in_grid.z;
             if (row >= uint(N)) return;
 
             const uint k_blocks = (uint(K) + 127u) / 128u;
             const uint s_row = row >> 7u;
-            auto xrow = x + size_t(tok) * uint(K);
             auto wrow = w_u8 + size_t(row) * uint(K);
             auto srow = scales + size_t(s_row) * k_blocks;
 
-            float total = 0.0f;
+            float total[ROWS];
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < uint(ROWS); ++t) total[t] = 0.0f;
+
             for (uint kb = 0u; kb < k_blocks; ++kb) {
                 const uint k0 = kb * 128u + lane * 4u;
-                float bdot = 0.0f;
+                const float sc = srow[kb];
+                float4 wf = float4(0.0f);
                 if (k0 + 3u < uint(K)) {
-                    bdot = float(xrow[k0])      * hy4_e4m3_to_float(wrow[k0])
-                         + float(xrow[k0 + 1u]) * hy4_e4m3_to_float(wrow[k0 + 1u])
-                         + float(xrow[k0 + 2u]) * hy4_e4m3_to_float(wrow[k0 + 2u])
-                         + float(xrow[k0 + 3u]) * hy4_e4m3_to_float(wrow[k0 + 3u]);
+                    wf = float4(
+                        HY4_E4M3_LUT[wrow[k0]],
+                        HY4_E4M3_LUT[wrow[k0 + 1u]],
+                        HY4_E4M3_LUT[wrow[k0 + 2u]],
+                        HY4_E4M3_LUT[wrow[k0 + 3u]]);
+                    #pragma clang loop unroll(full)
+                    for (uint t = 0u; t < uint(ROWS); ++t) {
+                        auto xrow = x + size_t(t) * uint(K) + k0;
+                        const float4 xv = float4(float(xrow[0]), float(xrow[1]), float(xrow[2]), float(xrow[3]));
+                        total[t] += simd_sum(dot(xv, wf)) * sc;
+                    }
                 } else {
-                    for (uint j = 0u; j < 4u; ++j) {
-                        if (k0 + j < uint(K)) {
-                            bdot += float(xrow[k0 + j]) * hy4_e4m3_to_float(wrow[k0 + j]);
+                    #pragma clang loop unroll(full)
+                    for (uint t = 0u; t < uint(ROWS); ++t) {
+                        auto xrow = x + size_t(t) * uint(K);
+                        float bdot = 0.0f;
+                        for (uint j = 0u; j < 4u; ++j) {
+                            if (k0 + j < uint(K)) {
+                                bdot += float(xrow[k0 + j]) * HY4_E4M3_LUT[wrow[k0 + j]];
+                            }
                         }
+                        total[t] += simd_sum(bdot) * sc;
                     }
                 }
-                total += simd_sum(bdot) * srow[kb];
             }
             if (lane == 0u) {
-                out[size_t(tok) * uint(N) + row] = T(total);
+                #pragma clang loop unroll(full)
+                for (uint t = 0u; t < uint(ROWS); ++t) {
+                    out[size_t(t) * uint(N) + row] = T(total[t]);
+                }
+            }
+            """,
+        header: e4m3Header)
+
+    /// Single-pass fused Block-128 FP8 E4M3FN -> BF16 dequantizer for prefill (`T > 16`),
+    /// eliminating intermediate FP32 weight & repeated scale buffers (~5x lower DRAM traffic).
+    private static let fp8Block128DequantKernel = MLXFast.metalKernel(
+        name: "hy4_fp8_block128_dequant",
+        inputNames: ["w_u8", "scales"],
+        outputNames: ["out"],
+        source: """
+            const uint k4 = thread_position_in_grid.x;
+            const uint row = thread_position_in_grid.y;
+            const uint k0 = k4 << 2u;
+            if (row >= uint(N) || k0 >= uint(K)) return;
+            const uint k_blocks = (uint(K) + 127u) / 128u;
+            const float sc = scales[size_t(row >> 7u) * k_blocks + (k0 >> 7u)];
+            const size_t base = size_t(row) * uint(K) + k0;
+            if (k0 + 3u < uint(K)) {
+                out[base]      = T(HY4_E4M3_LUT[w_u8[base]] * sc);
+                out[base + 1u] = T(HY4_E4M3_LUT[w_u8[base + 1u]] * sc);
+                out[base + 2u] = T(HY4_E4M3_LUT[w_u8[base + 2u]] * sc);
+                out[base + 3u] = T(HY4_E4M3_LUT[w_u8[base + 3u]] * sc);
+            } else {
+                for (uint j = 0u; j < 4u && (k0 + j) < uint(K); ++j) {
+                    out[base + j] = T(HY4_E4M3_LUT[w_u8[base + j]] * sc);
+                }
             }
             """,
         header: e4m3Header)
@@ -775,14 +850,53 @@ enum HyV4FlashKernels {
         guard (1...16).contains(T) else { return nil }
         let x2 = contiguous(x.reshaped(T, K))
         let rowBlocks = (N + 3) / 4
-        let out = fp8Block128GemvKernel(
-            [x2, weightU8, scalesF32],
-            template: [("T", x.dtype), ("N", N), ("K", K)],
-            grid: (128, rowBlocks, T),
+        if T <= 8 {
+            let out = fp8Block128GemvKernel(
+                [x2, weightU8, scalesF32],
+                template: [("T", x.dtype), ("N", N), ("K", K), ("ROWS", T)],
+                grid: (128, rowBlocks, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[T, N]],
+                outputDTypes: [x.dtype])[0]
+            return out.reshaped(lead + [N])
+        }
+        let first = fp8Block128GemvKernel(
+            [contiguous(x2[..<8, 0...]), weightU8, scalesF32],
+            template: [("T", x.dtype), ("N", N), ("K", K), ("ROWS", 8)],
+            grid: (128, rowBlocks, 1),
             threadGroup: (128, 1, 1),
-            outputShapes: [[T, N]],
+            outputShapes: [[8, N]],
             outputDTypes: [x.dtype])[0]
-        return out.reshaped(lead + [N])
+        let rest = T - 8
+        let second = fp8Block128GemvKernel(
+            [contiguous(x2[8..., 0...]), weightU8, scalesF32],
+            template: [("T", x.dtype), ("N", N), ("K", K), ("ROWS", rest)],
+            grid: (128, rowBlocks, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[rest, N]],
+            outputDTypes: [x.dtype])[0]
+        return concatenated([first, second], axis: 0).reshaped(lead + [N])
+        #else
+        return nil
+        #endif
+    }
+
+    static func fp8Block128Dequant(weightU8: MLXArray, scalesF32: MLXArray, dtype: DType) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            dtype == .bfloat16 || dtype == .float16 || dtype == .float32
+        else { return nil }
+        let N = weightU8.dim(0)
+        let K = weightU8.dim(1)
+        let k4 = (K + 3) / 4
+        let gridX = ((k4 + 255) / 256) * 256
+        return fp8Block128DequantKernel(
+            [weightU8, scalesF32],
+            template: [("T", dtype), ("N", N), ("K", K)],
+            grid: (gridX, N, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[N, K]],
+            outputDTypes: [dtype])[0]
         #else
         return nil
         #endif
@@ -832,6 +946,9 @@ final class HyV4FP8Block128Linear: Module, UnaryLayer {
         if let fast = HyV4FlashKernels.fp8Block128Gemv(x, weightU8: weightU8, scalesF32: scalesF32) {
             return fast
         }
+        if let wFast = HyV4FlashKernels.fp8Block128Dequant(weightU8: weightU8, scalesF32: scalesF32, dtype: x.dtype) {
+            return matmul(x, wFast.transposed())
+        }
         let wF32 = fromFP8(weightU8, dtype: .float32)
         let sRows = repeated(scalesF32, count: 128, axis: 0)[..<outputDimensions, 0...]
         let sFull = repeated(sRows, count: 128, axis: 1)[0..., ..<inputDimensions]
@@ -879,7 +996,7 @@ final class HyV4MXFP4RoutedExpertLayer: HyV4RoutedExperts, @unchecked Sendable {
         let idx2 = contiguous(indices.reshaped(T, slots).asType(.uint32))
         let sc2 = contiguous(weights.reshaped(T, slots).asType(.float32))
 
-        if T <= 16,
+        if T <= HyV4FlashKernels.mxfp4FusedMaxTokens,
             let fused = HyV4FlashKernels.fusedMXFP4DecodeVerify(
                 x2, indices: idx2, scores: sc2,
                 guW: guWeight, guS: guScales,

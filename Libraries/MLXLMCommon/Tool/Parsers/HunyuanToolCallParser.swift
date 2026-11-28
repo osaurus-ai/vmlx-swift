@@ -84,6 +84,7 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
     }
 
     private func parseCalls(_ content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        let isOpensource = content.contains("<tool_call:opensource>")
         let block = stripOuterWrapper(normalize(content))
         var calls: [ToolCall] = []
         var searchRange = block.startIndex..<block.endIndex
@@ -92,7 +93,7 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
               let callEnd = block.range(of: toolCallEnd, range: callStart.upperBound..<block.endIndex)
         {
             let rawCall = String(block[callStart.upperBound..<callEnd.lowerBound])
-            if let call = parseSingleCall(rawCall, tools: tools) {
+            if let call = parseSingleCall(rawCall, tools: tools, allowSeparatorlessZeroArg: isOpensource) {
                 calls.append(call)
             }
             searchRange = callEnd.upperBound..<block.endIndex
@@ -112,7 +113,11 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
         return text
     }
 
-    private func parseSingleCall(_ rawCall: String, tools: [[String: any Sendable]]?) -> ToolCall? {
+    private func parseSingleCall(
+        _ rawCall: String,
+        tools: [[String: any Sendable]]?,
+        allowSeparatorlessZeroArg: Bool
+    ) -> ToolCall? {
         let functionName: String
         let argumentsText: String
         if let separator = rawCall.range(of: toolSeparator) {
@@ -125,7 +130,7 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
             functionName = String(rawCall[..<firstKey.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             argumentsText = String(rawCall[firstKey.lowerBound...])
-        } else {
+        } else if allowSeparatorlessZeroArg {
             // Zero-argument Hy4-flash call: `<tool_call:opensource>fn_name</tool_call:opensource>`
             let candidate = rawCall.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty,
@@ -135,6 +140,8 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
             else { return nil }
             functionName = candidate
             argumentsText = ""
+        } else {
+            return nil
         }
         guard !functionName.isEmpty else { return nil }
         var arguments: [String: any Sendable] = [:]

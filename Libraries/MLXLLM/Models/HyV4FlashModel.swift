@@ -646,7 +646,12 @@ final class HyV4FlashBackbone: Module {
         let (layerHashes, newTail, validBools) = hasher.hashForLayers(
             inputIds: tokenIds, prevCompressed: prevTail)
         let validMask = MLXArray(validBools).reshaped(1, L)
-        let parallelAll = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_PREFETCH_MODE"]?.lowercased() == "parallel"
+        let envMode = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_PREFETCH_MODE"]?.lowercased()
+        // On short decode / DFly2 verify (`L <= 16`, <= 256 rows total across all 4 files), launch all
+        // 4 Engram shards in parallel so their cold SSD faults overlap layers 0..2 instead of stalling
+        // sequentially 4 times! On long prefill chunks (`L > 16`), chain L1 -> L11 -> L21 -> L31 so
+        // each shard runs at peak uncontended 32-lane NVMe throughput ahead of the GPU layers.
+        let parallelAll = envMode == "parallel" || (envMode != "chained" && L <= 16)
 
         var handles: [Int: (any HyV4EngramTableProtocol, HyV4EngramPrefetchHandle)] = [:]
         handles.reserveCapacity(engramOrder.count)
@@ -749,7 +754,7 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
     public var cacheComputationIdentity: String? { "hy4-flash-mla-indexpool-engram-v1" }
     public var supportsWholeForwardCompilation: Bool { false }
     public var maximumSupportedDecodeBatchSize: Int? { 1 }
-    public var recommendedPrefillStepSize: Int? { 1024 }
+    public var recommendedPrefillStepSize: Int? { 2048 }
     public var requiresResidentSafetensorsWeights: Bool { true }
 
     init(
@@ -787,8 +792,8 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
     /// Chunked prefill with cross-chunk background NVMe Engram prefetch and real prefill progress.
     public func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
         try withError { error -> PrepareResult in
-            let defaultChunk = Int(ProcessInfo.processInfo.environment["VMLX_HY4_PREFILL_STEP"] ?? "") ?? 1024
-            let stepSize = (windowSize == nil || windowSize == 512) ? defaultChunk : max(windowSize!, 1)
+            let defaultChunk = Int(ProcessInfo.processInfo.environment["VMLX_HY4_PREFILL_STEP"] ?? "") ?? 2048
+            let stepSize = (windowSize == nil || windowSize == 512 || windowSize == 1024) ? defaultChunk : max(windowSize!, 1)
             let flatTokens = input.text.tokens.reshaped([-1])
             let totalTokens = flatTokens.size
             guard totalTokens > 0 else { return .tokens(input.text) }

@@ -451,7 +451,8 @@ final class HyV4DiskEngramTable: HyV4EngramTableProtocol, @unchecked Sendable {
         let scaleRowBytes = scaleCols * scaleElemBytes
         var scaleBuf: [UInt8]? = hasScales ? [UInt8](repeating: 0, count: U * scaleRowBytes) : nil
 
-        let lanes = Self.ioLanes
+        let maxLanes = U <= 256 ? min(Self.ioLanes, 8) : Self.ioLanes
+        let lanes = max(1, maxLanes)
         let chunk = max(1, min(128, (U + lanes - 1) / lanes))
         let tasks = (U + chunk - 1) / chunk
 

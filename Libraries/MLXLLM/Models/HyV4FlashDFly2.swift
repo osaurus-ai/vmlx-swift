@@ -544,7 +544,13 @@ extension HyV4FlashModel: DSparkSpeculativeModel {
     public var dsparkBlockSize: Int? { attachedDrafter.map { max(1, $0.blockSize - 1) } }
     public var dsparkLadderTop: Int? { attachedDrafter.map { HyV4DFly2Runtime.ladderTop(blockSize: $0.blockSize) } }
     public var dsparkPinnedWidth: Int? { attachedDrafter != nil ? HyV4DFly2Runtime.pinnedWidth : nil }
-    public var dsparkWidthCostPerRow: Double? { attachedDrafter != nil ? 0.12 : nil }
+    public var dsparkWidthCostPerRow: Double? {
+        guard attachedDrafter != nil else { return nil }
+        if let raw = ProcessInfo.processInfo.environment["VMLX_DFLY2_ROW_COST"], let v = Double(raw), v > 0 {
+            return v
+        }
+        return 0.08
+    }
 
     public func attachDSparkDraft(directory: URL) throws -> Bool {
         if HyV4DFly2Runtime.disabledByEnv || DSparkEnvironment.disabled() || DSparkEnvironment.miniMaxDisabled() {

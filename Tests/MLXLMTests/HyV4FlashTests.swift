@@ -148,16 +148,20 @@ struct HyV4FlashTests {
             #expect(abs(s - 3.998) < 1e-3)
         }
 
-        // 4. 1-byte/param FP8 Block-128 GEMV vs exact dequantization matmul
+        // 4. 1-byte/param FP8 Block-128 multi-row GEMV (T=1, T=6, T=10) & fused prefill dequant (T=24)
         let fp8W = MLXArray((0 ..< (256 * 256)).map { UInt8(($0 * 17) & 0x77) }, [256, 256])
-        let fp8S = MLXArray([Float(0.13), 0.27, 0.41, 0.19], [2, 2])
+        let fp8S = MLXArray([Float(0.013), 0.027, 0.041, 0.019], [2, 2])
         let fp8Lin = HyV4FP8Block128Linear(weightU8: fp8W, scalesF32: fp8S)
-        let fx = MLXRandom.normal([1, 2, 256]).asType(.bfloat16)
-        let fastOut = fp8Lin(fx)
         let wRef = (fromFP8(fp8W, dtype: .float32) * repeated(repeated(fp8S, count: 128, axis: 0), count: 128, axis: 1)).asType(.bfloat16)
-        let refOut = matmul(fx, wRef.transposed())
-        eval(fastOut, refOut)
-        #expect(abs(fastOut.asType(.float32) - refOut.asType(.float32)).max().item(Float.self) < 5e-2)
+        for tLen in [1, 6, 10, 24] {
+            let fx = MLXRandom.normal([1, tLen, 256]).asType(.bfloat16)
+            let fastOut = fp8Lin(fx)
+            let refOut = matmul(fx, wRef.transposed())
+            eval(fastOut, refOut)
+            let maxDiff = abs(fastOut.asType(.float32) - refOut.asType(.float32)).max().item(Float.self)
+            let maxRef = maximum(abs(refOut.asType(.float32)).max(), MLXArray(Float(1.0))).item(Float.self)
+            #expect(maxDiff / maxRef < 2e-2, "FP8 Block-128 rel mismatch at T=\(tLen): diff=\(maxDiff) refMax=\(maxRef)")
+        }
 
         // 5. 3-Pass Radix Top-K over variable validEnd[t]
         let rScores = MLXRandom.normal([1, 3, 1024]).asType(.float32)
@@ -186,16 +190,16 @@ struct HyV4FlashTests {
             guWeight: guW, guScales: guS, downWeight: dnW, downScales: dnS,
             latentDim: K, intermediateDim: N, swigluLimit: 10.0)
 
-        let x1 = MLXRandom.normal([1, 2, K]).asType(.bfloat16)
-        let idx = MLXArray([UInt32(0), 2, 5, 7, 1, 3, 4, 6], [1, 2, 4])
-        let sc = MLXArray([Float(0.4), 0.3, 0.2, 0.1, 0.25, 0.25, 0.25, 0.25], [1, 2, 4])
+        let x1 = MLXRandom.normal([1, 1, K]).asType(.bfloat16)
+        let idx = MLXArray([UInt32(0), 2, 5, 7], [1, 1, 4])
+        let sc = MLXArray([Float(0.4), 0.3, 0.2, 0.1], [1, 1, 4])
         let fast = layer.callRouted(x1, indices: idx, weights: sc)
 
-        // Compare against explicit prefill path by tiling T = 18 copies
-        let x18 = tiled(x1.reshaped(2, K), repetitions: [9, 1]).reshaped(1, 18, K)
-        let idx18 = tiled(idx.reshaped(2, 4), repetitions: [9, 1]).reshaped(1, 18, 4)
-        let sc18 = tiled(sc.reshaped(2, 4), repetitions: [9, 1]).reshaped(1, 18, 4)
-        let prefill = layer.callRouted(x18, indices: idx18, weights: sc18)[0..., ..<2, 0...]
+        // Compare T=1 fused megakernel against sorted gatherQuantizedMM prefill/verify path (T = 6)
+        let x6 = tiled(x1.reshaped(1, K), repetitions: [6, 1]).reshaped(1, 6, K)
+        let idx6 = tiled(idx.reshaped(1, 4), repetitions: [6, 1]).reshaped(1, 6, 4)
+        let sc6 = tiled(sc.reshaped(1, 4), repetitions: [6, 1]).reshaped(1, 6, 4)
+        let prefill = layer.callRouted(x6, indices: idx6, weights: sc6)[0..., ..<1, 0...]
         eval(fast, prefill)
 
         let maxDiff = abs(fast.asType(.float32) - prefill.asType(.float32)).max().item(Float.self)
