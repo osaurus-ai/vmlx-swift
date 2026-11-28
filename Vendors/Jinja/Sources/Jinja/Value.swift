@@ -683,3 +683,87 @@ extension Value: ExpressibleByDictionaryLiteral {
         self = .object(dict)
     }
 }
+
+// MARK: - Tool Schema Property Order
+
+extension Value {
+    /// Reserved top-level ToolSpec sidecar carrying declared `properties` key order.
+    /// Stripped before template rendering so it never appears in a rendered prompt.
+    public static let toolPropertyOrderKey = "_vmlx_tool_property_order"
+
+    /// Convert a host ToolSpec dictionary to a Jinja `Value`, honoring an optional
+    /// `_vmlx_tool_property_order` sidecar on every `properties` object under
+    /// `function.parameters` / `function.input_schema` (or top-level `parameters` /
+    /// `input_schema` for bare function specs).
+    ///
+    /// Declared keys come first in their listed order; remaining keys stay sorted
+    /// alphabetically. Missing, empty, duplicate-containing, or stale lists leave
+    /// the canonical sorted order untouched, and the sidecar key is always stripped.
+    public static func chatTemplateToolValue(_ tool: [String: any Sendable]) throws -> Value {
+        let order = tool[toolPropertyOrderKey] as? [String]
+        var visibleTool = tool
+        visibleTool.removeValue(forKey: toolPropertyOrderKey)
+        let value = try Value(any: visibleTool)
+
+        guard let order, !order.isEmpty, Set(order).count == order.count,
+            case .object(var object) = value
+        else { return value }
+
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+
+        func reorderSchema(_ node: Value) -> Value {
+            guard case .object(var schema) = node else { return node }
+            for key in Array(schema.keys) {
+                guard let child = schema[key] else { continue }
+                switch key {
+                case "properties":
+                    guard case .object(let props) = child else { continue }
+                    let orderedKeys = props.keys.sorted { a, b in
+                        switch (rank[a], rank[b]) {
+                        case let (ra?, rb?): return ra < rb
+                        case (.some, nil): return true
+                        case (nil, .some): return false
+                        case (nil, nil): return a < b
+                        }
+                    }
+                    var reorderedProps = OrderedDictionary<String, Value>()
+                    for name in orderedKeys {
+                        if let sub = props[name] {
+                            reorderedProps[name] = reorderSchema(sub)
+                        }
+                    }
+                    schema[key] = .object(reorderedProps)
+                case "items", "additionalProperties", "not":
+                    if case .object = child {
+                        schema[key] = reorderSchema(child)
+                    }
+                case "anyOf", "oneOf", "allOf":
+                    if case .array(let branches) = child {
+                        schema[key] = .array(branches.map { reorderSchema($0) })
+                    }
+                default:
+                    break
+                }
+            }
+            return .object(schema)
+        }
+
+        let schemaKeys = ["parameters", "input_schema"]
+        if case .object(var function) = object["function"] {
+            for schemaKey in schemaKeys {
+                if let schema = function[schemaKey] {
+                    function[schemaKey] = reorderSchema(schema)
+                }
+            }
+            object["function"] = .object(function)
+        } else {
+            for schemaKey in schemaKeys {
+                if let schema = object[schemaKey] {
+                    object[schemaKey] = reorderSchema(schema)
+                }
+            }
+        }
+        return .object(object)
+    }
+}
+

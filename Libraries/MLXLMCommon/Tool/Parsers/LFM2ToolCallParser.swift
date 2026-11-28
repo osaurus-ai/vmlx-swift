@@ -53,9 +53,12 @@ public struct LFM2ToolCallParser: ToolCallParser, Sendable {
     public static func nativeTemplateTools(_ tools: [ToolSpec]?) -> [ToolSpec]? {
         tools?.map { tool in
             guard tool["type"] as? String == "function",
-                tool.keys.allSatisfy({ $0 == "type" || $0 == "function" }),
-                let function = tool["function"] as? ToolSpec
+                tool.keys.allSatisfy({ $0 == "type" || $0 == "function" || $0 == toolPropertyOrderSpecKey }),
+                var function = tool["function"] as? ToolSpec
             else { return tool }
+            if let order = tool[toolPropertyOrderSpecKey] {
+                function[toolPropertyOrderSpecKey] = order
+            }
             return function
         }
     }
