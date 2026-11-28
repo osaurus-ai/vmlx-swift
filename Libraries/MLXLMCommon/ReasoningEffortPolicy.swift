@@ -345,6 +345,26 @@ public enum Hy3EffortPolicy: ReasoningEffortPolicy {
     }
 }
 
+/// Hy4-flash (`hy_v4_flash`). Template accepts ONLY `no_think` / `high` and defaults to `high`.
+public enum Hy4FlashEffortPolicy: ReasoningEffortPolicy {
+    public static func applies(to modelType: String?) -> Bool {
+        guard let t = modelType?.lowercased() else { return false }
+        return t == "hy_v4_flash" || t == "hy_v4" || t.hasPrefix("hy_v4_") || t.hasPrefix("hy4")
+    }
+    public static let templateKey = "reasoning_effort"
+    public static let efforts = ["high"]
+    public static let defaultEffort = "high"
+    public static let supportsDisabling = true
+    public static let offEffort: String? = "no_think"
+    public static func normalize(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "no_think", "none", "off": return "no_think"
+        case "high", "low", "minimal", "medium", "max", "xhigh", "ultra": return "high"
+        default: return nil
+        }
+    }
+}
+
 /// GLM-5.x (`glm5`, `glm5_next`). The control is a SYSTEM LINE, not a boolean, and the template
 /// states the whole contract on its first two lines:
 ///
@@ -420,6 +440,7 @@ public enum ReasoningCapabilityRegistry {
         DeepseekV4EffortPolicy.self,
         DeepseekV41EffortPolicy.self,
         Hy3EffortPolicy.self,
+        Hy4FlashEffortPolicy.self,
         Glm5EffortPolicy.self,
     ]
 

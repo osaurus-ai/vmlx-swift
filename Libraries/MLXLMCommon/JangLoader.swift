@@ -527,6 +527,8 @@ public enum ParserResolution {
         // the hy_v3-specific parser.
         return family == "hy_v3" || family.hasPrefix("hy_v3")
             || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
+            || family == "hy_v4" || family.hasPrefix("hy_v4")
+            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
             || compactType.hasPrefix("hunyuan")
     }
 

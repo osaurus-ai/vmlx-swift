@@ -8,7 +8,7 @@ import Foundation
 /// natively through `gatherQuantizedMM`). Hosts that gate loading on "is this an MLX bundle"
 /// consult this so such a checkpoint is not refused before the loader ever sees it.
 public enum NativeCheckpointFormats {
-    public static let modelTypes: Set<String> = ["inkling2_loop"]
+    public static let modelTypes: Set<String> = ["inkling2_loop", "hy_v4_flash"]
 
     /// `model_type` (top level, or `text_config.model_type`) of the bundle's config.json is one
     /// this runtime loads in its upstream format.

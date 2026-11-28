@@ -1241,6 +1241,10 @@ extension ReasoningParser {
         if compact.hasPrefix("hy3")
             || normalized == "hy_v3"
             || normalized.hasPrefix("hy_v3_")
+            || compact.hasPrefix("hy4")
+            || compact.hasPrefix("hyv4")
+            || normalized == "hy_v4"
+            || normalized.hasPrefix("hy_v4_")
             || compact.hasPrefix("hunyuan")
             || compact == "tencent"
         {
@@ -1592,9 +1596,12 @@ public func reasoningStampFromModelType(_ modelType: String?) -> String {
     // the `minimax` think_xml prefix below.
     if compact.hasPrefix("minimaxm3") { return "minimax_m3" }
 
-    // Official Hunyuan v3 uses `:opensource`-suffixed think markers; the
+    // Official Hunyuan v3 / Hy4-flash use `:opensource`-suffixed think markers; the
     // dedicated stamp resolves to that parser (see `fromCapabilityName`).
-    if compact.hasPrefix("hy3") || compact.hasPrefix("hyv3") || compact.hasPrefix("hunyuan") {
+    if compact.hasPrefix("hy3") || compact.hasPrefix("hyv3")
+        || compact.hasPrefix("hy4") || compact.hasPrefix("hyv4")
+        || compact.hasPrefix("hunyuan")
+    {
         return "hy_v3"
     }
 

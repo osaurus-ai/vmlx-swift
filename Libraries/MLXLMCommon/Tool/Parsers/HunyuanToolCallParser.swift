@@ -113,13 +113,30 @@ public struct HunyuanToolCallParser: ToolCallParser, Sendable {
     }
 
     private func parseSingleCall(_ rawCall: String, tools: [[String: any Sendable]]?) -> ToolCall? {
-        guard let separator = rawCall.range(of: toolSeparator) else { return nil }
-
-        let functionName = String(rawCall[..<separator.lowerBound])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let functionName: String
+        let argumentsText: String
+        if let separator = rawCall.range(of: toolSeparator) {
+            // Hunyuan v3 format: `<tool_call>fn_name<tool_sep><arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
+            functionName = String(rawCall[..<separator.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            argumentsText = String(rawCall[separator.upperBound...])
+        } else if let firstKey = rawCall.range(of: argKeyStart) {
+            // Hy4-flash format (no `<tool_sep>`): `<tool_call:opensource>fn_name<arg_key:opensource>k</arg_key:opensource>...`
+            functionName = String(rawCall[..<firstKey.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            argumentsText = String(rawCall[firstKey.lowerBound...])
+        } else {
+            // Zero-argument Hy4-flash call: `<tool_call:opensource>fn_name</tool_call:opensource>`
+            let candidate = rawCall.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty,
+                !candidate.contains("<"),
+                !candidate.contains(">"),
+                candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+            else { return nil }
+            functionName = candidate
+            argumentsText = ""
+        }
         guard !functionName.isEmpty else { return nil }
-
-        let argumentsText = String(rawCall[separator.upperBound...])
         var arguments: [String: any Sendable] = [:]
         var searchRange = argumentsText.startIndex..<argumentsText.endIndex
 
