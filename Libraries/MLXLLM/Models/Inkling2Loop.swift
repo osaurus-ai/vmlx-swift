@@ -1552,6 +1552,7 @@ public final class Inkling2LoopModelInner: Module {
 
     /// fp32 ones: the weight of every unweighted RMSNorm (largest width used is `hidden`).
     let ones: MLXArray
+    public var loopCDConfiguration: LoopCDConfiguration
 
     init(
         _ args: Inkling2LoopConfiguration, routedExperts: [Int: JANGHRoutedExpertLayer] = [:],
@@ -1559,6 +1560,7 @@ public final class Inkling2LoopModelInner: Module {
     ) {
         self.args = args
         usesMixedRoutedExperts = !mixedRoutedExperts.isEmpty
+        loopCDConfiguration = LoopContrastiveDecoding.inkling2Configuration()
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
         _embedNorm.wrappedValue = Inkling2RMSNorm(args.hiddenSize, eps: args.rmsNormEps)
@@ -1669,6 +1671,16 @@ public final class Inkling2LoopModelInner: Module {
 
         let s0 = args.loopStart
         let s1 = args.loopEnd
+        let loopCD = loopCDConfiguration
+        let applyLoopCD: Float? = {
+            guard args.loopPasses > 1 else { return nil }
+            guard !loopCD.decodeOnly || ids.dim(1) <= 16 else { return nil }
+            if case .hidden(let strength) = loopCD.mode, strength > 0 {
+                return strength
+            }
+            return nil
+        }()
+        let refPass = min(max(0, loopCD.referencePass), max(0, args.loopPasses - 2))
         if args.loopPasses <= 1 {
             run(0 ..< args.numHiddenLayers, pass: 0, messages: nil)
         } else {
@@ -1677,6 +1689,9 @@ public final class Inkling2LoopModelInner: Module {
             let preStack = stack
             let nPre = preStack?.dim(2) ?? 0
             run(s0 ..< s1, pass: 0, messages: nil)
+            var refH: MLXArray? = (applyLoopCD != nil && refPass == 0) ? h : nil
+            var refStack: MLXArray? =
+                (applyLoopCD != nil && loopCD.contrastBlockStack && refPass == 0) ? stack : nil
             for p in 1 ..< args.loopPasses {
                 // Reference: previous_block_states = block_states[num_pre_loop_blocks + 1:]
                 // (+1 skips the pre-loop output the pass appended at its first boundary),
@@ -1688,6 +1703,20 @@ public final class Inkling2LoopModelInner: Module {
                 h = preH
                 stack = preStack
                 run(s0 ..< s1, pass: p, messages: messages)
+                if applyLoopCD != nil && p == refPass {
+                    refH = h
+                    if loopCD.contrastBlockStack {
+                        refStack = stack
+                    }
+                }
+            }
+            if let strength = applyLoopCD, let refH {
+                h = LoopContrastiveDecoding.blendHidden(
+                    final: h, reference: refH, strength: strength)
+                if loopCD.contrastBlockStack, let curStack = stack, let refStack {
+                    stack = LoopContrastiveDecoding.blendHidden(
+                        final: curStack, reference: refStack, strength: strength)
+                }
             }
             run(s1 ..< args.numHiddenLayers, pass: 0, messages: nil)
         }
@@ -1982,7 +2011,12 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
     public var preservesCheckpointParameterDTypes: Bool { true }
 
     /// Bumped only when the forward's arithmetic for persisted KV / conv state changes.
-    public var cacheComputationIdentity: String? { "inkling2_loop.v1" }
+    public var cacheComputationIdentity: String? {
+        if args.loopPasses > 1, let tag = model.loopCDConfiguration.cacheIdentityTag {
+            return "inkling2_loop.v1.\(tag)"
+        }
+        return "inkling2_loop.v1"
+    }
 
     // MARK: weights
 
