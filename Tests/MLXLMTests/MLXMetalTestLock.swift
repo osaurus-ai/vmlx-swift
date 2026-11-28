@@ -17,15 +17,30 @@ import os
 /// Implementation: a lock file that every test process locks with `flock(2)`
 /// (``ProcessWideMLXTestLock``) enforces single-tenant access even across
 /// SwiftPM test targets, and the kernel releases it when its holder dies.
-/// The async overload keeps a serial queue occupied until the async body
-/// finishes; a plain actor method would be reentrant at `await` points and
-/// would not protect Metal submissions that happen after suspension.
+/// Every entry point takes that one lock: both `withLock` overloads and
+/// `lockSerializedMLXTest()`. A plain actor method would not do: it is
+/// reentrant at `await` points and would not protect Metal submissions that
+/// happen after suspension.
+///
+/// The async overload runs its body in the caller's task, so task-local
+/// values (Swift Testing's current test, `NativeMTPActivation`'s overrides)
+/// reach it. It waits for the lock on a GCD thread and, on macOS 15 and
+/// later, runs the body on a serial queue of its own (a task executor
+/// preference), never on the cooperative pool. Sync tests that wait for the
+/// lock block cooperative threads; if they block all of them, the holder
+/// still finishes and lets them go.
 enum MLXMetalTestLock {
     private static let lock = ProcessWideMLXTestLock()
     private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
+
+    /// Async waiters block this queue's thread on the flock, one at a time.
+    private static let acquisitionQueue = DispatchQueue(label: "mlx.metal.test.lock.acquire")
+
+    /// The thread that runs async holders' bodies.
+    private static let holderQueue = DispatchQueue(label: "mlx.metal.test.lock.holder")
 
     static func withLock<T>(_ body: () throws -> T) rethrows -> T {
         _ = metallibAliasPrepared
@@ -38,38 +53,39 @@ enum MLXMetalTestLock {
         _ body: @Sendable @escaping () async throws -> T
     ) async throws -> T {
         _ = metallibAliasPrepared
-        return try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<T, Error>) in
-            mlxTestSerializationQueue.async {
-                lock.wait()
-                defer { lock.signal() }
-                let done = DispatchSemaphore(value: 0)
-                // `nonisolated(unsafe)` is required because Swift 6 strict
-                // concurrency cannot prove the cross-isolation transfer is
-                // safe through the lock + queue boundary. The transfer
-                // IS safe here: the Task signals `done` only after writing
-                // `output`, and `done.wait()` happens-before the read.
-                nonisolated(unsafe) var output: Result<T, Error>?
-                Task { @Sendable in
-                    do {
-                        let value = try await body()
-                        output = .success(value)
-                    } catch {
-                        output = .failure(error)
-                    }
-                    done.signal()
-                }
-                done.wait()
-                switch output {
-                case .success(let result):
-                    continuation.resume(returning: result)
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                case .none:
-                    continuation.resume(throwing: CocoaError(.userCancelled))
-                }
+        if #available(macOS 15.0, *) {
+            return try await withTaskExecutorPreference(
+                MLXTestLockHolderExecutor(queue: holderQueue)
+            ) {
+                try await holding(body)
             }
         }
+        return try await holding(body)
+    }
+
+    /// Takes the lock without blocking a cooperative thread, runs `body` in
+    /// the current task, then lets go.
+    private static func holding<T>(_ body: () async throws -> T) async throws -> T {
+        await withCheckedContinuation { (acquired: CheckedContinuation<Void, Never>) in
+            acquisitionQueue.async {
+                lock.wait()
+                acquired.resume()
+            }
+        }
+        defer { lock.signal() }
+        return try await body()
+    }
+
+    /// For `lockSerializedMLXTest()`: takes the same lock, on the calling
+    /// thread.
+    static func takeForToken() {
+        _ = metallibAliasPrepared
+        lock.wait()
+    }
+
+    /// For `MLXTestSerializationToken.unlock()`.
+    static func releaseForToken() {
+        lock.signal()
     }
 
     /// mlx-swift's Metal loader first looks for `mlx.metallib` colocated with
@@ -139,6 +155,23 @@ enum MLXMetalTestLock {
             }
         }
     }()
+}
+
+/// Runs the jobs of an async lock holder on one serial queue: a thread that
+/// blocked cooperative threads cannot take away.
+@available(macOS 15.0, *)
+private final class MLXTestLockHolderExecutor: TaskExecutor {
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue) {
+        self.queue = queue
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        let executor = asUnownedTaskExecutor()
+        queue.async { job.runSynchronously(on: executor) }
+    }
 }
 
 /// A lock that the kernel releases when its holder dies: `flock(2)` on a file
