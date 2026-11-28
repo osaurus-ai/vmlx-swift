@@ -53,6 +53,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
     /// the turn is re-rendered as history, so the full prompt boundary can
     /// never extension-match; these boundaries can.
     let cachePrefixTokenCounts: [Int]
+    private let cacheStablePrefixTokenCounts: [Int]
+    private let cachePromptIntent: LMInput.CachePromptIntent
 
     var promptCacheSnapshot: [KVCache]?
     private let cacheInitParameters: GenerateParameters
@@ -120,6 +122,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         self.cacheCoordinator = cacheCoordinator
         self.promptTokenIds = promptTokenIds
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
+        self.cacheStablePrefixTokenCounts = input.cacheStablePrefixTokenCounts
+        self.cachePromptIntent = input.cachePromptIntent
         self.cacheInitParameters = parameters
         self.randomKey = parameters.randomSeed.map { MLX.key($0) }
         self.mediaSalt = computeCacheSalt(for: input, parameters: parameters, model: model)
@@ -455,7 +459,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         generatedTokenIds: [Int],
         includeGeneratedBoundary: Bool
     ) {
-        guard let coordinator = cacheCoordinator,
+        guard cachePromptIntent != .auxiliary,
+            let coordinator = cacheCoordinator,
             !promptTokenIds.isEmpty,
             let promptCacheSnapshot
         else {
@@ -494,19 +499,22 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         let diskStoreCache = makeDiskStoreCache(
             fromPromptBoundary: cacheSnapshot,
             parameters: cacheInitParameters)
+        let stableBoundarySet = Set(cacheStablePrefixTokenCounts)
         coordinator.storeAfterGeneration(
             promptTokens: promptTokenIds,
             perLayerData: perLayerData,
             ssmStates: nil,
             cache: diskStoreCache,
-            mediaSalt: mediaSalt)
+            mediaSalt: mediaSalt,
+            chainId: cacheInitParameters.cacheChainId,
+            isStableRoot: stableBoundarySet.contains(promptTokenIds.count))
 
         // History boundaries: store the conversation-stable prefixes so the
         // NEXT request (which re-renders this turn without the generation
         // suffix) can extension-hit. Rotating caches are only trimmable
         // before their window wraps; when trimming is unavailable the
         // boundary store is skipped gracefully.
-        for boundary in Set(cachePrefixTokenCounts).sorted()
+        for boundary in Set(cachePrefixTokenCounts).union(stableBoundarySet).sorted()
         where boundary > 0 && boundary < promptTokenIds.count {
             // Re-check per boundary rather than relying on the check above: each
             // boundary copies the *untrimmed* cache again, and the stores before it
@@ -526,12 +534,16 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
             let boundaryDiskCache = makeDiskStoreCache(
                 fromPromptBoundary: boundarySnapshot,
                 parameters: cacheInitParameters)
+            let isStable = stableBoundarySet.contains(boundary)
             coordinator.storeAfterGeneration(
                 promptTokens: boundaryTokens,
                 perLayerData: boundaryPerLayer,
                 ssmStates: nil,
                 cache: boundaryDiskCache,
-                mediaSalt: mediaSalt)
+                mediaSalt: mediaSalt,
+                chainId: cacheInitParameters.cacheChainId,
+                isStableRoot: isStable,
+                isResumeBoundary: !isStable)
         }
 
         reportStatsOnce()

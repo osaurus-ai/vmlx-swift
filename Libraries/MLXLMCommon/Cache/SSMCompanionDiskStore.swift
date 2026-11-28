@@ -1036,24 +1036,36 @@ public final class SSMCompanionDiskStore: @unchecked Sendable {
     @discardableResult
     func removeQuotaEntries(hashes: Set<String>) -> Set<String> {
         guard !hashes.isEmpty else { return [] }
-        MLXDiskCacheIOLock.shared.lock()
-        defer { MLXDiskCacheIOLock.shared.unlock() }
-        lock.lock()
-        defer { lock.unlock() }
 
+        // Release `MLXDiskCacheIOLock` between bounded batches so large
+        // companion evictions do not starve concurrent main-chat restores.
+        let orderedHashes = Array(hashes)
+        let batchSize = 32
         var stillOnDisk = Set<String>()
-        for hash in hashes {
-            validatedEntries.removeValue(forKey: hash)
-            // Not an entry key: it names no file, so there is nothing to
-            // remove and nothing left on disk — the caller forgets the
-            // record, which is all there ever was of it.
-            guard let urls = Self.entryURLs(key: hash, in: cacheDir) else {
-                DiskCache.reportInvalidIndexValue(hash, kind: .companionKey)
-                continue
+
+        var start = 0
+        while start < orderedHashes.count {
+            let end = min(start + batchSize, orderedHashes.count)
+            let batch = orderedHashes[start..<end]
+            start = end
+
+            MLXDiskCacheIOLock.shared.lock()
+            lock.lock()
+            for hash in batch {
+                validatedEntries.removeValue(forKey: hash)
+                // Not an entry key: it names no file, so there is nothing to
+                // remove and nothing left on disk — the caller forgets the
+                // record, which is all there ever was of it.
+                guard let urls = Self.entryURLs(key: hash, in: cacheDir) else {
+                    DiskCache.reportInvalidIndexValue(hash, kind: .companionKey)
+                    continue
+                }
+                let tensorGone = DiskCache.removeCacheFile(at: urls.tensor)
+                let sidecarGone = DiskCache.removeCacheFile(at: urls.sidecar)
+                if !tensorGone || !sidecarGone { stillOnDisk.insert(hash) }
             }
-            let tensorGone = DiskCache.removeCacheFile(at: urls.tensor)
-            let sidecarGone = DiskCache.removeCacheFile(at: urls.sidecar)
-            if !tensorGone || !sidecarGone { stillOnDisk.insert(hash) }
+            lock.unlock()
+            MLXDiskCacheIOLock.shared.unlock()
         }
         return stillOnDisk
     }

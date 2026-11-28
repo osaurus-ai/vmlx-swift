@@ -122,6 +122,21 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// Applies to every resident coordinator on this root without unloading
     /// models. Raises take effect immediately; decreases are enforced on the
     /// next serialized store, so a settings edit never deletes synchronously.
+    /// Process-wide interactive main-chat chain IDs whose disk prefix snapshots
+    /// must not be displaced by subagents, background workflows, or API traffic.
+    private static let protectedChainsLock = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    /// Register the active interactive main-chat chain IDs protected from
+    /// eviction by non-protected background/subagent/API runs.
+    public static func setProtectedChains(_ chainIds: Set<String>) {
+        protectedChainsLock.withLock { $0 = chainIds }
+    }
+
+    /// Snapshot of currently protected interactive chain IDs.
+    public static var protectedChains: Set<String> {
+        protectedChainsLock.withLock { $0 }
+    }
+
     public func updateDiskCap(bytes: Int) {
         CombinedDiskCacheQuotaLock.shared.lock()
         defer { CombinedDiskCacheQuotaLock.shared.unlock() }
@@ -2014,7 +2029,8 @@ public final class CacheCoordinator: @unchecked Sendable {
 
         let selectStart = DispatchTime.now().uptimeNanoseconds
         let plan = DiskQuotaPlanner.plan(
-            rows: rows, capBytes: planCap, activeChain: activeChain, activeModelKey: diskCache.modelKey)
+            rows: rows, capBytes: planCap, activeChain: activeChain,
+            activeModelKey: diskCache.modelKey, protectedChains: Self.protectedChains)
         let selectMs = msSince(selectStart)
         guard !plan.evict.isEmpty else { return }
 

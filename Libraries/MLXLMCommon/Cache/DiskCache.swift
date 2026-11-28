@@ -2464,8 +2464,10 @@ public final class DiskCache: @unchecked Sendable {
         guard indexHasV2Columns, !keys.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
-        for key in keys {
-            _runLocked("DELETE FROM legacy_companions WHERE key = ?", [.text(key)])
+        _withImmediateTransactionLocked {
+            for key in keys {
+                _runLocked("DELETE FROM legacy_companions WHERE key = ?", [.text(key)])
+            }
         }
     }
 
@@ -3525,46 +3527,64 @@ public final class DiskCache: @unchecked Sendable {
         hashes: Set<String>, removedCompanions: Set<String> = []
     ) -> Set<String> {
         guard !hashes.isEmpty else { return [] }
-        MLXDiskCacheIOLock.shared.lock()
-        defer { MLXDiskCacheIOLock.shared.unlock() }
-        lock.lock()
-        defer { lock.unlock() }
 
+        // Process victims in bounded batches: each batch batches all SQLite
+        // index updates into ONE WAL transaction (avoiding hundreds of
+        // per-row autocommit commits on large evictions) while releasing
+        // `MLXDiskCacheIOLock` between batches so concurrent main-chat
+        // fetches/stores are not starved behind a multi-hundred-file sweep.
+        let orderedHashes = Array(hashes)
+        let batchSize = 32
         var removed = Set<String>()
-        for hash in hashes {
-            // Not a payload hash: no path, no file, and nothing "evicted"
-            // — it is not in the returned set, so no bytes are reported as
-            // reclaimed for it. `quotaEntries()` never offers such a value
-            // (it retires the row that carries it, by rowid); this is the
-            // second layer, and a String cannot address that row anyway.
-            guard let url = safetensorsURL(for: hash) else {
-                Self.reportInvalidIndexValue(hash, kind: .hash)
-                continue
-            }
-            let payloadGone = Self.removeCacheFile(at: url)
-            validatedFiles.removeValue(forKey: hash)
-            _dropResidentLocked(hash)
+        removed.reserveCapacity(orderedHashes.count)
 
-            var companionRemoved = false
-            if indexHasV2Columns {
-                _queryLocked(
-                    "SELECT companion_key FROM cache_entries WHERE hash = ?", [.text(hash)]
-                ) { stmt in
-                    if case .valid(let key) = Self.indexValue(
-                        stmt, column: 0, hexDigits: SSMCompanionDiskStore.keyLength)
-                    {
-                        companionRemoved = removedCompanions.contains(key)
+        var start = 0
+        while start < orderedHashes.count {
+            let end = min(start + batchSize, orderedHashes.count)
+            let batch = orderedHashes[start..<end]
+            start = end
+
+            MLXDiskCacheIOLock.shared.lock()
+            lock.lock()
+            _withImmediateTransactionLocked {
+                for hash in batch {
+                    // Not a payload hash: no path, no file, and nothing "evicted"
+                    // — it is not in the returned set, so no bytes are reported as
+                    // reclaimed for it. `quotaEntries()` never offers such a value
+                    // (it retires the row that carries it, by rowid); this is the
+                    // second layer, and a String cannot address that row anyway.
+                    guard let url = safetensorsURL(for: hash) else {
+                        Self.reportInvalidIndexValue(hash, kind: .hash)
+                        continue
+                    }
+                    let payloadGone = Self.removeCacheFile(at: url)
+                    validatedFiles.removeValue(forKey: hash)
+                    _dropResidentLocked(hash)
+
+                    var companionRemoved = false
+                    if indexHasV2Columns {
+                        _queryLocked(
+                            "SELECT companion_key FROM cache_entries WHERE hash = ?", [.text(hash)]
+                        ) { stmt in
+                            if case .valid(let key) = Self.indexValue(
+                                stmt, column: 0, hexDigits: SSMCompanionDiskStore.keyLength)
+                            {
+                                companionRemoved = removedCompanions.contains(key)
+                            }
+                        }
+                    }
+                    if payloadGone {
+                        _deleteEntryLocked(hash: hash, keepCompanionCounted: !companionRemoved)
+                        removed.insert(hash)
+                    } else if companionRemoved {
+                        _runLocked(
+                            "UPDATE cache_entries SET companion_key = NULL, companion_bytes = 0 WHERE hash = ?",
+                            [.text(hash)])
                     }
                 }
             }
-            if payloadGone {
-                _deleteEntryLocked(hash: hash, keepCompanionCounted: !companionRemoved)
-                removed.insert(hash)
-            } else if companionRemoved {
-                _runLocked(
-                    "UPDATE cache_entries SET companion_key = NULL, companion_bytes = 0 WHERE hash = ?",
-                    [.text(hash)])
-            }
+            lock.unlock()
+            MLXDiskCacheIOLock.shared.unlock()
         }
         return removed
     }
@@ -4409,6 +4429,24 @@ public final class DiskCache: @unchecked Sendable {
         return rc
     }
 
+    /// Batch multiple write statements into one WAL transaction. Falls back to
+    /// autocommit per statement if `BEGIN IMMEDIATE` cannot start (e.g., busy
+    /// or absent DB), preserving all existing fault-handling semantics.
+    /// Caller MUST hold `lock` and must not already be inside a transaction.
+    private func _withImmediateTransactionLocked(_ body: () -> Void) {
+        guard db != nil else {
+            body()
+            return
+        }
+        let began = _runLocked("BEGIN IMMEDIATE") == SQLITE_DONE
+        body()
+        if began {
+            if _runLocked("COMMIT") != SQLITE_DONE {
+                _ = _runLocked("ROLLBACK")
+            }
+        }
+    }
+
     /// Visit every result row. Returns whether the statement ran to its end;
     /// false means `row` may have seen only some of the rows, or none.
     /// Caller MUST hold `lock`.
@@ -4959,17 +4997,19 @@ public final class DiskCache: @unchecked Sendable {
             evictions += 1
         }
         var remaining: Int64 = 0
-        for entry in oldestFirst {
-            if entry.fileSize > offeredCap {
-                evict(entry)
-            } else {
-                remaining = IndexedBytes.sum(remaining, entry.fileSize)
+        _withImmediateTransactionLocked {
+            for entry in oldestFirst {
+                if entry.fileSize > offeredCap {
+                    evict(entry)
+                } else {
+                    remaining = IndexedBytes.sum(remaining, entry.fileSize)
+                }
             }
-        }
-        for entry in oldestFirst where entry.fileSize <= offeredCap {
-            guard remaining > offeredCap else { break }
-            remaining = IndexedBytes.difference(remaining, entry.fileSize)
-            evict(entry)
+            for entry in oldestFirst where entry.fileSize <= offeredCap {
+                guard remaining > offeredCap else { break }
+                remaining = IndexedBytes.difference(remaining, entry.fileSize)
+                evict(entry)
+            }
         }
     }
 }
