@@ -660,7 +660,7 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
     /// MiniMax-M3 / M3.1 (a DSpark block drafter, ``miniMaxDSparkModelTypes``), and ERNIE 5.5 Flash
     /// (a 3-layer DSpark block drafter with `draft-manifest.json`, ``ernie55DSparkModelTypes``).
     public static let dsparkModelTypes: Set<String> = [
-        "deepseek_v41", "deepseek_v41_text", "minimax_m3", "minimax_m3_vl", "ernie5_5_moe",
+        "deepseek_v41", "deepseek_v41_text", "minimax_m3", "minimax_m3_vl", "ernie5_5_moe", "hy_v4_flash",
     ]
 
     /// MiniMax-M3 / M3.1: `dspark/` holds a block drafter with its own `config.json`
@@ -670,6 +670,21 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
     /// ERNIE 5.5 Flash: `dspark/` holds a 3-layer block drafter described by `draft-manifest.json`
     /// plus `draft-head.safetensors` and `draft-layer-{0..N-1}.safetensors`.
     public static let ernie55DSparkModelTypes: Set<String> = ["ernie5_5_moe"]
+
+    /// Hy4-flash: ships its 5-layer inline DFly2 drafter under `model.dfly_layers.*` in
+    /// `model.safetensors.index.json`.
+    public static let hyV4FlashDFlyModelTypes: Set<String> = ["hy_v4_flash"]
+
+    /// True when `directory` is a Hy4-flash bundle shipping inline `model.dfly_layers.*`.
+    public static func declaresHyV4FlashInlineDFly2Drafter(_ directory: URL) -> Bool {
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard let indexData = try? Data(contentsOf: indexURL),
+            let indexJSON = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+            let weightMap = indexJSON["weight_map"] as? [String: String]
+        else { return false }
+        return weightMap["model.dfly_layers.0.input_layernorm.weight"] != nil
+            || weightMap["dfly_layers.0.input_layernorm.weight"] != nil
+    }
 
     /// True when `directory` holds an ERNIE 5.5 DSpark draft sidecar (`draft-manifest.json`,
     /// `draft-head.safetensors`, and `draft-layer-0.safetensors`).
@@ -765,6 +780,13 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
             if Self.declaresErnie55DSparkDrafter(local) { return local }
             if Self.declaresErnie55InlineDSparkDrafter(bundleDirectory) { return bundleDirectory }
             return nil
+        }
+        if types.contains(where: Self.hyV4FlashDFlyModelTypes.contains) {
+            let dflyOff = ["0", "off", "false", "no"].contains(environment["VMLX_DFLY2"]?.lowercased() ?? "")
+            guard !dflyOff, !DSparkEnvironment.miniMaxDisabled(environment),
+                Self.declaresHyV4FlashInlineDFly2Drafter(bundleDirectory)
+            else { return nil }
+            return bundleDirectory
         }
         guard
             FileManager.default.fileExists(

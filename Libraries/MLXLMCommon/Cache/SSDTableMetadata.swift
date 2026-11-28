@@ -7,6 +7,12 @@ import Foundation
 /// This validates byte spans, not model compatibility or the complete safetensors schema.
 public enum SSDTableMetadata {
     public static let ngramTensorMarker = ".ple.ngram_embedding."
+    public static let engramTensorMarker = ".engram_layer.multi_head_embedding.embedding."
+    public static let ssdResidentTensorMarkers = [ngramTensorMarker, engramTensorMarker]
+
+    public static func isSSDResidentTensor(_ name: String) -> Bool {
+        ssdResidentTensorMarkers.contains { name.contains($0) }
+    }
 
     /// An invalid descriptor or overlapping span makes the discount unknown. Callers must then
     /// retain those bytes in the resident estimate. Packed formats are measured by their actual
@@ -25,7 +31,7 @@ public enum SSDTableMetadata {
             let start = UInt64(offsets[0])
             let end = UInt64(offsets[1])
             guard payloadLength.map({ end <= $0 }) ?? true else { return nil }
-            spans.append((start, end, name.contains(ngramTensorMarker)))
+            spans.append((start, end, isSSDResidentTensor(name)))
         }
         var end: UInt64 = 0
         var total: UInt64 = 0

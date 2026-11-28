@@ -596,8 +596,11 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .zayaXml
         }
 
-        // Tencent Hunyuan v3 / Hy3 uses its own XML-like tool wrapper.
-        if normalized == "hy_v3" || compact == "hyv3" || compact.hasPrefix("hy3") {
+        // Tencent Hunyuan v3 / Hy3 / Hy4-flash use the Hunyuan XML tool wrapper.
+        if normalized == "hy_v3" || compact == "hyv3" || compact.hasPrefix("hy3")
+            || normalized == "hy_v4" || normalized.hasPrefix("hy_v4_")
+            || compact.hasPrefix("hyv4") || compact.hasPrefix("hy4")
+        {
             return .hunyuan
         }
 
@@ -724,6 +727,10 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         if compact.hasPrefix("hy3")
             || normalized == "hy_v3"
             || normalized.hasPrefix("hy_v3_")
+            || compact.hasPrefix("hy4")
+            || compact.hasPrefix("hyv4")
+            || normalized == "hy_v4"
+            || normalized.hasPrefix("hy_v4_")
             || compact.hasPrefix("hunyuan")
         {
             return .hunyuan
