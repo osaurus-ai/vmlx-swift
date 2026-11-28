@@ -230,7 +230,8 @@ enum DiskQuotaPlanner {
     }
 
     static func plan(
-        rows: [QuotaRow], capBytes: Int64, activeChain: String?, activeModelKey: String? = nil
+        rows: [QuotaRow], capBytes: Int64, activeChain: String?, activeModelKey: String? = nil,
+        protectedChains: Set<String> = []
     ) -> QuotaPlan {
         assert(Set(rows.map(\.id)).count == rows.count, "QuotaRow ids must be unique")
         let totalBefore = IndexedBytes.total(rows.lazy.map(\.bytes))
@@ -309,46 +310,86 @@ enum DiskQuotaPlanner {
                         .sorted(by: shortestFirst),
                     recency: members.reduce(-Double.infinity) { max($0, $1.recency) })
             }
+        func isProtectedKey(_ key: ChainKey) -> Bool {
+            guard case .named(let chainId, _) = key else { return false }
+            return protectedChains.contains(chainId)
+        }
         let active = activeKey.flatMap { chains[$0] }
-        let cold = chains.filter { $0.key != activeKey }.values.sorted {
+        let activeIsProtected = activeKey.map(isProtectedKey) ?? false
+        let nonActive = chains.filter { $0.key != activeKey }
+        let protectedCold = nonActive.filter { isProtectedKey($0.key) }.values.sorted {
             if $0.recency != $1.recency { return $0.recency < $1.recency }
             return $0.tip.id < $1.tip.id
         }
+        let unprotectedCold = nonActive.filter { !isProtectedKey($0.key) }.values.sorted {
+            if $0.recency != $1.recency { return $0.recency < $1.recency }
+            return $0.tip.id < $1.tip.id
+        }
+        let activeOutranksProtectedCold = activeIsProtected || protectedCold.isEmpty
 
-        // 3. Soft phase: never with a resume point. Legacy and cold rows pay
-        // for the low watermark; the active conversation's rows only for the cap.
+        // 3. Soft phase: never with a resume point. Legacy and unprotected cold
+        // rows pay for the low watermark; protected interactive chains and the
+        // active conversation only pay for the cap.
         let low = Int64(Double(capBytes) * lowWatermarkFraction)
         _ = drain(fitting.filter(\.isLegacyCompanion).sorted(by: oldestFirst), to: low)
-        _ = drain(cold.flatMap(\.disposable), to: low)
-        _ = drain(cold.flatMap { $0.superseded + ($0.fallback.map { [$0] } ?? []) }, to: low)
+        _ = drain(unprotectedCold.flatMap(\.disposable), to: low)
+        _ = drain(unprotectedCold.flatMap { $0.superseded + ($0.fallback.map { [$0] } ?? []) }, to: low)
         // Rows the next turn never reads are not pressure; older resume
         // boundaries (an edit's or a regenerate's restore points) are.
         _ = drain(active?.disposable ?? [], to: capBytes)
         // Another chat's optional replay checkpoint must yield before an
         // active edit/regenerate boundary. A chain containing only a
         // checkpoint has no real resume tip to protect.
-        _ = drain(cold.flatMap {
+        _ = drain(unprotectedCold.flatMap {
             $0.tip.isCanonicalCheckpoint ? [$0.tip] : ($0.checkpoint.map { [$0] } ?? [])
         }, to: capBytes)
-        var trimmedActive = drain(active?.superseded ?? [], to: capBytes)
+        _ = drain(protectedCold.flatMap(\.disposable), to: capBytes)
+        _ = drain(protectedCold.flatMap {
+            $0.tip.isCanonicalCheckpoint ? [$0.tip] : ($0.checkpoint.map { [$0] } ?? [])
+        }, to: capBytes)
+        var trimmedActive = false
+        if activeOutranksProtectedCold {
+            _ = drain(protectedCold.flatMap(\.superseded), to: capBytes)
+            trimmedActive = drain(active?.superseded ?? [], to: capBytes)
+        } else {
+            trimmedActive = drain(active?.superseded ?? [], to: capBytes)
+            _ = drain(protectedCold.flatMap(\.superseded), to: capBytes)
+        }
 
         // 4. Hard phase: only while still over the cap.
         // Checkpoints accelerate replay; chat resume rows avoid losing the
         // conversation's reusable state altogether. Spend checkpoints first,
-        // cold chains before the chain currently generating.
+        // unprotected cold chains next, and never let a non-protected background
+        // or subagent chain displace a protected interactive chat's resume point.
         if let active {
             _ = drain(active.tip.isCanonicalCheckpoint ? [active.tip]
                       : (active.checkpoint.map { [$0] } ?? []), to: capBytes)
         }
-        _ = drain(cold.map(\.tip).filter { !$0.isCanonicalCheckpoint }, to: capBytes)
-        _ = drain(
-            fitting.filter { $0.isStableRoot && !$0.isLegacyCompanion }.sorted(by: oldestFirst),
-            to: capBytes)
-        // The active chain's post-answer tip goes before its history boundary:
-        // the boundary is the row that is certain to match the next prompt.
-        if let active, !active.tip.isCanonicalCheckpoint,
-           drain([active.tip] + (active.fallback.map { [$0] } ?? []), to: capBytes) {
-            trimmedActive = true
+        _ = drain(unprotectedCold.map(\.tip).filter { !$0.isCanonicalCheckpoint }, to: capBytes)
+        let protectedColdTipsAndFallbacks = protectedCold.flatMap { chain -> [QuotaRow] in
+            guard !chain.tip.isCanonicalCheckpoint else { return [] }
+            return [chain.tip] + (chain.fallback.map { [$0] } ?? [])
+        }
+        if activeOutranksProtectedCold {
+            _ = drain(protectedColdTipsAndFallbacks, to: capBytes)
+            _ = drain(
+                fitting.filter { $0.isStableRoot && !$0.isLegacyCompanion }.sorted(by: oldestFirst),
+                to: capBytes)
+            // The active chain's post-answer tip goes before its history boundary:
+            // the boundary is the row that is certain to match the next prompt.
+            if let active, !active.tip.isCanonicalCheckpoint,
+               drain([active.tip] + (active.fallback.map { [$0] } ?? []), to: capBytes) {
+                trimmedActive = true
+            }
+        } else {
+            _ = drain(
+                fitting.filter { $0.isStableRoot && !$0.isLegacyCompanion }.sorted(by: oldestFirst),
+                to: capBytes)
+            if let active, !active.tip.isCanonicalCheckpoint,
+               drain([active.tip] + (active.fallback.map { [$0] } ?? []), to: capBytes) {
+                trimmedActive = true
+            }
+            _ = drain(protectedColdTipsAndFallbacks, to: capBytes)
         }
 
         // 5. The pressure event.
