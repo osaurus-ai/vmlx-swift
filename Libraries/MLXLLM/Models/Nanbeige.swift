@@ -265,6 +265,14 @@ public final class NanbeigeModelInner: Module {
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forwardWithLoopReference(inputs, cache: cache, referencePass: nil).finalHidden
+    }
+
+    func forwardWithLoopReference(
+        _ inputs: MLXArray,
+        cache: [KVCache]? = nil,
+        referencePass: Int?
+    ) -> (finalHidden: MLXArray, referenceHidden: MLXArray?) {
         var hidden = embedTokens(inputs)
         let expectedCacheSlots = layers.count * totalLoops
         precondition(
@@ -274,6 +282,13 @@ public final class NanbeigeModelInner: Module {
         // Every loop processes the same token positions. Compute the mask once,
         // before any loop advances its independent cache.
         let mask = createAttentionMask(h: hidden, cache: cache?.first)
+        let clampedRefPass: Int? =
+            if let referencePass, totalLoops > 1 {
+                min(max(0, referencePass), totalLoops - 2)
+            } else {
+                nil
+            }
+        var refHidden: MLXArray? = nil
 
         for loopIndex in 0 ..< totalLoops {
             for (layerIndex, layer) in layers.enumerated() {
@@ -283,11 +298,17 @@ public final class NanbeigeModelInner: Module {
             if !skipLoopFinalNorm {
                 hidden = norm(hidden)
             }
+            if let clampedRefPass, loopIndex == clampedRefPass {
+                refHidden = hidden
+            }
         }
         if skipLoopFinalNorm {
             hidden = norm(hidden)
+            if let captured = refHidden {
+                refHidden = norm(captured)
+            }
         }
-        return hidden
+        return (hidden, refHidden)
     }
 }
 
@@ -296,6 +317,7 @@ public final class NanbeigeModel: Module, LLMModel, KVCacheDimensionProvider {
     public let kvHeads: [Int]
     public let model: NanbeigeModelInner
     let configuration: NanbeigeConfiguration
+    public var loopCDConfiguration: LoopCDConfiguration
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -308,6 +330,7 @@ public final class NanbeigeModel: Module, LLMModel, KVCacheDimensionProvider {
 
         self.configuration = configuration
         self.vocabularySize = vocabularySize
+        self.loopCDConfiguration = LoopContrastiveDecoding.nanbeigeConfiguration()
         kvHeads = Array(
             repeating: configuration.kvHeads,
             count: cacheSlots)
@@ -323,12 +346,69 @@ public final class NanbeigeModel: Module, LLMModel, KVCacheDimensionProvider {
             "nanbeige: bundle cache_slots does not match runtime cache topology")
     }
 
-    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let output = model(inputs, cache: cache)
+    private func project(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
-            return lmHead(output)
+            return lmHead(hidden)
         }
-        return model.embedTokens.asLinear(output)
+        return model.embedTokens.asLinear(hidden)
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let cfg = loopCDConfiguration
+        guard cfg.mode.isEnabled, model.totalLoops > 1 else {
+            return project(model(inputs, cache: cache))
+        }
+        let (finalHidden, refHidden) = model.forwardWithLoopReference(
+            inputs, cache: cache, referencePass: cfg.referencePass)
+        guard let refHidden else {
+            return project(finalHidden)
+        }
+        switch cfg.mode {
+        case .off:
+            return project(finalHidden)
+        case .hidden(let strength):
+            let guided = LoopContrastiveDecoding.blendHidden(
+                final: finalHidden, reference: refHidden, strength: strength)
+            return project(guided)
+        case .fixedLogits(let strength):
+            // Zero-coda linear head: identical to hidden blend for unbiased linear lm_head,
+            // computed via batched single-weight-read lm_head for exact verification.
+            let t = finalHidden.dim(1)
+            if t <= 16 {
+                let paired = MLX.concatenated([finalHidden, refHidden], axis: 1)
+                let logits = project(paired)
+                return LoopContrastiveDecoding.blendFixedLogits(
+                    finalLogits: logits[0..., ..<t, 0...],
+                    referenceLogits: logits[0..., t..., 0...],
+                    strength: strength)
+            }
+            let guided = LoopContrastiveDecoding.blendHidden(
+                final: finalHidden, reference: refHidden, strength: strength)
+            return project(guided)
+        case .adaptiveLogits(let maxStrength):
+            // Batch [finalHidden, refHidden] along sequence axis so lm_head weights are read ONCE.
+            // On large prefill chunks (T > 16), apply adaptive guidance to the final token only
+            // so prefill does not double vocab-projection memory or FLOPs.
+            let t = finalHidden.dim(1)
+            if t <= 16 {
+                let paired = MLX.concatenated([finalHidden, refHidden], axis: 1)
+                let logits = project(paired)
+                return LoopContrastiveDecoding.blendAdaptiveLogits(
+                    finalLogits: logits[0..., ..<t, 0...],
+                    referenceLogits: logits[0..., t..., 0...],
+                    maxStrength: maxStrength)
+            }
+            let prefixLogits = project(finalHidden[0..., ..<(t - 1), 0...])
+            let lastPair = MLX.concatenated(
+                [finalHidden[0..., (t - 1)..., 0...], refHidden[0..., (t - 1)..., 0...]],
+                axis: 1)
+            let lastLogits = project(lastPair)
+            let guidedLast = LoopContrastiveDecoding.blendAdaptiveLogits(
+                finalLogits: lastLogits[0..., ..<1, 0...],
+                referenceLogits: lastLogits[0..., 1..., 0...],
+                maxStrength: maxStrength)
+            return MLX.concatenated([prefixLogits, guidedLast], axis: 1)
+        }
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
