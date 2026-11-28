@@ -165,4 +165,76 @@ struct Qwen4ExpBF16AffineTests {
         #expect(actual.dtype == .bfloat16)
         #expect(actual.shape == [2, 2, 1, 4])
     }
+
+    /// `metadata` with `count` rows of +Inf after it: a stand-in for whatever lies past the end of
+    /// the real buffer. A kernel that reads a scale or bias past the last row reads an Inf here.
+    private func paddedWithInfinity(_ metadata: MLXArray, rows count: Int) -> MLXArray {
+        let flat = metadata.reshaped([-1, 1])
+        let pad = MLXArray.full([count, 1], values: MLXArray(Float.infinity)).asType(flat.dtype)
+        return concatenated([flat, pad], axis: 0)
+    }
+
+    // K = 64 fills only some lanes of a 32-lane block: 4-bit gives lanes 8 to 31 no inputs, 8-bit
+    // gives lanes 16 to 31 none. N = 5 is not a multiple of 8, so dense() takes denseKernel.
+    @Test("dense projection reads no scale or bias past the last output row")
+    func denseIgnoresMetadataPastLastRow() {
+        for bits in [4, 8] {
+            let input = (MLXArray(0 ..< 128, [2, 64]).asType(.float32) / 127)
+                .asType(.bfloat16)
+            let denseWeight = (MLXArray(0 ..< 320, [5, 64]).asType(.float32) / 319) - 0.5
+            let (weight, scales, biases) = quantized(
+                denseWeight.asType(.float16), groupSize: 64, bits: bits, mode: .affine)
+            let biasesValue = biases!
+            let expected = quantizedMM(
+                input.asType(.float32), weight,
+                scales: scales.asType(.float32), biases: biasesValue.asType(.float32),
+                transpose: true, groupSize: 64, bits: bits, mode: .affine)
+                .asType(.bfloat16)
+            let actual = Qwen4ExpBF16Affine.dense(
+                input, weight,
+                scales: paddedWithInfinity(scales, rows: 3),
+                biases: paddedWithInfinity(biasesValue, rows: 3),
+                groupSize: 64, bits: bits, mode: .affine)
+            MLX.eval(expected, actual)
+            #expect(actual.shape == [2, 5])
+            #expect(MLX.isFinite(actual).all().item(Bool.self), "bits \(bits)")
+            let error = abs(actual.asType(.float32) - expected.asType(.float32)).max()
+                .item(Float.self)
+            #expect(error <= 0.015625, "bits \(bits)")
+        }
+    }
+
+    // Routes to the last expert (2) read past the end of the stacked metadata; routes to the other
+    // experts read the next expert's rows instead.
+    @Test("gathered projection reads no scale or bias past the last expert's last row")
+    func gatheredIgnoresMetadataPastLastExpert() throws {
+        for bits in [4, 8] {
+            let input = (MLXArray(0 ..< 128, [2, 64]).asType(.float32) / 127)
+                .asType(.bfloat16)
+            let denseWeight = (MLXArray(0 ..< 960, [3, 5, 64]).asType(.float32) / 959) - 0.5
+            let (weight, scales, biases) = quantized(
+                denseWeight.asType(.float16), groupSize: 64, bits: bits, mode: .affine)
+            let biasesValue = biases!
+            let indices = MLXArray([0, 2, 1, 2], [2, 2]).asType(.uint32)
+            // Route (i, j) projects input row i, as gathered() does; [2, 1, 1, 64] broadcasts so.
+            let expected = gatherQuantizedMM(
+                input.reshaped([2, 1, 1, 64]).asType(.float32), weight,
+                scales: scales.asType(.float32), biases: biasesValue.asType(.float32),
+                rhsIndices: indices, transpose: true,
+                groupSize: 64, bits: bits, mode: .affine)
+                .asType(.bfloat16)
+            let actual = try #require(Qwen4ExpBF16Affine.gathered(
+                input, weight,
+                scales: paddedWithInfinity(scales, rows: 3),
+                biases: paddedWithInfinity(biasesValue, rows: 3),
+                indices: indices, groupSize: 64, bits: bits, mode: .affine))
+            MLX.eval(expected, actual)
+            #expect(actual.shape == [2, 2, 1, 5])
+            #expect(MLX.isFinite(actual).all().item(Bool.self), "bits \(bits)")
+            #expect(expected.shape == [2, 2, 1, 5])
+            let error = abs(actual.asType(.float32) - expected.asType(.float32)).max()
+                .item(Float.self)
+            #expect(error <= 0.015625, "bits \(bits)")
+        }
+    }
 }
