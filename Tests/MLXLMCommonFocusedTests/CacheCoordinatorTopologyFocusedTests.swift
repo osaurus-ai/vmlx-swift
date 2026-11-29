@@ -1079,6 +1079,7 @@ struct CacheCoordinatorTopologyFocusedTests {
             // resident (`diskPending`, never the RAM tier's `memory`).
             #expect(matched == tokens.count && detail == .diskPending && detail.isDiskTierEntry)
             #expect(arrays?.keys.contains { $0.hasPrefix("mamba_") } == true)
+            #expect(writer.ssmStateCache.snapshotStats().misses == 0)
         } else {
             Issue.record("in-flight native hybrid entry must be served")
         }
@@ -1088,6 +1089,7 @@ struct CacheCoordinatorTopologyFocusedTests {
         if case .hit(let matched, _, _, _, _, let arrays) = reopened.fetch(tokens: tokens + [613]) {
             #expect(matched == tokens.count)
             #expect(arrays?.keys.contains { $0.hasPrefix("mamba_") } == true)
+            #expect(reopened.ssmStateCache.snapshotStats().misses == 0)
         } else {
             Issue.record("persisted native hybrid entry must restore after reopen")
         }
