@@ -1033,18 +1033,31 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ftrace("probe boundary=\(boundary) skipped: restore was rejected earlier\(saltTag)")
                     return nil
                 }
-                let ssmStates = resolveSSMStates(
-                    forTokens: prefix,
-                    boundary: boundary,
-                    diskArrays: arrays,
-                    mediaSalt: probeSalt,
-                    chainId: chainId)
+                // When the v2 payload carries recurrent state natively in-file
+                // (`mamba_{i}_state0/1`, ZAYA CCA) and no separate sidecar is
+                // required, skip the `SSMStateCache` / `SSMCompanionDiskStore`
+                // lookup: the store path intentionally did not write a sidecar,
+                // so probing it always misses in RAM + SQLite and records a
+                // spurious `ssmStats.misses` increment on every real L2 hit.
+                let hasNativeV2Recurrent =
+                    isHybrid
+                    && !requiresSeparateRecurrentPayload
+                    && TQDiskSerializer.formatVersion(of: arrays) >= 2
+                let ssmStates: [MLXArray]? = hasNativeV2Recurrent
+                    ? nil
+                    : resolveSSMStates(
+                        forTokens: prefix,
+                        boundary: boundary,
+                        diskArrays: arrays,
+                        mediaSalt: probeSalt,
+                        chainId: chainId)
                 if hasRequiredHybridSSM(ssmStates, diskArrays: arrays) {
                     touchSuccessfulDiskRestore(
                         matchedTokens: prefix,
                         matchedBoundary: boundary,
                         mediaSalt: probeSalt,
-                        chainId: chainId)
+                        chainId: chainId,
+                        touchCompanion: !hasNativeV2Recurrent)
                     ftrace("HIT \(source.detail.rawValue) boundary=\(boundary) remaining=\(tokens.count - boundary) ssm=\(ssmStates?.count ?? -1) fmtV=\(TQDiskSerializer.formatVersion(of: arrays))\(saltTag)")
                     return .hit(
                         matchedTokens: boundary,
@@ -1339,7 +1352,8 @@ public final class CacheCoordinator: @unchecked Sendable {
         matchedTokens: [Int],
         matchedBoundary: Int,
         mediaSalt: String?,
-        chainId: String? = nil
+        chainId: String? = nil,
+        touchCompanion: Bool = true
     ) {
         guard let diskCache else { return }
         let recency = Date()
@@ -1354,7 +1368,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             diskCache.assignChain(tokens: matchedTokens, mediaSalt: mediaSalt, chainId: chainId)
         }
         diskCache.recordAcceptedHit()
-        if isHybrid {
+        if isHybrid, touchCompanion {
             _ = ssmStateCache.diskStore?.touchRecency(
                 tokens: matchedTokens,
                 boundary: matchedBoundary,
