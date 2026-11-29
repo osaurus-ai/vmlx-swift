@@ -946,7 +946,9 @@ public struct DeepseekV4ChatEncoder: Sendable {
         if let fn = tool["function"] as? [String: any Sendable] {
             return fn
         }
-        return tool
+        var stripped = tool
+        stripped.removeValue(forKey: toolPropertyOrderSpecKey)
+        return stripped
     }
 
     // MARK: - Tool-call invoke rendering (DSML encode)

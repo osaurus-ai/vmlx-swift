@@ -991,7 +991,7 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
             "add_generation_prompt": .boolean(addGenerationPrompt),
         ]
         if let tools {
-            context["tools"] = try .array(tools.map { try Value(any: $0) })
+            context["tools"] = try .array(tools.map { try Value.chatTemplateToolValue($0) })
         }
         var effectiveAdditionalContext = additionalContext ?? [:]
         if effectiveAdditionalContext["thinking"] == nil,

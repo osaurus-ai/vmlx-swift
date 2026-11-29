@@ -97,7 +97,12 @@ struct Ernie55ChatTokenizer: GenerationPromptControllableTokenizer {
         if let tools, !tools.isEmpty {
             text("\n")
             marker(Self.toolList)
-            text("\n[" + (try tools.map(Self.json).joined(separator: ", ")) + "]\n")
+            let visibleTools = tools.map { tool -> ToolSpec in
+                var stripped = tool
+                stripped.removeValue(forKey: toolPropertyOrderSpecKey)
+                return stripped
+            }
+            text("\n[" + (try visibleTools.map(Self.json).joined(separator: ", ")) + "]\n")
             marker(Self.toolListEnd)
         }
         close()

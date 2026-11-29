@@ -121,6 +121,7 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
         let paramSection = String(funcContent[paramSectionStart...])
 
         var arguments: [String: any Sendable] = [:]
+        var argumentOrder: [String] = []
 
         // Find all parameter tags
         var searchRange = paramSection.startIndex ..< paramSection.endIndex
@@ -194,6 +195,9 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
             }
 
             // Convert value based on schema type
+            if !argumentOrder.contains(paramName) {
+                argumentOrder.append(paramName)
+            }
             arguments[paramName] = convertTransportValue(
                 paramValue, paramName: paramName, funcName: funcName, tools: tools)
 
@@ -208,7 +212,11 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
             return ToolCall(function: .init(name: funcName, arguments: invalidArguments))
         }
 
-        return ToolCall(function: .init(name: funcName, arguments: arguments))
+        return ToolCall(
+            function: .init(
+                name: funcName,
+                arguments: arguments,
+                argumentOrder: argumentOrder.isEmpty ? nil : argumentOrder))
     }
 
     /// Parse the *nested* ZAYA XML body:
@@ -244,6 +252,7 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
 
         // Pair each `<name>key</name>` with the following `<value>val</value>`.
         var arguments: [String: any Sendable] = [:]
+        var argumentOrder: [String] = []
         var search = content.startIndex ..< content.endIndex
         while let nameOpen = content.range(of: "<name>", range: search),
             let nameClose = content.range(
@@ -269,6 +278,9 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
                 let unwrapped = decodeQuotedStringParameter(value) {
                 value = trimBoundaryNewlines(unwrapped)
             }
+            if !argumentOrder.contains(key) {
+                argumentOrder.append(key)
+            }
             arguments[key] = convertTransportValue(
                 value, paramName: key, funcName: funcName, tools: tools)
             search = valueClose.upperBound ..< content.endIndex
@@ -281,7 +293,11 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
             toolName: funcName, arguments: arguments, tools: tools) {
             return ToolCall(function: .init(name: funcName, arguments: invalidArguments))
         }
-        return ToolCall(function: .init(name: funcName, arguments: arguments))
+        return ToolCall(
+            function: .init(
+                name: funcName,
+                arguments: arguments,
+                argumentOrder: argumentOrder.isEmpty ? nil : argumentOrder))
     }
 
     /// Qwen JSON wire form fallback: `<tool_call>{"name": …, "arguments": …}</tool_call>`.
