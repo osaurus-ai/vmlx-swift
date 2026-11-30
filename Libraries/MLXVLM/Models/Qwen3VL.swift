@@ -533,6 +533,8 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
         public var hiddenAct: String { _hiddenAct ?? "gelu" }
         private let _deepstackVisualIndexes: [Int]?
         public var deepstackVisualIndexes: [Int] { _deepstackVisualIndexes ?? [] }
+        private let _disableMergerProj: Bool?
+        public var disableMergerProj: Bool { _disableMergerProj ?? false }
 
         enum CodingKeys: String, CodingKey {
             case modelType = "model_type"
@@ -548,6 +550,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
             case _inChannels = "in_channels"
             case _hiddenAct = "hidden_act"
             case _deepstackVisualIndexes = "deepstack_visual_indexes"
+            case _disableMergerProj = "disable_merger_proj"
         }
     }
 
@@ -729,22 +732,26 @@ enum Qwen3VLVision {
     final class PatchMerger: Module, UnaryLayer {
         let hiddenSize: Int
         let usePostShuffleNorm: Bool
+        let disableMergerProj: Bool
 
         @ModuleInfo(key: "norm") var norm: LayerNorm
-        @ModuleInfo(key: "linear_fc1") var linear1: Linear
-        @ModuleInfo(key: "linear_fc2") var linear2: Linear
-        @ModuleInfo(key: "act") var activation: GELU
+        @ModuleInfo(key: "linear_fc1") var linear1: Linear?
+        @ModuleInfo(key: "linear_fc2") var linear2: Linear?
+        @ModuleInfo(key: "act") var activation: GELU?
 
         init(config: Qwen3VLConfiguration.VisionConfiguration, usePostShuffleNorm: Bool) {
             self.hiddenSize =
                 config.hiddenSize * (config.spatialMergeSize * config.spatialMergeSize)
             self.usePostShuffleNorm = usePostShuffleNorm
+            self.disableMergerProj = config.disableMergerProj
 
             let normDim = usePostShuffleNorm ? hiddenSize : config.hiddenSize
             _norm.wrappedValue = LayerNorm(dimensions: normDim, eps: 1e-6)
-            _linear1.wrappedValue = Linear(hiddenSize, hiddenSize)
-            _linear2.wrappedValue = Linear(hiddenSize, config.outHiddenSize)
-            _activation.wrappedValue = GELU()
+            if !config.disableMergerProj {
+                _linear1.wrappedValue = Linear(hiddenSize, hiddenSize)
+                _linear2.wrappedValue = Linear(hiddenSize, config.outHiddenSize)
+                _activation.wrappedValue = GELU()
+            }
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -754,9 +761,11 @@ enum Qwen3VLVision {
             }
             states = norm(states)
             states = states.reshaped(-1, hiddenSize)
-            states = linear1(states)
-            states = activation(states)
-            states = linear2(states)
+            if !disableMergerProj, let linear1, let activation, let linear2 {
+                states = linear1(states)
+                states = activation(states)
+                states = linear2(states)
+            }
             return states
         }
     }

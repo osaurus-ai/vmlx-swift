@@ -1639,7 +1639,7 @@ func requiresJANGTQMmapBFloat16(config object: [String: Any]) -> Bool {
     let config = (object["text_config"] as? [String: Any]) ?? object
     let modelType = ((config["model_type"] as? String) ?? (object["model_type"] as? String) ?? "")
         .lowercased()
-    if modelType == "nemotron_h" || modelType == "bailing_hybrid" {
+    if modelType == "nemotron_h" || modelType == "bailing_hybrid" || modelType == "bailing_moe_v3_vl" {
         return true
     }
     guard modelType == "qwen3_5_moe" || modelType == "qwen3_5_moe_text" else {
