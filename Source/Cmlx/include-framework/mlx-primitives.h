@@ -153,7 +153,9 @@ class MLX_API UnaryPrimitive : public Primitive {
   UnaryPrimitive& operator=(UnaryPrimitive&& other) = delete;
 };
 
-enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4 };
+// Fp8 is block scaled fp8 e4m3: one floating point scale per
+// [group_size, group_size] tile of the matrix.
+enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4, Fp8 };
 
 std::string quantization_mode_to_string(QuantizationMode mode);
 QuantizationMode string_to_quantization_mode(
@@ -552,6 +554,16 @@ class GatherMM : public UnaryPrimitive {
  private:
   bool left_sorted_;
   bool right_sorted_;
+};
+
+class GroupedMM : public UnaryPrimitive {
+ public:
+  explicit GroupedMM(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_NAME(GroupedMM)
 };
 
 class SegmentedMM : public UnaryPrimitive {
@@ -1147,6 +1159,20 @@ class Floor : public UnaryPrimitive {
   DEFINE_VMAP()
   DEFINE_GRADS()
   DEFINE_NAME(Floor)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
+class FloorDivide : public UnaryPrimitive {
+ public:
+  explicit FloorDivide(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(FloorDivide)
   DEFINE_DEFAULT_IS_EQUIVALENT()
   DEFINE_INPUT_OUTPUT_SHAPE()
 };
@@ -2048,6 +2074,20 @@ class Sign : public UnaryPrimitive {
   DEFINE_INPUT_OUTPUT_SHAPE()
 };
 
+class SignBit : public UnaryPrimitive {
+ public:
+  explicit SignBit(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(SignBit)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
 class Sin : public UnaryPrimitive {
  public:
   explicit Sin(Stream stream) : UnaryPrimitive(stream) {}
@@ -2430,7 +2470,7 @@ class Unflatten : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   bool is_equivalent(const Primitive& other) const override;
 
-  static Shape output_shape(const array& input, int axis, const Shape& shape);
+  static Shape output_shape(const array& input, int axis, Shape shape);
   auto state() const {
     return std::make_pair(axis_, shape_);
   }

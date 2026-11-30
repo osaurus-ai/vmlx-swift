@@ -26,7 +26,7 @@ struct ModernBertQuantizationTests {
     /// `QuantizationMode` is not `CaseIterable`, so an exhaustive switch stands in for it: a mode
     /// MLX adds fails to compile here until the switch handles it. The list the switch runs over is
     /// a literal, though, so a mode added to the switch alone never runs; add it to the list too.
-    static let cases: [Case] = [QuantizationMode.affine, .mxfp4, .mxfp8, .nvfp4].flatMap {
+    static let cases: [Case] = [QuantizationMode.affine, .mxfp4, .mxfp8, .nvfp4, .fp8].flatMap {
         mode -> [Case] in
         switch mode {
         case .affine:
@@ -34,6 +34,10 @@ struct ModernBertQuantizationTests {
         case .mxfp4: [Case(mode: mode, groupSize: 32, bits: 4)]
         case .mxfp8: [Case(mode: mode, groupSize: 32, bits: 8)]
         case .nvfp4: [Case(mode: mode, groupSize: 16, bits: 4)]
+        case .fp8:
+            // Fixture's synthetic intermediateSize is 192 (not a multiple of fp8's fixed 128 group size);
+            // block-128 and odd-K fp8 are exercised end-to-end in FP8AndMixedQuantizationTests.
+            []
         }
     }
 

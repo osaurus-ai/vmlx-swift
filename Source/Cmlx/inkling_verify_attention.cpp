@@ -30,6 +30,7 @@ class InklingVerifyAttention final : public UnaryPrimitive {
   static MTL::ComputePipelineState* kernel(metal::Device& device, bool sliding) {
     bool enabled = true, disabled = false;
     int blocks = 64;
+    int no_window = -1;
     metal::MTLFCList constants = {
         {&enabled, MTL::DataType::DataTypeBool, 20},
         {&disabled, MTL::DataType::DataTypeBool, 21},
@@ -38,7 +39,8 @@ class InklingVerifyAttention final : public UnaryPrimitive {
         {&enabled, MTL::DataType::DataTypeBool, 24},
         {&enabled, MTL::DataType::DataTypeBool, 25},
         {&blocks, MTL::DataType::DataTypeInt, 26},
-        {&sliding, MTL::DataType::DataTypeBool, 27},
+        {&no_window, MTL::DataType::DataTypeInt, 27},
+        {&sliding, MTL::DataType::DataTypeBool, 40},
     };
     return device.get_kernel(
         "vmlx_inkling_verify_attention_1_bf16",
@@ -130,7 +132,7 @@ extern "C" bool vmlx_inkling_verify_attention(
       return false;
     }
     const auto stream = mlx_stream_get_(requested);
-    if (stream.device.type != Device::gpu || env::get_var("MLX_SDPA_BLOCKS", 0) > 0) {
+    if (stream.device.type != Device::gpu || config::get("MLX_SDPA_BLOCKS", 0) > 0) {
       return false;
     }
     auto& device = metal::device(stream.device);

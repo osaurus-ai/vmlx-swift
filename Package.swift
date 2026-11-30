@@ -108,6 +108,7 @@ let mlxLMCommonSwiftSettings: [SwiftSetting] = {
 
     let linkerSettings: [LinkerSetting] = [
         .linkedFramework("Foundation"),
+        .linkedFramework("IOKit"),
         .linkedFramework("Metal"),
         .linkedFramework("Accelerate"),
     ]
@@ -291,7 +292,7 @@ let cmlx = Target.target(
         .headerSearchPath("json/single_include/nlohmann"),
         .headerSearchPath("mlx/mlx/distributed/jaccl/lib"),
         .headerSearchPath("fmt/include"),
-        .define("MLX_VERSION", to: "\"0.32.3\""),
+        .define("MLX_VERSION", to: "\"0.33.0\""),
     ],
     linkerSettings: linkerSettings
 )

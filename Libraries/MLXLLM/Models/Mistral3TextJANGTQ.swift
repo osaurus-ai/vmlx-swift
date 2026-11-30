@@ -343,14 +343,20 @@ public class Mistral3TextJANGTQModel: Module, LLMModel, KVCacheDimensionProvider
             sanitizedWeights["lm_head.weight"] = nil
         }
 
-        // FP8 weight_scale_inv handling (matches vanilla Mistral3TextModel).
+        // FP8 weight_scale_inv handling (matches vanilla Mistral3TextModel): keep raw uint8
+        // FP8 weights native for `UpstreamFPQuantization.install`.
         var newWeights: [String: MLXArray] = [:]
         for (key, value) in sanitizedWeights {
             if key.contains("weight_scale_inv") {
                 let scaleInv = value
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
                 if let weight = sanitizedWeights[weightKey] {
-                    newWeights[weightKey] = weight * scaleInv
+                    if weight.dtype.isFloatingPoint {
+                        newWeights[weightKey] = weight * scaleInv
+                    } else {
+                        newWeights[weightKey] = weight
+                        newWeights[key] = scaleInv
+                    }
                 }
             } else if key.contains("activation_scale") {
                 continue

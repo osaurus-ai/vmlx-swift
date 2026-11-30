@@ -484,12 +484,17 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             return scaled.reshaped([m + padBottom, n + padSide])[0 ..< m, 0 ..< n]
         }
 
+        // Keep raw uint8 FP8 (`weight` + `weight_scale_inv`) tensors intact so
+        // `UpstreamFPQuantization.install` loads them natively on MLX's `.fp8` kernels
+        // (1 byte/param, full M5 NAX acceleration) instead of dequantizing to BF16.
+        // Only fall back to eager dequantization for pre-decoded floating-point weights.
         for (key, value) in weights {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
-                if let weight = weights[weightKey] {
+                if let weight = weights[weightKey], weight.dtype.isFloatingPoint {
                     let dequantized = dequant(weight: weight, scaleInv: value)
                     newWeights[weightKey] = dequantized
+                    newWeights.removeValue(forKey: key)
                 }
             } else if newWeights[key] == nil {
                 newWeights[key] = value
@@ -499,11 +504,16 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         for l in 0 ..< args.numHiddenLayers {
             let prefix = "model.layers.\(l)"
             for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for key in ["weight", "scales", "biases"] {
+                for key in [
+                    "weight", "scales", "biases", "weight_scale_inv",
+                    "weight_packed", "weight_scale", "weight_global_scale",
+                ] {
                     let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
-                    if weights[firstKey] != nil {
-                        let joined = (0 ..< (args.nRoutedExperts ?? 1)).map {
-                            weights["\(prefix).mlp.experts.\($0).\(projName).\(key)"]!
+                    if newWeights[firstKey] != nil {
+                        let joined = (0 ..< (args.nRoutedExperts ?? 1)).map { e -> MLXArray in
+                            let arr = newWeights.removeValue(
+                                forKey: "\(prefix).mlp.experts.\(e).\(projName).\(key)")!
+                            return key == "weight_global_scale" && arr.size == 1 ? arr.reshaped([]) : arr
                         }
                         newWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] = stacked(joined)
                     }

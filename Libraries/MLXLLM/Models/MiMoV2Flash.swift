@@ -448,7 +448,26 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
                 if let weight = weights[weightKey] {
-                    newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
+                    // Preserve native uint8 FP8 tensors for `UpstreamFPQuantization.install` unless
+                    // it is a fused `qkv_proj` whose split points are not 128-row aligned.
+                    let needsDequant: Bool = {
+                        if weight.dtype.isFloatingPoint { return true }
+                        if weightKey.hasSuffix(".qkv_proj.weight") {
+                            let parts = weightKey.split(separator: ".")
+                            if parts.count > 2, let layerIndex = Int(parts[2]) {
+                                let (qRows, kRows, _) = configuration.qkvProjectionRows(layerIndex: layerIndex)
+                                return !(qRows % 128 == 0 && kRows % 128 == 0)
+                            }
+                            return true
+                        }
+                        return false
+                    }()
+                    if needsDequant {
+                        newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
+                    } else {
+                        newWeights[weightKey] = weight
+                        newWeights[key] = value
+                    }
                 }
             } else if newWeights[key] == nil {
                 newWeights[key] = value
@@ -482,6 +501,20 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
             sanitizedWeights["\(prefix).k_proj.weight"] = parts[1]
             sanitizedWeights["\(prefix).v_proj.weight"] = parts[2]
 
+            if let fusedScaleInv = sanitizedWeights.removeValue(forKey: "\(fusedKey).weight_scale_inv") {
+                if fusedScaleInv.size == 1 {
+                    sanitizedWeights["\(prefix).q_proj.weight_scale_inv"] = fusedScaleInv
+                    sanitizedWeights["\(prefix).k_proj.weight_scale_inv"] = fusedScaleInv
+                    sanitizedWeights["\(prefix).v_proj.weight_scale_inv"] = fusedScaleInv
+                } else if fusedScaleInv.ndim == 2, qRows % 128 == 0, kRows % 128 == 0 {
+                    let sParts = split(
+                        fusedScaleInv, indices: [qRows / 128, (qRows + kRows) / 128], axis: 0)
+                    sanitizedWeights["\(prefix).q_proj.weight_scale_inv"] = sParts[0]
+                    sanitizedWeights["\(prefix).k_proj.weight_scale_inv"] = sParts[1]
+                    sanitizedWeights["\(prefix).v_proj.weight_scale_inv"] = sParts[2]
+                }
+            }
+
             for suffix in ["scales", "biases", "bias"] {
                 guard let fused = sanitizedWeights.removeValue(forKey: "\(fusedKey).\(suffix)")
                 else { continue }
@@ -495,7 +528,10 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
         for layerIndex in 0 ..< configuration.hiddenLayers {
             let prefix = "model.layers.\(layerIndex)"
             for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for key in ["weight", "scales", "biases"] {
+                for key in [
+                    "weight", "scales", "biases", "weight_scale_inv",
+                    "weight_packed", "weight_scale", "weight_global_scale",
+                ] {
                     let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
                     if sanitizedWeights[firstKey] != nil {
                         let toJoin = (0 ..< (configuration.nRoutedExperts ?? 1)).map {

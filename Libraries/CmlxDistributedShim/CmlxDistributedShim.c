@@ -34,10 +34,18 @@ void vmlx_array_free(VMLXArray a) {
 }
 
 int vmlx_group_rank(VMLXGroup g) {
-    return mlx_distributed_group_rank(vmlx_grp(g));
+    int rank = -1;
+    if (mlx_distributed_group_get_rank(&rank, vmlx_grp(g)) != 0) {
+        return -1;
+    }
+    return rank;
 }
 int vmlx_group_size(VMLXGroup g) {
-    return mlx_distributed_group_size(vmlx_grp(g));
+    int size = -1;
+    if (mlx_distributed_group_get_size(&size, vmlx_grp(g)) != 0) {
+        return -1;
+    }
+    return size;
 }
 VMLXGroup vmlx_group_init(bool strict, const char* backend) {
     mlx_distributed_group g = {NULL};

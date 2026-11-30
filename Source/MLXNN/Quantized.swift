@@ -251,9 +251,19 @@ open class QuantizedEmbedding: Embedding, Quantized {
     open override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let s = x.shape
         let x = x.flattened()
-        var out = dequantized(
-            weight[x], scales: scales[x], biases: biases == nil ? nil : biases![x],
-            groupSize: groupSize, bits: bits, mode: mode)
+        var out: MLXArray
+        if mode == .fp8 {
+            // Block-scaled FP8 stores 2D [ceil(V/groupSize), D/groupSize] scales,
+            // so gathered token rows map to scale row `x / groupSize`.
+            let gatheredWeight = weight[x].view(dtype: .uint8)
+            let scaleRows = floorDivide(x, MLXArray(Int32(groupSize)))
+            let gatheredScales = repeated(scales[scaleRows], count: groupSize, axis: -1)
+            out = fromFP8(gatheredWeight, dtype: scales.dtype) * gatheredScales
+        } else {
+            out = dequantized(
+                weight[x], scales: scales[x], biases: biases == nil ? nil : biases![x],
+                groupSize: groupSize, bits: bits, mode: mode)
+        }
         if let outputDType, out.dtype != outputDType {
             out = out.asType(outputDType)
         }

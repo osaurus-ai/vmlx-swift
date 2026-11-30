@@ -1110,6 +1110,11 @@ public func loadWeights(
         effectivePerLayerQuantization = inferred
     }
 
+    // Install any upstream FP8 / MXFP8 / MXFP4 / NVFP4 / mixed FP8+MXFP4 / FP8+NVFP4
+    // quantized tensors natively BEFORE the MLX affine quantization walk, so they run on
+    // native 1-byte/0.5-byte Apple Silicon / M5 NAX kernels with zero BF16 bloat.
+    let upstreamFPSummary = try UpstreamFPQuantization.install(into: model, weights: &weights)
+
     // Qwen4-exp declares BF16 compute in its bundle. Its F16 affine metadata
     // is converted to BF16 below and then runs through MLX's precompiled BF16
     // quantized kernels; the custom mixed-storage kernel remains diagnostic
@@ -1169,15 +1174,15 @@ public func loadWeights(
             let gs = resolvedQuantization.groupSize
             let b = resolvedQuantization.bits
             var mode = resolvedQuantization.mode
-            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8) {
-                // MXFP kernels have no affine zero-point/bias companion. If a
-                // converter stamped the bundle as MXFP but emitted `.biases`,
+            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) {
+                // FP/microscaling kernels have no affine zero-point/bias companion. If a
+                // converter stamped the bundle as FP/MXFP but emitted `.biases`,
                 // the tensor payload is affine and must be loaded that way.
                 mode = .affine
             }
 
             let quantBiases =
-                (mode == .mxfp4 || mode == .mxfp8) ? nil : weights[biasesKey]
+                (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) ? nil : weights[biasesKey]
 
             // Pre-quantized safetensors already provide `.weight` +
             // `.scales` (+ optional quant `.biases`). Build the quantized
@@ -1320,9 +1325,14 @@ public func loadWeights(
         && !preserveJANGAffineDtypes
         && (!isJANGTQNative || autoJANGTQMmapBFloat16)
     if materialiseBFloat16 {
+        let protectedFP32Keys = upstreamFPSummary.protectedFloat32Keys
+            .union(UpstreamFPQuantization.protectedFloat32ParameterKeys(in: model))
         convertToBFloat16(
             model: model,
-            shouldSkip: isJANGTQNative ? isJANGTQParameterKey : { _ in false })
+            shouldSkip: { key in
+                if protectedFP32Keys.contains(key) { return true }
+                return isJANGTQNative ? isJANGTQParameterKey(key) : false
+            })
     }
     // Run the optional head codec after normal dtype materialisation. Its
     // embedding output must match the effective unconverted-head path, not
