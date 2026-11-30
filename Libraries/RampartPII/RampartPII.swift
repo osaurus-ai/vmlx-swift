@@ -10,6 +10,24 @@ public struct PIISpan: Sendable, Equatable {
     public let text: String
     public let range: Range<Int>     // character-index range into the input
     public let score: Float          // mean softmax confidence over the span
+    /// Fraction of tokens in this span that tokenized to `[UNK]` (0...1).
+    /// Non-Latin scripts (e.g. Chinese) heavily map to `[UNK]` in Rampart's
+    /// English WordPiece vocabulary; callers can reject high-UNK hallucinations.
+    public let unkFraction: Float
+
+    public init(
+        type: String,
+        text: String,
+        range: Range<Int>,
+        score: Float,
+        unkFraction: Float = 0
+    ) {
+        self.type = type
+        self.text = text
+        self.range = range
+        self.score = score
+        self.unkFraction = unkFraction
+    }
 }
 
 public final class RampartPII {
@@ -55,7 +73,7 @@ public final class RampartPII {
 
         let chars = Array(text)
         var spans: [PIISpan] = []
-        var current: (type: String, lo: Int, hi: Int, scoreSum: Float, count: Int)?
+        var current: (type: String, lo: Int, hi: Int, scoreSum: Float, count: Int, unkCount: Int)?
 
         func flush() {
             guard let c = current else { return }
@@ -63,7 +81,8 @@ public final class RampartPII {
                 type: c.type,
                 text: String(chars[c.lo..<c.hi]),
                 range: c.lo..<c.hi,
-                score: c.scoreSum / Float(c.count)))
+                score: c.scoreSum / Float(c.count),
+                unkFraction: Float(c.unkCount) / Float(c.count)))
             current = nil
         }
 
@@ -75,15 +94,17 @@ public final class RampartPII {
 
             let entityType = String(label.dropFirst(2))   // strip "B-"/"I-"
             let score = probs[i, labelIndex].item(Float.self)
+            let isUnk = tok.isUnknown ? 1 : 0
 
             if var c = current, c.type == entityType, range.lowerBound <= c.hi + 1 {
                 c.hi = range.upperBound
                 c.scoreSum += score
                 c.count += 1
+                c.unkCount += isUnk
                 current = c
             } else {
                 flush()
-                current = (entityType, range.lowerBound, range.upperBound, score, 1)
+                current = (entityType, range.lowerBound, range.upperBound, score, 1, isUnk)
             }
         }
         flush()
