@@ -185,6 +185,8 @@ public enum VLMTypeRegistry {
         "NemotronH_Nano_Omni_Reasoning_V3":
             create(NemotronHOmniConfiguration.self, NemotronHOmni.init),
         "zaya1_vl": dispatchZaya1VL,
+        "bailing_moe_v3_vl": createSelecting(
+            BailingMoeV3VLConfiguration.self, BailingMoeV3VL.init(_:requesting:)),
     ]
 
     private static func dispatchZaya1VL(data: Data, requesting: Set<ModelRuntimeRequestModality>? = nil)
@@ -268,6 +270,7 @@ public enum VLMProcessorTypeRegistry {
             // LFM3-Audio's preprocessor_config.json (read first) has no processor_class.
             "lfm3_audio": "Lfm3AudioProcessor",
             "lfm3_omni": "Lfm3OmniProcessor",
+            "bailing_moe_v3_vl": "BailingMM2Processor",
         ]
         return processorTypeOverrides[modelType] ?? declaredProcessorType
     }
@@ -275,6 +278,8 @@ public enum VLMProcessorTypeRegistry {
     /// Shared instance with default processor types.
     #if canImport(CoreImage) && canImport(AVFoundation) && canImport(Accelerate)
     public static let shared: ProcessorTypeRegistry = .init(creators: [
+        "BailingMM2Processor": create(
+            Qwen3VLProcessorConfiguration.self, BailingMM2Processor.init),
         "MiMoV26Processor": { data, tokenizer in
             try MiMoV26Processor(JSONDecoder.json5().decode(MiMoV26ProcessorConfiguration.self, from: data), tokenizer: tokenizer)
         },
@@ -802,10 +807,26 @@ public final class VLMModelFactory: ModelFactory {
         mergedConfigData = Qwen4ExpTextOnlyBundle.textOnlyConfiguration(
             mergedConfigData, modelDirectory: modelDirectory)
 
+        let bailingV3VLPreparation: BailingMoeV3VLPreparation? =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil
+                && qwen35JANGHPreparation == nil && nemotronJANGHPreparation == nil
+                && miniCPMJANGHPreparation == nil && qwen35MoEJANGHPreparation == nil)
+            ? try BailingMoeV3VLPreparation.loadIfDeclared(
+                directory: modelDirectory,
+                configurationData: configData,
+                includeMTP: loadNativeMTP)
+            : nil
+        if let bailingV3VLPreparation {
+            mergedConfigData = bailingV3VLPreparation.ordinaryConfiguration
+        }
+
         let model: LanguageModel
         do {
             if let jangHPreparation {
                 model = try jangHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let bailingV3VLPreparation {
+                model = try bailingV3VLPreparation.construct(
+                    requesting: configuration.requestedModalities)
             } else if let qwen4JANGHPreparation {
                 model = try qwen4JANGHPreparation.construct(
                     configurationData: mergedConfigData, requesting: configuration.requestedModalities)

@@ -17,6 +17,7 @@ import Testing
             let status = try? MTPBundleInspector.inspect(modelDirectory: dir)
             var settings = VMLXServerRuntimeSettings()
             let dflash = settings.bundledDFlash2Drafter(configData: config, bundleDirectory: dir) != nil
+            let dspark = settings.bundledDSparkDrafter(configData: config, bundleDirectory: dir) != nil
             let uno = settings.bundledUnoAdapter(configData: config, bundleDirectory: dir) != nil
             settings.mtp.mode = .familyDefault
             let def = settings.resolvedMTPLaunch(configData: config, jangConfig: nil, status: status)
@@ -25,7 +26,7 @@ import Testing
             print("[AUDIT] \(dir.lastPathComponent) mtpHead=\(status?.bundleHasMTP ?? false) "
                 + "familyDepth=\(status?.measuredFamilyAutoDepth.map(String.init) ?? "-") "
                 + "tuningUsable=\(status?.hasUsableNativeMTPTuning ?? false) blocked=\(status?.isExplicitlyBlocked ?? false) "
-                + "dflash2=\(dflash) uno=\(uno) default=\(def.launchMode) d=\(def.recommendation?.depth.description ?? "-") "
+                + "dflash2=\(dflash) dspark=\(dspark) uno=\(uno) default=\(def.launchMode) d=\(def.recommendation?.depth.description ?? "-") "
                 + "adaptive=\(adaptive.launchMode) | \(status?.statusLine ?? "no status")")
         }
     }

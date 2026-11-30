@@ -930,17 +930,22 @@ public enum NativeMTPActivation {
         else {
             throw NativeMTPActivationError.invalidConfigData
         }
-        scrubMTPKeys(in: &object)
+        let topType = normalize((object["model_type"] as? String) ?? "")
+        let scrubNextN = (topType == "bailing_moe_v3_vl" || topType == "bailingmoev3vl")
+        scrubMTPKeys(in: &object, includeNextN: scrubNextN)
         if var textConfig = object["text_config"] as? [String: Any] {
-            scrubMTPKeys(in: &textConfig)
+            scrubMTPKeys(in: &textConfig, includeNextN: scrubNextN)
             object["text_config"] = textConfig
         }
         return try JSONSerialization.data(withJSONObject: object)
     }
 
-    private static func scrubMTPKeys(in object: inout [String: Any]) {
+    private static func scrubMTPKeys(in object: inout [String: Any], includeNextN: Bool) {
         if object["mtp_num_hidden_layers"] != nil {
             object["mtp_num_hidden_layers"] = 0
+        }
+        if includeNextN, object["num_nextn_predict_layers"] != nil {
+            object["num_nextn_predict_layers"] = 0
         }
     }
 
@@ -976,6 +981,8 @@ public enum NativeMTPActivation {
              "qwen36", "qwen36_text", "qwen36_moe", "qwen36_moe_text":
             return true
         case "nemotron_h", "nemotronh", "nemotron_h_text", "nemotronh_text":
+            return true
+        case "bailing_moe_v3_vl", "bailingmoev3vl":
             return true
         default:
             return false
@@ -1163,11 +1170,21 @@ public enum NativeMTPAutoDecodePolicy {
             let supersededBlockEvidence =
                 status.isLegacyBlockSuperseded
                 ? ["legacy_block=superseded_by_qwen4_exp_q4_row_parity_fix"] : []
+            let familyLabel: String
+            if Self.isBailingMoeV3VLTopology(config) {
+                familyLabel = "Ling-3.2-Air"
+            } else if Self.isOrnith122BTopology(config) {
+                familyLabel = "Ornith 1.5 122B"
+            } else if Self.isBonsai25HadamardTopology(config) {
+                familyLabel = "Bonsai 2.5 27B"
+            } else {
+                familyLabel = "Qwen3.8 Flash-Next"
+            }
             return NativeMTPAutoDecodeRecommendation(
                 depth: familyColdStartDepth,
                 verifierMode: nil,
                 reason:
-                    "Measured family cold-start depth \(familyColdStartDepth) (\(Self.isOrnith122BTopology(config) ? "Ornith 1.5 122B" : "Qwen3.8 Flash-Next")); live acceptance may adapt downward.",
+                    "Measured family cold-start depth \(familyColdStartDepth) (\(familyLabel)); live acceptance may adapt downward.",
                 evidence: evidence + [
                     "activation=qwen4_exp_measured_family_cold_start",
                     "family_cold_start_depth=\(familyColdStartDepth)",
@@ -1277,6 +1294,11 @@ public enum NativeMTPAutoDecodePolicy {
         // row-exact 2-bit verify + fused FWHT + HadamardProjectionGroup + post-norm hidden detection;
         // cold-start at depth 2 and let the Adaptive controller scale or fall back per workload.
         if isBonsai25HadamardTopology(config) { return bonsai25ColdStartDepth }
+        // Ling-3.2-Air (bailing_moe_v3_vl, 42 layers [35 KDA + 7 MLA] x 2560, 512 experts / top-8,
+        // layer-42 native MTP head): staged verify (`DFlash2StagedVerifyRollbackModel`) measured
+        // +25% on M5 Max (52.6 -> 65.7 tok/s) and +34% on M5 Ultra (70.2 -> 94.1 tok/s MXFP4;
+        // 71.0 -> 81.5 tok/s FP8) under bundle-default T=1.0 sampling.
+        if isBailingMoeV3VLTopology(config) { return bailingMoeV3VLColdStartDepth }
         // Nemotron's row-exact verifier and LiLiCorr proposer still need an
         // in-app speedup measurement. Physical head presence establishes
         // capability, not profitability. Keep Auto tuning-file driven;
@@ -1286,6 +1308,18 @@ public enum NativeMTPAutoDecodePolicy {
 
     static let ornith122BColdStartDepth = 1
     static let bonsai25ColdStartDepth = 2
+    static let bailingMoeV3VLColdStartDepth = 1
+
+    static func isBailingMoeV3VLTopology(_ config: [String: Any]?) -> Bool {
+        guard let config else { return false }
+        let topType = normalize((config["model_type"] as? String) ?? "")
+        guard topType == "bailing_moe_v3_vl" || topType == "bailingmoev3vl" else { return false }
+        let text = (config["text_config"] as? [String: Any]) ?? config
+        func int(_ key: String) -> Int? { (text[key] as? NSNumber)?.intValue }
+        return int("hidden_size") == 2560 && int("num_hidden_layers") == 42
+            && int("num_experts") == 512 && int("num_experts_per_tok") == 8
+            && (int("num_nextn_predict_layers") ?? 0) >= 1
+    }
 
     static func isBonsai25HadamardTopology(_ config: [String: Any]?) -> Bool {
         guard let config else { return false }

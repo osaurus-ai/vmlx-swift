@@ -28,58 +28,72 @@ import MLXNN
 // MARK: - Configuration
 
 public struct BailingMoeV3Configuration: Codable, Sendable {
-    var hiddenSize: Int
-    var numHiddenLayers: Int
-    var intermediateSize: Int
-    var numAttentionHeads: Int
-    var numKeyValueHeads: Int
-    var vocabSize: Int
-    var rmsNormEps: Float
-    var ropeTheta: Float
-    var tieWordEmbeddings: Bool
+    public var hiddenSize: Int
+    public var numHiddenLayers: Int
+    public var intermediateSize: Int
+    public var numAttentionHeads: Int
+    public var numKeyValueHeads: Int
+    public var vocabSize: Int
+    public var rmsNormEps: Float
+    public var ropeTheta: Float
+    public var tieWordEmbeddings: Bool
 
     // Layer typing
-    var layerGroupSize: Int
-    var firstKDenseReplace: Int
+    public var layerGroupSize: Int
+    public var firstKDenseReplace: Int
 
     // KDA
-    var headDim: Int
-    var shortConvKernelSize: Int
-    var noKdaLora: Bool
-    var kdaSafeGate: Bool
-    var kdaLowerBound: Float
+    public var headDim: Int
+    public var shortConvKernelSize: Int
+    public var noKdaLora: Bool
+    public var kdaSafeGate: Bool
+    public var kdaLowerBound: Float
 
-    // MLA
-    var qLoraRank: Int?
-    var kvLoraRank: Int
-    var qkRopeHeadDim: Int
-    var qkNopeHeadDim: Int
-    var vHeadDim: Int
-    var ropeInterleave: Bool
-    var useQkvBias: Bool
-    var ropeScaling: [String: StringOrNumber]?
-    var gatedAttentionProjGranularityType: String?
+    // MLA & RoPE
+    public var qLoraRank: Int?
+    public var kvLoraRank: Int
+    public var qkRopeHeadDim: Int
+    public var qkNopeHeadDim: Int
+    public var vHeadDim: Int
+    public var ropeInterleave: Bool
+    public var useQkvBias: Bool
+    public var ropeScaling: [String: StringOrNumber]?
+    public var mropeSection: [Int]
+    public var gatedAttentionProjGranularityType: String?
 
     // MoE
-    var numExperts: Int?
-    var numExpertsPerTok: Int
-    var numSharedExperts: Int
-    var moeIntermediateSize: Int
-    var moeSharedExpertIntermediateSize: Int
-    var nGroup: Int
-    var topkGroup: Int
-    var routedScalingFactor: Float
-    var normTopkProb: Bool
-    var scoreFunction: String
+    public var numExperts: Int?
+    public var numExpertsPerTok: Int
+    public var numSharedExperts: Int
+    public var moeIntermediateSize: Int
+    public var moeSharedExpertIntermediateSize: Int
+    public var nGroup: Int
+    public var topkGroup: Int
+    public var routedScalingFactor: Float
+    public var normTopkProb: Bool
+    public var scoreFunction: String
+    public var expertSwiGLULimitList: [Float]?
+    public var shareExpertSwiGLULimitList: [Float]?
+    public var numNextnPredictLayers: Int
 
-    var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
+    public var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
 
     /// Same rule as the reference `BailingMoeV3DecoderLayer`: the last layer
     /// of each complete group is full attention, and every layer past the
     /// last complete group is full attention too.
-    func isFullAttentionLayer(_ idx: Int) -> Bool {
+    public func isFullAttentionLayer(_ idx: Int) -> Bool {
         (idx + 1) % layerGroupSize == 0
             || idx >= (numHiddenLayers / layerGroupSize) * layerGroupSize
+    }
+
+    public func expertSwiGLULimit(forLayer idx: Int) -> Float? {
+        guard let list = expertSwiGLULimitList, idx >= 0, idx < list.count else { return nil }
+        return list[idx] > 0 ? list[idx] : nil
+    }
+
+    public func sharedExpertSwiGLULimit(forLayer idx: Int) -> Float? {
+        guard let list = shareExpertSwiGLULimitList, idx >= 0, idx < list.count else { return nil }
+        return list[idx] > 0 ? list[idx] : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -107,6 +121,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         case ropeInterleave = "rope_interleave"
         case useQkvBias = "use_qkv_bias"
         case ropeScaling = "rope_scaling"
+        case mropeSection = "mrope_section"
         case gatedAttentionProjGranularityType = "gated_attention_proj_granularity_type"
         case numExperts = "num_experts"
         case numExpertsPerTok = "num_experts_per_tok"
@@ -118,6 +133,9 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         case routedScalingFactor = "routed_scaling_factor"
         case normTopkProb = "norm_topk_prob"
         case scoreFunction = "score_function"
+        case expertSwiGLULimitList = "expert_swiglu_limit_list"
+        case shareExpertSwiGLULimitList = "share_expert_swiglu_limit_list"
+        case numNextnPredictLayers = "num_nextn_predict_layers"
     }
 
     public init(from decoder: Decoder) throws {
@@ -155,18 +173,25 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         useQkvBias = try c.decodeIfPresent(Bool.self, forKey: .useQkvBias) ?? false
         ropeScaling = try c.decodeIfPresent(
             [String: StringOrNumber].self, forKey: .ropeScaling)
+        mropeSection = try c.decodeIfPresent([Int].self, forKey: .mropeSection) ?? [12, 10, 10]
         gatedAttentionProjGranularityType = try c.decodeIfPresent(
             String.self, forKey: .gatedAttentionProjGranularityType)
         numExperts = try c.decodeIfPresent(Int.self, forKey: .numExperts)
         numExpertsPerTok =
             try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok) ?? 8
-        numSharedExperts =
-            try c.decodeIfPresent(Int.self, forKey: .numSharedExperts) ?? 0
         moeIntermediateSize =
             try c.decodeIfPresent(Int.self, forKey: .moeIntermediateSize) ?? 512
-        moeSharedExpertIntermediateSize =
-            try c.decodeIfPresent(Int.self, forKey: .moeSharedExpertIntermediateSize)
-            ?? moeIntermediateSize
+        let explicitSharedInter = try c.decodeIfPresent(
+            Int.self, forKey: .moeSharedExpertIntermediateSize)
+        moeSharedExpertIntermediateSize = explicitSharedInter ?? moeIntermediateSize
+        if let explicitSharedCount = try c.decodeIfPresent(Int.self, forKey: .numSharedExperts) {
+            numSharedExperts = explicitSharedCount
+        } else {
+            // `configuration_bailing_moe_v3_vl.py` defaults `num_shared_experts = 1`;
+            // Ling-3.2-Air omits `num_shared_experts` while shipping `shared_experts.*`
+            // and `moe_shared_expert_intermediate_size`.
+            numSharedExperts = explicitSharedInter != nil ? 1 : 0
+        }
         nGroup = try c.decodeIfPresent(Int.self, forKey: .nGroup) ?? 1
         topkGroup = try c.decodeIfPresent(Int.self, forKey: .topkGroup) ?? 1
         routedScalingFactor =
@@ -174,6 +199,12 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         normTopkProb = try c.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? true
         scoreFunction =
             try c.decodeIfPresent(String.self, forKey: .scoreFunction) ?? "sigmoid"
+        expertSwiGLULimitList = try c.decodeIfPresent(
+            [Float].self, forKey: .expertSwiGLULimitList)
+        shareExpertSwiGLULimitList = try c.decodeIfPresent(
+            [Float].self, forKey: .shareExpertSwiGLULimitList)
+        numNextnPredictLayers =
+            try c.decodeIfPresent(Int.self, forKey: .numNextnPredictLayers) ?? 0
     }
 }
 
@@ -353,11 +384,18 @@ public final class BailingV3KDAAttention: Module {
             }
         }
 
-        // Speculative verify under input capture (DFlash 2's rollback contract), 2 ... 16 rows: the same middle in
-        // one dispatch per layer (KDAFusedDecode.runRows). Rollback stashes this forward's raw inputs and re-runs the
-        // kernel over the accepted rows only. Other verifier modes record per-prefix states in the stock path.
+        // Speculative verify under input capture (DFlash 2 / Native MTP staged rollback),
+        // 2 ... 16 rows: run the whole conv -> KDA recurrence -> gated norm middle in one
+        // fused dispatch per layer (`KDAFusedDecode.runRows`).
+        // - `.inputCaptureStaged`: stage inputs + final conv/state in `verifyStagingSlots`
+        //   and leave committed `cache[0]`, `cache[1]`, and `cache.offset` UNTOUCHED.
+        // - `.inputCapture`: stash inputs in `verifyInputStash` and advance committed cache.
+        let stageVerify = cache != nil && T > 1 && mask == nil
+            && NativeMTPVerifierStatePolicy.shouldStageVerifyInputs
+        let stashVerifyPolicy = cache != nil && T > 1 && mask == nil
+            && NativeMTPVerifierStatePolicy.shouldStashVerifyInputs
         if fusedDecodeForTesting, T > 1, T <= KDAFusedDecode.maxRows, B == 1, mask == nil, safeGate, let cache,
-            NativeMTPVerifierStatePolicy.shouldStashVerifyInputs, let convPrev = cache[0], let statePrev = cache[1]
+            (stashVerifyPolicy || stageVerify), let convPrev = cache[0], let statePrev = cache[1]
         {
             let fRaw = fProj.map { $0(x) } ?? fBProj!(fAProj!(x))
             let gateRaw = gProj.map { $0(x) } ?? gBProj!(gAProj!(x))
@@ -368,15 +406,33 @@ public final class BailingV3KDAAttention: Module {
                 gateRaw: gateRaw, oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
                 heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
             {
-                // `* 1`: the cache setter swaps the new state INTO the existing array object, so a bare reference
-                // would read the post-verify state at rollback. The lazy node pins the old buffer and costs
-                // nothing unless a rollback evaluates it (Qwen35's GatedDeltaNet stash does the same).
-                cache.verifyInputStash = MambaCache.VerifyInputStash(
-                    arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev * 1,
-                    initialConvState: convPrev * 1)
-                cache[0] = fused.conv
-                cache[1] = fused.state
-                cache.offset += T
+                if stageVerify {
+                    if CompiledDecodeTrace.isActive, !cache.verifyStagingReady {
+                        fatalError(
+                            "[BailingMoeV3] staged verify traced before an eager "
+                                + "warm-up allocated the staging slots")
+                    }
+                    let fusedTag = MLXArray(Int32(1))
+                    cache.stageVerifySlot(0, mixed)
+                    cache.stageVerifySlot(1, fRaw)
+                    cache.stageVerifySlot(2, bRaw)
+                    cache.stageVerifySlot(3, fusedTag)
+                    cache.stageVerifySlot(4, fusedTag)
+                    cache.stageVerifySlot(5, fusedTag)
+                    cache.stageVerifySlot(6, fused.state)
+                    cache.stageVerifySlot(7, fused.conv)
+                    // cache[0]/cache[1]/offset stay untouched until commitVerifyStaged.
+                } else {
+                    // `* 1`: the cache setter swaps the new state INTO the existing array object, so a bare reference
+                    // would read the post-verify state at rollback. The lazy node pins the old buffer and costs
+                    // nothing unless a rollback evaluates it (Qwen35's GatedDeltaNet stash does the same).
+                    cache.verifyInputStash = MambaCache.VerifyInputStash(
+                        arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev * 1,
+                        initialConvState: convPrev * 1)
+                    cache[0] = fused.conv
+                    cache[1] = fused.state
+                    cache.offset += T
+                }
                 return oProj(fused.gated)
             }
         }
@@ -393,6 +449,8 @@ public final class BailingV3KDAAttention: Module {
         let v: MLXArray
         var convInputForStash: MLXArray?
 
+        var convTailForStage: MLXArray?
+
         // A decode step's input stage is three tiny convolutions, three activations and a state
         // shift — almost pure dispatch and allocation overhead, repeated in 34 of GLM-5.3's 45
         // layers. `glm5KDAConvDecode` does all of it in one kernel, and returns nil for any shape,
@@ -400,7 +458,7 @@ public final class BailingV3KDAAttention: Module {
         // definition of correct rather than becoming a rarely-taken fallback.
         //
         // `mixed` is already masked at this point, so a padding mask needs no special handling here.
-        if let fused = glm5KDAConvDecode(
+        if !stageVerify, let fused = glm5KDAConvDecode(
             token: mixed, state: convState,
             qWeight: qConv.weight, kWeight: kConv.weight, vWeight: vConv.weight,
             proj: proj, kernelSize: convKernelSize, enabled: fusedConv)
@@ -413,8 +471,11 @@ public final class BailingV3KDAAttention: Module {
         } else {
             let convInput = concatenated([convState, mixed], axis: 1)
             convInputForStash = convInput
-            if let cache {
-                cache[0] = convInput[0..., (1 - convKernelSize)..., 0...]
+            let tail = convInput[0..., (1 - convKernelSize)..., 0...]
+            if stageVerify {
+                convTailForStage = tail
+            } else if let cache {
+                cache[0] = tail
             }
             if fusedConv, B == 1,
                 let act = glm5KDAConvPrefill(
@@ -465,22 +526,39 @@ public final class BailingV3KDAAttention: Module {
         let initialState = cache?[1]
         let (y, newState) = kdaRecurrence(
             q: q, k: k, v: v, g: g, beta: beta, state: initialState, mask: mask)
-        if stashVerify, let cache, let convInputForStash {
-            // `* 1`: `cache[1] = newState` below swaps the new state into the same array object, so a bare
-            // reference would hand the rollback the post-verify state (see the fused path above).
-            cache.verifyInputStash = MambaCache.VerifyInputStash(
-                arrays: [q, k, v, g, beta, convInputForStash],
-                baseOffset: cache.offset, initialState: initialState.map { $0 * 1 }, initialConvState: nil)
-        } else if T > 1, let cache {
-            cache.clearVerifyInputStash()
-        }
-        if let cache {
-            cache[1] = newState
-            // The disk-L2 eligibility gate requires every layer's offset to
-            // advance in step; a KDA layer stuck at 0 silently vetoed every
-            // store for the whole model (zero kv_v2 entries, measured live).
-            // Same contract as Qwen35's GatedDeltaNet (`cache.offset += S`).
-            cache.offset += T
+        if stageVerify, let cache, let convInputForStash, let convTailForStage {
+            if CompiledDecodeTrace.isActive, !cache.verifyStagingReady {
+                fatalError(
+                    "[BailingMoeV3] staged verify traced before an eager "
+                        + "warm-up allocated the staging slots")
+            }
+            cache.stageVerifySlot(0, q)
+            cache.stageVerifySlot(1, k)
+            cache.stageVerifySlot(2, v)
+            cache.stageVerifySlot(3, g)
+            cache.stageVerifySlot(4, beta)
+            cache.stageVerifySlot(5, convInputForStash)
+            cache.stageVerifySlot(6, newState)
+            cache.stageVerifySlot(7, convTailForStage)
+            // cache[0]/cache[1]/offset stay untouched until commitVerifyStaged.
+        } else {
+            if stashVerify, let cache, let convInputForStash {
+                // `* 1`: `cache[1] = newState` below swaps the new state into the same array object, so a bare
+                // reference would hand the rollback the post-verify state (see the fused path above).
+                cache.verifyInputStash = MambaCache.VerifyInputStash(
+                    arrays: [q, k, v, g, beta, convInputForStash],
+                    baseOffset: cache.offset, initialState: initialState.map { $0 * 1 }, initialConvState: nil)
+            } else if T > 1, let cache {
+                cache.clearVerifyInputStash()
+            }
+            if let cache {
+                cache[1] = newState
+                // The disk-L2 eligibility gate requires every layer's offset to
+                // advance in step; a KDA layer stuck at 0 silently vetoed every
+                // store for the whole model (zero kv_v2 entries, measured live).
+                // Same contract as Qwen35's GatedDeltaNet (`cache.offset += S`).
+                cache.offset += T
+            }
         }
 
         let gate: MLXArray
@@ -540,11 +618,64 @@ public final class BailingV3KDAAttention: Module {
         cache.offset = stash.baseOffset + n
         return true
     }
+
+    /// Commit `acceptedInputs` rows of the last `inputCaptureStaged` verify block.
+    /// Runs on every staged verify cycle; pre-verify conv/recurrent state sits untouched in
+    /// `cache[0]` / `cache[1]`. Full accept is O(1) pointer copy; partial accept replays only
+    /// `0 ..< acceptedInputs` in a single `KDAFusedDecode.runRows` (or `kdaRecurrence`) kernel.
+    public func commitVerifyStaged(
+        cache: MambaCache, acceptedInputs: Int, blockLength: Int
+    ) -> Bool {
+        guard cache.verifyStagingReady else { return false }
+        let n = acceptedInputs
+        guard n > 0, n <= blockLength else { return false }
+        let slots = cache.verifyStagingSlots
+        if n == blockLength {
+            cache[0] = slots[7]!
+            cache[1] = slots[6]!
+            cache.offset += n
+            return true
+        }
+        // Fused `KDAFusedDecode.runRows` layout marks slot 3 with a 0-D scalar tag;
+        // stock `kdaRecurrence` layout stores 4-D decay tensor `g` in slot 3.
+        if slots[3]!.ndim == 0 {
+            guard let conv = cache[0], let state = cache[1] else { return false }
+            let mixed = slots[0]!
+            let fRaw = slots[1]!
+            let bRaw = slots[2]!
+            guard let replay = KDAFusedDecode.runRows(
+                mixed: mixed[0..., ..<n], convState: conv,
+                qWeight: qConv.weight, kWeight: kConv.weight, vWeight: vConv.weight,
+                fRaw: fRaw[0..., ..<n], dtBias: dtBias, aLog: aLog, bRaw: bRaw[0..., ..<n],
+                gateRaw: fRaw[0..., ..<n], oNormWeight: oNorm.weight, eps: oNorm.eps,
+                state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
+            else { return false }
+            cache[0] = replay.conv
+            cache[1] = replay.state
+        } else {
+            let q = slots[0]!
+            let k = slots[1]!
+            let v = slots[2]!
+            let g = slots[3]!
+            let beta = slots[4]!
+            let convInput = slots[5]!
+            let (_, state) = kdaRecurrence(
+                q: q[0..., ..<n], k: k[0..., ..<n], v: v[0..., ..<n],
+                g: g[0..., ..<n], beta: beta[0..., ..<n],
+                state: cache[1], mask: nil)
+            let convEnd = convInput.dim(1) - blockLength + n
+            let convStart = max(0, convEnd - max(0, convKernelSize - 1))
+            cache[0] = convInput[0..., convStart ..< convEnd, 0...]
+            cache[1] = state
+        }
+        cache.offset += n
+        return true
+    }
 }
 
 // MARK: - MLA full attention
 
-final class BailingV3MLAAttention: Module {
+public final class BailingV3MLAAttention: Module {
     let numHeads: Int
     let qLoraRank: Int?
     let qkRopeHeadDim: Int
@@ -565,9 +696,9 @@ final class BailingV3MLAAttention: Module {
     @ModuleInfo(key: "g_proj") var gProj: Linear?
     @ModuleInfo(key: "dense") var dense: Linear
 
-    let rope: RoPE
+    public let rope: BailingV3YarnMRoPE
 
-    init(_ args: BailingMoeV3Configuration) {
+    public init(_ args: BailingMoeV3Configuration) {
         self.numHeads = args.numAttentionHeads
         self.qLoraRank = args.qLoraRank
         self.qkRopeHeadDim = args.qkRopeHeadDim
@@ -615,17 +746,22 @@ final class BailingV3MLAAttention: Module {
             }
         }
 
-        // rope_interleave = true → traditional (interleaved-pair) RoPE.
-        self.rope = RoPE(
-            dimensions: qkRopeHeadDim, traditional: args.ropeInterleave,
-            base: args.ropeTheta)
+        // YaRN + 3D M-RoPE (fast 1D MLXFast.RoPE on text/decode, 3D video_rope on VL prefill).
+        self.rope = BailingV3YarnMRoPE(
+            dimensions: qkRopeHeadDim,
+            base: args.ropeTheta,
+            traditional: args.ropeInterleave,
+            ropeScaling: args.ropeScaling,
+            mropeSection: args.mropeSection)
         super.init()
     }
 
-    func callAsFunction(
+    public func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? = nil,
+        positionOffset: Int = 0
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -654,8 +790,14 @@ final class BailingV3MLAAttention: Module {
         let kNope = kvPartSplit[0]
         var values = kvPartSplit[1]
 
-        qPe = applyRotaryPosition(rope, to: qPe, cache: cache)
-        kPe = applyRotaryPosition(rope, to: kPe, cache: cache)
+        if let cosSin3D {
+            qPe = rope.apply3D(qPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
+            kPe = rope.apply3D(kPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
+        } else {
+            let offset = (cache?.offset ?? 0) + positionOffset
+            qPe = rope.apply1D(qPe, offset: offset)
+            kPe = rope.apply1D(kPe, offset: offset)
+        }
         kPe = repeated(kPe, count: numHeads, axis: 1)
 
         let queries = concatenated([qNope, qPe], axis: -1)
@@ -685,12 +827,19 @@ final class BailingV3MLAAttention: Module {
 
 // MARK: - MLP / MoE
 
-final class BailingV3MLP: Module, UnaryLayer {
+public final class BailingV3MLP: Module, UnaryLayer {
+    let swigluLimit: Float?
+
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
-    init(_ args: BailingMoeV3Configuration, intermediateSize: Int? = nil) {
+    public init(
+        _ args: BailingMoeV3Configuration,
+        intermediateSize: Int? = nil,
+        swigluLimit: Float? = nil
+    ) {
+        self.swigluLimit = swigluLimit
         let inter = intermediateSize ?? args.intermediateSize
         _gateProj.wrappedValue = Linear(args.hiddenSize, inter, bias: false)
         _upProj.wrappedValue = Linear(args.hiddenSize, inter, bias: false)
@@ -698,12 +847,14 @@ final class BailingV3MLP: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
+        downProj(
+            BailingV3MXFP4Kernels.postSiluClampedSwiGLU(
+                gate: gateProj(x), up: upProj(x), limit: swigluLimit))
     }
 }
 
-final class BailingV3MoEGate: Module {
+public final class BailingV3MoEGate: Module {
     let topK: Int
     let nGroup: Int
     let topkGroup: Int
@@ -714,7 +865,7 @@ final class BailingV3MoEGate: Module {
     @ParameterInfo(key: "weight") var weight: MLXArray
     @ParameterInfo(key: "expert_bias") var expertBias: MLXArray
 
-    init(_ args: BailingMoeV3Configuration) {
+    public init(_ args: BailingMoeV3Configuration) {
         guard let numExperts = args.numExperts else {
             fatalError("BailingV3MoEGate requires num_experts")
         }
@@ -729,7 +880,7 @@ final class BailingV3MoEGate: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+    public func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
         // Router in float32, as `router_dtype = "fp32"` demands.
         let logits = x.asType(.float32).matmul(weight.asType(.float32).T)
         let scores =
@@ -767,33 +918,58 @@ final class BailingV3MoEGate: Module {
     }
 }
 
-final class BailingV3SparseMoE: Module, UnaryLayer {
-    let gate: BailingV3MoEGate
+public final class BailingV3SparseMoE: Module, UnaryLayer {
+    public let gate: BailingV3MoEGate
+    let expertSwiGLULimit: Float?
+    let routedExperts: (any BailingV3RoutedExperts)?
 
-    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
+    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU?
     @ModuleInfo(key: "shared_experts") var sharedExperts: BailingV3MLP?
 
-    init(_ args: BailingMoeV3Configuration) {
+    public init(
+        _ args: BailingMoeV3Configuration,
+        layerIdx: Int = 0,
+        routedExperts: (any BailingV3RoutedExperts)? = nil
+    ) {
         guard let numExperts = args.numExperts else {
             fatalError("BailingV3SparseMoE requires num_experts")
         }
         self.gate = BailingV3MoEGate(args)
-        _switchMLP.wrappedValue = SwitchGLU(
-            inputDims: args.hiddenSize,
-            hiddenDims: args.moeIntermediateSize,
-            numExperts: numExperts)
+        let limit = args.expertSwiGLULimit(forLayer: layerIdx)
+        self.expertSwiGLULimit = limit
+        self.routedExperts = routedExperts
+        if routedExperts == nil {
+            let glue: ((MLXArray, MLXArray) -> MLXArray)? = limit.map { lim in
+                { gate, up in
+                    BailingV3MXFP4Kernels.postSiluClampedSwiGLU(gate: gate, up: up, limit: lim)
+                }
+            }
+            _switchMLP.wrappedValue = SwitchGLU(
+                inputDims: args.hiddenSize,
+                hiddenDims: args.moeIntermediateSize,
+                numExperts: numExperts,
+                glue: glue)
+        }
         if args.numSharedExperts > 0 {
             _sharedExperts.wrappedValue = BailingV3MLP(
                 args,
                 intermediateSize: args.moeSharedExpertIntermediateSize
-                    * args.numSharedExperts)
+                    * args.numSharedExperts,
+                swigluLimit: args.sharedExpertSwiGLULimit(forLayer: layerIdx))
         }
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (inds, scores) = gate(x)
-        var y = Self.combineExpertOutputs(switchMLP(x, inds), scores: scores)
+        var y: MLXArray
+        if let routedExperts {
+            y = routedExperts.callRouted(x, indices: inds, weights: scores)
+        } else if let switchMLP {
+            y = Self.combineExpertOutputs(switchMLP(x, inds), scores: scores)
+        } else {
+            fatalError("BailingV3SparseMoE requires either routedExperts or switchMLP")
+        }
         if let sharedExperts {
             y = y + sharedExperts(x)
         }
@@ -805,44 +981,52 @@ final class BailingV3SparseMoE: Module, UnaryLayer {
     /// and upstream mlx-lm both weight and sum in the scores' float32. The
     /// previous form rounded the scores to the expert dtype and summed the
     /// top-k products in bf16.
-    static func combineExpertOutputs(_ y: MLXArray, scores: MLXArray) -> MLXArray {
+    public static func combineExpertOutputs(_ y: MLXArray, scores: MLXArray) -> MLXArray {
         (y.asType(.float32) * scores[.ellipsis, .newAxis].asType(.float32))
             .sum(axis: -2)
             .asType(y.dtype)
     }
 }
 
-// MARK: - Decoder layer / model
+// MARK: - Decoder layer / MTP layer / model
 
 /// Both layer kinds load from the same `attention` bundle key (the Python
 /// class has a single `self.attention` attribute), so the decoder layer keeps
 /// one existential property — the same trick as BailingHybrid.
-protocol BailingV3Attention: Module {
+public protocol BailingV3Attention: Module {
     func callAsV3Attention(
         _ x: MLXArray,
         attnMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
-        cache: KVCache?
+        cache: KVCache?,
+        cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
+        positionOffset: Int
     ) -> MLXArray
 }
 
 extension BailingV3MLAAttention: BailingV3Attention {
-    func callAsV3Attention(
+    public func callAsV3Attention(
         _ x: MLXArray,
         attnMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
-        cache: KVCache?
+        cache: KVCache?,
+        cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
+        positionOffset: Int
     ) -> MLXArray {
-        callAsFunction(x, mask: attnMask, cache: cache)
+        callAsFunction(
+            x, mask: attnMask, cache: cache, cosSin3D: cosSin3D,
+            positionOffset: positionOffset)
     }
 }
 
 extension BailingV3KDAAttention: BailingV3Attention {
-    func callAsV3Attention(
+    public func callAsV3Attention(
         _ x: MLXArray,
         attnMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
-        cache: KVCache?
+        cache: KVCache?,
+        cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
+        positionOffset: Int
     ) -> MLXArray {
         // The recurrence is implicitly causal; only the SSM padding mask
         // applies here.
@@ -850,16 +1034,20 @@ extension BailingV3KDAAttention: BailingV3Attention {
     }
 }
 
-final class BailingV3DecoderLayer: Module {
-    let isFullAttention: Bool
+public final class BailingV3DecoderLayer: Module {
+    public let isFullAttention: Bool
 
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
-    @ModuleInfo(key: "attention") var attention: any BailingV3Attention
-    let mlp: UnaryLayer
+    @ModuleInfo(key: "attention") public var attention: any BailingV3Attention
+    public let mlp: UnaryLayer
 
-    init(_ args: BailingMoeV3Configuration, layerIdx: Int) {
+    public init(
+        _ args: BailingMoeV3Configuration,
+        layerIdx: Int,
+        routedExperts: (any BailingV3RoutedExperts)? = nil
+    ) {
         self.isFullAttention = args.isFullAttentionLayer(layerIdx)
         if isFullAttention {
             _attention.wrappedValue = BailingV3MLAAttention(args)
@@ -867,7 +1055,8 @@ final class BailingV3DecoderLayer: Module {
             _attention.wrappedValue = BailingV3KDAAttention(args)
         }
         if args.numExperts != nil, layerIdx >= args.firstKDenseReplace {
-            self.mlp = BailingV3SparseMoE(args)
+            self.mlp = BailingV3SparseMoE(
+                args, layerIdx: layerIdx, routedExperts: routedExperts)
         } else {
             self.mlp = BailingV3MLP(args)
         }
@@ -878,36 +1067,110 @@ final class BailingV3DecoderLayer: Module {
         super.init()
     }
 
-    func callAsFunction(
+    public func callAsFunction(
         _ x: MLXArray,
         attnMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
-        cache: KVCache?
+        cache: KVCache?,
+        cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? = nil,
+        positionOffset: Int = 0
     ) -> MLXArray {
         let r = attention.callAsV3Attention(
-            inputLayerNorm(x), attnMask: attnMask, ssmMask: ssmMask, cache: cache)
+            inputLayerNorm(x), attnMask: attnMask, ssmMask: ssmMask, cache: cache,
+            cosSin3D: cosSin3D, positionOffset: positionOffset)
         let h = x + r
         let r2 = mlp(postAttentionLayerNorm(h))
         return h + r2
     }
+
+    public func commitVerifyStash(cache: MambaCache, acceptedInputs: Int) -> Bool {
+        guard let kda = attention as? BailingV3KDAAttention else { return false }
+        return kda.commitVerifyStash(cache: cache, acceptedInputs: acceptedInputs)
+    }
+
+    public func commitVerifyStaged(
+        cache: MambaCache, acceptedInputs: Int, blockLength: Int
+    ) -> Bool {
+        guard let kda = attention as? BailingV3KDAAttention else { return false }
+        return kda.commitVerifyStaged(
+            cache: cache, acceptedInputs: acceptedInputs, blockLength: blockLength)
+    }
 }
 
-public class BailingMoeV3LanguageModel: Module {
-    let args: BailingMoeV3Configuration
+/// Layer-42 Multi-Token Prediction (MTP) head matching `BailingMoeV3MTPLayer`
+/// in `modeling_bailing_moe_v3_vl.py`:
+///   `enorm(embed(nextToken)) || hnorm(hidden) -> eh_proj -> MLA -> MoE -> final_layernorm`.
+public final class BailingV3MTPLayer: Module {
+    @ModuleInfo(key: "enorm") var enorm: RMSNorm
+    @ModuleInfo(key: "hnorm") var hnorm: RMSNorm
+    @ModuleInfo(key: "eh_proj") var ehProj: Linear
+    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
+    @ModuleInfo(key: "attention") var attention: BailingV3MLAAttention
+    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    @ModuleInfo(key: "mlp") var mlp: BailingV3SparseMoE
+    @ModuleInfo(key: "final_layernorm") var finalLayerNorm: RMSNorm
 
-    @ModuleInfo(key: "word_embeddings") var wordEmbeddings: Embedding
-    var layers: [BailingV3DecoderLayer]
-    @ModuleInfo(key: "norm") var norm: RMSNorm
+    public init(
+        _ args: BailingMoeV3Configuration,
+        layerIdx: Int,
+        routedExperts: (any BailingV3RoutedExperts)? = nil
+    ) {
+        _enorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _hnorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _ehProj.wrappedValue = Linear(args.hiddenSize * 2, args.hiddenSize, bias: false)
+        _inputLayerNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _attention.wrappedValue = BailingV3MLAAttention(args)
+        _postAttentionLayerNorm.wrappedValue = RMSNorm(
+            dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _mlp.wrappedValue = BailingV3SparseMoE(
+            args, layerIdx: layerIdx, routedExperts: routedExperts)
+        _finalLayerNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        super.init()
+    }
 
-    let firstFullIdx: Int
-    let firstLinearIdx: Int
+    public func makeCache() -> [KVCache] {
+        [KVCacheSimple()]
+    }
 
-    init(_ args: BailingMoeV3Configuration) {
+    public func callAsFunction(
+        inputEmbeds: MLXArray,
+        hiddenStates: MLXArray,
+        cache: [KVCache]?,
+        positionOffset: Int = 0
+    ) -> MLXArray {
+        let e = enorm(inputEmbeds)
+        let h = hnorm(hiddenStates)
+        var x = ehProj(concatenated([e, h], axis: -1))
+        let layerCache = cache?.first
+        let attnMask = createAttentionMask(h: x, cache: layerCache)
+        x = x + attention(
+            inputLayerNorm(x), mask: attnMask, cache: layerCache,
+            cosSin3D: nil, positionOffset: positionOffset)
+        x = x + mlp(postAttentionLayerNorm(x))
+        return finalLayerNorm(x)
+    }
+}
+
+open class BailingMoeV3LanguageModel: Module {
+    public let args: BailingMoeV3Configuration
+
+    @ModuleInfo(key: "word_embeddings") public var wordEmbeddings: Embedding
+    public var layers: [BailingV3DecoderLayer]
+    @ModuleInfo(key: "norm") public var norm: RMSNorm
+
+    public let firstFullIdx: Int
+    public let firstLinearIdx: Int
+    public let sharedRope: BailingV3YarnMRoPE
+
+    public init(
+        _ args: BailingMoeV3Configuration,
+        routedExperts: [Int: any BailingV3RoutedExperts] = [:]
+    ) {
         self.args = args
         self._wordEmbeddings.wrappedValue = Embedding(
             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
-        self.layers = (0 ..< args.numHiddenLayers).map {
-            BailingV3DecoderLayer(args, layerIdx: $0)
+        self.layers = (0 ..< args.numHiddenLayers).map { idx in
+            BailingV3DecoderLayer(args, layerIdx: idx, routedExperts: routedExperts[idx])
         }
         self._norm.wrappedValue = RMSNorm(
             dimensions: args.hiddenSize, eps: args.rmsNormEps)
@@ -917,21 +1180,64 @@ public class BailingMoeV3LanguageModel: Module {
         self.firstLinearIdx =
             (0 ..< args.numHiddenLayers).first(where: { !args.isFullAttentionLayer($0) })
             ?? 0
+        self.sharedRope = BailingV3YarnMRoPE(
+            dimensions: args.qkRopeHeadDim,
+            base: args.ropeTheta,
+            traditional: args.ropeInterleave,
+            ropeScaling: args.ropeScaling,
+            mropeSection: args.mropeSection)
         super.init()
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-        var h = wordEmbeddings(inputs)
+        forward(inputsEmbeds: wordEmbeddings(inputs), cache: cache)
+    }
+
+    public func forward(
+        inputsEmbeds: MLXArray,
+        cache: [KVCache]? = nil,
+        positionIds: MLXArray? = nil,
+        positionOffset: Int = 0
+    ) -> MLXArray {
+        var h = inputsEmbeds
 
         let fullCache = cache?[firstFullIdx]
         let attnMask = createAttentionMask(h: h, cache: fullCache)
         let ssmMask = createSSMMask(h: h, cache: cache?[firstLinearIdx] as? MambaCache)
 
+        let cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? =
+            positionIds.map { sharedRope.compute3DCosSin(positionIds: $0) }
+
         for (i, layer) in layers.enumerated() {
             let layerCache = (cache != nil && i < cache!.count) ? cache![i] : nil
-            h = layer(h, attnMask: attnMask, ssmMask: ssmMask, cache: layerCache)
+            h = layer(
+                h, attnMask: attnMask, ssmMask: ssmMask, cache: layerCache,
+                cosSin3D: cosSin3D, positionOffset: positionOffset)
         }
         return norm(h)
+    }
+
+    public func commitVerifiedBlock(cache: [KVCache], acceptedInputs: Int) -> Bool {
+        for (index, layer) in layers.enumerated() where !layer.isFullAttention {
+            guard index < cache.count,
+                let mamba = cache[index] as? MambaCache,
+                layer.commitVerifyStash(cache: mamba, acceptedInputs: acceptedInputs)
+            else { return false }
+        }
+        return true
+    }
+
+    public func commitStagedVerifiedBlock(
+        cache: [KVCache], acceptedInputs: Int, blockLength: Int
+    ) -> Bool {
+        for (index, layer) in layers.enumerated() where !layer.isFullAttention {
+            guard index < cache.count,
+                let mamba = cache[index] as? MambaCache,
+                layer.commitVerifyStaged(
+                    cache: mamba, acceptedInputs: acceptedInputs, blockLength: blockLength)
+            else { return false }
+        }
+        return true
     }
 }
 
