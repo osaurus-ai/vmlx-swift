@@ -623,9 +623,12 @@ public struct ArgMaxSampler: LogitSampler {
 /// `mlx_lm.sample_utils.make_sampler`.
 public struct TopPSampler: LogitSampler {
     let temp: MLXArray
+    let tempValue: Float
     let topP: MLXArray?
+    let topPValue: Float
     let topK: Int?
     let minP: MLXArray?
+    let minPValue: Float
     let negInf: MLXArray
     let randomState: MLXRandom.RandomState
 
@@ -634,19 +637,33 @@ public struct TopPSampler: LogitSampler {
         minP: Float = 0.0, randomSeed: UInt64? = nil
     ) {
         self.temp = MLXArray(temperature)
+        self.tempValue = temperature
         if topP > 0 && topP < 1 {
             self.topP = MLXArray(topP)
+            self.topPValue = topP
         } else {
             self.topP = nil
+            self.topPValue = 1.0
         }
         self.topK = topK > 0 ? topK : nil
         self.minP = minP > 0 ? MLXArray(minP) : nil
+        self.minPValue = minP > 0 ? minP : 0.0
         self.negInf = MLXArray(-Float.infinity)
         self.randomState = randomSeed.map { MLXRandom.RandomState(seed: $0) }
             ?? MLXRandom.RandomState()
     }
 
     public func sample(logits: MLXArray) -> MLXArray {
+        if let fast = FastGPUSampler.sample(
+            logits: logits,
+            temperature: tempValue,
+            topP: topPValue,
+            topK: topK ?? 0,
+            minP: minPValue,
+            randomState: randomState)
+        {
+            return fast
+        }
         let logprobs = filteredLogprobs(logits)
         return withRandomState(randomState) {
             categorical(logprobs)
@@ -659,6 +676,12 @@ public struct TopPSampler: LogitSampler {
         var logits = logits
         if logits.dtype == .bfloat16 {
             logits = logits.asType(.float32)
+        }
+        let vocabularySize = logits.dim(-1)
+        if let topK, topK > 0, topK <= 256, topK < vocabularySize,
+            FastGPUSampler.isEnabled
+        {
+            return topKFilteredLogprobs(logits, topK: topK)
         }
         var logprobs = logSoftmax(logits * (1 / temp))
 
@@ -673,6 +696,33 @@ public struct TopPSampler: LogitSampler {
             logprobs = applyTopK(logprobs, topK: topK)
         }
         return logprobs
+    }
+
+    /// Exact equivalent of `filteredLogprobs` when `topK` is small: since `topP`,
+    /// `minP`, and `topK` are all monotone suffixes of the full-vocab softmax
+    /// probabilities, every surviving token lies inside the top-K logits, and the
+    /// full-vocab `logSumExp` gives the exact log-probabilities without sorting
+    /// the entire vocabulary.
+    private func topKFilteredLogprobs(_ logits: MLXArray, topK: Int) -> MLXArray {
+        let x = logits.asType(.float32) * (1 / temp)
+        let lse = logSumExp(x, axis: -1, keepDims: true)
+        let ids = argPartition(-x, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        let unsorted = takeAlong(x, ids, axis: -1) - lse
+        let order = argSort(-unsorted, axis: -1)
+        let sortedIDs = takeAlong(ids, order, axis: -1)
+        let logprobs = takeAlong(unsorted, order, axis: -1)
+        var keep = MLXArray.ones(logprobs.shape, type: Bool.self)
+        if let topP {
+            let p = exp(logprobs)
+            keep = keep .&& ((cumsum(p, axis: -1) - p) .< topP)
+        }
+        if let minP {
+            let threshold = logprobs[.ellipsis, 0 ..< 1] + log(minP)
+            keep = logicalAnd(keep, greaterEqual(logprobs, threshold))
+        }
+        let masked = MLX.where(keep, logprobs, negInf)
+        let base = MLXArray.full(logits.shape, values: negInf)
+        return putAlong(base, sortedIDs, values: masked, axis: -1)
     }
 
     /// Keep tokens whose cumulative probability exceeds `1 - topP` (nucleus sampling).
