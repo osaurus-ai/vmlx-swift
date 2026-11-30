@@ -334,14 +334,21 @@ public class Mistral3TextModel: Module, LLMModel, KVCacheDimensionProvider {
             sanitizedWeights["lm_head.weight"] = nil
         }
 
-        // Handle weight_scale_inv for quantized weights
+        // Handle weight_scale_inv for quantized weights: preserve raw uint8 FP8 pairs
+        // so `UpstreamFPQuantization.install` runs them natively via `.fp8` kernels (1 byte/param);
+        // only eagerly multiply when the weight tensor is already floating-point.
         var newWeights: [String: MLXArray] = [:]
         for (key, value) in sanitizedWeights {
             if key.contains("weight_scale_inv") {
                 let scaleInv = value
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
                 if let weight = sanitizedWeights[weightKey] {
-                    newWeights[weightKey] = weight * scaleInv
+                    if weight.dtype.isFloatingPoint {
+                        newWeights[weightKey] = weight * scaleInv
+                    } else {
+                        newWeights[weightKey] = weight
+                        newWeights[key] = scaleInv
+                    }
                 }
             } else if key.contains("activation_scale") {
                 continue

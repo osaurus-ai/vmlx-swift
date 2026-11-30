@@ -255,7 +255,12 @@ public class MiniMaxModel: Module, LLMModel, KVCacheDimensionProvider {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
                 if let weight = sanitizedWeights[weightKey] {
-                    newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
+                    if weight.dtype.isFloatingPoint {
+                        newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
+                    } else {
+                        newWeights[weightKey] = weight
+                        newWeights[key] = value
+                    }
                 }
             } else if newWeights[key] == nil {
                 newWeights[key] = value
@@ -264,21 +269,27 @@ public class MiniMaxModel: Module, LLMModel, KVCacheDimensionProvider {
 
         sanitizedWeights = newWeights.isEmpty ? sanitizedWeights : newWeights
 
-        if sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight"] == nil {
+        if sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight"] == nil
+            && sanitizedWeights["model.layers.0.block_sparse_moe.experts.0.w1.weight_packed"] == nil
+        {
             return sanitizedWeights
         }
 
         for layerIndex in 0 ..< configuration.hiddenLayers {
             let prefix = "model.layers.\(layerIndex)"
             for (orig, updated) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for key in ["weight", "scales", "biases"] {
+                for key in [
+                    "weight", "scales", "biases", "weight_scale_inv",
+                    "weight_packed", "weight_scale", "weight_global_scale",
+                ] {
                     let firstKey = "\(prefix).block_sparse_moe.experts.0.\(orig).\(key)"
                     if sanitizedWeights[firstKey] != nil {
-                        let toJoin = (0 ..< configuration.numLocalExperts).map { expertIndex in
-                            sanitizedWeights.removeValue(
+                        let toJoin = (0 ..< configuration.numLocalExperts).map { expertIndex -> MLXArray in
+                            let arr = sanitizedWeights.removeValue(
                                 forKey:
                                     "\(prefix).block_sparse_moe.experts.\(expertIndex).\(orig).\(key)"
                             )!
+                            return key == "weight_global_scale" && arr.size == 1 ? arr.reshaped([]) : arr
                         }
                         sanitizedWeights[
                             "\(prefix).block_sparse_moe.switch_mlp.\(updated).\(key)"

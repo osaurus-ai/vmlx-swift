@@ -7,7 +7,7 @@
 
 using namespace metal;
 
-constant bool inkling_sliding [[function_constant(27)]];
+constant bool inkling_sliding [[function_constant(40)]];
 
 // The first pass follows MLX's sdpa_vector_2pass_1 arithmetic and partition layout.
 // Different query rows share the original KV storage and use their own key span and sink.

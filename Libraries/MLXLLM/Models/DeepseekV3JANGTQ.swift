@@ -595,8 +595,9 @@ public class DeepseekV3JANGTQModel: Module, LLMModel, KVCacheDimensionProvider, 
         for (key, value) in postShapeWeights {
             if key.contains("weight_scale_inv") {
                 let weightKey = key.replacingOccurrences(of: "_scale_inv", with: "")
-                if let weight = postShapeWeights[weightKey] {
+                if let weight = postShapeWeights[weightKey], weight.dtype.isFloatingPoint {
                     newWeights[weightKey] = dequant(weight: weight, scaleInv: value)
+                    newWeights.removeValue(forKey: key)
                 }
             }
         }

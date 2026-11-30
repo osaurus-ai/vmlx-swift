@@ -383,6 +383,10 @@ public struct BaseConfiguration: Codable, Sendable {
                     return .quantize(
                         Quantization(
                             groupSize: (try? entry.decode(Int.self, forKey: .groupSize)) ?? 16, bits: 4, mode: .nvfp4))
+                case .fp8?:
+                    return .quantize(
+                        Quantization(
+                            groupSize: (try? entry.decode(Int.self, forKey: .groupSize)) ?? 128, bits: 8, mode: .fp8))
                 case .affine?:
                     break  // affine has no fixed width: `bits` is required (the decode below reports it)
                 }
@@ -479,10 +483,16 @@ public struct BaseConfiguration: Codable, Sendable {
             let metadata = try container.nestedContainer(
                 keyedBy: QuantizationAliasKeys.self, forKey: .quantizationConfigAlias)
             let method = try metadata.decodeIfPresent(String.self, forKey: .method)
-            if let method, method.lowercased() != "mlx",
-                !metadata.contains(.bits), !metadata.contains(.groupSize)
-            {
-                alias = nil
+            if let method {
+                let normalizedMethod = method.lowercased()
+                if UpstreamFPQuantization.upstreamQuantMethods.contains(normalizedMethod)
+                    || (normalizedMethod != "mlx" && !metadata.contains(.bits) && !metadata.contains(.groupSize))
+                {
+                    alias = nil
+                } else {
+                    alias = try container.decode(
+                        QuantizationContainer.self, forKey: .quantizationConfigAlias)
+                }
             } else {
                 alias = try container.decode(
                     QuantizationContainer.self, forKey: .quantizationConfigAlias)

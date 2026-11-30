@@ -254,9 +254,13 @@ func quantizationProblem(
         guard (1 ... 8).contains(bits), bits != 7 else {
             return "affine quantization supports 1 to 6 and 8 bits, not \(bits)"
         }
-    case .mxfp4, .mxfp8, .nvfp4:
-        let expectedGroupSize = mode == .nvfp4 ? 16 : 32
-        let expectedBits = mode == .mxfp8 ? 8 : 4
+    case .mxfp4, .mxfp8, .nvfp4, .fp8:
+        let expectedGroupSize: Int = switch mode {
+        case .nvfp4: 16
+        case .fp8: 128
+        default: 32
+        }
+        let expectedBits = (mode == .mxfp8 || mode == .fp8) ? 8 : 4
         guard groupSize == expectedGroupSize, bits == expectedBits else {
             return "\(mode.rawValue) quantization needs group size \(expectedGroupSize) and "
                 + "\(expectedBits) bits, not group size \(groupSize) and \(bits) bits"

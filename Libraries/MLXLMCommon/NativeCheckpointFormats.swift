@@ -29,6 +29,12 @@ public enum NativeCheckpointFormats {
         {
             return true
         }
+        // Any upstream FP8, MXFP8, MXFP4, NVFP4, or mixed-precision (`compressed-tensors`,
+        // `quant_method: "fp8"`, `fbgemm_fp8`, `modelopt`) checkpoint is loaded natively via
+        // `UpstreamFPQuantization.install` without BF16 dequantization.
+        if UpstreamFPQuantization.declaresUpstreamFPQuantization(configData: configData) {
+            return true
+        }
         return false
     }
 

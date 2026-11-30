@@ -63,9 +63,24 @@ public class Qwen35MoEModel: Qwen35Model {
                     gateUp[.ellipsis, ..<mid, 0...]
                 newWeights["\(prefix).switch_mlp.up_proj.weight"] =
                     gateUp[.ellipsis, mid..., 0...]
+                if let gateUpScale = newWeights.removeValue(forKey: "\(gateUpKey)_scale_inv") {
+                    if gateUpScale.size == 1 || gateUpScale.ndim == 1 {
+                        newWeights["\(prefix).switch_mlp.gate_proj.weight_scale_inv"] = gateUpScale
+                        newWeights["\(prefix).switch_mlp.up_proj.weight_scale_inv"] = gateUpScale
+                    } else {
+                        let sMid = gateUpScale.dim(-2) / 2
+                        newWeights["\(prefix).switch_mlp.gate_proj.weight_scale_inv"] =
+                            gateUpScale[.ellipsis, ..<sMid, 0...]
+                        newWeights["\(prefix).switch_mlp.up_proj.weight_scale_inv"] =
+                            gateUpScale[.ellipsis, sMid..., 0...]
+                    }
+                }
                 if let downProj = newWeights["\(prefix).experts.down_proj"] {
                     newWeights["\(prefix).experts.down_proj"] = nil
                     newWeights["\(prefix).switch_mlp.down_proj.weight"] = downProj
+                }
+                if let downScale = newWeights.removeValue(forKey: "\(prefix).experts.down_proj_scale_inv") {
+                    newWeights["\(prefix).switch_mlp.down_proj.weight_scale_inv"] = downScale
                 }
             }
         }

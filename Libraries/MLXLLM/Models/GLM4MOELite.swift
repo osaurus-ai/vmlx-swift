@@ -532,13 +532,17 @@ public class GLM4MoELiteModel: Module, LLMModel, KVCacheDimensionProvider {
             let attnPrefix = "\(prefix).self_attn"
             if sanitized["\(attnPrefix).kv_b_proj.weight"] != nil {
                 let isQuantized = sanitized["\(attnPrefix).kv_b_proj.scales"] != nil
+                let fp8Scale = sanitized.removeValue(forKey: "\(attnPrefix).kv_b_proj.weight_scale_inv")
+                    ?? sanitized.removeValue(forKey: "\(attnPrefix).kv_b_proj.weight_scale")
                 var v = sanitized.removeValue(forKey: "\(attnPrefix).kv_b_proj.weight")!
                 let headDim = configuration.qkNopeHeadDim + configuration.vHeadDim
 
                 var inferredBits = 0
                 var inferredGroupSize = 0
 
-                if isQuantized {
+                if let fp8Scale {
+                    v = UpstreamFPQuantization.dequantizeFP8Weight(v, scale: fp8Scale, dtype: .bfloat16)
+                } else if isQuantized {
                     let dims = configuration.kvLoraRank
                     let scales = sanitized.removeValue(forKey: "\(attnPrefix).kv_b_proj.scales")!
                     let biases = sanitized.removeValue(forKey: "\(attnPrefix).kv_b_proj.biases")!

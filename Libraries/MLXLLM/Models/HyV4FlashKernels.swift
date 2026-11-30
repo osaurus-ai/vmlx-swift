@@ -1080,12 +1080,20 @@ enum HyV4LinearHelper {
         return module(x)
     }
 
-    /// Build exact MXFP8 `QuantizedLinear` when all block-128 scales are exact powers of two;
-    /// otherwise build 1-byte/param `HyV4FP8Block128Linear` (or BF16 `Linear` when unquantized).
+    /// Build native hardware-accelerated FP8 (`mode: .fp8`, `groupSize: 128`, `bits: 8`) or
+    /// MXFP8 `QuantizedLinear` directly from checkpoint bytes (1 byte/param, full M5 NAX speed
+    /// on both prefill and decode/verify without BF16 dequantization), or BF16 `Linear` when unquantized.
     static func makeFP8OrBF16Linear(
-        weight: MLXArray, scale: MLXArray?, keepExactMXFP8: Bool = true
+        weight: MLXArray, scale: MLXArray?, keepExactMXFP8: Bool = false
     ) -> any UnaryLayer {
         if let scale, weight.dtype == .uint8 {
+            if !keepExactMXFP8,
+                let built = UpstreamFPQuantization.makeQuantizedLinear(
+                    weight: weight, scale: scale, bias: nil, globalScale: nil, isPacked4Bit: false)
+            {
+                eval(built.module.weight, built.module.scales)
+                return built.module
+            }
             let rows = weight.dim(0)
             let cols = weight.dim(1)
             let sF32 = scale.asType(.float32)
