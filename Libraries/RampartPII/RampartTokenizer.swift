@@ -18,6 +18,14 @@ public struct RampartTokenizer: Sendable {
         public let id: Int
         /// Character-index range into the original text, or nil for [CLS]/[SEP].
         public let range: Range<Int>?
+        /// True when the WordPiece tokenizer fell back to `[UNK]` for this token.
+        public let isUnknown: Bool
+
+        public init(id: Int, range: Range<Int>?, isUnknown: Bool = false) {
+            self.id = id
+            self.range = range
+            self.isUnknown = isUnknown
+        }
     }
 
     /// A normalized character tagged with its origin index in the input.
@@ -144,7 +152,7 @@ public struct RampartTokenizer: Sendable {
         for word in words {
             let wordRange = word.first!.origin..<(word.last!.origin + 1)
             if word.count > maxInputCharsPerWord {
-                pieces.append(Token(id: unkId, range: wordRange))
+                pieces.append(Token(id: unkId, range: wordRange, isUnknown: true))
                 if pieces.count >= bodyLimit { break }
                 continue
             }
@@ -171,7 +179,7 @@ public struct RampartTokenizer: Sendable {
             }
 
             if bad {
-                pieces.append(Token(id: unkId, range: wordRange))
+                pieces.append(Token(id: unkId, range: wordRange, isUnknown: true))
             } else {
                 pieces.append(contentsOf: sub)
             }
