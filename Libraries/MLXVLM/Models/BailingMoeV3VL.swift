@@ -796,6 +796,13 @@ extension BailingMoeV3VL: LoRAModel {
     public var loraDefaultKeys: [String] { ["attention.kv_a_proj_with_mqa"] }
 }
 
+/// Ling-3.2-Air's template (`preserve_thinking = true`) renders assistant tool-call
+/// turns back with their closing `<|role_end|>` stop token (156895), so tool-call turns
+/// persist a post-answer SSD cache boundary across KDA+MLA layers for exact-prefix reuse.
+extension BailingMoeV3VL: ToolCallTurnStopTokenModel {
+    public var toolCallTurnStopTokenIds: Set<Int> { [config.textConfiguration.eosTokenId ?? 156_895] }
+}
+
 // MARK: - BailingMM2Processor (reusing Qwen3VLProcessor image/video pipeline)
 
 #if canImport(CoreImage) && canImport(AVFoundation)

@@ -498,4 +498,64 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty)
         XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids)
     }
+
+    func testToolCallTurnStopTokenModelPersistsPostAnswerSSDBoundaryInNativeMTP() throws {
+        let lock = lockSerializedMLXTest(); defer { lock.unlock() }
+        final class ToolStopRecordingModel: Module, NativeMTPModel, ToolCallTurnStopTokenModel, @unchecked Sendable {
+            var nativeMTPAvailable: Bool { true }
+            let toolCallTurnStopTokenIds: Set<Int>
+            let inner = NativeBoundaryRecordingModel()
+            init(stopIds: Set<Int>) { self.toolCallTurnStopTokenIds = stopIds }
+            func newCache(parameters: GenerateParameters?) -> [KVCache] { inner.newCache(parameters: parameters) }
+            func makeNativeMTPCache() -> [KVCache] { inner.makeNativeMTPCache() }
+            func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
+                try inner.prepare(input, cache: cache, windowSize: windowSize)
+            }
+            func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray { inner(inputs, cache: cache) }
+            func nativeBackboneForward(_ inputs: MLXArray, cache: [KVCache]?) -> NativeMTPForwardResult {
+                inner.nativeBackboneForward(inputs, cache: cache)
+            }
+            func nativeMTPForward(hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache]?) -> NativeMTPForwardResult {
+                inner.nativeMTPForward(hiddenStates: hiddenStates, nextTokenIds: nextTokenIds, cache: cache)
+            }
+        }
+
+        // Plain NativeMTPModel must NOT opt into tool-call post-answer boundaries.
+        let plainModel = NativeBoundaryRecordingModel()
+        let ids = stable + user + suffix
+        let plainIter = try NativeMTPTokenIterator(input: input(ids), model: plainModel,
+            parameters: parameters(step: 512), depth: 1)
+        XCTAssertFalse(plainIter.storesToolCallTurnBoundary)
+
+        // Run a ToolCallTurnStopTokenModel to collect two generated tokens plus one stop token,
+        // verify the stop token is stored into SSD, and verify the next turn restores past it.
+        var probe = try NativeMTPTokenIterator(input: input(ids), model: NativeBoundaryRecordingModel(),
+            parameters: parameters(step: 512), depth: 1)
+        let t0 = try XCTUnwrap(probe.next())
+        let t1 = try XCTUnwrap(probe.next())
+        let stopTok = try XCTUnwrap(probe.next())
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        roots.append(root)
+        let disk = coordinator(root: root)
+        let toolModel = ToolStopRecordingModel(stopIds: [stopTok])
+        var iter = try NativeMTPTokenIterator(input: input(ids), model: toolModel,
+            parameters: parameters(step: 512), depth: 1, cacheCoordinator: disk)
+        XCTAssertTrue(iter.storesToolCallTurnBoundary)
+        XCTAssertEqual(iter.next(), t0)
+        XCTAssertEqual(iter.next(), t1)
+        XCTAssertEqual(iter.next(), stopTok)
+        iter.noteEndedOnToolCall()
+        iter.storeCacheAfterGeneration(generatedTokenIds: [t0, t1], includeGeneratedBoundary: true)
+        XCTAssertTrue(disk.waitForPendingDiskWrites(timeout: 10))
+
+        // Follow-up turn starts with prompt + generated + stopTok + tool response suffix.
+        let followUp = ids + [t0, t1, stopTok, 301, 302] + suffix
+        let followUpModel = ToolStopRecordingModel(stopIds: [stopTok])
+        _ = try NativeMTPTokenIterator(input: input(followUp), model: followUpModel,
+            parameters: parameters(step: 512), depth: 1, cacheCoordinator: disk)
+        // Must restore past [ids + t0 + t1 + stopTok] (or [ids + t0 + t1]) instead of re-prefilling ids!
+        XCTAssertLessThan(followUpModel.inner.forwarded.count, followUp.count)
+        XCTAssertGreaterThanOrEqual(disk.snapshotStats().diskStats?.hits ?? 0, 1)
+    }
 }

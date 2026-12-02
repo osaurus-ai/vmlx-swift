@@ -257,6 +257,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     var tokenCount = 0
     var promptPrefillTime: TimeInterval = 0
+    private var endedOnToolCall = false
+    var storesToolCallTurnBoundary: Bool { model is ToolCallTurnBoundaryModel }
+    mutating func noteEndedOnToolCall() { endedOnToolCall = true }
     // Returning nil ends the sequence, but must not erase a verifier error
     // or let a direct caller resume a partially committed speculative cycle.
     private(set) var generationFailure: GenerationFailure?
@@ -1511,13 +1514,19 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     leafOffsets == [postAnswerTokens.count + 1]
                         && tokenCount == generatedTokenIds.count + 1
                     ? lastReturnedTokenId : nil
+                let stopTokenIsToolHistory: Bool = {
+                    guard endedOnToolCall, let stopRowToken,
+                          let m = model as? ToolCallTurnStopTokenModel
+                    else { return false }
+                    return m.toolCallTurnStopTokenIds.contains(stopRowToken)
+                }()
                 // A stop can occur before the end of an accepted verifier queue. Its
                 // remaining accepted tokens have already reached recurrent state;
                 // only the queue's final bonus/correction token is unforwarded.
                 // Preserve that exact state/key pairing instead of guessing a tail
                 // or trimming recurrent state. Keep the existing trimmable path.
                 let forwardedStopTail =
-                    stopRowToken == nil && !canTrimPromptCache(postAnswerSnapshot)
+                    !endedOnToolCall && stopRowToken == nil && !canTrimPromptCache(postAnswerSnapshot)
                     ? Self.verifiedForwardedStopTail(
                         promptTokenCount: promptTokenIds.count,
                         generatedTokenIds: generatedTokenIds,
@@ -1531,9 +1540,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                             ("[vmlx][cache/post-answer] native-mtp prompt=\(promptTokenIds.count) "
                                 + "generated=\(generatedTokenIds.count) returned=\(tokenCount) "
                                 + "offsets=\(leafOffsets.sorted()) stopRow=\(stopRowToken != nil) "
+                                + "endedOnToolCall=\(endedOnToolCall) stopTokenIsToolHistory=\(stopTokenIsToolHistory) "
                                 + "forwardedStopTail=\(forwardedStopTail?.count ?? 0)\n").utf8))
                 }
-                if let stopRowToken {
+                if let stopRowToken, !endedOnToolCall || stopTokenIsToolHistory {
                     store(
                         tokens: postAnswerTokens + [stopRowToken],
                         snapshot: postAnswerSnapshot,
