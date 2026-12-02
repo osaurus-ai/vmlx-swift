@@ -918,10 +918,18 @@ public final class BailingV3MoEGate: Module {
     }
 }
 
-public final class BailingV3SparseMoE: Module, UnaryLayer {
+public final class BailingV3SparseMoE: Module, UnaryLayer, SupplementalModelWeights {
     public let gate: BailingV3MoEGate
     let expertSwiGLULimit: Float?
     let routedExperts: (any BailingV3RoutedExperts)?
+
+    public var supplementalWeightBytes: Int {
+        (routedExperts as? any SupplementalModelWeights)?.supplementalWeightBytes ?? 0
+    }
+
+    public var supplementalParameterCount: Int {
+        (routedExperts as? any SupplementalModelWeights)?.supplementalParameterCount ?? 0
+    }
 
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU?
     @ModuleInfo(key: "shared_experts") var sharedExperts: BailingV3MLP?

@@ -159,6 +159,9 @@ public enum JANGTActivation: Sendable, Equatable {
     case inkling(gateCap: Float, upCap: Float)
     /// ERNIE W4A8 rounds each expert projection to BF16 before SiTU.
     case ernie55(gateCap: Float, upCap: Float)
+    /// Bailing-V3 (`bailing_moe_v3_vl` / `Ling-3.2-Air` L35..L41): post-SiLU clamped SwiGLU:
+    /// h = min(silu(g), limit) * clamp(u, -limit, limit). Matches `BailingV3MXFP4Kernels.postSiluClampedSwiGLU`.
+    case bailingPostSilu(limit: Float)
 
     /// Metal float expression of h from the (already clamped) `g` / `u`. `.silu` is the exact expression the kernels
     /// carried before the variants existed, so their generated source is unchanged; `.oai` writes alpha by its float32
@@ -176,6 +179,9 @@ public enum JANGTActivation: Sendable, Equatable {
             let gcs = "as_type<float>(\(gc.bitPattern)u)", ucs = "as_type<float>(\(uc.bitPattern)u)"
             return "(metal::precise::tanh(\(g) / \(gcs)) * \(gcs)) * (1.0f / (1.0f + metal::precise::exp(-\(g))))"
                 + " * (metal::precise::tanh(\(u) / \(ucs)) * \(ucs))"
+        case .bailingPostSilu(let lim):
+            let ls = "as_type<float>(\(lim.bitPattern)u)"
+            return "metal::min(\(g) / (1.0f + metal::fast::exp(-\(g))), \(ls)) * metal::clamp(\(u), -\(ls), \(ls))"
         }
     }
 
@@ -189,6 +195,8 @@ public enum JANGTActivation: Sendable, Equatable {
             return "_ernie55\(String(gc.bitPattern, radix: 16))_\(String(uc.bitPattern, radix: 16))"
         case .inkling(let gc, let uc):
             return "_ink\(String(gc.bitPattern, radix: 16))_\(String(uc.bitPattern, radix: 16))"
+        case .bailingPostSilu(let lim):
+            return "_bv3ps\(String(lim.bitPattern, radix: 16))"
         }
     }
 
@@ -206,6 +214,8 @@ public enum JANGTActivation: Sendable, Equatable {
             return JANGTActivation.inkling(gateCap: gc, upCap: uc)(
                 gate: g.asType(.bfloat16).asType(.float32), up: u.asType(.bfloat16).asType(.float32), limit: 0)
         case .inkling(let gc, let uc): return tanh(g / gc) * gc * sigmoid(g) * (tanh(u / uc) * uc)
+        case .bailingPostSilu(let lim):
+            return minimum(g * sigmoid(g), lim) * clip(u, min: -lim, max: lim)
         }
     }
 }

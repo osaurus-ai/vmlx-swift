@@ -180,6 +180,9 @@ final class JANGTKernelTests: XCTestCase {
         case .inkling(let gc, let uc):
             let (c, d) = (Double(gc), Double(uc))
             return Float(Foundation.tanh(g / c) * c / (1 + Foundation.exp(-g)) * (Foundation.tanh(u / d) * d))
+        case .bailingPostSilu(let lim):
+            let l = Double(lim)
+            return Float(min(g / (1 + Foundation.exp(-g)), l) * min(max(u, -l), l))
         }
     }
 
