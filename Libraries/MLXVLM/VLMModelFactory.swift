@@ -151,6 +151,7 @@ public enum VLMTypeRegistry {
         },
         "qwen4_exp": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
+        "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
         "muse_glimmer": createSelecting(MuseGlimmerConfiguration.self, MuseGlimmer.init(_:requesting:)),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
         "smolvlm": create(SmolVLM2Configuration.self, SmolVLM2.init),
@@ -299,6 +300,8 @@ public enum VLMProcessorTypeRegistry {
             MiniCPMV47ProcessorConfiguration.self, MiniCPMV47Processor.init),
         "Idefics3Processor": create(
             Idefics3ProcessorConfiguration.self, Idefics3Processor.init),
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
         "Gemma3Processor": create(
             Gemma3ProcessorConfiguration.self, Gemma3Processor.init),
         "SmolVLMProcessor": create(
@@ -353,7 +356,11 @@ public enum VLMProcessorTypeRegistry {
             Qwen25VLProcessorConfiguration.self, Zaya1VLProcessor.init),
     ])
     #else
-    public static let shared: ProcessorTypeRegistry = .init(creators: [:])
+    /// Processors that need no Apple media framework.
+    public static let shared: ProcessorTypeRegistry = .init(creators: [
+        "GraniteDoclingProcessor": create(
+            GraniteDoclingProcessorConfiguration.self, GraniteDoclingProcessor.init),
+    ])
     #endif
 }
 
