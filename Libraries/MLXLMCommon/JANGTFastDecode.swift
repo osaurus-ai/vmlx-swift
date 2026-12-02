@@ -143,7 +143,7 @@ public enum JANGTFastDecode {
         case .oai(let alpha):
             return "_oai" + "\(alpha)".replacingOccurrences(of: ".", with: "p").replacingOccurrences(of: "-", with: "m")
                 + lim
-        case .inkling, .ernie55: return activation.nameTag + lim
+        case .inkling, .ernie55, .bailingPostSilu: return activation.nameTag + lim
         }
     }
 

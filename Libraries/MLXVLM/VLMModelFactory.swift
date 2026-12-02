@@ -596,6 +596,16 @@ public final class VLMModelFactory: ModelFactory {
         if let qwen35MoEJANGHPreparation {
             configData = qwen35MoEJANGHPreparation.banks.ordinaryConfiguration
         }
+        let bailingV3JANGHPreparation =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil && qwen35JANGHPreparation == nil
+                && nemotronJANGHPreparation == nil && miniCPMJANGHPreparation == nil
+                && qwen35MoEJANGHPreparation == nil)
+            ? try BailingMoeV3VLJANGHPreparation.loadIfDeclared(
+                directory: modelDirectory, configurationData: configData)
+            : nil
+        if let bailingV3JANGHPreparation {
+            configData = bailingV3JANGHPreparation.banks.ordinaryConfiguration
+        }
         let baseConfig: BaseConfiguration
         do {
             baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
@@ -625,6 +635,7 @@ public final class VLMModelFactory: ModelFactory {
         var mergedConfigData = configData
         let jangConfigURL = modelDirectory.appending(component: "jang_config.json")
         if jangHPreparation == nil, nemotronJANGHPreparation == nil, qwen35MoEJANGHPreparation == nil,
+            bailingV3JANGHPreparation == nil,
             FileManager.default.fileExists(atPath: jangConfigURL.path),
             let jangData = try? Data(contentsOf: jangConfigURL),
             let jangJSON = try? JSONSerialization.jsonObject(with: jangData)
@@ -810,7 +821,8 @@ public final class VLMModelFactory: ModelFactory {
         let bailingV3VLPreparation: BailingMoeV3VLPreparation? =
             (jangHPreparation == nil && qwen4JANGHPreparation == nil
                 && qwen35JANGHPreparation == nil && nemotronJANGHPreparation == nil
-                && miniCPMJANGHPreparation == nil && qwen35MoEJANGHPreparation == nil)
+                && miniCPMJANGHPreparation == nil && qwen35MoEJANGHPreparation == nil
+                && bailingV3JANGHPreparation == nil)
             ? try BailingMoeV3VLPreparation.loadIfDeclared(
                 directory: modelDirectory,
                 configurationData: configData,
@@ -824,6 +836,10 @@ public final class VLMModelFactory: ModelFactory {
         do {
             if let jangHPreparation {
                 model = try jangHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let bailingV3JANGHPreparation {
+                model = try bailingV3JANGHPreparation.construct(
+                    includeMTP: loadNativeMTP,
+                    requesting: configuration.requestedModalities)
             } else if let bailingV3VLPreparation {
                 model = try bailingV3VLPreparation.construct(
                     requesting: configuration.requestedModalities)
@@ -989,12 +1005,12 @@ public final class VLMModelFactory: ModelFactory {
             // gs. Without it, MXFP4 omni fell back to `jangConfig.blockSize`'s
             // default 64 instead of the actual gs=32, mis-inferring layers
             // and causing mid-prefill rmsNorm shape traps.
-            quantization: (jangHPreparation != nil || jangConfig != nil)
+            quantization: (jangHPreparation != nil || bailingV3JANGHPreparation != nil || jangConfig != nil)
                 ? baseConfig.quantizationContainer?.quantization : nil,
             perLayerQuantization: baseConfig.perLayerQuantization,
             // Custom v2 banks already have an authoritative typed contract. Keep
             // their ordinary modes explicit, bypassing legacy JANG shape inference.
-            jangConfig: jangHPreparation == nil ? jangConfig : nil,
+            jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
         loadTiming.mark("weights")
 

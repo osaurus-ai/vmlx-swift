@@ -230,4 +230,107 @@ final class JANGTRoutedActivationTests: XCTestCase {
             XCTAssertGreaterThan(control, 10 * 2e-2)
         }
     }
+
+    func testBailingPostSiluClampDecodeAndPrefillParity() throws {
+        let h = Self.hidden, i = Self.inter, e = Self.experts, k = Self.routes
+        let psLimit: Float = 0.25  // small limit so post-SiLU clamp bites aggressively on unit-normal inputs
+        var rng = Rng(state: 91)
+        func bank(bits: Int, outputs: Int, inputs: Int, scale: Float) -> Bank {
+            Bank(bits: bits, outputs: outputs, inputs: inputs,
+                 packed: (0 ..< e * outputs * inputs * bits / 32).map { _ in rng.word() },
+                 scales: (0 ..< e * outputs).map { _ in Float16(scale * (0.5 + rng.uniform())) })
+        }
+        let banks = [
+            "gate_proj": bank(bits: Self.gateBits, outputs: i, inputs: h, scale: 0.25),
+            "up_proj": bank(bits: Self.gateBits, outputs: i, inputs: h, scale: 0.25),
+            "down_proj": bank(bits: Self.downBits, outputs: h, inputs: i, scale: 0.02),
+        ]
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jangt-bailing-ps-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Self.bundle(directory, banks: banks)
+
+        let preparation = try JANGHModelPreparation(
+            directory: directory, configuration: Data(contentsOf: directory.appendingPathComponent("config.json")),
+            sidecar: nil,
+            layout: .init(modelType: "minimax_m3_vl", hiddenSize: h, intermediateSize: i, expertCount: e,
+                          sparseLayers: [0], routesPerToken: k))
+        let bailing = try XCTUnwrap(
+            preparation.makeRoutedExperts(
+                activationLimit: nil,
+                activationForLayer: { _ in .bailingPostSilu(limit: psLimit) })[0])
+        XCTAssertTrue(bailing is JANGTRoutedExpertLayer)
+        let silu = try XCTUnwrap(preparation.makeRoutedExperts(activationLimit: nil)[0])
+
+        func dense(_ b: Bank) -> [Double] {
+            let book = Self.levels(bits: b.bits, alpha: 0.5)
+            var out = [Double](repeating: 0, count: e * b.outputs * b.inputs)
+            for ex in 0 ..< e {
+                for n in 0 ..< b.outputs {
+                    for c in 0 ..< b.inputs { out[(ex * b.outputs + n) * b.inputs + c] = b.weight(ex, n, c, book) }
+                }
+            }
+            return out
+        }
+        let wg = dense(banks["gate_proj"]!), wu = dense(banks["up_proj"]!), wd = dense(banks["down_proj"]!)
+        func reference(x: [Float], tokens: Int, ids: [UInt32], w: [Float]) -> (y: [Float], clamped: Int) {
+            var y = [Float](repeating: 0, count: tokens * h)
+            var clamped = 0
+            let l = Double(psLimit)
+            for t in 0 ..< tokens {
+                let xr = Self.h32((0 ..< h).map { Double(x[t * h + $0]) })
+                for s in 0 ..< k {
+                    let ex = Int(ids[t * k + s])
+                    var hidden = [Double](repeating: 0, count: i)
+                    for n in 0 ..< i {
+                        var g = 0.0, u = 0.0
+                        let row = (ex * i + n) * h
+                        for c in 0 ..< h {
+                            g += xr[c] * wg[row + c]
+                            u += xr[c] * wu[row + c]
+                        }
+                        var sg = g / (1.0 + Foundation.exp(-g))
+                        if sg > l || abs(u) > l { clamped += 1 }
+                        sg = min(sg, l)
+                        u = min(max(u, -l), l)
+                        hidden[n] = sg * u
+                    }
+                    let hr = Self.h32(hidden)
+                    for n in 0 ..< h {
+                        var acc = 0.0
+                        let row = (ex * h + n) * i
+                        for c in 0 ..< i { acc += hr[c] * wd[row + c] }
+                        y[t * h + n] += Float(Double(w[t * k + s]) * acc)
+                    }
+                }
+            }
+            return (y, clamped)
+        }
+        func relL2(_ a: [Float], _ b: [Float]) -> Double {
+            var num = 0.0, den = 0.0
+            for j in b.indices {
+                num += Double(a[j] - b[j]) * Double(a[j] - b[j])
+                den += Double(b[j]) * Double(b[j])
+            }
+            return (num / den).squareRoot()
+        }
+        let tokens = 3
+        let x = (0 ..< tokens * h).map { _ in rng.normal() }
+        var ids: [UInt32] = []
+        for _ in 0 ..< tokens {
+            let first = UInt32(rng.next() % UInt64(e))
+            ids += [first, (first + 1 + UInt32(rng.next() % UInt64(e - 1))) % UInt32(e)]
+        }
+        let w = (0 ..< tokens * k).map { _ in 0.25 + rng.uniform() }
+        let (want, clamped) = reference(x: x, tokens: tokens, ids: ids, w: w)
+        XCTAssertGreaterThan(clamped, 0, "post-SiLU clamp must bite")
+        let run = { (layer: any WeightedRoutedExpertLayer) in
+            layer.callRouted(MLXArray(x, [tokens, h]), indices: MLXArray(ids, [tokens, k]),
+                             scores: MLXArray(w, [tokens, k])).asArray(Float.self)
+        }
+        let err = relL2(run(bailing), want), control = relL2(run(silu), want)
+        print("[JANGTRoutedActivationTests] bailingPostSilu decode: rel-L2 \(err), SiLU control \(control)")
+        XCTAssertLessThan(err, 1e-4)
+        XCTAssertGreaterThan(control, 100 * 1e-4)
+    }
 }

@@ -302,18 +302,33 @@ public final class JANGHModelPreparation {
     public func makeRoutedExperts(activationLimit: Float?, activation: JANGTActivation = .silu) throws
         -> [Int: any WeightedRoutedExpertLayer]
     {
+        try makeRoutedExperts(activationLimit: activationLimit, activationForLayer: { _ in activation })
+    }
+
+    /// Per-layer activation overload (e.g., Bailing-V3 / Ling-3.2-Air applies post-SiLU clamping on L35..L41 only).
+    public func makeRoutedExperts(
+        activationLimit: Float?,
+        activationForLayer: (Int) -> JANGTActivation
+    ) throws -> [Int: any WeightedRoutedExpertLayer] {
         let banks = try mapBanks()
         let trellis = source.contract.trellis
-        return try moduleByLayer.mapValues { parent -> any WeightedRoutedExpertLayer in
+        var out: [Int: any WeightedRoutedExpertLayer] = [:]
+        out.reserveCapacity(moduleByLayer.count)
+        for (layer, parent) in moduleByLayer {
+            let act = activationForLayer(layer)
             let anyTrellis = ["gate_proj", "up_proj", "down_proj"].contains { trellis[parent + "." + $0] != nil }
-            if anyTrellis || activation != .silu {
-                return try JANGTRoutedExpertLayer(banks: banks, parentModule: parent, hiddenSize: hiddenSize,
-                                                  intermediateSize: intermediateSize, activationLimit: activationLimit,
-                                                  activation: activation)
+            if anyTrellis || act != .silu {
+                out[layer] = try JANGTRoutedExpertLayer(
+                    banks: banks, parentModule: parent, hiddenSize: hiddenSize,
+                    intermediateSize: intermediateSize, activationLimit: activationLimit,
+                    activation: act)
+            } else {
+                out[layer] = try JANGHRoutedExpertLayer(
+                    banks: banks, parentModule: parent,
+                    inputDimensions: hiddenSize, activationLimit: activationLimit)
             }
-            return try JANGHRoutedExpertLayer(banks: banks, parentModule: parent,
-                                              inputDimensions: hiddenSize, activationLimit: activationLimit)
         }
+        return out
     }
 
     /// The header check of one native routed projection: exactly the format's tensors (`weight`, `scales`, NVFP4's

@@ -75,6 +75,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
     public var expertSwiGLULimitList: [Float]?
     public var shareExpertSwiGLULimitList: [Float]?
     public var numNextnPredictLayers: Int
+    public var eosTokenId: Int?
 
     public var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
 
@@ -136,6 +137,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         case expertSwiGLULimitList = "expert_swiglu_limit_list"
         case shareExpertSwiGLULimitList = "share_expert_swiglu_limit_list"
         case numNextnPredictLayers = "num_nextn_predict_layers"
+        case eosTokenId = "eos_token_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +207,13 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
             [Float].self, forKey: .shareExpertSwiGLULimitList)
         numNextnPredictLayers =
             try c.decodeIfPresent(Int.self, forKey: .numNextnPredictLayers) ?? 0
+        if let single = try? c.decodeIfPresent(Int.self, forKey: .eosTokenId) {
+            eosTokenId = single
+        } else if let list = try? c.decodeIfPresent([Int].self, forKey: .eosTokenId) {
+            eosTokenId = list.last
+        } else {
+            eosTokenId = nil
+        }
     }
 }
 
@@ -918,10 +927,18 @@ public final class BailingV3MoEGate: Module {
     }
 }
 
-public final class BailingV3SparseMoE: Module, UnaryLayer {
+public final class BailingV3SparseMoE: Module, UnaryLayer, SupplementalModelWeights {
     public let gate: BailingV3MoEGate
     let expertSwiGLULimit: Float?
     let routedExperts: (any BailingV3RoutedExperts)?
+
+    public var supplementalWeightBytes: Int {
+        (routedExperts as? any SupplementalModelWeights)?.supplementalWeightBytes ?? 0
+    }
+
+    public var supplementalParameterCount: Int {
+        (routedExperts as? any SupplementalModelWeights)?.supplementalParameterCount ?? 0
+    }
 
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU?
     @ModuleInfo(key: "shared_experts") var sharedExperts: BailingV3MLP?
@@ -1326,4 +1343,11 @@ public class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider {
 extension BailingMoeV3Model: LoRAModel {
     public var loraLayers: [Module] { model.layers }
     public var loraDefaultKeys: [String] { ["attention.kv_a_proj_with_mqa"] }
+}
+
+/// Bailing V3's template preserves thinking and renders assistant tool-call turns
+/// closed by `<|role_end|>` (token 156895), so tool-call turns can persist a
+/// post-answer SSD boundary for exact-prefix follow-up reuse across KDA+MLA layers.
+extension BailingMoeV3Model: ToolCallTurnStopTokenModel {
+    public var toolCallTurnStopTokenIds: Set<Int> { [args.eosTokenId ?? 156_895] }
 }

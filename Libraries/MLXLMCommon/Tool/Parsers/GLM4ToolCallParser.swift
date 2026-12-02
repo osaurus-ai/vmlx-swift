@@ -84,6 +84,7 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         }
 
         var arguments: [String: any Sendable] = [:]
+        var argumentOrder: [String] = []
 
         // An unfinished pair invalidates the entire call. Returning the pairs
         // parsed so far can execute a different operation from the emitted one.
@@ -122,6 +123,7 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
             // writes a string argument between the tags with no padding, so a
             // declared string keeps its exact bytes: a leading newline that
             // makes a blank line in an appended file is content, not layout.
+            argumentOrder.append(key)
             if isStringType(funcName: funcName, argName: key, tools: tools) {
                 arguments[key] = rawValue
             } else {
@@ -134,7 +136,11 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
 
         guard text[searchRange].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
-        return ToolCall(function: .init(name: funcName, arguments: arguments))
+        return ToolCall(
+            function: .init(
+                name: funcName,
+                arguments: arguments,
+                argumentOrder: argumentOrder.isEmpty ? nil : argumentOrder))
     }
 
     /// Whether a bare `<tool_call>` body reads as a function identifier

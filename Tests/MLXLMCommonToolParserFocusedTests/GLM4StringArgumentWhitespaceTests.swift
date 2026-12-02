@@ -50,4 +50,13 @@ struct GLM4StringArgumentWhitespaceTests {
         #expect(call.function.arguments["content"] == .string("## v1.1\n- bug fixes"))
         #expect(call.function.arguments["options"] == .object(["n": .int(2)]))
     }
+
+    @Test func multiArgumentCallPreservesEmissionOrderForPrefixCache() throws {
+        let call = try #require(GLM4ToolCallParser().parse(content: raw, tools: tools))
+        #expect(call.function.argumentOrder == ["path", "content", "options"])
+
+        let zeroArg = try #require(
+            GLM4ToolCallParser().parse(content: "<tool_call>list_files</tool_call>", tools: nil))
+        #expect(zeroArg.function.argumentOrder == nil)
+    }
 }

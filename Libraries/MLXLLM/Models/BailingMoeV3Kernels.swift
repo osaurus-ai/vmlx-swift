@@ -9,9 +9,34 @@ import MLXNN
 // MARK: - Routed Expert Protocol & Native MXFP4 / FP8 / Dense Implementations
 
 /// Pre-stacked routed expert bank for `BailingV3SparseMoE` (e.g. `Ling-3.2-Air`
-/// MXFP4 and Block-128 FP8 bundles streamed directly from safetensors shards).
+/// MXFP4, Block-128 FP8, and JANGHT/JANGH bundles streamed directly from safetensors shards).
 public protocol BailingV3RoutedExperts: AnyObject, Sendable {
     func callRouted(_ x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray
+}
+
+/// Bridges a mapped JANGHT (`JANGTRoutedExpertLayer`) or JANGH (`JANGHRoutedExpertLayer`)
+/// routed expert bank into `BailingV3SparseMoE` / `BailingV3MTPLayer`.
+public final class BailingV3JANGHRoutedExpertAdapter: BailingV3RoutedExperts, SupplementalModelWeights,
+    @unchecked Sendable
+{
+    private let routed: any WeightedRoutedExpertLayer
+    public let supplementalWeightBytes: Int
+    public let supplementalParameterCount: Int
+
+    public init(_ layer: any WeightedRoutedExpertLayer) {
+        self.routed = layer
+        if let sup = layer as? any SupplementalModelWeights {
+            self.supplementalWeightBytes = sup.supplementalWeightBytes
+            self.supplementalParameterCount = sup.supplementalParameterCount
+        } else {
+            self.supplementalWeightBytes = 0
+            self.supplementalParameterCount = 0
+        }
+    }
+
+    public func callRouted(_ x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray {
+        routed.callRouted(x, indices: indices, scores: weights)
+    }
 }
 
 // MARK: - Metal Kernels for Post-SiLU Clamped SwiGLU & Fused MXFP4 MoE

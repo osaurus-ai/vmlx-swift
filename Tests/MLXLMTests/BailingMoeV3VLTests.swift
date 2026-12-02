@@ -388,4 +388,19 @@ struct BailingMoeV3VLTests {
             #expect(diff < 1e-3, "Staged verify rollback diverged for accepted=\(acceptedCount): diff=\(diff)")
         }
     }
+
+    @Test("BailingMoeV3VL and BailingMoeV3Model declare <|role_end|> as tool-call turn stop token")
+    func testToolCallTurnStopTokenConformance() throws {
+        let cfg = try JSONDecoder().decode(
+            BailingMoeV3VLConfiguration.self, from: Self.makeSyntheticConfigJSON(includeMTP: false))
+        let vlm = try BailingMoeV3VL(cfg, requesting: [.text])
+        let llm = BailingMoeV3Model(cfg.textConfiguration)
+        #expect(vlm.toolCallTurnStopTokenIds == [156_895])
+        #expect(llm.toolCallTurnStopTokenIds == [156_895])
+
+        var customText = cfg.textConfiguration
+        customText.eosTokenId = 156_899
+        let customLLM = BailingMoeV3Model(customText)
+        #expect(customLLM.toolCallTurnStopTokenIds == [156_899])
+    }
 }
