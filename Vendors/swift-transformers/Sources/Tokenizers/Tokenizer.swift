@@ -581,7 +581,36 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
     /// Cache for compiled Jinja templates keyed by their literal template string
     private var compiledChatTemplateCache: [String: Template] = [:]
 
-    /// Lock to protect the compiled chat template cache from concurrent access
+    /// Precomputed special-token Jinja context entries from `tokenizer_config.json`.
+    private let specialTokenContextValues: [String: VMLXJinja.Value]
+
+    /// True when `postProcess(tokens, addSpecialTokens: false)` is guaranteed
+    /// to return `tokens` unchanged, allowing `encode(..., addSpecialTokens: false)`
+    /// to consume cached section token IDs directly without re-running `postProcess`
+    /// or `convertTokenToId`.
+    private let postProcessorIsIdentityWithoutSpecialTokens: Bool
+
+    /// Byte-exact cache key for an added-token-delimited section.
+    private struct SectionCacheKey: Hashable, Sendable {
+        let text: UTF8TokenKey
+        let isFirstSection: Bool
+    }
+
+    private struct SectionCacheEntry: Sendable {
+        let tokens: [String]
+        let ids: [Int]?
+        let byteWeight: Int
+    }
+
+    /// Bounded per-tokenizer section cache so repeated prompts, growing multi-turn
+    /// conversations, and cache-boundary probes only tokenize newly added sections.
+    private var sectionTokenCache: [SectionCacheKey: SectionCacheEntry] = [:]
+    private var sectionTokenCacheBytes: Int = 0
+    private let sectionCacheEnabled: Bool
+    private static let maxSectionCacheEntries = 2_048
+    private static let maxSectionCacheBytes = 16 * 1024 * 1024
+
+    /// Lock to protect the compiled chat template and section caches from concurrent access
     private let cacheLock = NSLock()
 
     /// Initializes a tokenizer from Hugging Face configuration files.
@@ -647,8 +676,51 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
         decoder = DecoderFactory.fromConfig(config: tokenizerData["decoder"], addedTokens: self.addedTokens)
         cleanUpTokenizationSpaces = tokenizerConfig.cleanUpTokenizationSpaces.boolean(or: true)
         self.tokenizerConfig = tokenizerConfig
+        self.postProcessorIsIdentityWithoutSpecialTokens = Self.isIdentityPostProcessorWithoutSpecialTokens(postProcessor)
+        self.sectionCacheEnabled = !["1", "true", "yes"].contains(
+            (ProcessInfo.processInfo.environment["SWIFT_TRANSFORMERS_NO_TOKEN_CACHE"] ?? "")
+                .lowercased())
+
+        var precomputedSpecials: [String: VMLXJinja.Value] = [:]
+        for (key, value) in tokenizerConfig.dictionary(or: [:]) {
+            if specialTokenAttributes.contains(key.string), !value.isNull() {
+                if let stringValue = value.string() {
+                    precomputedSpecials[key.string] = .string(stringValue)
+                } else if let dictionary = value.dictionary() {
+                    if let addedTokenString = addedTokenAsString(Config(dictionary)) {
+                        precomputedSpecials[key.string] = .string(addedTokenString)
+                    }
+                } else if let array: [String] = value.get() {
+                    precomputedSpecials[key.string] = .array(array.map { .string($0) })
+                } else if let converted = try? Value(any: value) {
+                    precomputedSpecials[key.string] = converted
+                }
+            }
+        }
+        self.specialTokenContextValues = precomputedSpecials
 
         model = try TokenizerModel.from(tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData, addedTokens: addedTokens, strict: strict)
+    }
+
+    private static func isIdentityPostProcessorWithoutSpecialTokens(_ processor: PostProcessor?) -> Bool {
+        guard let processor else { return true }
+        if processor is ByteLevelPostProcessor || processor is BertProcessing {
+            return true
+        }
+        if let template = processor as? TemplateProcessing {
+            var sequenceACount = 0
+            for item in template.single {
+                if item.SpecialToken.id.string() != nil {
+                    continue
+                } else if item.Sequence.id.string() == "A" {
+                    sequenceACount += 1
+                } else {
+                    return false
+                }
+            }
+            return sequenceACount == 1
+        }
+        return false
     }
 
     private static func isUnusedPlaceholderAddedToken(_ content: String) -> Bool {
@@ -760,24 +832,83 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
         return fused
     }
 
+    private func splitAddedTokenSections(_ text: String) -> [String] {
+        if let trie = addedTokensTrie {
+            return trie.split(text)
+        } else if let regex = addedTokensRegex {
+            return text.split(by: regex)
+        } else {
+            return [text]
+        }
+    }
+
+    private func tokenizedSectionEntry(_ sectionText: String, isFirstSection: Bool) -> SectionCacheEntry {
+        if addedTokens.contains(sectionText) {
+            let id = model.convertTokenToId(sectionText)
+            return SectionCacheEntry(
+                tokens: [sectionText],
+                ids: id.map { [$0] },
+                byteWeight: sectionText.utf8.count
+            )
+        }
+
+        let cacheKey: SectionCacheKey? = sectionCacheEnabled
+            ? SectionCacheKey(text: UTF8TokenKey(sectionText), isFirstSection: isFirstSection)
+            : nil
+        if let cacheKey {
+            cacheLock.lock()
+            let cached = sectionTokenCache[cacheKey]
+            cacheLock.unlock()
+            if let cached { return cached }
+        }
+
+        let rawTokens = preTokenize(
+            normalize(sectionText),
+            options: isFirstSection ? [.firstSection] : []
+        ).flatMap { model($0) }
+        let tokens = fuseUnknown(rawTokens)
+        var resolvedIDs: [Int]? = []
+        resolvedIDs?.reserveCapacity(tokens.count)
+        for token in tokens {
+            if let id = model.convertTokenToId(token) {
+                resolvedIDs?.append(id)
+            } else {
+                resolvedIDs = nil
+                break
+            }
+        }
+        let weight = sectionText.utf8.count + tokens.count * 24
+        let entry = SectionCacheEntry(tokens: tokens, ids: resolvedIDs, byteWeight: weight)
+
+        if let cacheKey, weight <= Self.maxSectionCacheBytes / 4 {
+            cacheLock.lock()
+            if sectionTokenCache.count >= Self.maxSectionCacheEntries
+                || sectionTokenCacheBytes + weight > Self.maxSectionCacheBytes
+            {
+                sectionTokenCache.removeAll(keepingCapacity: true)
+                sectionTokenCacheBytes = 0
+            }
+            sectionTokenCache[cacheKey] = entry
+            sectionTokenCacheBytes += weight
+            cacheLock.unlock()
+        }
+        return entry
+    }
+
     /// Tokenizes input text using the configured normalization and pre-tokenization steps.
     ///
     /// - Parameter text: The input text to tokenize
     /// - Returns: An array of token strings
     public func tokenize(text: String) -> [String] {
         // Take care of special tokens first
-        let sections: [String] =
-            if let trie = addedTokensTrie {
-                trie.split(text)
-            } else if let regex = addedTokensRegex {
-                text.split(by: regex)
-            } else {
-                [text]
-            }
-        return sections.enumerated().map { section, x in
-            if addedTokens.contains(x) { return [x] }
-            return preTokenize(normalize(x), options: section == 0 ? [.firstSection] : []).flatMap { model($0) }
-        }.flatMap { fuseUnknown($0) }
+        let sections = splitAddedTokenSections(text)
+        var result: [String] = []
+        result.reserveCapacity(max(sections.count, text.utf8.count / 4))
+        for (index, sectionText) in sections.enumerated() {
+            let entry = tokenizedSectionEntry(sectionText, isFirstSection: index == 0)
+            result.append(contentsOf: entry.tokens)
+        }
+        return result
     }
 
     /// Encodes input text into token IDs with optional special token handling.
@@ -789,7 +920,21 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
     ///   - addSpecialTokens: Whether to add special tokens during post-processing
     /// - Returns: An array of token IDs
     public func encode(text: String, addSpecialTokens: Bool = true) -> [Int] {
-        postProcess(tokenize(text: text), addSpecialTokens: addSpecialTokens).map { model.convertTokenToId($0)! }
+        if !addSpecialTokens && postProcessorIsIdentityWithoutSpecialTokens {
+            let sections = splitAddedTokenSections(text)
+            var result: [Int] = []
+            result.reserveCapacity(max(sections.count, text.utf8.count / 4))
+            for (index, sectionText) in sections.enumerated() {
+                let entry = tokenizedSectionEntry(sectionText, isFirstSection: index == 0)
+                if let ids = entry.ids {
+                    result.append(contentsOf: ids)
+                } else {
+                    result.append(contentsOf: entry.tokens.map { model.convertTokenToId($0)! })
+                }
+            }
+            return result
+        }
+        return postProcess(tokenize(text: text), addSpecialTokens: addSpecialTokens).map { model.convertTokenToId($0)! }
     }
 
     /// Encode literal text without recognizing tokenizer-added control tokens.
@@ -818,7 +963,26 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
     /// this reports failure and lets the caller decide. Callers that treat the encode as
     /// an optimization (a cache-boundary probe, say) can then simply do without it.
     public func encodeThrowing(text: String, addSpecialTokens: Bool = true) throws -> [Int] {
-        try postProcess(tokenize(text: text), addSpecialTokens: addSpecialTokens).map { token in
+        if !addSpecialTokens && postProcessorIsIdentityWithoutSpecialTokens {
+            let sections = splitAddedTokenSections(text)
+            var result: [Int] = []
+            result.reserveCapacity(max(sections.count, text.utf8.count / 4))
+            for (index, sectionText) in sections.enumerated() {
+                let entry = tokenizedSectionEntry(sectionText, isFirstSection: index == 0)
+                if let ids = entry.ids {
+                    result.append(contentsOf: ids)
+                } else {
+                    for token in entry.tokens {
+                        guard let id = model.convertTokenToId(token) else {
+                            throw TokenizerError.unencodableToken(token)
+                        }
+                        result.append(id)
+                    }
+                }
+            }
+            return result
+        }
+        return try postProcess(tokenize(text: text), addSpecialTokens: addSpecialTokens).map { token in
             guard let id = model.convertTokenToId(token) else {
                 throw TokenizerError.unencodableToken(token)
             }
@@ -1008,20 +1172,8 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
             }
         }
 
-        for (key, value) in tokenizerConfig.dictionary(or: [:]) {
-            if specialTokenAttributes.contains(key.string), !value.isNull() {
-                if let stringValue = value.string() {
-                    context[key.string] = .string(stringValue)
-                } else if let dictionary = value.dictionary() {
-                    if let addedTokenString = addedTokenAsString(Config(dictionary)) {
-                        context[key.string] = .string(addedTokenString)
-                    }
-                } else if let array: [String] = value.get() {
-                    context[key.string] = .array(array.map { .string($0) })
-                } else {
-                    context[key.string] = try Value(any: value)
-                }
-            }
+        for (key, value) in specialTokenContextValues {
+            context[key] = value
         }
 
         let rendered = try template.render(context)

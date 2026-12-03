@@ -74,15 +74,38 @@ extension String {
     /// pre-tokenizer and enumerate matches instead of recompiling for every piece.
     /// Capture groups must not replace the whole match here.
     func splitPreservingMatches(using regex: NSRegularExpression) -> [String] {
+        guard !isEmpty else { return [] }
+        let utf16View = self.utf16
+        let scalars = self.unicodeScalars
+        let totalUTF16 = utf16View.count
         var result: [String] = []
-        var start = startIndex
-        for match in regex.matches(in: self, range: NSRange(startIndex..<endIndex, in: self)) {
-            guard let range = Range(match.range, in: self) else { continue }
-            if start < range.lowerBound { result.append(String(self[start..<range.lowerBound])) }
-            if !range.isEmpty { result.append(String(self[range])) }
-            start = range.upperBound
+        result.reserveCapacity(max(8, totalUTF16 / 4))
+        var utf16Cursor = utf16View.startIndex
+        var utf16Offset = 0
+        var lastEnd = scalars.startIndex
+        regex.enumerateMatches(in: self, options: [], range: NSRange(location: 0, length: totalUTF16)) { match, _, _ in
+            guard let nsRange = match?.range, nsRange.location != NSNotFound else { return }
+            let loc = nsRange.location
+            let len = nsRange.length
+            guard loc >= utf16Offset else { return }
+            let matchStartUTF16 = utf16View.index(utf16Cursor, offsetBy: loc - utf16Offset)
+            let matchEndUTF16 = utf16View.index(matchStartUTF16, offsetBy: len)
+            utf16Cursor = matchEndUTF16
+            utf16Offset = loc + len
+            guard let lower = matchStartUTF16.samePosition(in: scalars),
+                  let upper = matchEndUTF16.samePosition(in: scalars)
+            else { return }
+            if lastEnd < lower {
+                result.append(String(scalars[lastEnd..<lower]))
+            }
+            if lower < upper {
+                result.append(String(scalars[lower..<upper]))
+            }
+            lastEnd = upper
         }
-        if start < endIndex { result.append(String(self[start...])) }
+        if lastEnd < scalars.endIndex {
+            result.append(String(scalars[lastEnd..<scalars.endIndex]))
+        }
         return result
     }
 

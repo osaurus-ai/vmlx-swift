@@ -100,6 +100,166 @@ public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
     }
 }
 
+/// Bounded, byte-exact cache for `canonicalChatCacheBoundaries` results and
+/// verified stable prefixes. Reference-typed tokenizers only (value-type mocks
+/// bypass the cache).
+private final class CanonicalBoundaryCache: @unchecked Sendable {
+    static let shared = CanonicalBoundaryCache()
+
+    struct ExactEntry {
+        let tokenizerID: ObjectIdentifier
+        let promptTokens: [Int]
+        let messageCount: Int
+        let stableMessageCount: Int
+        let lastRole: String?
+        let staticSystemPrefix: String?
+        let contextSignature: String
+        let ladderEnabled: Bool
+        let boundaries: CanonicalChatCacheBoundaries
+    }
+
+    struct StableEntry {
+        let tokenizerID: ObjectIdentifier
+        let stableSignature: String
+        let staticSystemPrefix: String?
+        let contextSignature: String
+        let boundaries: [Int]
+        let verifiedPrefixes: [(boundary: Int, tokens: [Int])]
+    }
+
+    private let lock = NSLock()
+    private var exactEntries: [ExactEntry] = []
+    private var stableEntries: [StableEntry] = []
+    private static let maxEntries = 32
+
+    func lookupExact(
+        tokenizerID: ObjectIdentifier,
+        promptTokens: [Int],
+        messageCount: Int,
+        stableMessageCount: Int,
+        lastRole: String?,
+        staticSystemPrefix: String?,
+        contextSignature: String,
+        ladderEnabled: Bool
+    ) -> CanonicalChatCacheBoundaries? {
+        lock.lock()
+        defer { lock.unlock() }
+        for idx in exactEntries.indices.reversed() {
+            let entry = exactEntries[idx]
+            if entry.tokenizerID == tokenizerID,
+               entry.messageCount == messageCount,
+               entry.stableMessageCount == stableMessageCount,
+               entry.lastRole == lastRole,
+               entry.staticSystemPrefix == staticSystemPrefix,
+               entry.ladderEnabled == ladderEnabled,
+               entry.contextSignature == contextSignature,
+               entry.promptTokens.count == promptTokens.count,
+               entry.promptTokens == promptTokens
+            {
+                if idx != exactEntries.count - 1 {
+                    let hit = exactEntries.remove(at: idx)
+                    exactEntries.append(hit)
+                }
+                return entry.boundaries
+            }
+        }
+        return nil
+    }
+
+    func storeExact(_ entry: ExactEntry) {
+        lock.lock()
+        defer { lock.unlock() }
+        if exactEntries.count >= Self.maxEntries {
+            exactEntries.removeFirst()
+        }
+        exactEntries.append(entry)
+    }
+
+    func lookupStable(
+        tokenizerID: ObjectIdentifier,
+        stableSignature: String,
+        staticSystemPrefix: String?,
+        contextSignature: String,
+        promptTokens: [Int]
+    ) -> [Int]? {
+        lock.lock()
+        defer { lock.unlock() }
+        for idx in stableEntries.indices.reversed() {
+            let entry = stableEntries[idx]
+            guard entry.tokenizerID == tokenizerID,
+                  entry.staticSystemPrefix == staticSystemPrefix,
+                  entry.contextSignature == contextSignature,
+                  entry.stableSignature == stableSignature
+            else { continue }
+            // Verify every cached boundary still matches the active prompt token-for-token.
+            let allMatch = entry.verifiedPrefixes.allSatisfy { item in
+                item.boundary < promptTokens.count
+                    && promptTokens.prefix(item.boundary).elementsEqual(item.tokens)
+            }
+            if allMatch {
+                if idx != stableEntries.count - 1 {
+                    let hit = stableEntries.remove(at: idx)
+                    stableEntries.append(hit)
+                }
+                return entry.boundaries
+            }
+        }
+        return nil
+    }
+
+    func storeStable(_ entry: StableEntry) {
+        lock.lock()
+        defer { lock.unlock() }
+        if stableEntries.count >= Self.maxEntries {
+            stableEntries.removeFirst()
+        }
+        stableEntries.append(entry)
+    }
+}
+
+private func canonicalSignature(
+    for value: Any?,
+    into output: inout String
+) {
+    switch value {
+    case nil:
+        output.append("n;")
+    case let bool as Bool:
+        output.append(bool ? "b1;" : "b0;")
+    case let int as Int:
+        output.append("i\(int);")
+    case let double as Double:
+        output.append("d\(double.bitPattern);")
+    case let str as String:
+        output.append("s\(str.utf8.count):\(str);")
+    case let arr as [any Sendable]:
+        output.append("a\(arr.count)[")
+        for elem in arr { canonicalSignature(for: elem, into: &output) }
+        output.append("]")
+    case let arr as [Any]:
+        output.append("a\(arr.count)[")
+        for elem in arr { canonicalSignature(for: elem, into: &output) }
+        output.append("]")
+    case let dict as [String: any Sendable]:
+        output.append("o\(dict.count){")
+        for key in dict.keys.sorted() {
+            output.append("\(key.utf8.count):\(key)=")
+            canonicalSignature(for: dict[key], into: &output)
+        }
+        output.append("}")
+    case let dict as [String: Any]:
+        output.append("o\(dict.count){")
+        for key in dict.keys.sorted() {
+            output.append("\(key.utf8.count):\(key)=")
+            canonicalSignature(for: dict[key], into: &output)
+        }
+        output.append("}")
+    default:
+        let desc = String(describing: value!)
+        output.append("?\(desc.utf8.count):\(desc);")
+    }
+}
+
 /// Derive safe cache boundaries from the exact active chat template.
 public func canonicalChatCacheBoundaries(
     tokenizer: any Tokenizer,
@@ -113,10 +273,54 @@ public func canonicalChatCacheBoundaries(
         return CanonicalChatCacheBoundaries(all: [], stable: [])
     }
 
-    func exactPrefixBoundary(
-        messages boundaryMessages: [[String: any Sendable]]
-    ) -> Int? {
-        guard let tokens = try? controllable.applyChatTemplate(
+    let stableMessages = Array(messages.prefix { message in
+        guard let role = message["role"] as? String else { return false }
+        return role == "system" || role == "developer"
+    })
+    let ladderEnabled = ProcessInfo.processInfo.environment["VMLX_CACHE_BOUNDARY_LADDER"] != "0"
+    let boundaryCacheEnabled = ProcessInfo.processInfo.environment["VMLX_NO_BOUNDARY_CACHE"] != "1"
+    let tokenizerID: ObjectIdentifier? = (type(of: tokenizer) is AnyClass)
+        ? ObjectIdentifier(tokenizer as AnyObject)
+        : nil
+    let lastRole = messages.last?["role"] as? String
+
+    var contextSig = ""
+    if let additionalContext, !additionalContext.isEmpty {
+        canonicalSignature(for: additionalContext, into: &contextSig)
+    }
+    if let tools, !tools.isEmpty {
+        contextSig.append("|tools:")
+        canonicalSignature(for: tools, into: &contextSig)
+    }
+
+    if boundaryCacheEnabled, let tokenizerID,
+       let cached = CanonicalBoundaryCache.shared.lookupExact(
+           tokenizerID: tokenizerID,
+           promptTokens: promptTokens,
+           messageCount: messages.count,
+           stableMessageCount: stableMessages.count,
+           lastRole: lastRole,
+           staticSystemPrefix: staticSystemPrefix,
+           contextSignature: contextSig,
+           ladderEnabled: ladderEnabled
+       )
+    {
+        return cached
+    }
+
+    // Memoize exact-prefix renders by message prefix length within this call so
+    // `messages` and `messages.dropLast(1)` are never rendered and tokenized
+    // multiple times across continuation, fallback, and ladder probes.
+    var exactPrefixMemo: [Int: Int?] = [:]
+    func exactPrefixBoundary(prefixCount: Int) -> Int? {
+        if let memo = exactPrefixMemo[prefixCount] {
+            return memo
+        }
+        let boundaryMessages = prefixCount == messages.count
+            ? messages
+            : Array(messages.prefix(prefixCount))
+        let result: Int?
+        if let tokens = try? controllable.applyChatTemplate(
             messages: boundaryMessages,
             tools: tools,
             additionalContext: additionalContext,
@@ -124,10 +328,13 @@ public func canonicalChatCacheBoundaries(
             !tokens.isEmpty,
             tokens.count < promptTokens.count,
             promptTokens.prefix(tokens.count).elementsEqual(tokens)
-        else {
-            return nil
+        {
+            result = tokens.count
+        } else {
+            result = nil
         }
-        return tokens.count
+        exactPrefixMemo[prefixCount] = result
+        return result
     }
 
     /// Some otherwise valid chat templates refuse to render instructions and
@@ -245,21 +452,48 @@ public func canonicalChatCacheBoundaries(
     // Tool schemas remain present because they are a separate template input;
     // this also permits a tool-only stable prefix when a template emits one for
     // an empty message list. Exact-prefix validation below is the safety gate.
-    let stableMessages = Array(messages.prefix { message in
-        guard let role = message["role"] as? String else { return false }
-        return role == "system" || role == "developer"
-    })
     let hasStableMaterial = !stableMessages.isEmpty || tools?.isEmpty == false
-    let stableBoundary = hasStableMaterial
-        ? exactPrefixBoundary(messages: stableMessages)
-            ?? probeDerivedStableBoundary(messages: stableMessages)
-        : nil
-    let stable = Array(
-        Set(
-            [stableBoundary, hintedStaticSystemBoundary(staticSystemPrefix)]
-                .compactMap { $0 }
-        )
-    ).sorted()
+    var stableSig = ""
+    if boundaryCacheEnabled, tokenizerID != nil {
+        canonicalSignature(for: stableMessages, into: &stableSig)
+    }
+    let stable: [Int]
+    if boundaryCacheEnabled, let tokenizerID,
+       let cachedStable = CanonicalBoundaryCache.shared.lookupStable(
+           tokenizerID: tokenizerID,
+           stableSignature: stableSig,
+           staticSystemPrefix: staticSystemPrefix,
+           contextSignature: contextSig,
+           promptTokens: promptTokens
+       )
+    {
+        stable = cachedStable
+    } else {
+        let stableBoundary = hasStableMaterial
+            ? exactPrefixBoundary(prefixCount: stableMessages.count)
+                ?? probeDerivedStableBoundary(messages: stableMessages)
+            : nil
+        let computedStable = Array(
+            Set(
+                [stableBoundary, hintedStaticSystemBoundary(staticSystemPrefix)]
+                    .compactMap { $0 }
+            )
+        ).sorted()
+        stable = computedStable
+        if boundaryCacheEnabled, let tokenizerID {
+            let verified = computedStable.map { ($0, Array(promptTokens.prefix($0))) }
+            CanonicalBoundaryCache.shared.storeStable(
+                .init(
+                    tokenizerID: tokenizerID,
+                    stableSignature: stableSig,
+                    staticSystemPrefix: staticSystemPrefix,
+                    contextSignature: contextSig,
+                    boundaries: computedStable,
+                    verifiedPrefixes: verified
+                )
+            )
+        }
+    }
     /// A transcript ending in an assistant turn is a CONTINUATION, and formats
     /// that model that faithfully append no generation rail for it — DSV4's
     /// official encoder only emits `<｜Assistant｜>` after a user/developer/
@@ -289,7 +523,7 @@ public func canonicalChatCacheBoundaries(
         guard messages.count > 1, let last = messages.last else { return nil }
         let role = last["role"] as? String
         guard role == "assistant" || role == "tool" else { return nil }
-        return exactPrefixBoundary(messages: Array(messages.dropLast()))
+        return exactPrefixBoundary(prefixCount: messages.count - 1)
     }
 
     /// Prove that the newest history boundary survives the next assistant
@@ -363,7 +597,7 @@ public func canonicalChatCacheBoundaries(
             {
                 nextBoundary += 1
             }
-            let minValid = exactPrefixBoundary(messages: messages) ?? 0
+            let minValid = exactPrefixBoundary(prefixCount: messages.count) ?? 0
             if nextBoundary >= minValid, nextBoundary > 0 {
                 boundary = nextBoundary
             }
@@ -410,8 +644,7 @@ public func canonicalChatCacheBoundaries(
         for drop in [1, 2, 4, 8, 16] {
             if rungs.count == maximumRungs { break }
             guard messages.count - drop > stableMessages.count else { break }
-            guard let rung = exactPrefixBoundary(
-                messages: Array(messages.dropLast(drop))),
+            guard let rung = exactPrefixBoundary(prefixCount: messages.count - drop),
                 rung - floor >= minimumGap,
                 nextHigher - rung >= minimumGap
             else { continue }
@@ -432,16 +665,32 @@ public func canonicalChatCacheBoundaries(
     func provenContinuationBoundary() -> Int? {
         guard let boundary = assistantContinuationStableBoundary() else { return nil }
         let previous = messages.count > 1
-            ? exactPrefixBoundary(messages: Array(messages.dropLast())) : nil
+            ? exactPrefixBoundary(prefixCount: messages.count - 1) : nil
         let floor = Swift.max(previous ?? 0, stable.last ?? 0, 1)
         return boundary > floor ? boundary : nil
     }
 
     let historyTop = provenContinuationBoundary()
-        ?? exactPrefixBoundary(messages: messages)
+        ?? exactPrefixBoundary(prefixCount: messages.count)
         ?? trailingContinuationBoundary()
     let history = historyTop.map { [$0] + historyLadder(below: $0) } ?? []
     let all = Array(Set(stable + history)).sorted()
+    let result = CanonicalChatCacheBoundaries(all: all, stable: stable)
+    if boundaryCacheEnabled, let tokenizerID {
+        CanonicalBoundaryCache.shared.storeExact(
+            .init(
+                tokenizerID: tokenizerID,
+                promptTokens: promptTokens,
+                messageCount: messages.count,
+                stableMessageCount: stableMessages.count,
+                lastRole: lastRole,
+                staticSystemPrefix: staticSystemPrefix,
+                contextSignature: contextSig,
+                ladderEnabled: ladderEnabled,
+                boundaries: result
+            )
+        )
+    }
     if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
         // Token counts alone cannot distinguish two prompts of equal length, so
         // a boundary that is stored and then immediately missed looks identical
@@ -482,7 +731,7 @@ public func canonicalChatCacheBoundaries(
                 + " stableDigests=[\(stableDigests)]\n").utf8
         ))
     }
-    return CanonicalChatCacheBoundaries(all: all, stable: stable)
+    return result
 }
 
 extension Tokenizer {
@@ -539,6 +788,12 @@ public protocol StreamingDetokenizer: IteratorProtocol<String> {
 public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
     let tokenizer: any Tokenizer
     static let trailingHoldbackCharacters = 24
+    /// Lossless byte-level streams (`IncrementalByteLevelState`) never rewrite
+    /// previously decoded complete characters; holding back a single grapheme
+    /// cluster is sufficient to keep multi-scalar clusters (combining accents,
+    /// CRLF, regional-indicator flags, ZWJ emoji) intact without delaying the
+    /// first streamed delta by 6–8 tokens.
+    static let incrementalHoldbackCharacters = 1
 
     var segmentTokens = [Int]()
     var segment = ""
@@ -695,8 +950,8 @@ private struct IncrementalByteLevelState {
         let visible = holdBackTail ? tail : tail + String(decoding: pendingBytes, as: UTF8.self)
         let boundary: String.Index
         if holdBackTail {
-            guard visible.count > NaiveStreamingDetokenizer.trailingHoldbackCharacters else { return nil }
-            boundary = visible.index(visible.endIndex, offsetBy: -NaiveStreamingDetokenizer.trailingHoldbackCharacters)
+            guard visible.count > NaiveStreamingDetokenizer.incrementalHoldbackCharacters else { return nil }
+            boundary = visible.index(visible.endIndex, offsetBy: -NaiveStreamingDetokenizer.incrementalHoldbackCharacters)
         } else {
             boundary = visible.endIndex
         }

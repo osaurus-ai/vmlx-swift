@@ -426,6 +426,10 @@ public struct ReasoningParser: Sendable {
             insideReasoning = true
         }
 
+        if !allowPartialTagAtEnd && insideHarmonyChannel && !harmonyChannelNameBuffer.isEmpty {
+            appendHarmonyChannelText("", into: &out, final: true)
+        }
+
         return out
     }
 
@@ -593,12 +597,19 @@ public struct ReasoningParser: Sendable {
         allowPartialTagAtEnd: Bool
     ) {
         if allowPartialTagAtEnd {
-            let safeTail = max(0, (tags.map(\.count).max() ?? 1) - 1)
-            guard buffer.count > safeTail else { return }
-            let splitAt = buffer.index(buffer.endIndex, offsetBy: -safeTail)
-            let safe = String(buffer[..<splitAt])
-            appendHarmonyFreeText(safe, into: &out)
-            buffer = String(buffer[splitAt...])
+            let safeTail = Self.longestMatchingPrefixTail(
+                in: buffer,
+                candidates: tags + Self.harmonyControlMarkers)
+            if safeTail == 0 {
+                guard !buffer.isEmpty else { return }
+                appendHarmonyFreeText(buffer, into: &out)
+                buffer.removeAll(keepingCapacity: false)
+            } else if buffer.count > safeTail {
+                let splitAt = buffer.index(buffer.endIndex, offsetBy: -safeTail)
+                let safe = String(buffer[..<splitAt])
+                appendHarmonyFreeText(safe, into: &out)
+                buffer = String(buffer[splitAt...])
+            }
         } else {
             appendHarmonyFreeText(buffer, into: &out)
             buffer.removeAll(keepingCapacity: false)
@@ -611,16 +622,81 @@ public struct ReasoningParser: Sendable {
         allowPartialTagAtEnd: Bool
     ) {
         if allowPartialTagAtEnd {
-            let safeTail = max(0, (tags.map(\.count).max() ?? 1) - 1)
-            guard buffer.count > safeTail else { return }
-            let splitAt = buffer.index(buffer.endIndex, offsetBy: -safeTail)
-            let safe = String(buffer[..<splitAt])
-            appendHarmonyChannelText(safe, into: &out)
-            buffer = String(buffer[splitAt...])
+            let safeTail = Self.longestMatchingPrefixTail(in: buffer, candidates: tags)
+            if safeTail == 0 {
+                guard !buffer.isEmpty else { return }
+                appendHarmonyChannelText(buffer, into: &out)
+                buffer.removeAll(keepingCapacity: false)
+            } else if buffer.count > safeTail {
+                let splitAt = buffer.index(buffer.endIndex, offsetBy: -safeTail)
+                let safe = String(buffer[..<splitAt])
+                appendHarmonyChannelText(safe, into: &out)
+                buffer = String(buffer[splitAt...])
+            }
         } else {
             appendHarmonyChannelText(buffer, into: &out, final: true)
             buffer.removeAll(keepingCapacity: false)
         }
+    }
+
+    private static let harmonyControlMarkers: [String] = [
+        "<|start|>assistant",
+        "<|start|>system",
+        "<|start|>user",
+        "<|start|>tool",
+        "<|start|>",
+        "<|channel|>",
+        "<|message|>",
+        "<|end|>",
+        "<|return|>",
+    ]
+
+    /// Returns the length (in characters) of the longest suffix of `buffer` that is
+    /// a strict prefix of any candidate tag (or, when `holdTrailingNewline` is true,
+    /// of `"\n" + tag`). Characters before that suffix cannot participate in a tag
+    /// completed by future chunks, so they can stream immediately with zero holdback.
+    private static func longestMatchingPrefixTail(
+        in buffer: String,
+        candidates: [String],
+        holdTrailingNewline: Bool = false
+    ) -> Int {
+        guard !buffer.isEmpty else { return 0 }
+        var expanded: [String] = []
+        expanded.reserveCapacity(candidates.count * (holdTrailingNewline ? 2 : 1))
+        var firstChars = Set<Character>()
+        var maxLen = 0
+        for tag in candidates where !tag.isEmpty {
+            expanded.append(tag)
+            if let first = tag.first { firstChars.insert(first) }
+            let count = tag.count
+            if count > maxLen { maxLen = count }
+            if holdTrailingNewline {
+                let withNewline = "\n" + tag
+                expanded.append(withNewline)
+                firstChars.insert("\n")
+                if count + 1 > maxLen { maxLen = count + 1 }
+            }
+        }
+        guard maxLen > 1 else {
+            return (holdTrailingNewline && buffer.hasSuffix("\n")) ? 1 : 0
+        }
+        let maxHold = min(maxLen - 1, buffer.count)
+        let tailStart = buffer.index(buffer.endIndex, offsetBy: -maxHold)
+        var idx = tailStart
+        var remaining = maxHold
+        while idx < buffer.endIndex {
+            if firstChars.contains(buffer[idx]) {
+                let suffix = buffer[idx...]
+                for candidate in expanded where candidate.count > remaining {
+                    if candidate.hasPrefix(suffix) {
+                        return remaining
+                    }
+                }
+            }
+            buffer.formIndex(after: &idx)
+            remaining -= 1
+        }
+        return 0
     }
 
     private func appendHarmonyFreeText(_ text: String, into out: inout [ReasoningSegment]) {
@@ -840,7 +916,9 @@ public struct ReasoningParser: Sendable {
                     insideQwenToolCall = false
                     continue
                 }
-                let hold = allowPartialTagAtEnd ? closer.count - 1 : 0
+                let hold = allowPartialTagAtEnd
+                    ? Self.longestMatchingPrefixTail(in: buffer, candidates: [closer])
+                    : 0
                 if buffer.count > hold {
                     let end = buffer.index(buffer.endIndex, offsetBy: -hold)
                     out.append(.content(String(buffer[..<end])))
@@ -1029,11 +1107,16 @@ public struct ReasoningParser: Sendable {
                 if startTag == "<ifm|think>", !insideReasoning {
                     literalOpeners += K2HorizonToolCallParser().startTagAliases
                 }
-                let longestTag = (openerSpellings + closerSpellings + literalOpeners)
-                    .map(\.count).max() ?? 0
-                // A newline directly before a tag may have to be dropped once the tag arrives.
-                let safeTail = max(0, longestTag - 1) + (stripsTemplateSeparators ? 1 : 0)
-                if buffer.count > safeTail {
+                let safeTail = Self.longestMatchingPrefixTail(
+                    in: buffer,
+                    candidates: openerSpellings + closerSpellings + literalOpeners,
+                    holdTrailingNewline: stripsTemplateSeparators)
+                if safeTail == 0 {
+                    if !buffer.isEmpty {
+                        out.append(insideReasoning ? .reasoning(buffer) : .content(buffer))
+                        buffer.removeAll(keepingCapacity: false)
+                    }
+                } else if buffer.count > safeTail {
                     let splitAt = buffer.index(buffer.endIndex, offsetBy: -safeTail)
                     let safe = String(buffer[..<splitAt])
                     if !safe.isEmpty {

@@ -240,15 +240,39 @@ class ByteLevelPreTokenizer: PreTokenizer {
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
         // Split on whitespace and punctuation
-        let tokens = useRegex ? text.ranges(of: RE).map { String(text[$0]) } : [text]
-        return tokens.map { token in
-            if addPrefixSpace, !token.hasPrefix(" ") {
-                return " " + token
+        if !useRegex {
+            if addPrefixSpace, !text.hasPrefix(" ") {
+                return [byteLevelEncode(" " + text)]
             }
-            return token
-        }.map { token in
-            Array(token.utf8).map { byteEncoder[$0]! }.joined()
+            return [byteLevelEncode(text)]
         }
+        let tokens = text.ranges(of: RE).map { String(text[$0]) }
+        var result: [String] = []
+        result.reserveCapacity(tokens.count)
+        for token in tokens {
+            if addPrefixSpace, !token.hasPrefix(" ") {
+                result.append(byteLevelEncode(" " + token))
+            } else {
+                result.append(byteLevelEncode(token))
+            }
+        }
+        return result
+    }
+
+    func preTokenize(texts: [String], options: PreTokenizerOptions = [.firstSection]) -> [String] {
+        if !useRegex {
+            var result: [String] = []
+            result.reserveCapacity(texts.count)
+            for text in texts {
+                if addPrefixSpace, !text.hasPrefix(" ") {
+                    result.append(byteLevelEncode(" " + text))
+                } else {
+                    result.append(byteLevelEncode(text))
+                }
+            }
+            return result
+        }
+        return texts.flatMap { preTokenize(text: $0, options: options) }
     }
 }
 

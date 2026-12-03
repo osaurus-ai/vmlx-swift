@@ -1244,25 +1244,45 @@ public enum Filters {
         }
 
         mutating func writeString(_ s: String) {
-            output += "\""
-            for unit in s.unicodeScalars {
-                switch unit {
-                case "\"": output += "\\\""
-                case "\\": output += "\\\\"
-                case "\n": output += "\\n"
-                case "\r": output += "\\r"
-                case "\t": output += "\\t"
-                case "\u{08}": output += "\\b"
-                case "\u{0C}": output += "\\f"
+            output.append("\"")
+            let scalars = s.unicodeScalars
+            var runStart = scalars.startIndex
+            var idx = runStart
+            while idx < scalars.endIndex {
+                let unit = scalars[idx]
+                let escaped: String?
+                switch unit.value {
+                case 0x22: escaped = "\\\""
+                case 0x5C: escaped = "\\\\"
+                case 0x0A: escaped = "\\n"
+                case 0x0D: escaped = "\\r"
+                case 0x09: escaped = "\\t"
+                case 0x08: escaped = "\\b"
+                case 0x0C: escaped = "\\f"
                 default:
                     if unit.value < 0x20 || (ensureASCII && unit.value > 0x7E) {
-                        for code in String(unit).utf16 { output += String(format: "\\u%04x", code) }
+                        var hex = ""
+                        for code in String(unit).utf16 { hex += String(format: "\\u%04x", code) }
+                        escaped = hex
                     } else {
-                        output.unicodeScalars.append(unit)
+                        escaped = nil
                     }
                 }
+                if let escaped {
+                    if runStart < idx {
+                        output.append(contentsOf: String(scalars[runStart..<idx]))
+                    }
+                    output.append(escaped)
+                    scalars.formIndex(after: &idx)
+                    runStart = idx
+                } else {
+                    scalars.formIndex(after: &idx)
+                }
             }
-            output += "\""
+            if runStart < scalars.endIndex {
+                output.append(contentsOf: String(scalars[runStart..<scalars.endIndex]))
+            }
+            output.append("\"")
         }
 
         /// CPython's `float.__repr__` as `json.dumps` writes it. Swift's `description` prints the same shortest

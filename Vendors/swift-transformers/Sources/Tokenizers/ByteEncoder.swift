@@ -8,6 +8,25 @@
 
 import Foundation
 
+/// Flat 256-entry lookup table mapping each UTF-8 byte directly to its GPT-2
+/// byte-level `Unicode.Scalar`, avoiding per-byte dictionary hashing and String
+/// allocation during pre-tokenization.
+let byteEncoderScalars: [Unicode.Scalar] = (0..<256).map { byte in
+    byteEncoder[UInt8(byte)]!.unicodeScalars.first!
+}
+
+/// Encode a pre-token string into its GPT-2 byte-level Unicode representation
+/// without intermediate `[UInt8]` or `[String]` allocations.
+@inline(__always)
+func byteLevelEncode(_ token: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    scalars.reserveCapacity(token.utf8.count)
+    for byte in token.utf8 {
+        scalars.append(byteEncoderScalars[Int(byte)])
+    }
+    return String(scalars)
+}
+
 let byteEncoder: [UTF8.CodeUnit: String] = [
     33: "!",
     34: "\"",

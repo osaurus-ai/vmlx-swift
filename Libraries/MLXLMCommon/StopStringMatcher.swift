@@ -64,6 +64,10 @@ public struct StopStringMatcher: Sendable {
     /// disabled (no valid stop strings).
     public let maxStopLen: Int
 
+    /// First character of each configured stop string for O(1) fast-skip when
+    /// no trailing suffix can start any stop string.
+    private let stopFirstChars: Set<Character>
+
     /// Rolling buffer — every character in this buffer has not yet
     /// been emitted. Size is bounded by `maxStopLen - 1` plus whatever
     /// was just appended via `feed`.
@@ -83,6 +87,7 @@ public struct StopStringMatcher: Sendable {
         }
         self.stopStrings = cleaned
         self.maxStopLen = cleaned.map(\.count).max() ?? 0
+        self.stopFirstChars = Set(cleaned.compactMap(\.first))
     }
 
     /// Feed a new piece of decoded, reasoning-stripped, tool-call-
@@ -118,23 +123,46 @@ public struct StopStringMatcher: Sendable {
             return .stopped(emit: emit)
         }
 
-        // 2. No complete match. Emit everything that CANNOT be the
-        //    start of a future stop string, hold the rest in the tail.
-        //    Safe-prefix length = max(0, buffer.count - (maxStopLen - 1)).
-        //    Rationale: any character in the last `maxStopLen - 1`
-        //    positions could still be the first character of a stop
-        //    string whose remaining bytes arrive in the next feed.
-        let holdLen = maxStopLen - 1
+        // 2. No complete match. Hold ONLY the longest suffix of `buffer` that is
+        //    a strict prefix of at least one configured stop string. Ordinary
+        //    text whose tail cannot start any stop string streams immediately
+        //    with zero holdback instead of stalling up to `maxStopLen - 1`
+        //    characters (e.g. 19 chars for fallback EOS strings).
+        let holdLen = longestMatchingPrefixTail(in: buffer)
+        if holdLen == 0 {
+            let emit = buffer
+            buffer.removeAll(keepingCapacity: false)
+            return .streaming(emit: emit)
+        }
         let bufCount = buffer.count
         if bufCount <= holdLen {
-            // Whole buffer is potentially-a-prefix; emit nothing.
             return .streaming(emit: "")
         }
-        let splitOffset = bufCount - holdLen
-        let splitIdx = buffer.index(buffer.startIndex, offsetBy: splitOffset)
+        let splitIdx = buffer.index(buffer.endIndex, offsetBy: -holdLen)
         let emit = String(buffer[..<splitIdx])
         buffer = String(buffer[splitIdx...])
         return .streaming(emit: emit)
+    }
+
+    private func longestMatchingPrefixTail(in text: String) -> Int {
+        guard maxStopLen > 1, !text.isEmpty else { return 0 }
+        let maxHold = min(maxStopLen - 1, text.count)
+        let tailStart = text.index(text.endIndex, offsetBy: -maxHold)
+        var idx = tailStart
+        var remaining = maxHold
+        while idx < text.endIndex {
+            if stopFirstChars.contains(text[idx]) {
+                let suffix = text[idx...]
+                for stop in stopStrings where stop.count > remaining {
+                    if stop.hasPrefix(suffix) {
+                        return remaining
+                    }
+                }
+            }
+            text.formIndex(after: &idx)
+            remaining -= 1
+        }
+        return 0
     }
 
     /// End-of-stream flush. Returns any tail that was withheld while

@@ -38,6 +38,35 @@ public enum Value: Sendable {
     /// - Parameter value: The Swift value to convert
     /// - Throws: `JinjaError.runtime` if the value type cannot be converted
     public init(any value: Any?) throws {
+        // Fast-path common non-numeric types before the Obj-C `NSNumber` bridge.
+        switch value {
+        case nil:
+            self = .null
+            return
+        case let str as String:
+            self = .string(str)
+            return
+        case let value as Value:
+            self = value
+            return
+        case let array as [Any?]:
+            var values: [Value] = []
+            values.reserveCapacity(array.count)
+            for element in array {
+                values.append(try Value(any: element))
+            }
+            self = .array(values)
+            return
+        case let dict as [String: Any?]:
+            var orderedDict = OrderedDictionary<String, Value>(minimumCapacity: dict.count)
+            for (key, val) in dict.sorted(by: { $0.key < $1.key }) {
+                orderedDict[key] = try Value(any: val)
+            }
+            self = .object(orderedDict)
+            return
+        default:
+            break
+        }
         // INVARIANT: Foundation JSON booleans are NSNumber instances that also
         // bridge to Int. Inspect their real type before numeric casts so tool
         // schemas never change false/true into 0/1. Preserve boxed doubles too.
@@ -46,18 +75,13 @@ public enum Value: Sendable {
                 self = .boolean(number.boolValue)
                 return
             }
-            if ["f", "d"].contains(String(cString: number.objCType)) {
+            let typeByte = number.objCType.pointee
+            if typeByte == 102 /* 'f' */ || typeByte == 100 /* 'd' */ {
                 self = .double(number.doubleValue)
                 return
             }
         }
         switch value {
-        case let value as Value:
-            self = value
-        case nil:
-            self = .null
-        case let str as String:
-            self = .string(str)
         case let int as Int:
             self = .int(int)
         case let double as Double:
@@ -68,15 +92,6 @@ public enum Value: Sendable {
             self = .boolean(bool)
         case is NSNull:
             self = .null
-        case let array as [Any?]:
-            let values = try array.map { try Value(any: $0) }
-            self = .array(values)
-        case let dict as [String: Any?]:
-            var orderedDict = OrderedDictionary<String, Value>()
-            for (key, value) in dict.sorted(by: { $0.key < $1.key }) {
-                orderedDict[key] = try Value(any: value)
-            }
-            self = .object(orderedDict)
         case let macro as Macro:
             self = .macro(macro)
         default:
