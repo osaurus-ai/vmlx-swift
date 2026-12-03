@@ -274,7 +274,6 @@ public final class CacheCoordinator: @unchecked Sendable {
             self.diskCache = nil
         }
         self.diskCache?.writeBehind = config.diskWriteBehind
-        self.diskCache?.residentByteBudget = config.usePagedCache ? 0 : max(0, config.residentEntryBytes)
         self.diskRootKey = self.diskCache?.cacheDir.standardizedFileURL.path
 
         self.ssmStateCache = SSMStateCache(
@@ -298,8 +297,34 @@ public final class CacheCoordinator: @unchecked Sendable {
                 sharedQuotaRoot: baseDir)
         }
 
+        syncDiskResidentBudget()
         importCompanionAccountingOncePerRoot()
         enforceCombinedDiskQuota()
+    }
+
+    /// True when the disk tier's resident RAM cache owns in-RAM retention for
+    /// this coordinator instead of block-aligned paged KV.
+    ///
+    /// Exact-boundary topologies — hybrid SSM/linear-attention models
+    /// (Qwen 3.5/3.8, Ling, Nemotron), rotating-companion models (Gemma 4),
+    /// and paged-incompatible models (DSV4, ERNIE, ZAYA) — require exact
+    /// prompt-boundary state rather than arbitrary block-aligned slices.
+    /// Keeping their serialized v2 payloads resident in `DiskCache` gives 100%
+    /// in-RAM hit coverage on repeated and growing turns without double-storing
+    /// blocks in `pagedCache`.
+    private var usesExactBoundaryResidentRAMTier: Bool {
+        guard diskCache != nil, initialConfig.residentEntryBytes > 0 else { return false }
+        if !initialConfig.usePagedCache { return true }
+        return lock.withLock {
+            _isPagedIncompatible || _isHybrid || _requiresPagedBoundaryCompanion
+        }
+    }
+
+    private func syncDiskResidentBudget() {
+        guard let diskCache else { return }
+        diskCache.residentByteBudget = usesExactBoundaryResidentRAMTier
+            ? max(0, initialConfig.residentEntryBytes)
+            : 0
     }
 
     /// Whether quota and stats read companion bytes from the index. False on
@@ -518,6 +543,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ?? _requiresRecurrentSSMCompanion)
                 : false
         }
+        syncDiskResidentBudget()
     }
 
     /// Whether the model is hybrid (has both attention and SSM layers).
@@ -648,11 +674,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                 _requiresPagedBoundaryCompanion = false
             }
         }
-        // A model the paged tier cannot hold gets its RAM tier from the disk tier's resident
-        // entries instead (with the paged tier off they are on for every model already).
-        if config.usePagedCache, let diskCache {
-            diskCache.residentByteBudget = incompatible ? max(0, config.residentEntryBytes) : 0
-        }
+        syncDiskResidentBudget()
     }
 
     /// Require an exact-boundary typed companion beside paged KV blocks.
@@ -665,6 +687,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                 _isPagedIncompatible = false
             }
         }
+        syncDiskResidentBudget()
     }
 
     /// Set the chat template's generation-prompt suffix tokens (computed once
@@ -913,7 +936,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         // would silently restore zero tokens (DSV4 layers aren't KV-bearing
         // in the paged taxonomy), and the disk tier — which DOES handle
         // DSV4 via `LayerKind.deepseekV4` — would never get consulted.
-        let skipPaged = isPagedIncompatible
+        let skipPaged = isPagedIncompatible || usesExactBoundaryResidentRAMTier
 
         // Tier 1: Paged cache (in-memory). The request salt is probed over
         // the whole prompt; a media-independent prefix is then probed under
@@ -1533,25 +1556,30 @@ public final class CacheCoordinator: @unchecked Sendable {
         // Derive the payload here, where the coordinator knows that paged RAM
         // caching is actually enabled. Keeping this conditional avoids
         // decompressing TurboQuant state when the user left paged caching off.
+        let skipPagedStore = isPagedIncompatible || usesExactBoundaryResidentRAMTier
         let effectivePerLayerData: [(keys: MLXArray, values: MLXArray)?]
         if perLayerData.isEmpty,
            pagedCache != nil,
-           !isPagedIncompatible,
+           !skipPagedStore,
            let cache,
            (!cacheCannotUsePagedCoordinatorRestore(cache)
                 || cacheCanUsePagedWithRotatingCompanion(cache))
         {
             effectivePerLayerData = extractLayerData(from: cache)
+        } else if skipPagedStore {
+            effectivePerLayerData = []
         } else {
             effectivePerLayerData = perLayerData
         }
 
         // Split per-layer full-sequence data into per-block chunks.
-        let blockLayerData = splitLayerDataIntoBlocks(
-            effectivePerLayerData, blockSize: blockSize, totalTokens: totalTokens)
+        let blockLayerData = skipPagedStore
+            ? []
+            : splitLayerDataIntoBlocks(
+                effectivePerLayerData, blockSize: blockSize, totalTokens: totalTokens)
         let hasPagedKVPayload = blockLayerData.contains { !$0.isEmpty }
         let pagedBoundaryCompanion: [String: MLXArray]?
-        if requiresPagedBoundaryCompanion, let cache {
+        if !skipPagedStore, requiresPagedBoundaryCompanion, let cache {
             pagedBoundaryCompanion = TQDiskSerializer.serializePagedRotatingCompanion(
                 cache: cache,
                 expectedOffset: totalTokens)
@@ -1577,12 +1605,10 @@ public final class CacheCoordinator: @unchecked Sendable {
         }
 
         trace.mark("geometry-and-paged-companion")
-        // Store in paged cache (skip when the model is paged-incompatible —
-        // see `isPagedIncompatible` above). Recurrent-only/state-only caches
-        // must not publish token hashes without any restorable KV payload;
-        // doing so would suppress the valid typed disk fallback on fetch.
+        // Store in paged cache (skip when the model is paged-incompatible or
+        // when the exact-boundary resident RAM tier owns retention).
         var publishedPagedPayload = false
-        if !isPagedIncompatible,
+        if !skipPagedStore,
            hasPagedKVPayload,
            hasRequiredPagedCompanion,
            let pagedCache

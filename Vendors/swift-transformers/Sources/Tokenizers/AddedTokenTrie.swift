@@ -32,11 +32,24 @@ final class AddedTokenTrie {
     }
 
     private let root = Node()
+    private let asciiFirstMask: [Bool]
+    private let hasNonASCIIFirst: Bool
 
     init(tokens: [String]) {
+        var mask = [Bool](repeating: false, count: 128)
+        var nonASCII = false
         for token in tokens where !token.isEmpty {
             var node = root
+            var isFirst = true
             for scalar in token.unicodeScalars {
+                if isFirst {
+                    isFirst = false
+                    if scalar.value < 128 {
+                        mask[Int(scalar.value)] = true
+                    } else {
+                        nonASCII = true
+                    }
+                }
                 if let next = node.children[scalar] {
                     node = next
                 } else {
@@ -47,16 +60,21 @@ final class AddedTokenTrie {
             }
             node.isTerminal = true
         }
+        self.asciiFirstMask = mask
+        self.hasNonASCIIFirst = nonASCII
     }
 
     /// End index of the LONGEST token matching at `start`, or nil when none does.
-    private func longestMatch(_ scalars: [Unicode.Scalar], from start: Int) -> Int? {
+    private func longestMatch(
+        in scalars: String.UnicodeScalarView,
+        from start: String.UnicodeScalarView.Index
+    ) -> String.UnicodeScalarView.Index? {
         var node = root
         var index = start
-        var longest: Int?
-        while index < scalars.count, let next = node.children[scalars[index]] {
+        var longest: String.UnicodeScalarView.Index?
+        while index < scalars.endIndex, let next = node.children[scalars[index]] {
             node = next
-            index += 1
+            scalars.formIndex(after: &index)
             if node.isTerminal { longest = index }   // keep going: a longer token may still match
         }
         return longest
@@ -71,24 +89,37 @@ final class AddedTokenTrie {
     /// so this keeps the two arms identical by construction rather than by coincidence.
     /// (Found by a 16-case differential against the regex arm; this was the one divergence.)
     func split(_ text: String) -> [String] {
-        let scalars = Array(text.unicodeScalars)
+        guard !text.isEmpty else { return [text] }
+        let scalars = text.unicodeScalars
         var sections: [String] = []
-        var pending = String.UnicodeScalarView()
-        var index = 0
-        while index < scalars.count {
-            if let end = longestMatch(scalars, from: index) {
-                if !pending.isEmpty {
-                    sections.append(String(pending))
-                    pending = String.UnicodeScalarView()
-                }
-                sections.append(String(String.UnicodeScalarView(scalars[index ..< end])))
-                index = end
+        var pendingStart = scalars.startIndex
+        var index = scalars.startIndex
+        let endIndex = scalars.endIndex
+        while index < endIndex {
+            let scalar = scalars[index]
+            let mightMatch: Bool
+            if scalar.value < 128 {
+                mightMatch = asciiFirstMask[Int(scalar.value)]
             } else {
-                pending.append(scalars[index])
-                index += 1
+                mightMatch = hasNonASCIIFirst
+            }
+            if mightMatch, let end = longestMatch(in: scalars, from: index) {
+                if pendingStart < index {
+                    sections.append(String(scalars[pendingStart..<index]))
+                }
+                sections.append(String(scalars[index..<end]))
+                index = end
+                pendingStart = end
+            } else {
+                scalars.formIndex(after: &index)
             }
         }
-        if !pending.isEmpty { sections.append(String(pending)) }
+        if pendingStart < endIndex {
+            if sections.isEmpty {
+                return [text]
+            }
+            sections.append(String(scalars[pendingStart..<endIndex]))
+        }
         return sections.isEmpty ? [text] : sections
     }
 }

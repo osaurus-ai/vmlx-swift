@@ -119,24 +119,21 @@ struct StopStringMatcherTests {
     func testSplitAcrossChunks() {
         var m = StopStringMatcher(stopStrings: ["STOP"])
 
-        // First feed contains a partial match — the last (maxStopLen-1 == 3)
-        // characters "ST " are held as potential prefix, so emit is
-        // everything before them ("before").
+        // First feed ends with "ST" — a strict prefix of "STOP" — so "before "
+        // streams immediately and only the 2-char prefix "ST" is held.
         let r1 = m.feed("before ST")
         switch r1 {
         case .streaming(let out):
-            #expect(out == "before")
+            #expect(out == "before ")
         case .stopped:
             Issue.record("Not yet a full match")
         }
 
-        // Second feed completes the match. The buffer at this point is
-        // " ST" + "OP after" = " STOP after" — match lands at offset 1,
-        // so the pre-match emit is the single space.
+        // Second feed completes "STOP" at offset 0 of the held buffer.
         let r2 = m.feed("OP after")
         switch r2 {
         case .stopped(let out):
-            #expect(out == " ")
+            #expect(out.isEmpty)
         case .streaming:
             Issue.record("Expected stopped on second chunk")
         }
@@ -167,20 +164,26 @@ struct StopStringMatcherTests {
         #expect(emitted == "hello")
     }
 
-    @Test("flush drains held tail when no match arrives")
+    @Test("flush drains held prefix tail when no match arrives, while non-prefix prose streams immediately")
     func testFlushDrainsTail() {
         var m = StopStringMatcher(stopStrings: ["STOP"])
-        // "partial match potential" doesn't contain STOP; 3 chars at the
-        // end ("ial") are held as potential prefix.
+        // Ordinary prose with no trailing prefix of "STOP" streams with zero holdback.
         switch m.feed("partial match potential") {
         case .streaming(let out):
-            // Emitted all but last (maxStopLen - 1 = 3) characters
-            #expect(out == "partial match potent")
+            #expect(out == "partial match potential")
         case .stopped:
             Issue.record("No stop string present")
         }
-        // Flush releases the held tail.
-        #expect(m.flush() == "ial")
+        #expect(m.flush().isEmpty)
+
+        // A genuine trailing prefix ("ST") IS held until disambiguated or flushed.
+        switch m.feed("answer ST") {
+        case .streaming(let out):
+            #expect(out == "answer ")
+        case .stopped:
+            Issue.record("Incomplete stop prefix should not stop")
+        }
+        #expect(m.flush() == "ST")
     }
 
     // MARK: - Multiple stop strings
@@ -220,14 +223,18 @@ struct StopStringMatcherTests {
 
     // MARK: - No match, natural termination
 
-    @Test("stream finishes with no match → flush returns all held text")
+    @Test("stream finishes with partial stop prefix → flush returns all held text")
     func testNaturalTerminationFlushesHeld() {
         var m = StopStringMatcher(stopStrings: ["STOP"])
-        _ = m.feed("a") // holds "a"
-        _ = m.feed("b") // holds "ab"
-        // No more text. Flush.
+        if case .streaming(let out1) = m.feed("S") {
+            #expect(out1.isEmpty)
+        }
+        if case .streaming(let out2) = m.feed("T") {
+            #expect(out2.isEmpty)
+        }
+        // No more text. Flush releases the held partial prefix.
         let tail = m.flush()
-        #expect(tail == "ab")
+        #expect(tail == "ST")
     }
 
     @Test("repeated feeds then flush reassemble the original text")

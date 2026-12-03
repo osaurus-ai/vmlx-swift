@@ -79,13 +79,13 @@ public struct Template: Hashable, Sendable {
         _ context: [String: Value],
         environment: Environment? = nil
     ) throws -> String {
-        let env = environment ?? Environment()
-
-        // Set context values directly
-        for (key, value) in context {
-            env[key] = value
+        if let environment {
+            for (key, value) in context {
+                environment[key] = value
+            }
+            return try Interpreter.interpret(nodes, environment: environment)
         }
-
-        return try Interpreter.interpret(nodes, environment: env)
+        let env = Environment(initial: context)
+        return try Interpreter.interpretOwned(nodes, env: env)
     }
 }

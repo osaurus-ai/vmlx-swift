@@ -52,6 +52,31 @@ struct BytePair: Hashable, Sendable {
     }
 }
 
+/// Native UTF-8 byte-exact dictionary key for vocabulary and BPE word caches.
+/// Matches `BytePair` semantics (no Swift canonical Unicode equivalence) while
+/// avoiding Objective-C `NSString` bridging on every token lookup.
+struct UTF8TokenKey: Hashable, Sendable {
+    let value: String
+
+    init(_ value: String) {
+        var copy = value
+        copy.makeContiguousUTF8()
+        self.value = copy
+    }
+
+    static func == (lhs: UTF8TokenKey, rhs: UTF8TokenKey) -> Bool {
+        lhs.value.utf8.elementsEqual(rhs.value.utf8)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        var copy = value
+        copy.withUTF8 { bytes in
+            hasher.combine(bytes.count)
+            hasher.combine(bytes: UnsafeRawBufferPointer(bytes))
+        }
+    }
+}
+
 /// A Byte-Pair Encoding (BPE) tokenizer implementation.
 ///
 /// BPE tokenizers learn to merge the most frequently occurring pairs of characters
@@ -59,8 +84,13 @@ struct BytePair: Hashable, Sendable {
 /// including GPT-2, RoBERTa, and other transformer models.
 class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     let bpeRanks: [BytePair: Int]
-    private let tokensToIds: [NSString: Int]
-    private let idsToTokens: [Int: NSString]
+    private let tokensToIds: [UTF8TokenKey: Int]
+    private let idsToTokens: [Int: String]
+    private let cacheLock = NSLock()
+    private var bpeWordCache: [UTF8TokenKey: [String]] = [:]
+    private let bpeCacheEnabled: Bool
+    private static let maxBPEWordCacheEntries = 16_384
+    private static let maxBPECacheKeyUTF8Bytes = 256
 
     /// The total number of tokens in the vocabulary.
     var vocabCount: Int { tokensToIds.count }
@@ -129,28 +159,37 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         let addedTokens = addedTokens.reduce(into: [BinaryDistinctString: Config]()) { result, element in
             result[BinaryDistinctString(element.key)] = .init(element.value)
         }
-        tokensToIds = vocab.merging(addedTokens) { $1 }.reduce(into: [NSString: Int]()) { result, element in
-            result[element.key.nsString] = element.value.integer()
+        let mergedVocab = vocab.merging(addedTokens) { $1 }
+        var tokenMap: [UTF8TokenKey: Int] = [:]
+        tokenMap.reserveCapacity(mergedVocab.count)
+        var idMap: [Int: String] = [:]
+        idMap.reserveCapacity(mergedVocab.count)
+        for (key, value) in mergedVocab {
+            guard let id = value.integer() else { continue }
+            let tokenKey = UTF8TokenKey(key.string)
+            tokenMap[tokenKey] = id
+            idMap[id] = tokenKey.value
         }
-
-        idsToTokens = tokensToIds.reduce(into: [Int: NSString]()) { result, element in
-            result[element.value] = element.key
-        }
+        tokensToIds = tokenMap
+        idsToTokens = idMap
+        bpeCacheEnabled = !["1", "true", "yes"].contains(
+            (ProcessInfo.processInfo.environment["SWIFT_TRANSFORMERS_NO_TOKEN_CACHE"] ?? "")
+                .lowercased())
 
         // Populate tokens
         if let unknownToken = TokenizerModel.unknownToken(from: tokenizerConfig) {
             self.unknownToken = unknownToken
-            unknownTokenId = tokensToIds[unknownToken as NSString]
+            unknownTokenId = tokensToIds[UTF8TokenKey(unknownToken)]
         } else {
             unknownToken = nil
             unknownTokenId = nil
         }
 
         eosToken = addedTokenAsString(tokenizerConfig.eosToken)
-        eosTokenId = eosToken == nil ? nil : tokensToIds[eosToken! as NSString]
+        eosTokenId = eosToken == nil ? nil : tokensToIds[UTF8TokenKey(eosToken!)]
 
         bosToken = addedTokenAsString(tokenizerConfig.bosToken)
-        bosTokenId = bosToken == nil ? nil : tokensToIds[bosToken! as NSString]
+        bosTokenId = bosToken == nil ? nil : tokensToIds[UTF8TokenKey(bosToken!)]
 
         fuseUnknownTokens = tokenizerConfig.fuseUnk.boolean(or: false)
     }
@@ -160,7 +199,7 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter token: The token string to convert
     /// - Returns: The numeric ID, or the unknown token ID if not found
     func convertTokenToId(_ token: String) -> Int? {
-        tokensToIds[token as NSString] ?? unknownTokenId
+        tokensToIds[UTF8TokenKey(token)] ?? unknownTokenId
     }
 
     /// Converts a numeric token ID back to its string representation.
@@ -168,15 +207,12 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter id: The numeric token ID to convert
     /// - Returns: The token string, or nil if the ID is invalid
     func convertIdToToken(_ id: Int) -> String? {
-        idsToTokens[id] as String?
+        idsToTokens[id]
     }
 
     func byteEncode(text: String) -> [String] {
         let RE = #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#
-        let tokens = text.ranges(of: RE).map { String(text[$0]) }
-        return tokens.map { token -> String in
-            return Array(token.utf8).compactMap { byteEncoder[$0] }.joined()
-        }
+        return text.ranges(of: RE).map { byteLevelEncode(String(text[$0])) }
     }
 
     func hexaEncode(text: String) -> [String] {
@@ -225,13 +261,37 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// space before it, and a piece containing U+0020 is split at it, or lost
     /// if it holds nothing else.
     func bpe(token: String) -> [String] {
-        if ignoreMerges, tokensToIds[token as NSString] != nil { return [token] }
+        let cacheable = bpeCacheEnabled && token.utf8.count <= Self.maxBPECacheKeyUTF8Bytes
+        let cacheKey: UTF8TokenKey? = cacheable ? UTF8TokenKey(token) : nil
+        if let cacheKey {
+            cacheLock.lock()
+            let hit = bpeWordCache[cacheKey]
+            cacheLock.unlock()
+            if let hit { return hit }
+        }
+        let result = computeBPE(token: token)
+        if let cacheKey {
+            cacheLock.lock()
+            if bpeWordCache.count >= Self.maxBPEWordCacheEntries {
+                bpeWordCache.removeAll(keepingCapacity: true)
+            }
+            bpeWordCache[cacheKey] = result
+            cacheLock.unlock()
+        }
+        return result
+    }
+
+    private func computeBPE(token: String) -> [String] {
+        if ignoreMerges, tokensToIds[UTF8TokenKey(token)] != nil { return [token] }
         // Seed from Unicode scalars, as Hugging Face tokenizers does. `Array(token)` yields grapheme
         // clusters, and no merge can then produce a token that starts or ends inside one. Upstream
         // swift-transformers #355 made the same fix; AddedTokenTrie.split(_:) notes the same trap.
         let parts0 = token.unicodeScalars.map { String($0) }
         let n = parts0.count
         if n <= 1 { return parts0 }
+        if n == 2 {
+            return bpeRanks[BytePair(parts0[0], parts0[1])] != nil ? [token] : parts0
+        }
 
         var parts = parts0
         var prev = [Int](repeating: 0, count: n)
