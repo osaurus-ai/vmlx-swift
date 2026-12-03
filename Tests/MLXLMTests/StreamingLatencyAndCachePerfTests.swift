@@ -185,6 +185,7 @@ struct StreamingLatencyAndCachePerfTests {
             true,
             requiresRecurrentSSMCompanion: true,
             requiresSeparateRecurrentPayload: false)
+        #expect(coordinator.usesExactBoundaryResidentRAMTier)
         #expect(coordinator.diskCache?.residentByteBudget == 64 * 1024 * 1024)
 
         // Non-block-aligned prompt length (17 tokens, NOT a multiple of 16).
@@ -198,6 +199,15 @@ struct StreamingLatencyAndCachePerfTests {
         mamba[1] = MLXArray.ones([1, 2, 4, 4], dtype: .float16)
         mamba.offset = 17
         MLX.eval(kv.state + mamba.state)
+
+        // Exact-boundary resident RAM tier must extract SSM state directly
+        // without triggering full-prompt SSM re-derivation (even when > pagedBlockSize).
+        let directSSM = exactBoundarySSMStatesFromSnapshotIfSufficient(
+            coordinator: coordinator,
+            snapshot: [kv, mamba],
+            tokenCount: tokens.count)
+        #expect(directSSM != nil)
+        #expect((directSSM?.count ?? 0) >= 2)
 
         coordinator.storeAfterGeneration(
             promptTokens: tokens,
