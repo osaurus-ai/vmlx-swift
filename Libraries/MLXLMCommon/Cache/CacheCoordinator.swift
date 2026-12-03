@@ -312,7 +312,7 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// Keeping their serialized v2 payloads resident in `DiskCache` gives 100%
     /// in-RAM hit coverage on repeated and growing turns without double-storing
     /// blocks in `pagedCache`.
-    private var usesExactBoundaryResidentRAMTier: Bool {
+    public var usesExactBoundaryResidentRAMTier: Bool {
         guard diskCache != nil, initialConfig.residentEntryBytes > 0 else { return false }
         if !initialConfig.usePagedCache { return true }
         return lock.withLock {

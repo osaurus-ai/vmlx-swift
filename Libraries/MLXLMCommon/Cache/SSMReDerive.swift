@@ -252,7 +252,9 @@ public func exactBoundarySSMStatesFromSnapshotIfSufficient(
 ) -> [MLXArray]? {
     guard coordinator.isHybrid, tokenCount > 0 else { return nil }
 
-    if coordinator.pagedCache != nil, !coordinator.isPagedIncompatible {
+    if coordinator.pagedCache != nil, !coordinator.isPagedIncompatible,
+        !coordinator.usesExactBoundaryResidentRAMTier
+    {
         let blockSize = max(1, coordinator.config.pagedBlockSize)
         guard tokenCount <= blockSize else { return nil }
     }

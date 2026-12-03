@@ -188,7 +188,10 @@ public enum TQDiskSerializer {
             return arr.item(Int32.self)
         }
         guard arr.ndim == 1, arr.dim(0) == 1, arr.dtype == .int32 else { return nil }
-        return arr[0].item(Int32.self)
+        // `MLXArray.item` works directly on any 1-element array without creating
+        // a lazy `arr[0]` slice op that would trigger a synchronous GPU round-trip
+        // for every metadata tag on every cache hit.
+        return arr.item(Int32.self)
     }
 
     private static func dsv4PoolDTypeCode(_ dtype: DType) -> Int32? {
@@ -1182,6 +1185,20 @@ public enum TQDiskSerializer {
     // MARK: - Deserialize V2
 
     private static func deserializeV2(_ arrays: [String: MLXArray]) -> [IndexedLayerData] {
+        // Batch-evaluate small metadata scalars/headers once so disk-loaded lazy
+        // arrays do not trigger dozens of sequential GPU/IO syncs below. For
+        // already-materialized resident RAM payloads this is a near-zero no-op.
+        var metaArrays: [MLXArray] = []
+        metaArrays.reserveCapacity(arrays.count)
+        for (key, value) in arrays {
+            if key.hasPrefix("__") || key.hasSuffix("_header") {
+                metaArrays.append(value)
+            }
+        }
+        if !metaArrays.isEmpty {
+            MLX.eval(metaArrays)
+        }
+
         // Discover every layer index that has a kind tag.
         var kindsByIndex: [Int: LayerKind] = [:]
         for key in arrays.keys {
