@@ -80,6 +80,15 @@ struct GraniteDoclingRowExactVerifyTests {
                 let worst = abs(decoded[row].asType(.float32) - verified[row].asType(.float32)).max().item(Float.self)
                 #expect(equal, "quantized \(quantized), prompt \(promptLength), \(rows) rows: row \(row) differs by up to \(worst)")
             }
+            if !quantized {
+                // Dense weights stream once for all rows (RowExactDenseGEMV), not once per row: the kernel was
+                // admitted for the projections and for the tied-embedding logits. A refused shape would still be
+                // exact through the one-row calls, so exactness alone cannot show this.
+                for (k, n) in [(1024, 1024), (1024, 256), (1024, 2048), (2048, 1024), (1024, 133_800)] {
+                    #expect(RowExactDenseGEMV.verdict(dtype: .bfloat16, k: k, n: n, rows: rows) == true,
+                            "K \(k) N \(n), \(rows) rows")
+                }
+            }
         }
     }
 
