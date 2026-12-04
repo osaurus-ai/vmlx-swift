@@ -336,4 +336,14 @@ public enum LaneQMM {
         precondition(!replaced.contains("SBt") && !replaced.contains("sbv"), "lane source: SBt left")
         return replaced
     }
+
+    /// Packed SBt variant for models whose checkpoint stores affine scales and biases as `float16`
+    /// (e.g. Qwen4 JANG / JANGHT non-expert projections). Keeps full 10-bit fp16 mantissa precision
+    /// instead of rounding scales to bfloat16.
+    static func halfPackedScales(_ source: String) -> String {
+        let old = "const vec<bfloat, 8> v = as_type<vec<bfloat, 8>>(q);"
+        let new = "const vec<half, 8> v = as_type<vec<half, 8>>(q);"
+        precondition(source.contains(old), "lane source: packed bfloat scale unpack not found")
+        return source.replacingOccurrences(of: old, with: new)
+    }
 }

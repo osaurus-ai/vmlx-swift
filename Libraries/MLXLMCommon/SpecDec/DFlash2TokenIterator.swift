@@ -940,7 +940,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let bufferLength = promptOffset + (self.maxTokens ?? 4096)
                 + effectiveBlockSize + 8
             self.cache = self.cache.map { layer in
-                if !(layer is CompilableKVCache), layer is KVCacheSimple {
+                if !(layer is CompilableKVCache), layer is KVCacheSimple, !(layer is QSAKVCache) {
                     return CompilableKVCache(from: layer, maxLength: bufferLength)
                 }
                 return layer
@@ -1294,10 +1294,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // that cost 5.1× a decode step.
         let usesInputCapture = hasRecurrentState && target is DFlash2VerifyRollbackModel
             && ProcessInfo.processInfo.environment["VMLX_DFLASH2_INPUT_CAPTURE"] != "0"
-        // Full-size blocks take the compiled staged verify; tail blocks
-        // (shrunken bs near the budget) keep the eager path — compiling is
-        // only worth it for the shape that runs hundreds of times.
-        let stagedCycle = useStagedVerify && bs == (adaptiveBlockSize ?? blockSize)
+        // Every multi-row cycle uses staged verify when the target supports it (including
+        // width-chooser rungs and tail blocks near maxTokens, which still require staged PLE/GDN
+        // commit on hybrid targets like Qwen4Exp). Compiling is gated to the full adaptive block
+        // size so tail blocks stay eager without triggering extra compile traces.
+        let stagedCycle = useStagedVerify && verifyInput.dim(1) > 1
         let verifyStart = Date.timeIntervalSinceReferenceDate
         var logits: MLXArray
         var greedyTargetIds: MLXArray? = nil
@@ -1337,9 +1338,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 targetLayerIDs: orderedLayerIDs)
             stats.sequentialVerificationSteps += verifyRows
         } else if stagedCycle {
-            if !useCompiledVerify || !stagedWarmedSizes.contains(bs) {
-                // Eager warm-up under the staged mode: allocates the
-                // fixed staging slots the compile trace will track.
+            let canUseCompiled = useCompiledVerify && bs == (adaptiveBlockSize ?? blockSize)
+            if !canUseCompiled || !stagedWarmedSizes.contains(bs) {
+                // Eager staged verify (and warm-up for compiled verify: allocates the
+                // fixed staging slots the compile trace will track).
                 let (l, captured) = NativeMTPVerifierStatePolicy.withVerifierMode(
                     "input_capture_staged")
                 {
@@ -1352,7 +1354,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 logits = l
                 newHidden = extractContextFeature(
                     captured: captured, targetLayerIDs: orderedLayerIDs)
-                stagedWarmedSizes.insert(bs)
+                if canUseCompiled { stagedWarmedSizes.insert(bs) }
             } else {
                 if compiledVerify[bs] == nil { buildCompiledVerify(blockLength: bs) }
                 let outs = compiledVerify[bs]!([verifyInput])
@@ -1540,7 +1542,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         pendingTokens = emitted
         stats.emittedTokens += emitted.count
         stats.verifiedEmittedTokens += emitted.count
-        if adaptiveBlockSizeEnabled, stagedCycle {
+        if adaptiveBlockSizeEnabled, stagedCycle, bs == (adaptiveBlockSize ?? blockSize) {
             updateAdaptiveBlockSize(
                 emitted: emitted.count, verifySeconds: cycleVerifySeconds)
         }

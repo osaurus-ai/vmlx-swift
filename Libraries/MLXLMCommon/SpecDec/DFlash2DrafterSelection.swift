@@ -28,8 +28,13 @@ public struct VMLXDFlash2DrafterInfo: Codable, Sendable, Equatable {
     /// Vocabulary the drafter was trained against. Must equal the
     /// target's.
     public let vocabularySize: Int
-    /// Number of layers the drafter expects the target to have.
+    /// Number of layers the drafter expects the target to have (or `max(targetLayerIDs) + 1`
+    /// when `num_target_layers` is absent/null in the drafter's `config.json`).
     public let targetLayerCount: Int
+    /// Whether `num_target_layers` was explicitly declared in the drafter's `config.json`.
+    /// When `false` (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`), exact target layer count equality
+    /// is skipped while `max(targetLayerIDs) < effectiveLayers` is still strictly enforced.
+    public let targetLayerCountDeclared: Bool
     /// Which target layers it reads hidden states from.
     public let targetLayerIDs: [Int]
     /// Bytes on disk, for the settings pane.
@@ -37,14 +42,32 @@ public struct VMLXDFlash2DrafterInfo: Codable, Sendable, Equatable {
 
     public init(
         path: String, blockSize: Int, vocabularySize: Int, targetLayerCount: Int,
-        targetLayerIDs: [Int], weightBytes: Int64
+        targetLayerIDs: [Int], weightBytes: Int64, targetLayerCountDeclared: Bool = true
     ) {
         self.path = path
         self.blockSize = blockSize
         self.vocabularySize = vocabularySize
         self.targetLayerCount = targetLayerCount
+        self.targetLayerCountDeclared = targetLayerCountDeclared
         self.targetLayerIDs = targetLayerIDs
         self.weightBytes = weightBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case path, blockSize, vocabularySize, targetLayerCount, targetLayerCountDeclared,
+            targetLayerIDs, weightBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        blockSize = try c.decode(Int.self, forKey: .blockSize)
+        vocabularySize = try c.decode(Int.self, forKey: .vocabularySize)
+        targetLayerCount = try c.decode(Int.self, forKey: .targetLayerCount)
+        targetLayerCountDeclared =
+            try c.decodeIfPresent(Bool.self, forKey: .targetLayerCountDeclared) ?? true
+        targetLayerIDs = try c.decode([Int].self, forKey: .targetLayerIDs)
+        weightBytes = try c.decode(Int64.self, forKey: .weightBytes)
     }
 
     /// Read a drafter folder's metadata. `nil` when the folder is not a
@@ -97,16 +120,18 @@ public struct VMLXDFlash2DrafterInfo: Codable, Sendable, Equatable {
         }
 
         guard DFlash2ArtifactMetadata.rejectionReason(at: directory) == nil else { return nil }
+        let declaredTargetLayers =
+            (root["num_target_layers"] as? Int) ?? (dflash["num_target_layers"] as? Int)
         return VMLXDFlash2DrafterInfo(
             path: directory.path,
             // Verify width: a DSpark `block_size` counts drafts (the anchor row drafts too), so +1.
             blockSize: ((dflash["block_size"] as? Int) ?? (root["block_size"] as? Int) ?? 8)
                 + (((dflash["markov_rank"] as? Int ?? root["markov_rank"] as? Int ?? 0) > 0) ? 1 : 0),
             vocabularySize: vocabularySize,
-            targetLayerCount: (root["num_target_layers"] as? Int)
-                ?? ((targetLayerIDs.max() ?? 0) + 1),
+            targetLayerCount: declaredTargetLayers ?? ((targetLayerIDs.max() ?? 0) + 1),
             targetLayerIDs: targetLayerIDs,
-            weightBytes: bytes)
+            weightBytes: bytes,
+            targetLayerCountDeclared: declaredTargetLayers != nil)
     }
 
     /// Why this drafter cannot serve the bundle described by
@@ -158,7 +183,7 @@ public struct VMLXDFlash2DrafterInfo: Codable, Sendable, Equatable {
                 return
                     "Drafter reads layer \(deepest) of its target; this model has \(effectiveLayers) layers."
             }
-            if effectiveLayers != targetLayerCount {
+            if targetLayerCountDeclared, effectiveLayers != targetLayerCount {
                 return "Drafter expects \(targetLayerCount) target layers; this model has \(effectiveLayers)."
             }
         }

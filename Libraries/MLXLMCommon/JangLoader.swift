@@ -749,6 +749,9 @@ public struct JangChatReasoning: Sendable, Equatable {
     /// needs that mode does not match rather than matching on part of it.
     public let modeKwargs: [String: [String: ReasoningCapability.TemplateValue]]?
     public let reasoningEffortTransport: String?
+    public let supportsDisabling: Bool?
+    public let offEffort: String?
+    public let reasoningEffortTemplateKey: String?
 
     public init(
         supported: Bool? = nil,
@@ -761,11 +764,17 @@ public struct JangChatReasoning: Sendable, Equatable {
         dropEarlierReasoning: Bool? = nil,
         templateFlag: String? = nil,
         modeKwargs: [String: [String: ReasoningCapability.TemplateValue]]? = nil,
-        reasoningEffortTransport: String? = nil
+        reasoningEffortTransport: String? = nil,
+        supportsDisabling: Bool? = nil,
+        offEffort: String? = nil,
+        reasoningEffortTemplateKey: String? = nil
     ) {
         self.templateFlag = templateFlag
         self.modeKwargs = modeKwargs
         self.reasoningEffortTransport = reasoningEffortTransport
+        self.supportsDisabling = supportsDisabling
+        self.offEffort = offEffort
+        self.reasoningEffortTemplateKey = reasoningEffortTemplateKey
         self.supported = supported
         self.modes = modes
         self.defaultMode = defaultMode
@@ -2096,7 +2105,10 @@ public struct JangLoader: Sendable {
                     dropEarlierReasoning: rDict["drop_earlier_reasoning"] as? Bool,
                     templateFlag: rDict["template_flag"] as? String,
                     modeKwargs: parseModeKwargs(rDict["mode_kwargs"]),
-                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String
+                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String,
+                    supportsDisabling: rDict["supports_disabling"] as? Bool,
+                    offEffort: rDict["off_effort"] as? String,
+                    reasoningEffortTemplateKey: rDict["reasoning_effort_template_key"] as? String
                 )
             } else if let rDict = topLevelReasoning {
                 // Raptor-era top-level `reasoning` block: `default` is
@@ -2125,7 +2137,10 @@ public struct JangLoader: Sendable {
                     reasoningEffortLevels: effortsDeclared
                         ? parseEffortLevels(rDict["supported_reasoning_efforts"])
                             ?? parseEffortLevels(rDict["efforts"]) : nil,
-                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String
+                    reasoningEffortTransport: rDict["reasoning_effort_transport"] as? String,
+                    supportsDisabling: rDict["supports_disabling"] as? Bool,
+                    offEffort: rDict["off_effort"] as? String,
+                    reasoningEffortTemplateKey: rDict["reasoning_effort_template_key"] as? String
                 )
             } else {
                 reasoning = splitReasoning

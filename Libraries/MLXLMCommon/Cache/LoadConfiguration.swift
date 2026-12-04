@@ -624,7 +624,8 @@ public struct LoadBundleFacts: Sendable, Equatable {
         let type = modelType?.lowercased() ?? ""
         let format = jangFormat?.lowercased() ?? ""
         let dtype = declaredComputeDType?.lowercased() ?? ""
-        return (type == "qwen4_exp" || type == "qwen4_exp_text")
+        return (type == "qwen4_exp" || type == "qwen4_exp_text"
+            || type == "qwen4_moe" || type == "qwen4_moe_text")
             && format.hasPrefix("jang")
             && !hasJangTQRuntime
             && ["bfloat16", "bf16"].contains(dtype)

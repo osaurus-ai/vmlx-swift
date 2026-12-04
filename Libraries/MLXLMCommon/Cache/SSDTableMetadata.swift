@@ -7,8 +7,11 @@ import Foundation
 /// This validates byte spans, not model compatibility or the complete safetensors schema.
 public enum SSDTableMetadata {
     public static let ngramTensorMarker = ".ple.ngram_embedding."
+    public static let rawNgramTensorMarker = ".ple.ple_embedding.ngram_embedding."
     public static let engramTensorMarker = ".engram_layer.multi_head_embedding.embedding."
-    public static let ssdResidentTensorMarkers = [ngramTensorMarker, engramTensorMarker]
+    public static let ssdResidentTensorMarkers = [
+        ngramTensorMarker, rawNgramTensorMarker, engramTensorMarker,
+    ]
 
     public static func isSSDResidentTensor(_ name: String) -> Bool {
         ssdResidentTensorMarkers.contains { name.contains($0) }

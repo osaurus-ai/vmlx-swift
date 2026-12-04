@@ -601,11 +601,8 @@ public struct Parser: Sendable {
                             .string,
                             message: "Expected string literal for object key."
                         )
-                    } else if check(.identifier) {
-                        keyToken = try consume(
-                            .identifier,
-                            message: "Expected identifier for object key."
-                        )
+                    } else if Token.Kind.allowedAsIdentifier.contains(peek().kind) {
+                        keyToken = advance()
                     } else {
                         throw JinjaError.parser(
                             "Expected string literal or identifier for object key. Got \(peek().kind) instead"
@@ -653,7 +650,9 @@ public struct Parser: Sendable {
             advance()
             return .identifier(String(token.value))
         // Handle context-specific keywords that can be used as identifiers in expressions
-        case .if, .for, .in, .and, .or, .not, .is, .else, .set, .break, .continue:
+        case .if, .for, .in, .and, .or, .not, .is, .else, .set, .break, .continue,
+            .call, .endcall, .filter, .endfilter, .macro, .endmacro, .endset,
+            .elif, .endif, .endfor, .generation, .endgeneration:
             advance()
             return .identifier(String(token.value))
         case .multiply:
@@ -674,7 +673,7 @@ public struct Parser: Sendable {
             repeat {
                 // Look ahead for keyword argument
                 let lookahead = peek()
-                if lookahead.kind == .identifier,
+                if Token.Kind.allowedAsIdentifier.contains(lookahead.kind),
                     current + 1 < tokens.count,
                     tokens[current + 1].kind == .equals
                 {
@@ -767,6 +766,8 @@ public struct Parser: Sendable {
 extension Token.Kind {
     fileprivate static let allowedAsIdentifier: Set<Token.Kind> = [
         .identifier, .if, .for, .in, .and, .or, .not, .is, .else, .set, .break, .continue,
+        .call, .endcall, .filter, .endfilter, .macro, .endmacro, .endset,
+        .elif, .endif, .endfor, .generation, .endgeneration,
     ]
 
     fileprivate static let primaryExpressionStarters: Set<Token.Kind> = [

@@ -32,9 +32,14 @@ final class Qwen4ExpHCCombineNorm {
             outputNames: ["next_residual", "normalized"],
             source: """
                 uint stream = threadgroup_position_in_grid.x;
+                uint row = threadgroup_position_in_grid.y;
                 uint lid = thread_position_in_threadgroup.x;
                 uint lane = thread_index_in_simdgroup;
                 uint sg = simdgroup_index_in_threadgroup;
+                uint row_res_base = (row * STREAMS + stream) * HIDDEN;
+                uint row_block_base = row * HIDDEN;
+                uint row_inject_idx = row * STREAMS + stream;
+                uint weight_base = stream * HIDDEN;
                 threadgroup float partials[32];
                 threadgroup float inv_mean[1];
                 T values[4];
@@ -47,8 +52,8 @@ final class Qwen4ExpHCCombineNorm {
                         #pragma clang fp reassociate(off)
                         // The ordinary graph promotes to the block dtype before
                         // adding the residual, then casts the result back to T.
-                        B product = B(float(block[feature]) * float(inject[stream]));
-                        values[i] = T(float(residual[stream * HIDDEN + feature]) + float(product));
+                        B product = B(float(block[row_block_base + feature]) * float(inject[row_inject_idx]));
+                        values[i] = T(float(residual[row_res_base + feature]) + float(product));
                         }
                     }
                 }
@@ -92,10 +97,10 @@ final class Qwen4ExpHCCombineNorm {
                 for (uint i = 0; i < 4; ++i) {
                     uint feature = lid * 4 + i;
                     if (feature < HIDDEN) {
-                        uint index = stream * HIDDEN + feature;
-                        next_residual[index] = values[i];
+                        uint out_index = row_res_base + feature;
+                        next_residual[out_index] = values[i];
                         T normed = T(float(values[i]) * inv_mean[0]);
-                        normalized[index] = T(float(normed) * float(weight[index]));
+                        normalized[out_index] = T(float(normed) * float(weight[weight_base + feature]));
                     }
                 }
                 }
@@ -127,7 +132,8 @@ final class Qwen4ExpHCCombineNorm {
                     [residual, block, injection, weight, eps, width],
                     template: [
                         ("T", DType.float32), ("B", DType.float32),
-                        ("HIDDEN", hidden), ("RECIPROCAL_MEAN", reciprocal),
+                        ("HIDDEN", hidden), ("STREAMS", streams),
+                        ("RECIPROCAL_MEAN", reciprocal),
                     ],
                     grid: (streams * 32, 1, 1), threadGroup: (32, 1, 1),
                     outputShapes: [residual.shape, residual.shape],
@@ -149,9 +155,9 @@ final class Qwen4ExpHCCombineNorm {
             guard !CompiledDecodeTrace.isActive,
                 Device.defaultDevice().deviceType == .gpu,
                 hiddenSize >= 32, hiddenSize <= 4096,
-                residual.ndim == 3, residual.dim(0) == 1, residual.dim(1) == 1,
-                block.shape == [1, 1, hiddenSize],
-                injection.ndim == 3, injection.dim(0) == 1, injection.dim(1) == 1,
+                residual.ndim == 3, residual.dim(0) == 1, residual.dim(1) >= 1,
+                block.shape == [1, residual.dim(1), hiddenSize],
+                injection.ndim == 3, injection.dim(0) == 1, injection.dim(1) == residual.dim(1),
                 injection.dim(2) > 0,
                 residual.dim(2) == injection.dim(2) * hiddenSize,
                 weight.shape == [residual.dim(2)],
@@ -161,22 +167,24 @@ final class Qwen4ExpHCCombineNorm {
                 weight.dtype == residual.dtype,
                 let reciprocalMean = Self.reciprocalMean
             else { return nil }
+            let rows = residual.dim(1)
+            let streams = injection.dim(2)
             if Self.traceAdmission, !didReportInputs {
                 didReportInputs = true
                 NSLog(
-                    "[HCCombineNorm admission] residual=%@ block=%@ injection=%@ weight=%@ hidden=%d streams=%d",
+                    "[HCCombineNorm admission] residual=%@ block=%@ injection=%@ weight=%@ hidden=%d streams=%d rows=%d",
                     String(describing: residual.dtype), String(describing: block.dtype),
                     String(describing: injection.dtype), String(describing: weight.dtype),
-                    hiddenSize, injection.dim(2))
+                    hiddenSize, streams, rows)
             }
             let threads = ((hiddenSize + 127) / 128) * 32
             let result = Self.kernel(
                 [residual, block, injection, weight, epsilon, width],
                 template: [
                     ("T", residual.dtype), ("B", block.dtype), ("HIDDEN", hiddenSize),
-                    ("RECIPROCAL_MEAN", reciprocalMean),
+                    ("STREAMS", streams), ("RECIPROCAL_MEAN", reciprocalMean),
                 ],
-                grid: (injection.dim(2) * threads, 1, 1), threadGroup: (threads, 1, 1),
+                grid: (streams * threads, rows, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [residual.shape, residual.shape],
                 outputDTypes: [residual.dtype, residual.dtype])
             return (result[0], result[1])

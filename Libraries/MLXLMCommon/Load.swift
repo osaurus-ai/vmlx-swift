@@ -1570,6 +1570,7 @@ func shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: URL) -> Bool {
     let outerType = ((object["model_type"] as? String) ?? "").lowercased()
     let textType = ((textConfig?["model_type"] as? String) ?? "").lowercased()
     return outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text"
 }
 
 func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
@@ -1585,7 +1586,8 @@ func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
     let dtype = ((textConfig?["dtype"] as? String)
         ?? (object["dtype"] as? String)
         ?? "").lowercased()
-    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text")
+    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text")
         && ["bfloat16", "bf16"].contains(dtype)
 }
 

@@ -849,10 +849,47 @@ public class QSAKVCache: KVCacheSimple {
     /// pass, bit-identical, and resumes incrementally after that.
     public var derivedPooledBlocks: MLXArray?
     public var derivedPooledBlockCount: Int = 0
+    /// Compress ratio of `derivedPooledBlocks`, recorded when appending so `trim` can
+    /// rewind `derivedPooledBlockCount` in O(1) instead of discarding and rebuilding
+    /// every block on each speculative rejection.
+    public var derivedPooledCompressRatio: Int = 0
 
     public func dropDerivedPooledBlocks() {
         derivedPooledBlocks = nil
         derivedPooledBlockCount = 0
+        derivedPooledCompressRatio = 0
+    }
+
+    /// Append newly completed pooled blocks into a capacity-doubling buffer (matching
+    /// `updateIndexerKeys`), avoiding O(N^2) concatenation copies across long decode.
+    public func appendDerivedPooledBlocks(_ fresh: MLXArray, compressRatio: Int) {
+        let count = fresh.dim(1)
+        guard count > 0 else { return }
+        if derivedPooledCompressRatio != 0 && derivedPooledCompressRatio != compressRatio {
+            dropDerivedPooledBlocks()
+        }
+        derivedPooledCompressRatio = compressRatio
+        let previous = derivedPooledBlockCount
+        let end = previous + count
+        let batch = fresh.dim(0)
+        let dim = fresh.dim(2)
+        if derivedPooledBlocks == nil
+            || derivedPooledBlocks!.dim(0) != batch
+            || derivedPooledBlocks!.dim(2) != dim
+            || end > derivedPooledBlocks!.dim(1)
+        {
+            let existingCap = derivedPooledBlocks?.dim(1) ?? 0
+            let minStep = max(64, step / max(1, compressRatio))
+            var newCap = max(minStep, existingCap * 2)
+            while newCap < end { newCap *= 2 }
+            let storage = MLXArray.zeros([batch, newCap, dim], dtype: fresh.dtype)
+            if previous > 0, let old = derivedPooledBlocks {
+                storage[0..., ..<previous, 0...] = old[0..., ..<previous, 0...]
+            }
+            derivedPooledBlocks = storage
+        }
+        derivedPooledBlocks?[0..., previous ..< end, 0...] = fresh
+        derivedPooledBlockCount = end
     }
 
     public func updateIndexerKeys(_ rawKeys: MLXArray) -> MLXArray {
@@ -947,8 +984,15 @@ public class QSAKVCache: KVCacheSimple {
         let trimmed = super.trim(n)
         if trimmed > 0 {
             indexerKeyCount = min(indexerKeyCount, offset)
-            // Rollback invalidates trailing blocks; rebuild from raw keys.
-            dropDerivedPooledBlocks()
+            if derivedPooledCompressRatio > 0 {
+                // Completed blocks strictly before `offset` remain bit-identical;
+                // rewind the count in O(1) so speculative rollbacks never rebuild
+                // the entire pooled history.
+                derivedPooledBlockCount = min(
+                    derivedPooledBlockCount, offset / derivedPooledCompressRatio)
+            } else {
+                dropDerivedPooledBlocks()
+            }
         }
         return trimmed
     }
@@ -1860,9 +1904,30 @@ public class MambaCache: ArraysCache {
         super.init(size: slots, leftPadding: leftPadding)
     }
 
+    /// Host-side mirror of PLE previous-context token IDs (slot 2) to eliminate
+    /// synchronous GPU->CPU `asArray` readbacks on every decode token. Automatically
+    /// cleared on any direct write to slot 2 or `state` restore.
+    public var pleHostHistory: [Int32]?
+
+    public override subscript(idx: Int) -> MLXArray? {
+        get { super[idx] }
+        set {
+            if idx == 2 { pleHostHistory = nil }
+            super[idx] = newValue
+        }
+    }
+
+    public func setPLEHistory(_ array: MLXArray, hostValues: [Int32]) {
+        super[2] = array
+        pleHostHistory = hostValues
+    }
+
     public override var state: [MLXArray] {
         get { (0..<persistentSlotCount).compactMap { self[$0] } }
-        set { super.state = newValue }
+        set {
+            pleHostHistory = nil
+            super.state = newValue
+        }
     }
 
     public func recordPrefixCommitState(length: Int, arrays: [MLXArray], offset: Int) {
@@ -1989,6 +2054,7 @@ public class MambaCache: ArraysCache {
         copySlots(into: new)
         new.offset = self.offset
         new.leftPadding = self.leftPadding
+        new.pleHostHistory = self.pleHostHistory
         return new
     }
 }

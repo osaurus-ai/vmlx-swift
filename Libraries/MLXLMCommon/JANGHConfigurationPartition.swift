@@ -196,6 +196,30 @@ struct JANGHConfigurationPartition: Sendable {
                     }
 
                 }
+            } else if modelType == "qwen4_moe" || modelType == "qwen4_exp" {
+                // Qwen4 JANGHT sidecar carries chat/reasoning/dflash2/calibration metadata;
+                // authoritative quantization, jangtq, and jangt headers live in config.json.
+                let version = other["format_version"]
+                let versionedSidecar = other["format"] as? String == "jangtq2"
+                    && (version as? Int == 2 || version as? String == "2.0")
+                guard versionedSidecar else {
+                    throw Failure.invalid("unsupported Qwen4 JANGH sidecar version")
+                }
+                if other["jangtq"] != nil {
+                    guard let declared = try Self.optionalObject(other, "jangtq") else {
+                        throw Failure.invalid("invalid Qwen4 sidecar JANGH header")
+                    }
+                    if let authoritative = header {
+                        guard try Self.encode(authoritative) == Self.encode(declared) else {
+                            throw Failure.invalid("conflicting config and sidecar JANGH headers")
+                        }
+                    } else {
+                        header = declared
+                    }
+                }
+                guard other["quantization"] == nil, other["quantization_config"] == nil else {
+                    throw Failure.invalid("sidecar quantization ownership is not supported")
+                }
             } else {
                 // Do not identify the format using the legacy label alone.
                 guard other["format"] as? String == "jangtq2",

@@ -132,7 +132,7 @@ struct Qwen4ExpHCCombineNormTests {
     func fallback() throws {
         try MLXMetalTestLock.withLock {
             for (batch, rows, width, dtype) in [
-                (1, 2, 128, DType.bfloat16), (2, 1, 128, .bfloat16),
+                (2, 1, 128, DType.bfloat16),
                 (1, 1, 31, .bfloat16), (1, 1, 8192, .bfloat16), (1, 1, 128, .float32),
             ] {
                 let kernel = Qwen4ExpHCCombineNorm(hiddenSize: width, eps: 1e-6)

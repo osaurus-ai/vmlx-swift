@@ -23,7 +23,10 @@ final class Qwen4ExpHCUpProjectionTests: XCTestCase {
             MLXArray.zeros([1, 4, 320], dtype: .float16), weight: weight.asType(.float16)))
         XCTAssertNil(Qwen4ExpHCUpProjection.project(
             MLXArray.zeros([1, 4, 320], dtype: .bfloat16),
-            weight: MLXArray.zeros([2560, 320], dtype: .bfloat16)))
+            weight: MLXArray.zeros([2560, 256], dtype: .bfloat16)))
+        XCTAssertNotNil(Qwen4ExpHCUpProjection.project(
+            MLXArray.zeros([1, 4, 256], dtype: .bfloat16),
+            weight: MLXArray.zeros([8192, 256], dtype: .bfloat16)))
     }
 
     /// Root supplies bounded actual banks from several HC layers. The saved

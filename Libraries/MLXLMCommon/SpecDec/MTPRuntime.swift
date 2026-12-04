@@ -159,7 +159,10 @@ public struct NativeMTPTuning: Codable, Sendable, Equatable {
             !manualBlocked,
             quantizationBits == 4,
             modelTypes.map(Self.normalizeModelType).contains(where: {
-                ["qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text"].contains($0)
+                [
+                    "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+                    "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text",
+                ].contains($0)
             }),
             artifact?.lowercased().contains("binary commit 447a6a2b") == true,
             reason?.lowercased() == "measured slower than ar at all depths",
@@ -944,6 +947,10 @@ public enum NativeMTPActivation {
         if object["mtp_num_hidden_layers"] != nil {
             object["mtp_num_hidden_layers"] = 0
         }
+        if var nestedMTP = object["mtp"] as? [String: Any], nestedMTP["num_hidden_layers"] != nil {
+            nestedMTP["num_hidden_layers"] = 0
+            object["mtp"] = nestedMTP
+        }
         if includeNextN, object["num_nextn_predict_layers"] != nil {
             object["num_nextn_predict_layers"] = 0
         }
@@ -973,7 +980,8 @@ public enum NativeMTPActivation {
     /// act on no matter which mode the user picked.
     static func isSupportedNativeMTPModelType(_ value: String) -> Bool {
         switch normalize(value) {
-        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text":
+        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+             "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text":
             return true
         case "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
              "qwen3_6", "qwen3_6_text", "qwen3_6_moe", "qwen3_6_moe_text",
@@ -1349,7 +1357,8 @@ public enum NativeMTPAutoDecodePolicy {
 
     private static func isQwen4ExpModelType(_ value: String) -> Bool {
         switch normalize(value) {
-        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text":
+        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+             "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text":
             return true
         default:
             return false
@@ -2016,6 +2025,11 @@ public enum MTPBundleInspector {
                 note(
                     intValue(textConfig["mtp_num_hidden_layers"]),
                     "text_config.mtp_num_hidden_layers")
+                if let nestedMTP = textConfig["mtp"] as? [String: Any] {
+                    note(
+                        intValue(nestedMTP["num_hidden_layers"]),
+                        "text_config.mtp.num_hidden_layers")
+                }
             }
 
             let topBaseLayers = intValue(config["num_hidden_layers"])

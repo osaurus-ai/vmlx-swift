@@ -26,7 +26,8 @@ enum Qwen4ExpTextOnlyBundle {
         guard shipsNoProcessorFile(modelDirectory),
               let configData,
               let root = try? JSONSerialization.jsonObject(with: configData) as? [String: Any],
-              root["model_type"] as? String == "qwen4_exp"
+              let modelType = root["model_type"] as? String,
+              modelType == "qwen4_exp" || modelType == "qwen4_moe"
         else { return nil }
         let synthesized: [String: Any] = [
             "processor_class": "Qwen3VLProcessor",
@@ -44,7 +45,8 @@ enum Qwen4ExpTextOnlyBundle {
     static func textOnlyConfiguration(_ configData: Data, modelDirectory: URL) -> Data {
         guard shipsNoProcessorFile(modelDirectory),
               var root = try? JSONSerialization.jsonObject(with: configData) as? [String: Any],
-              root["model_type"] as? String == "qwen4_exp",
+              let modelType = root["model_type"] as? String,
+              modelType == "qwen4_exp" || modelType == "qwen4_moe",
               let vision = root["vision_config"], !(vision is NSNull)
         else { return configData }
         root.removeValue(forKey: "vision_config")
