@@ -746,6 +746,10 @@ public protocol NativeMTPModel: LanguageModel {
         nextTokenIds: MLXArray,
         cache: [KVCache]?
     ) -> NativeMTPForwardResult
+
+    /// Write head-cache rows for (hidden, next token) pairs without drafting (prompt priming). A requirement, so
+    /// a model whose head is not one recursive step can replace the default, which runs `nativeMTPForward`.
+    func nativeMTPPrime(hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache])
 }
 
 public extension NativeMTPModel {
@@ -780,6 +784,34 @@ public protocol NativeMTPBlockDraftModel: NativeMTPModel {
     /// earlier position has been through a target forward on `targetCache`.
     /// Returns int32 `[depth]`, left on the graph.
     func nativeMTPBlockDraft(nextToken: MLXArray, depth: Int, targetCache: [KVCache]) -> MLXArray
+}
+
+/// A native-MTP proposer made of DISTINCT heads chained through their outputs (Granite Docling v2's three
+/// heads). Head k reads the token k + 1 places ahead and head k - 1's output row at the same position (the
+/// target's hidden state for head 0), so its levels are not one recursive head called again, and after drafting
+/// head k holds k speculative rows. The iterator hands it every confirmed (hidden, next token) pair once per
+/// cycle and gets the whole draft back from one call. The model keeps its per-request state in the caches from
+/// `makeNativeMTPCache()` and drops its own speculative rows at its next commit, so the iterator never trims
+/// those caches.
+public protocol NativeMTPChainedDraftModel: NativeMTPModel {
+    /// True only when this loaded instance drafts with chained heads.
+    var nativeMTPUsesChainedDrafts: Bool { get }
+
+    /// The number of heads: the deepest draft one commit can produce.
+    var nativeMTPChainDepthLimit: Int { get }
+
+    /// Commit the confirmed pairs, then draft `depth` tokens past them. `hiddenStates` [1, n, H] are the head
+    /// inputs (`nativeBackboneForward`'s hidden) of the confirmed positions and `nextTokenIds` [1, n] the tokens
+    /// that followed them; the first draft continues the last pair. `sample` turns one head's logits [1, 1, V]
+    /// into its draft token, and head k + 1 reads the token head k drew. Every head takes the confirmed rows,
+    /// also the heads beyond `depth`; `depth` 0 only commits. Fewer than `depth` tokens are drawn only when the
+    /// heads have seen fewer positions than the chain is long. Returns the number of head forwards; the results
+    /// stay on the graph.
+    @discardableResult
+    func nativeMTPChainDraft(
+        hiddenStates: MLXArray, nextTokenIds: MLXArray, depth: Int, cache: [KVCache],
+        sample: (MLXArray) -> MLXArray
+    ) -> Int
 }
 
 /// Optional target scheduling specialization used only by the iterator's
@@ -932,20 +964,27 @@ public enum NativeMTPActivation {
         }
         let topType = normalize((object["model_type"] as? String) ?? "")
         let scrubNextN = (topType == "bailing_moe_v3_vl" || topType == "bailingmoev3vl")
-        scrubMTPKeys(in: &object, includeNextN: scrubNextN)
+        // Granite Docling builds its heads from num_mtp_layers; their weights load only with MTP.
+        let scrubMTPLayers = topType == "granite_docling"
+        scrubMTPKeys(in: &object, includeNextN: scrubNextN, includeMTPLayers: scrubMTPLayers)
         if var textConfig = object["text_config"] as? [String: Any] {
-            scrubMTPKeys(in: &textConfig, includeNextN: scrubNextN)
+            scrubMTPKeys(in: &textConfig, includeNextN: scrubNextN, includeMTPLayers: scrubMTPLayers)
             object["text_config"] = textConfig
         }
         return try JSONSerialization.data(withJSONObject: object)
     }
 
-    private static func scrubMTPKeys(in object: inout [String: Any], includeNextN: Bool) {
+    private static func scrubMTPKeys(
+        in object: inout [String: Any], includeNextN: Bool, includeMTPLayers: Bool
+    ) {
         if object["mtp_num_hidden_layers"] != nil {
             object["mtp_num_hidden_layers"] = 0
         }
         if includeNextN, object["num_nextn_predict_layers"] != nil {
             object["num_nextn_predict_layers"] = 0
+        }
+        if includeMTPLayers, object["num_mtp_layers"] != nil {
+            object["num_mtp_layers"] = 0
         }
     }
 
@@ -983,6 +1022,8 @@ public enum NativeMTPActivation {
         case "nemotron_h", "nemotronh", "nemotron_h_text", "nemotronh_text":
             return true
         case "bailing_moe_v3_vl", "bailingmoev3vl":
+            return true
+        case "granite_docling", "granite_docling_text":
             return true
         default:
             return false
@@ -1877,6 +1918,20 @@ public enum MTPBundleInspector {
             }
             mtpNames = try PrismNativeMTP.translatedNames(safetensorsHeaderNames(prismHead))
         }
+        // Heads split into `mtp/` by mlx-vlm's MTP splitter (Granite Docling v2): the folder's own config
+        // declares them, and its shard names are the model's MTP names without the "mtp." prefix.
+        var nestedDrafterLayers = 0
+        let nestedDrafter = modelDirectory.appendingPathComponent("mtp", isDirectory: true)
+        if !hasPrismHead, let layers = NativeMTPNestedDrafter.drafterLayers(in: nestedDrafter) {
+            let names = try loadTensorNames(from: nestedDrafter)
+            if !names.isEmpty {
+                guard mtpNames.isEmpty else {
+                    throw JangLoaderError.invalidConfig("bundle declares both inline and mtp/ drafter MTP tensors")
+                }
+                mtpNames = names.map { "mtp." + $0 }
+                nestedDrafterLayers = layers
+            }
+        }
         let visionNames = tensorNames.filter(isVisionName)
         let tuningLoad = loadNativeMTPTuning(from: modelDirectory)
         let nativeMTPTuning: NativeMTPTuning? = {
@@ -1892,13 +1947,17 @@ public enum MTPBundleInspector {
         // bundle's MTP artifact when it has no recursive head: its own config and shard headers
         // are the physical evidence, read the same way as the target's.
         let blockDrafter = inspectBlockDrafter(modelDirectory: modelDirectory, config: config)
-        let configuredLayers = Swift.max(headLayers, blockDrafter?.layers ?? 0, hasPrismHead ? 1 : 0)
+        let configuredLayers = Swift.max(
+            headLayers, blockDrafter?.layers ?? 0, hasPrismHead ? 1 : 0, nestedDrafterLayers)
         let runtimeMode = jangConfig?.runtime.mtpMode ?? .none
         let runtimeBundleHasMTP = jangConfig?.runtime.bundleHasMTP ?? false
         let metadataClaimsMTP = runtimeBundleHasMTP || runtimeMode != .none || configuredLayers > 0
         let bundleHasMTP = !mtpNames.isEmpty || blockDrafter != nil
         var statusEvidence = evidence
         if hasPrismHead { statusEvidence.append(PrismNativeMTP.evidence) }
+        if nestedDrafterLayers > 0 {
+            statusEvidence.append("nested_drafter=mtp/ num_mtp_layers=\(nestedDrafterLayers)")
+        }
         if let blockDrafter {
             statusEvidence.append(
                 "block_drafter=lilicorr layers=\(blockDrafter.layers) tensors=\(blockDrafter.names.count)")
