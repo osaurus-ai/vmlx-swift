@@ -40,8 +40,12 @@ final class DFlash2DispatchReachabilityTests: XCTestCase {
         let promotion = text[promotionStart.lowerBound..<promotionEnd.upperBound]
         XCTAssertTrue(promotion.contains("VMLX_DFLASH2_COMPILED_VERIFY"))
         XCTAssertTrue(promotion.contains("CompilableKVCache(from: layer"))
-        XCTAssertTrue(text.contains("if !useCompiledVerify || !stagedWarmedSizes.contains(bs) {"),
-                      "Default eager staging must not build a compiled forward on cycle two")
+        XCTAssertTrue(
+            text.contains("let canUseCompiled = useCompiledVerify && "),
+            "Only a promoted compiled verify may leave eager staging")
+        XCTAssertTrue(
+            text.contains("if !canUseCompiled || !stagedWarmedSizes.contains(bs) {"),
+            "Default eager staging must not build a compiled forward on cycle two")
         XCTAssertEqual(text.components(separatedBy: "self.useCompiledVerify = true").count - 1, 1)
         let abandonStart = try XCTUnwrap(text.range(of: "private mutating func abandonInFlightVerify("))
         let abandonEnd = try XCTUnwrap(text.range(of: "private mutating func buildCompiledVerify("))
