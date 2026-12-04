@@ -78,10 +78,16 @@ public enum Qwen4ExpFusedAffineMoE {
             && tiles(shape.inputDimensions, up.bits, up.groupSize)
             && tiles(shape.expertDimensions, down.bits, down.groupSize)
     }
-    /// Decode and native-MTP verification only. A single decode token is one
-    /// row; native MTP verifies the current token plus at most three drafts.
-    /// Larger prompt/prefill batches deliberately stay on the generic path.
-    private static let maximumRows = 4
+    /// Decode and native-MTP verification (up to 4 rows; wider DFlash2 verify blocks
+    /// stay on MLX's batched SwitchGLU where cross-row expert reuse wins on JANG_4M/6M).
+    private static let maximumRows: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE_MAX_ROWS"),
+            let value = Int(raw), value > 0
+        {
+            return value
+        }
+        return 4
+    }()
 
     private static let enabled: Bool = {
         let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE") ?? "1"

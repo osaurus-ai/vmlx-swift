@@ -48,9 +48,10 @@ extension LaneQMM {
         return sk
     }
 
-    /// (N, K/GS) scales and biases -> (K/GS, N, 2) bf16 pairs, group-major.
+    /// (N, K/GS) scales and biases -> (K/GS, N, 2) bf16 or fp16 pairs, group-major.
     public static func packScales(_ scales: MLXArray, _ biases: MLXArray) -> MLXArray {
-        stacked([scales.T, biases.T], axis: -1).asType(.bfloat16)
+        let dtype: DType = scales.dtype == .float16 ? .float16 : .bfloat16
+        return stacked([scales.T, biases.T], axis: -1).asType(dtype)
     }
 
     /// MLX's packed (N, K*bits/32) weight regrouped [N/NT][K/group][NT columns x a group's words]: same bytes.
@@ -155,16 +156,27 @@ extension LaneQMM {
         let scaleArrays: [MLXArray]
         let scaleConstants: [(String, Int)]
         let suffix: String
+        let useDirectScales: Bool
+        let useHalfPackedScales: Bool
         switch scaleSource {
         case .packed(let sbt):
-            scaleInputs = ["SBt"]; scaleArrays = [sbt]; scaleConstants = []; suffix = ""
+            scaleInputs = ["SBt"]; scaleArrays = [sbt]; scaleConstants = []
+            useDirectScales = false
+            useHalfPackedScales = sbt.dtype == .float16
+            suffix = useHalfPackedScales ? "_f16" : ""
         case .direct(let scales, let biases, let scaleGroup):
             precondition(scaleGroup % group == 0, "lane: scale group must be a multiple of the lane group")
             scaleInputs = ["S", "B"]; scaleArrays = [scales, biases]
             scaleConstants = [("SKG", k / scaleGroup), ("SREP", scaleGroup / group)]
-            suffix = "_direct"
+            useDirectScales = true
+            useHalfPackedScales = false
+            suffix = scales.dtype == .float16 ? "_direct_f16" : "_direct"
         }
-        func source(_ body: String) -> String { suffix.isEmpty ? body : directScales(body) }
+        func source(_ body: String) -> String {
+            if useDirectScales { return directScales(body) }
+            if useHalfPackedScales { return halfPackedScales(body) }
+            return body
+        }
         let inputs = ["X", "XS", "Wq"] + scaleInputs + ["mdims"]
         let args = [x2, xs, weight] + scaleArrays + [mdims]
         let y: MLXArray
@@ -247,11 +259,12 @@ extension LaneQMM {
         }
     }
 
-    /// Whether the lane matmul reads this QuantizedLinear (affine, bf16 scales, supported width/group).
+    /// Whether the lane matmul reads this QuantizedLinear (affine, bf16/fp16 scales, supported width/group).
     static func takes(_ q: QuantizedLinear) -> Bool {
         guard type(of: q) == QuantizedLinear.self, q.mode == .affine, readableBits.contains(q.bits),
             q.bits >= 4, laneGroup(for: q) != nil,
-            q.scales.dtype == .bfloat16, let b = q.biases, b.dtype == .bfloat16,
+            (q.scales.dtype == .bfloat16 || q.scales.dtype == .float16),
+            let b = q.biases, b.dtype == q.scales.dtype,
             q.weight.dtype == .uint32, q.weight.ndim == 2
         else { return false }
         let k = q.weight.dim(1) * 32 / q.bits
@@ -512,7 +525,7 @@ public final class LaneQuantizedLinear: QuantizedLinear {
 
     /// Packed (K/group, N, 2) scales, or nil (default): the kernels read `scales`/`biases` in place.
     let laneSBT: MLXArray?
-    let laneTiled: Bool
+    public let laneTiled: Bool
     /// Group size of `laneSBT` and of the tiled layout (``LaneQMM/laneGroup(for:)``); the module's own
     /// `groupSize`/`scales` stay the bundle's, for MLX's matmul on wide calls.
     let laneGroup: Int

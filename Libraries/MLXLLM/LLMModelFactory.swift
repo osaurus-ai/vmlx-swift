@@ -1826,7 +1826,7 @@ public final class LLMModelFactory: ModelFactory {
             throw ModelFactoryError.unsupportedModelType("glm5_next")
         }
         if let route = try? JSONDecoder.json5().decode(FactoryRoutingConfiguration.self, from: configData),
-            (route.model_type == "qwen4_exp" || route.model_type == "qwen3_5_moe"),
+            (route.model_type == "qwen4_exp" || route.model_type == "qwen4_moe" || route.model_type == "qwen3_5_moe"),
             JANGHModelPreparation.declaresCustomFormat(configuration: configData, sidecar: nil)
         {
             // Qwen routed JANGH bundles are admitted by the VLM factory, including text-only requests.

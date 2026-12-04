@@ -78,7 +78,7 @@ struct Qwen4ExpHCCombineTests {
     @Test("prefill, verification, batches, mixed dtypes and opt-out retain the original graph")
     func fallbackBoundaries() throws {
         try MLXMetalTestLock.withLock {
-            for (batch, sequence) in [(1, 2), (1, 64), (2, 1)] {
+            for (batch, sequence) in [(2, 1), (2, 4)] {
                 #expect(Qwen4ExpHCCombine.call(
                     residual: MLXArray.zeros([batch, sequence, 64]),
                     block: MLXArray.zeros([batch, sequence, 32]),

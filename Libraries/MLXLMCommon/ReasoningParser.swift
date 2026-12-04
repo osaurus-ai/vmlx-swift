@@ -1357,7 +1357,7 @@ extension ReasoningParser {
             // Ripple-65B: the template never opens `<think>`; the model does when it reasons.
             return ReasoningParser(
                 startInReasoning: false, preservesQwenToolCallPayloads: true, stripsTemplateSeparators: true)
-        case "qwen3", "qwen3_5", "qwen35", "qwen3_6", "qwen36":
+        case "qwen3", "qwen3_5", "qwen35", "qwen3_6", "qwen36", "qwen4", "qwen4_moe", "qwen4_exp":
             return ReasoningParser(
                 startInReasoning: true, preservesQwenToolCallPayloads: true)
         case "think_xml",
@@ -1753,6 +1753,7 @@ public func reasoningStampFromModelType(_ modelType: String?) -> String {
     // the same stamp without an explicit entry each.
     let thinkXmlPrefixes = [
         "qwen3",        // qwen3, qwen3_5, qwen3_6, qwen3_moe, qwen3_next
+        "qwen4",        // qwen4_moe, qwen4_exp
         "deepseek",     // deepseek_v3, deepseek_v4, deepseek_r1
         "glm4moe",      // glm4_moe, glm4_moe_lite
         "glm5",         // glm5 family

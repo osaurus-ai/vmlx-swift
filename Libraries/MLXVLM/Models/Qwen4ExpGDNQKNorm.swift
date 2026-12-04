@@ -27,7 +27,7 @@ final class Qwen4ExpGDNQKNorm {
     }
 
     static func eligible(shape: [Int], dtype: DType, heads: Int, headDimension: Int) -> Bool {
-        shape.count == 3 && shape[0] == 1 && shape[1] == 1
+        shape.count == 3 && shape[0] == 1 && shape[1] >= 1
             && heads > 0 && headDimension >= 32 && headDimension <= 4096
             && headDimension.nonzeroBitCount == 1
             && shape[2] >= 2 * heads * headDimension
@@ -40,16 +40,18 @@ final class Qwen4ExpGDNQKNorm {
         inputNames: ["input", "scales", "width"], outputNames: ["output"],
         source: """
             uint row = threadgroup_position_in_grid.x;
+            uint token = threadgroup_position_in_grid.y;
             uint lid = thread_position_in_threadgroup.x;
             uint lane = thread_index_in_simdgroup;
             uint simd_group = simdgroup_index_in_threadgroup;
             threadgroup float local_sums[32];
             threadgroup float local_inv_mean[1];
             float acc = 0.0f;
-            uint base = row * HEAD_DIM + lid * 4;
+            uint in_base = token * IN_STRIDE + row * HEAD_DIM + lid * 4;
+            uint out_base = (token * (2 * HEADS) + row) * HEAD_DIM + lid * 4;
             for (uint i = 0; i < 4; ++i) {
                 if (lid * 4 + i < HEAD_DIM) {
-                    float xi = float(input[base + i]);
+                    float xi = float(input[in_base + i]);
                     acc += xi * xi;
                 }
             }
@@ -69,8 +71,8 @@ final class Qwen4ExpGDNQKNorm {
             T scale = T(scales[row < HEADS ? 0 : 1]);
             for (uint i = 0; i < 4; ++i) {
                 if (lid * 4 + i < HEAD_DIM) {
-                    T normed = T(float(input[base + i]) * local_inv_mean[0]);
-                    output[base + i] = T(float(normed) * float(scale));
+                    T normed = T(float(input[in_base + i]) * local_inv_mean[0]);
+                    output[out_base + i] = T(float(normed) * float(scale));
                 }
             }
             }
@@ -83,12 +85,17 @@ final class Qwen4ExpGDNQKNorm {
                             heads: heads, headDimension: headDimension),
             !CompiledDecodeTrace.isActive, Device.defaultDevice().deviceType == .gpu
         else { return nil }
+        let seqLen = convolved.dim(1)
+        let inStride = convolved.dim(2)
         let threads = ((headDimension + 127) / 128) * 32
         return Self.kernel(
             [convolved, scales, width],
-            template: [("T", convolved.dtype), ("HEADS", heads), ("HEAD_DIM", headDimension)],
-            grid: (2 * heads * threads, 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[1, 1, 2 * heads, headDimension]],
+            template: [
+                ("T", convolved.dtype), ("HEADS", heads),
+                ("HEAD_DIM", headDimension), ("IN_STRIDE", inStride),
+            ],
+            grid: (2 * heads * threads, seqLen, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[1, seqLen, 2 * heads, headDimension]],
             outputDTypes: [convolved.dtype])[0]
         #else
         return nil

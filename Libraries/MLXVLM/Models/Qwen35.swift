@@ -2069,6 +2069,7 @@ enum Qwen35Language {
         private(set) var qkNormalizationCallCount = 0
         private static let fusionDiagnosticLock = NSLock()
         private nonisolated(unsafe) static var didReportDecodeInputFusion = false
+        private nonisolated(unsafe) static var didReportGDNQKNorm = false
 
         private struct FusedDecodeInputProjection {
             let weight: MLXArray
@@ -2512,7 +2513,7 @@ enum Qwen35Language {
                 && recordPrefixCommitStates && B == 1 && (2...8).contains(S)
                 && NativeMTPVerifierStatePolicy.mode == .inputCaptureStaged
                 && !CompiledDecodeTrace.isActive && inputs.dtype == .bfloat16
-                && hiddenSize == 2560 && numVHeads == 48 && numKHeads == 16
+                && hiddenSize > 0 && numVHeads > 0 && numKHeads > 0
                 && headKDim == 128 && headVDim == 128
                 && [inProjQKV, inProjZ, inProjB, inProjA, outProj].allSatisfy { module in
                     guard jangAllowsRawQuantizedProjection(module),
@@ -2648,8 +2649,14 @@ enum Qwen35Language {
                     qNormed = groupedNorm[0..., 0..., ..<numKHeads, 0...]
                     kNormed = groupedNorm[0..., 0..., numKHeads..., 0...]
                     if qkNormalizationCallCount == 0 {
-                        NSLog("[Qwen4Exp] gdn_qk_norm=active heads=%d width=%d dtype=%@ ar_only=1 intermediate_rounding=preserved",
-                              numKHeads, headKDim, String(describing: convOut.dtype))
+                        Self.fusionDiagnosticLock.lock()
+                        let shouldLog = !Self.didReportGDNQKNorm
+                        if shouldLog { Self.didReportGDNQKNorm = true }
+                        Self.fusionDiagnosticLock.unlock()
+                        if shouldLog {
+                            NSLog("[Qwen4Exp] gdn_qk_norm=active heads=%d width=%d dtype=%@ multi_row=1 intermediate_rounding=preserved",
+                                  numKHeads, headKDim, String(describing: convOut.dtype))
+                        }
                     }
                     qkNormalizationCallCount += 1
                 } else {
@@ -3196,10 +3203,16 @@ enum Qwen35Language {
         }
 
         private func compiledSharedExpert(_ x: MLXArray) -> MLXArray? {
+            func isUntiledAffineLinear(_ m: any UnaryLayer) -> QuantizedLinear? {
+                guard let q = m as? QuantizedLinear else { return nil }
+                if type(of: q) == QuantizedLinear.self { return q }
+                if let lane = q as? LaneQuantizedLinear, !lane.laneTiled { return lane }
+                return nil
+            }
             if compileDecodeRegions,
-                let gate = sharedExpert.gateProj as? QuantizedLinear, type(of: gate) == QuantizedLinear.self,
-                let up = sharedExpert.upProj as? QuantizedLinear, type(of: up) == QuantizedLinear.self,
-                let down = sharedExpert.downProj as? QuantizedLinear, type(of: down) == QuantizedLinear.self,
+                let gate = isUntiledAffineLinear(sharedExpert.gateProj),
+                let up = isUntiledAffineLinear(sharedExpert.upProj),
+                let down = isUntiledAffineLinear(sharedExpert.downProj),
                 gate.scales.dtype == .float16,
                 let gateBiases = gate.biases, let upBiases = up.biases, let downBiases = down.biases,
                 sharedExpertGate.bias == nil, !(sharedExpertGate is QuantizedLinear),

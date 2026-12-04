@@ -139,10 +139,24 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         var indexerCompressRatio = 4
         var mropeSection = [11, 11, 10]
 
+        struct NestedMTP: Codable, Sendable {
+            let numHiddenLayers: Int?
+            enum CodingKeys: String, CodingKey {
+                case numHiddenLayers = "num_hidden_layers"
+            }
+        }
+        struct NestedRopeParameters: Codable, Sendable {
+            let mropeSection: [Int]?
+            enum CodingKeys: String, CodingKey {
+                case mropeSection = "mrope_section"
+            }
+        }
+
         enum CodingKeys: String, CodingKey {
             case dtype
             case mambaSSMDType = "mamba_ssm_dtype"
             case mtpNumHiddenLayers = "mtp_num_hidden_layers"
+            case mtp
             case layerTypes = "layer_types"
             case outputGateType = "output_gate_type"
             case hcCount = "hc_count"
@@ -162,13 +176,16 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
             case indexerBudget = "indexer_budget"
             case indexerCompressRatio = "indexer_compress_ratio"
             case mropeSection = "mrope_section"
+            case ropeParameters = "rope_parameters"
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             dtype = try c.decodeIfPresent(String.self, forKey: .dtype)
             mambaSSMDType = try c.decodeIfPresent(String.self, forKey: .mambaSSMDType)
-            mtpNumHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .mtpNumHiddenLayers) ?? 0
+            let flatMTP = try c.decodeIfPresent(Int.self, forKey: .mtpNumHiddenLayers)
+            let nestedMTP = try c.decodeIfPresent(NestedMTP.self, forKey: .mtp)?.numHiddenLayers
+            mtpNumHiddenLayers = flatMTP ?? nestedMTP ?? 0
             layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)
             outputGateType = try c.decodeIfPresent(String.self, forKey: .outputGateType) ?? "sigmoid"
             hcCount = try c.decodeIfPresent(Int.self, forKey: .hcCount) ?? 4
@@ -189,8 +206,37 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
             indexerBudget = try c.decodeIfPresent(Int.self, forKey: .indexerBudget) ?? 2048
             indexerCompressRatio =
                 try c.decodeIfPresent(Int.self, forKey: .indexerCompressRatio) ?? 4
+            let nestedRope = try c.decodeIfPresent(NestedRopeParameters.self, forKey: .ropeParameters)
             mropeSection =
-                try c.decodeIfPresent([Int].self, forKey: .mropeSection) ?? [11, 11, 10]
+                try c.decodeIfPresent([Int].self, forKey: .mropeSection)
+                ?? nestedRope?.mropeSection
+                ?? [11, 11, 10]
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(dtype, forKey: .dtype)
+            try c.encodeIfPresent(mambaSSMDType, forKey: .mambaSSMDType)
+            try c.encode(mtpNumHiddenLayers, forKey: .mtpNumHiddenLayers)
+            try c.encodeIfPresent(layerTypes, forKey: .layerTypes)
+            try c.encode(outputGateType, forKey: .outputGateType)
+            try c.encode(hcCount, forKey: .hcCount)
+            try c.encode(hcLowrank, forKey: .hcLowrank)
+            try c.encode(pleLayerIds, forKey: .pleLayerIds)
+            try c.encode(pleEmbedDim, forKey: .pleEmbedDim)
+            try c.encode(pleConvKernelSize, forKey: .pleConvKernelSize)
+            try c.encode(ngramSize, forKey: .ngramSize)
+            try c.encode(headsPerNgram, forKey: .headsPerNgram)
+            try c.encode(ngramVocabSizeBase, forKey: .ngramVocabSizeBase)
+            try c.encode(makeNgramVocabSizeDivisibleBy, forKey: .makeNgramVocabSizeDivisibleBy)
+            try c.encode(seed, forKey: .seed)
+            try c.encode(splitNgramParts, forKey: .splitNgramParts)
+            try c.encode(indexerNHeads, forKey: .indexerNHeads)
+            try c.encode(indexerKVHeads, forKey: .indexerKVHeads)
+            try c.encode(indexerHeadDim, forKey: .indexerHeadDim)
+            try c.encode(indexerBudget, forKey: .indexerBudget)
+            try c.encode(indexerCompressRatio, forKey: .indexerCompressRatio)
+            try c.encode(mropeSection, forKey: .mropeSection)
         }
     }
 
@@ -349,6 +395,12 @@ private enum Qwen4ExpCompiledMHC {
         return sequenceLength == 1 || (allowTwoTokenVerify && sequenceLength == 2)
     }
 
+    static func supportsDenseShape(_ hyper: MLXArray) -> Bool {
+        guard hyper.ndim == 3, hyper.dim(0) == 1 else { return false }
+        let sequenceLength = hyper.dim(1)
+        return (1 ... 16).contains(sequenceLength)
+    }
+
     static func callDense(
         hyper: MLXArray,
         normalizedInput: MLXArray? = nil,
@@ -360,7 +412,7 @@ private enum Qwen4ExpCompiledMHC {
         hiddenSize: Int,
         eps: Float
     ) -> (MLXArray, MLXArray)? {
-        guard enabled, !CompiledDecodeTrace.isActive, supportsShape(hyper),
+        guard enabled, !CompiledDecodeTrace.isActive, supportsDenseShape(hyper),
             hyper.dtype == .bfloat16,
             normWeight.dtype == .bfloat16,
             downWeight.dtype == .bfloat16,
@@ -648,16 +700,18 @@ private final class Qwen4ExpGatedResidual: Module {
     }
 
     func mix(_ hyper: MLXArray, normalizedInput: MLXArray? = nil) -> (MLXArray, MLXArray?) {
+        let fullWidth = hcCount * hiddenSize
         let joinedVerifyProjection =
             FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcjoin")
-            && combines && hcCount == 4 && hiddenSize == 2560
-            && hyper.dim(2) == 10240
+            && combines && hcCount > 0 && hiddenSize > 0
+            && hyper.dim(2) == fullWidth
             && (normalizedInput.map { $0.shape == hyper.shape && $0.dtype == hyper.dtype } ?? true)
             && hyper.dtype == .bfloat16 && norm.weight.dtype == .bfloat16
             && !(mixDown is QuantizedLinear) && mixDown.bias == nil
-            && mixDown.weight.shape == [320, 10240] && mixDown.weight.dtype == .bfloat16
+            && mixDown.weight.ndim == 2 && mixDown.weight.dim(1) == fullWidth
+            && mixDown.weight.dtype == .bfloat16
             && inject != nil && !(inject! is QuantizedLinear) && inject!.bias == nil
-            && inject!.weight.shape == [4, 10240] && inject!.weight.dtype == .bfloat16
+            && inject!.weight.shape == [hcCount, fullWidth] && inject!.weight.dtype == .bfloat16
             && !CompiledDecodeTrace.isActive
         // Quantized mixers inside actual verification: the AR step projects down+inject through the fused
         // weight (`Qwen4ExpBF16Affine.dense`, one row per simdgroup); separate down / inject calls on the
@@ -676,9 +730,12 @@ private final class Qwen4ExpGatedResidual: Module {
         {
             return compiled
         }
+        let denseCompiledEligible = !(mixDown is QuantizedLinear) && !(mixUp is QuantizedLinear)
+            && Qwen4ExpCompiledMHC.supportsDenseShape(hyper)
         var fused: FusedInputProjection?
         if Self.fuseDecodeInputs, combines,
-            (Qwen4ExpCompiledMHC.supportsShape(hyper) || joinedVerifyProjection || affineVerifyRows),
+            (Qwen4ExpCompiledMHC.supportsShape(hyper) || denseCompiledEligible
+                || joinedVerifyProjection || affineVerifyRows),
             !CompiledDecodeTrace.isActive
         {
             fused = fusedProjection(for: hyper)
@@ -737,9 +794,11 @@ private final class Qwen4ExpGatedResidual: Module {
             case .dense(let weight):
                 if joinedVerifyProjection {
                     let rows = normalized.dim(1)
+                    let joinedOut = weight.dim(0)
+                    let joinedIn = weight.dim(1)
                     combined = matmul(
-                        broadcast(weight, to: [rows, 324, 10240]),
-                        normalized.reshaped(rows, 10240, 1)).reshaped(1, rows, 324)
+                        broadcast(weight, to: [rows, joinedOut, joinedIn]),
+                        normalized.reshaped(rows, joinedIn, 1)).reshaped(1, rows, joinedOut)
                 } else {
                     combined = matmul(normalized, weight.transposed())
                 }
@@ -759,13 +818,15 @@ private final class Qwen4ExpGatedResidual: Module {
                 normalized.dim(0) == 1, (2...8).contains(normalized.dim(1)),
                 normalized.dtype == .bfloat16, mixDown.weight.dtype == .bfloat16,
                 !(mixDown is QuantizedLinear), mixDown.bias == nil,
-                normalized.dim(2) == 10240, mixDown.weight.shape == [320, 10240]
+                normalized.dim(2) == fullWidth, mixDown.weight.ndim == 2,
+                mixDown.weight.dim(1) == fullWidth
             {
                 let rows = normalized.dim(1)
+                let downOut = mixDown.weight.dim(0)
                 mixedDown = matmul(
-                    broadcast(mixDown.weight, to: [rows, 320, 10240]),
-                    normalized.reshaped(rows, 10240, 1)
-                ).reshaped(1, rows, 320)
+                    broadcast(mixDown.weight, to: [rows, downOut, fullWidth]),
+                    normalized.reshaped(rows, fullWidth, 1)
+                ).reshaped(1, rows, downOut)
             } else if mixDown is QuantizedLinear,
                 let rowExact = Qwen4ExpRowExactProjection.affineRowsProjection(mixDown, normalized)
             {
@@ -780,11 +841,11 @@ private final class Qwen4ExpGatedResidual: Module {
         var weights = silu(scaled)
         let projected: MLXArray
         // Not gated on `combines`: the FINAL hyper-connection mixer (combines == false) has the same
-        // [10240, 320] up-projection, and leaving it on the multi-row matmul made verify row != AR row in the
+        // [fullWidth, hcLowrank] up-projection, and leaving it on the multi-row matmul made verify row != AR row in the
         // last mixer (found 2026-10-06 by BENCH_ROWEXACT_LAYERS_AT on 2L pos 52 / 6S pos 1: every decoder layer
         // bitwise equal, logits off by 0.0625, first differing "layer" = the final mixer).
         if FlashVerificationScope.usesRowExactVerification(inputShape: weights.shape, site: "hcup"),
-            hcCount == 4, hiddenSize == 2560,
+            hcCount > 0, hiddenSize > 0,
             !(mixUp is QuantizedLinear), mixUp.bias == nil,
             let rowInvariant = Qwen4ExpHCUpProjection.project(weights, weight: mixUp.weight)
         {
@@ -947,19 +1008,24 @@ private final class Qwen4ExpPLE: Module {
     private var historyTraceCount = 0
 
     final class Prefetch: @unchecked Sendable {
+        enum Payload {
+            case float32([Float])
+            case bfloat16([UInt16])
+        }
         let batch: Int
         let length: Int
         let history: [[Int64]]
         let rows: [Int64]
         private let group = DispatchGroup()
-        private var result: Result<[Float], Error>?
+        private var result: Result<Payload, Error>?
 
         init(
             table: Qwen4ExpNGramTable,
             batch: Int,
             length: Int,
             history: [[Int64]],
-            rows: [Int64]
+            rows: [Int64],
+            preferBFloat16: Bool = false
         ) {
             self.batch = batch
             self.length = length
@@ -967,16 +1033,49 @@ private final class Qwen4ExpPLE: Module {
             self.rows = rows
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                result = Result { try table.gather(rows) }
+                if preferBFloat16 {
+                    result = Result { .bfloat16(try table.gatherBFloat16(rows)) }
+                } else {
+                    result = Result { .float32(try table.gather(rows)) }
+                }
                 group.leave()
             }
         }
 
         func values() throws -> [Float] {
             group.wait()
+            switch try result!.get() {
+            case .float32(let arr): return arr
+            case .bfloat16(let bits):
+                return bits.map { Float(bitPattern: UInt32($0) << 16) }
+            }
+        }
+
+        func payload() throws -> Payload {
+            group.wait()
             return try result!.get()
         }
     }
+
+    #if canImport(Metal)
+    private static let dilatedConvKernel = MLXFast.metalKernel(
+        name: "vmlx_qwen4_ple_dilated_conv_silu_add",
+        inputNames: ["full", "weight", "gated"],
+        outputNames: ["output"],
+        source: """
+            uint col = thread_position_in_grid.x;
+            uint t = thread_position_in_grid.y;
+            if (col >= WIDTH) return;
+            float acc = 0.0f;
+            for (uint tap = 0; tap < KERNEL_SIZE; ++tap) {
+                float x = float(full[(t + tap * DILATION) * WIDTH + col]);
+                float w = float(weight[col * KERNEL_SIZE + tap]);
+                acc = float(T(acc + float(T(x * w))));
+            }
+            float silu_val = acc / (1.0f + metal::exp(-acc));
+            output[t * WIDTH + col] = T(float(gated[t * WIDTH + col]) + float(T(silu_val)));
+            """)
+    #endif
 
     @ModuleInfo(key: "key_proj") var keyProj: Linear
     @ModuleInfo(key: "value_proj") var valueProj: Linear
@@ -1025,7 +1124,9 @@ private final class Qwen4ExpPLE: Module {
         }
     }
 
-    func prefetch(inputIds: MLXArray, cache: MambaCache?) -> Prefetch {
+    func prefetch(
+        inputIds: MLXArray, cache: MambaCache?, preferBFloat16: Bool = false
+    ) -> Prefetch {
         guard let table else {
             fatalError("qwen4_exp PLE table was not configured by VLMModelFactory")
         }
@@ -1036,7 +1137,18 @@ private final class Qwen4ExpPLE: Module {
         let tokenReadFinished = CFAbsoluteTimeGetCurrent()
         var history = [[Int64]]()
         history.reserveCapacity(batch)
-        let priorFlat = cache?[2]?.asArray(Int32.self).map(Int64.init)
+        // Prefer the host-side mirror of slot 2 when available so decode does
+        // not trigger a synchronous GPU->CPU `asArray` stall on every token.
+        let priorFlat: [Int64]?
+        if let mirrored = cache?.pleHostHistory, mirrored.count == batch * contextLength {
+            priorFlat = mirrored.map(Int64.init)
+        } else if let gpuPrior = cache?[2] {
+            let host = gpuPrior.asArray(Int32.self)
+            cache?.pleHostHistory = host
+            priorFlat = host.map(Int64.init)
+        } else {
+            priorFlat = nil
+        }
         for b in 0 ..< batch {
             let prior: [Int64]
             if let priorFlat {
@@ -1074,7 +1186,8 @@ private final class Qwen4ExpPLE: Module {
         let rows = hashed.flatMap { Array($0.suffix(length)).flatMap { $0 } }
         let hashFinished = CFAbsoluteTimeGetCurrent()
         let prefetch = Prefetch(
-            table: table, batch: batch, length: length, history: history, rows: rows)
+            table: table, batch: batch, length: length, history: history, rows: rows,
+            preferBFloat16: preferBFloat16)
         if Self.profileHost, length == 1, hostProfileCount < 8 {
             RuntimeDiagnostics.write(Data(String(format:
                 "[Qwen4ExpPLEProfile] prefetch_start token_read=%.3fms history=%.3fms hash=%.3fms rows=%d\n",
@@ -1093,7 +1206,8 @@ private final class Qwen4ExpPLE: Module {
         recordPrefixCommitStates: Bool = false
     ) -> MLXArray {
         let prefetch = preloadedEmbedding == nil
-            ? (suppliedPrefetch ?? self.prefetch(inputIds: inputIds, cache: cache))
+            ? (suppliedPrefetch ?? self.prefetch(
+                inputIds: inputIds, cache: cache, preferBFloat16: hidden.dtype == .bfloat16))
             : nil
         let batch = preloadedEmbedding?.dim(0) ?? prefetch!.batch
         let length = preloadedEmbedding?.dim(1) ?? prefetch!.length
@@ -1102,13 +1216,20 @@ private final class Qwen4ExpPLE: Module {
             embedding = preloadedEmbedding.asType(hidden.dtype)
         } else {
             let gatherStarted = CFAbsoluteTimeGetCurrent()
-            let values: [Float]
-            do { values = try prefetch!.values() }
+            let payload: Prefetch.Payload
+            do { payload = try prefetch!.payload() }
             catch { fatalError("qwen4_exp PLE lookup failed: \(error)") }
             let gatherFinished = CFAbsoluteTimeGetCurrent()
-            embedding = MLXArray(values)
-                .reshaped(batch, length, headCount * headDimension)
-                .asType(hidden.dtype)
+            switch payload {
+            case .bfloat16(let bits):
+                let raw = MLXArray(bits).view(dtype: .bfloat16)
+                    .reshaped(batch, length, headCount * headDimension)
+                embedding = hidden.dtype == .bfloat16 ? raw : raw.asType(hidden.dtype)
+            case .float32(let values):
+                embedding = MLXArray(values)
+                    .reshaped(batch, length, headCount * headDimension)
+                    .asType(hidden.dtype)
+            }
             let arrayFinished = CFAbsoluteTimeGetCurrent()
             if Self.profileHost, length == 1, hostProfileCount < 8 {
                 hostProfileCount += 1
@@ -1121,10 +1242,11 @@ private final class Qwen4ExpPLE: Module {
             }
         }
         // Lazy verification advances committed state for the whole block;
-        // its caller owns checkpoint restore/replay on rejection. Staging
-        // PLE here would leave history stale after a fully accepted block.
-        // Preserve the existing staged/capture contracts in every other mode.
-        let stagePLE = recordPrefixCommitStates
+        // its caller owns checkpoint restore/replay on rejection. Staged DFlash2
+        // and native-MTP verification both leave committed PLE history/conv
+        // untouched until acceptance is known (matching GDN's `stageVerify`).
+        let stagePLE = (recordPrefixCommitStates
+            || (length > 1 && NativeMTPVerifierStatePolicy.shouldStageVerifyInputs))
             && NativeMTPVerifierStatePolicy.mode != .lazyRepair
         if let cache, !stagePLE {
             if preloadedEmbedding != nil {
@@ -1138,7 +1260,8 @@ private final class Qwen4ExpPLE: Module {
                 let tails = prefetch!.history.flatMap {
                     Array($0.suffix(contextLength)).map(Int32.init)
                 }
-                cache[2] = MLXArray(tails).reshaped(batch, contextLength)
+                cache.setPLEHistory(
+                    MLXArray(tails).reshaped(batch, contextLength), hostValues: tails)
             }
         }
 
@@ -1180,6 +1303,28 @@ private final class Qwen4ExpPLE: Module {
                 cache[5] = nil
             }
         }
+        #if canImport(Metal)
+        if batch == 1, !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
+            (gated.dtype == .bfloat16 || gated.dtype == .float16),
+            full.dtype == gated.dtype,
+            convWeight.dtype == gated.dtype || convWeight.dtype == .float32,
+            RuntimeEnvironment.value("VMLX_QWEN4_PLE_FUSED_CONV") != "0"
+        {
+            let width = gated.dim(2)
+            let fused = Self.dilatedConvKernel(
+                [full, convWeight, gated],
+                template: [
+                    ("T", gated.dtype),
+                    ("WIDTH", width),
+                    ("KERNEL_SIZE", extras.pleConvKernelSize),
+                    ("DILATION", extras.ngramSize),
+                ],
+                grid: (width, length, 1), threadGroup: (256, 1, 1),
+                outputShapes: [gated.shape], outputDTypes: [gated.dtype])[0]
+            return fused.asType(hidden.dtype)
+        }
+        #endif
         var convolved = MLXArray.zeros(gated.shape, dtype: gated.dtype)
         for tap in 0 ..< extras.pleConvKernelSize {
             let start = tap * extras.ngramSize
@@ -1279,7 +1424,7 @@ private final class Qwen4ExpQSAIndexer: Module {
     func callAsFunction(
         _ x: MLXArray, cache: QSAKVCache?,
         rotaryContext: Qwen4ExpRotaryContext? = nil
-    ) -> MLXArray? {
+    ) -> Qwen4ExpQSA.Selection? {
         let B = x.dim(0), S = x.dim(1)
         precondition(B == 1, "qwen4_exp QSA currently supports batch size 1")
         let past = cache?.offset ?? 0
@@ -1344,10 +1489,7 @@ private final class Qwen4ExpQSAIndexer: Module {
             let have = cache.derivedPooledBlockCount
             if blocks > have {
                 let fresh = processBlocks(have ..< blocks)
-                cache.derivedPooledBlocks = cache.derivedPooledBlocks.map {
-                    concatenated([$0, fresh], axis: 1)
-                } ?? fresh
-                cache.derivedPooledBlockCount = blocks
+                cache.appendDerivedPooledBlocks(fresh, compressRatio: extras.indexerCompressRatio)
             }
             pooled = cache.derivedPooledBlocks![0..., ..<blocks, 0...]
         } else {
@@ -1365,7 +1507,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         let (qCos, qSin) = queryFactors
         query = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: query, k: query, cos: qCos, sin: qSin).0
-        return Qwen4ExpQSA.selectedTokenMask(
+        return Qwen4ExpQSA.select(
             query: query, pooledKeys: expandedDimensions(pooled, axis: 1),
             pastLen: past, compressRatio: extras.indexerCompressRatio,
             blockTopK: extras.indexerBudget / extras.indexerCompressRatio,
@@ -1411,7 +1553,7 @@ private final class Qwen4ExpAttention: Module {
     ) -> MLXArray {
         let B = x.dim(0), S = x.dim(1)
         let past = cache?.offset ?? 0
-        let sparseMask = indexer(x, cache: cache, rotaryContext: rotaryContext)
+        let sparseSelection = indexer(x, cache: cache, rotaryContext: rotaryContext)
         let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
         // Verify-tile (workplan W2a): the projections are row-independent
         // weight matmuls, so their M dimension may be padded to the NAX tile
@@ -1452,41 +1594,57 @@ private final class Qwen4ExpAttention: Module {
         // `attentionWithCacheUpdate`'s cache-derived mask asks the cache for
         // a mask after `update()` advanced its offset, which double-counts
         // this segment (S=69 produced a bogus [69,138] mask).
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode
-        if S == 1 {
-            // The cache contains no future keys during single-token decode.
-            // Below the QSA budget this is the optimized no-mask SDPA path;
-            // above it, the sparse selector alone is the complete mask.
-            mask = sparseMask.map { .array($0) } ?? .none
-        } else {
-            let keyLength = past + S
-            // Device-side ranges: a host array of the whole context per QSA layer per verify window was
-            // measurable host time on the native-MTP verify path (and grows with the context).
-            let queryPositions = MLXArray.arange(past, past + S, dtype: .int32).reshaped(S, 1)
-            let keyPositions = MLXArray.arange(0, keyLength, dtype: .int32).reshaped(1, keyLength)
-            var causal = MLX.lessEqual(keyPositions, queryPositions).reshaped(1, 1, S, keyLength)
-            if let sparseMask { causal = MLX.logicalAnd(causal, sparseMask) }
-            mask = .array(causal)
-        }
         let attended: MLXArray
-        if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
-            (3...8).contains(S), B == 1, let cache,
-            case .array(let causal) = mask
-        {
+        if S == 1, B == 1, case .indices(let selectedIndices)? = sparseSelection, let cache {
+            // Long-context sparse QSA decode (> indexerBudget tokens): gather ONLY
+            // the <= blockTopK * compressRatio + tailLen selected K/V rows and run
+            // unmasked SDPA in O(1) constant time regardless of context length.
             let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
-            var chunks: [MLXArray] = []
-            for start in stride(from: 0, to: S, by: 2) {
-                let end = min(start + 2, S)
-                chunks.append(MLXFast.scaledDotProductAttention(
-                    queries: query[0..., 0..., start..<end, 0...],
-                    keys: cachedKeys, values: cachedValues, scale: scale,
-                    mask: .array(causal[0..., 0..., start..<end, 0...])))
-            }
-            attended = concatenated(chunks, axis: 2)
+            let gatheredKeys = cachedKeys[0..., 0..., selectedIndices, 0...]
+            let gatheredValues = cachedValues[0..., 0..., selectedIndices, 0...]
+            attended = MLXFast.scaledDotProductAttention(
+                queries: query, keys: gatheredKeys, values: gatheredValues,
+                scale: scale, mask: .none)
         } else {
-            attended = attentionWithCacheUpdate(
-                queries: query, keys: key, values: value, cache: cache,
-                scale: scale, mask: mask)
+            let sparseMask: MLXArray? = {
+                if case .mask(let m)? = sparseSelection { return m }
+                return nil
+            }()
+            let mask: MLXFast.ScaledDotProductAttentionMaskMode
+            if S == 1 {
+                // The cache contains no future keys during single-token decode.
+                // Below the QSA budget this is the optimized no-mask SDPA path;
+                // above it, the sparse selector alone is the complete mask.
+                mask = sparseMask.map { .array($0) } ?? .none
+            } else {
+                let keyLength = past + S
+                // Device-side ranges: a host array of the whole context per QSA layer per verify window was
+                // measurable host time on the native-MTP verify path (and grows with the context).
+                let queryPositions = MLXArray.arange(past, past + S, dtype: .int32).reshaped(S, 1)
+                let keyPositions = MLXArray.arange(0, keyLength, dtype: .int32).reshaped(1, keyLength)
+                var causal = MLX.lessEqual(keyPositions, queryPositions).reshaped(1, 1, S, keyLength)
+                if let sparseMask { causal = MLX.logicalAnd(causal, sparseMask) }
+                mask = .array(causal)
+            }
+            if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
+                (3...8).contains(S), B == 1, let cache,
+                case .array(let causal) = mask
+            {
+                let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
+                var chunks: [MLXArray] = []
+                for start in stride(from: 0, to: S, by: 2) {
+                    let end = min(start + 2, S)
+                    chunks.append(MLXFast.scaledDotProductAttention(
+                        queries: query[0..., 0..., start..<end, 0...],
+                        keys: cachedKeys, values: cachedValues, scale: scale,
+                        mask: .array(causal[0..., 0..., start..<end, 0...])))
+                }
+                attended = concatenated(chunks, axis: 2)
+            } else {
+                attended = attentionWithCacheUpdate(
+                    queries: query, keys: key, values: value, cache: cache,
+                    scale: scale, mask: mask)
+            }
         }
         let output = attended.transposed(0, 2, 1, 3).reshaped(B, S, -1)
         Qwen4ExpRowExactCapture.part(captureLayer, "attn.q_roped", query.transposed(0, 2, 1, 3))
@@ -1838,20 +1996,21 @@ enum Qwen4ExpEarlySubmission {
 }
 
 private final class Qwen4ExpTextModel: Module {
-    var hcCombineNormEnabled = RuntimeEnvironment.value("VMLX_QWEN4_HC_COMBINE_NORM") == "1"
+    var hcCombineNormEnabled = RuntimeEnvironment.value("VMLX_QWEN4_HC_COMBINE_NORM") != "0"
     var hcCombineNormCallCount: Int {
         mixer.combineNormCallCount + layers.reduce(0) {
             $0 + $1.attentionResidual.combineNormCallCount + $1.mlpResidual.combineNormCallCount
         }
     }
-    // Qualification-only opt-in; no production default change before live gates.
-    var gdnQKNormEnabled = RuntimeEnvironment.value("VMLX_QWEN4_GDN_QK_NORM") == "1"
+    var gdnQKNormEnabled = RuntimeEnvironment.value("VMLX_QWEN4_GDN_QK_NORM") != "0"
     var gdnQKNormCallCount: Int {
         layers.reduce(0) { $0 + ($1.linearAttention?.qkNormalizationCallCount ?? 0) }
     }
     // Read once per instance, not from ProcessInfo on every layer/token.
     var earlySubmissionEnabled = Qwen4ExpEarlySubmission.parse(
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_EARLY_SUBMIT"))
+    private var verifyEarlySubmissionEnabled = Qwen4ExpEarlySubmission.parse(
+        RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_EARLY_SUBMIT"))
     private var rotaryReuseEnabled = Qwen4ExpEarlySubmission.parse(
         RuntimeEnvironment.value("VMLX_QWEN4_AR_ROTARY_REUSE"))
     private var reportedRotaryReuseShapes: Set<String> = []
@@ -1861,6 +2020,7 @@ private final class Qwen4ExpTextModel: Module {
     struct ForwardResult {
         let mixed: MLXArray
         let preMixer: MLXArray
+        let capturedHiddenStates: [Int: MLXArray]
     }
 
     let config: Qwen4ExpConfiguration
@@ -1887,43 +2047,45 @@ private final class Qwen4ExpTextModel: Module {
         recordPrefixCommitStates: Bool = false,
         positionIds: MLXArray? = nil,
         positionOffset: Int = 0,
-        autoregressive: Bool = false
+        autoregressive: Bool = false,
+        captureLayerIDs: Set<Int> = []
     ) -> ForwardResult {
         let auditDTypes = Qwen4ExpDTypeTrace.claimTextAudit()
-        let fuseHCCombineNorm = Qwen4ExpEarlySubmission.allows(
-            enabled: hcCombineNormEnabled, shape: inputIds.shape,
-            autoregressive: autoregressive, recordingPrefix: recordPrefixCommitStates,
-            externalPLE: pleEmbeddings != nil, compiledTrace: CompiledDecodeTrace.isActive)
-        let fuseGDNQKNorm = Qwen4ExpEarlySubmission.allows(
-            enabled: gdnQKNormEnabled, shape: inputIds.shape,
-            autoregressive: autoregressive, recordingPrefix: recordPrefixCommitStates,
-            externalPLE: pleEmbeddings != nil, compiledTrace: CompiledDecodeTrace.isActive)
-        let verifyEarlySubmit = inputIds.ndim == 2 && inputIds.dim(0) == 1
-            && (2...8).contains(inputIds.dim(1))
+        let singleBatch = inputIds.ndim == 2 && inputIds.dim(0) == 1
+        let seqLen = singleBatch ? inputIds.dim(1) : 0
+        let fuseHCCombineNorm = hcCombineNormEnabled && singleBatch && seqLen >= 1
+            && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
+        let fuseGDNQKNorm = gdnQKNormEnabled && singleBatch && seqLen >= 1
+            && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
+        let verifyEarlySubmit = singleBatch
+            && (2...8).contains(seqLen)
             && FlashVerificationScope.usesRowExactVerification(
                 inputShape: inputIds.shape + [config.base.textConfiguration.hiddenSize],
                 site: "early")
             && recordPrefixCommitStates && pleEmbeddings == nil
             && !CompiledDecodeTrace.isActive
-        let earlySubmit = verifyEarlySubmit || Qwen4ExpEarlySubmission.allows(
+        let dflashVerifyEarlySubmit = verifyEarlySubmissionEnabled && singleBatch
+            && (2...16).contains(seqLen) && !recordPrefixCommitStates
+            && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
+        let earlySubmit = verifyEarlySubmit || dflashVerifyEarlySubmit || Qwen4ExpEarlySubmission.allows(
             enabled: earlySubmissionEnabled, shape: inputIds.shape,
             autoregressive: autoregressive, recordingPrefix: recordPrefixCommitStates,
             externalPLE: pleEmbeddings != nil, compiledTrace: CompiledDecodeTrace.isActive)
-        let rotaryContext = Qwen4ExpEarlySubmission.allows(
-            enabled: rotaryReuseEnabled, shape: inputIds.shape,
-            autoregressive: autoregressive, recordingPrefix: recordPrefixCommitStates,
-            externalPLE: pleEmbeddings != nil, compiledTrace: CompiledDecodeTrace.isActive)
+        let rotaryContext = (rotaryReuseEnabled && singleBatch && seqLen >= 1
+            && positionIds == nil && !CompiledDecodeTrace.isActive)
             ? Qwen4ExpRotaryContext() : nil
         if earlySubmit, !reportedEarlySubmit {
             reportedEarlySubmit = true
-            NSLog("[Qwen4Exp] early-submit active stride=1 rows=%d scope=%@ layers=%d caller_stream=1 outer_compile=0 admitted=ar_s1+flash_verify_s2_8",
-                inputIds.dim(1), verifyEarlySubmit ? "flash_verify" : "ar", layers.count)
+            NSLog("[Qwen4Exp] early-submit active stride=1 rows=%d scope=%@ layers=%d caller_stream=1 outer_compile=0 admitted=ar_s1+verify_s2_16",
+                inputIds.dim(1), verifyEarlySubmit ? "flash_verify" : (dflashVerifyEarlySubmit ? "dflash_verify" : "ar"), layers.count)
         }
+        let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
         var plePrefetches: [Int: Qwen4ExpPLE.Prefetch] = [:]
         for (index, layer) in layers.enumerated() {
             if pleEmbeddings?[index] == nil, let ple = layer.ple {
                 plePrefetches[index] = ple.prefetch(
-                    inputIds: inputIds, cache: cache?[index] as? MambaCache)
+                    inputIds: inputIds, cache: cache?[index] as? MambaCache,
+                    preferBFloat16: preferBFloat16PLE)
             }
         }
         var hidden = embeddings ?? embedding(inputIds)
@@ -1936,6 +2098,8 @@ private final class Qwen4ExpTextModel: Module {
         let computeEmbeddingDType = hidden.dtype
         var layerDTypes: [DType] = []
         if auditDTypes { layerDTypes.reserveCapacity(layers.count) }
+        var captured: [Int: MLXArray] = [:]
+        if !captureLayerIDs.isEmpty { captured.reserveCapacity(captureLayerIDs.count) }
         hidden = tiled(hidden, repetitions: [1, 1, config.extras.hcCount])
         var normalizedNext: MLXArray?
         for (index, layer) in layers.enumerated() {
@@ -1954,6 +2118,19 @@ private final class Qwen4ExpTextModel: Module {
                 nextMixer: fuseHCCombineNorm ? nextMixer : nil)
             hidden = result.hidden
             normalizedNext = result.normalizedNext
+            if captureLayerIDs.contains(index) {
+                // DFlash2 taps each requested target layer's completed output, contracted
+                // across the `hcCount` hyper-connection streams by unweighted FP32 mean
+                // (matching SpecForge/SGLang qwen4_exp / glm5_next `hc_contract`).
+                let contracted = hidden
+                    .reshaped(
+                        hidden.dim(0), hidden.dim(1), config.extras.hcCount,
+                        config.base.textConfiguration.hiddenSize)
+                    .asType(.float32)
+                    .mean(axis: -2)
+                    .asType(hidden.dtype)
+                captured[index] = contracted
+            }
             if Qwen4ExpRowExactCapture.enabled { Qwen4ExpRowExactCapture.layers.append(hidden) }
             if earlySubmit {
                 if let normalizedNext { asyncEval(hidden, normalizedNext) }
@@ -1983,7 +2160,7 @@ private final class Qwen4ExpTextModel: Module {
                 layerDTypes: layerDTypes, finalMixer: result.dtype,
                 declared: config.declaredComputeDType)
         }
-        return ForwardResult(mixed: result, preMixer: hidden)
+        return ForwardResult(mixed: result, preMixer: hidden, capturedHiddenStates: captured)
     }
 
     func callAsFunction(
@@ -2006,8 +2183,26 @@ protocol Qwen4ExpModelDirectoryConfigurable: AnyObject {
 public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurable,
     SafetensorsLoadKeyExcluding, NativeMTPModel, NativeMTPAutoregressiveBackboneModel,
     NativeMTPPromptPrimingModel, PrefixCacheInvariantModel, DFlash2StagedVerifyRollbackModel,
-    CompiledDecodeExternalInputModel, ModalityBearing, ModelComponentMapping
+    HiddenStateCaptureModel, TokenEmbedderModel, DFlash2MediaPrefillModel,
+    ToolCallTurnStopTokenModel, CompiledDecodeExternalInputModel, ModalityBearing,
+    ModelComponentMapping, LaneQMMTargetPolicy
 {
+    /// Keep raw packed weights untiled so fused S=1 AR paths (`compiledDecodeTail`,
+    /// `sharedExpertRowsF16Metadata`) keep reading raw MLX layout with zero weight copies,
+    /// while multi-row DFlash2 verify (`S >= 4`) runs Metal 4 NAX `LaneQMM` with packed
+    /// `float16` scales (~115 MB across 262 non-expert q8/g64 projections).
+    public var laneQMMTiled: Bool { false }
+    public var laneQMMUntiledMinRows: Int { 4 }
+    public var laneQMMPackedScales: Bool { true }
+    /// Last M-RoPE media delta computed by `dflash2MediaPrefill` (per-cache delta still lives on
+    /// `QSAKVCache.mediaPositionOffset` so multi-cache / restore flows stay cache-scoped).
+    private var lastDFlash2MediaRopeDelta: Int = 0
+
+    /// Qwen4 templates render assistant tool-call turns back with their closing `<|im_end|>`
+    /// stop token (`248046`) and preserve reasoning + tool-call tokens across tool loops
+    /// (`preserve_thinking = true` by default). Persisting the post-tool-call SSD checkpoint lets
+    /// tool-response turns restore past the generated thinking and tool call instead of re-prefilling.
+    public var toolCallTurnStopTokenIds: Set<Int> { [248_046] }
     /// QSA index selection and its path-dependent cache currently require a
     /// single sequence. Keep concurrent requests queued until a B-wide QSA
     /// cache/indexer contract is implemented and proven.
@@ -2342,10 +2537,43 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             + MLXArray(prefixOffset + prefixDelta).asType(positionIds.dtype)
         setRopeDelta(prefixDelta + deltas.reshaped(-1)[0].item(Int.self), for: cache)
 
-        let headInput = textModel(
-            inputIds, embeddings: mergedEmbeddings, cache: cache,
-            positionIds: continuedPositions)
-        return .logits(LMOutput(logits: projectToLogits(headInput)))
+        let total = inputIds.dim(1)
+        let step = max(1, windowSize ?? 512)
+        if total <= step {
+            let headInput = textModel(
+                inputIds, embeddings: mergedEmbeddings, cache: cache,
+                positionIds: continuedPositions)
+            PrefillProgressReporter.reportCompletedUnits(total)
+            return .logits(LMOutput(logits: projectToLogits(headInput)))
+        }
+
+        // Chunk long media prefills (high-res images / multi-frame video) to bound peak activation
+        // memory and report real progress during long first-token waits.
+        MLX.eval(mergedEmbeddings, continuedPositions)
+        var offset = 0
+        var lastHeadInput: MLXArray?
+        while offset < total {
+            try Task.checkCancellation()
+            let end = min(total, offset + step)
+            let chunkIds = inputIds[0..., offset ..< end]
+            let chunkEmbeds = mergedEmbeddings[0..., offset ..< end, 0...]
+            let chunkPositions = continuedPositions[0..., 0..., offset ..< end]
+            let headInput = textModel(
+                chunkIds, embeddings: chunkEmbeds, cache: cache,
+                positionIds: chunkPositions)
+            if end == total {
+                lastHeadInput = headInput[0..., (end - offset - 1)..., 0...]
+            } else {
+                MLX.eval(cache)
+                MLX.Memory.clearCache()
+            }
+            offset = end
+            PrefillProgressReporter.reportCompletedUnits(offset)
+        }
+        guard let lastHeadInput else {
+            throw VLMError.processing("qwen4_exp empty media prompt")
+        }
+        return .logits(LMOutput(logits: projectToLogits(lastHeadInput)))
     }
 
     /// Fixed per-modality scatter: rows [0, imageRowCount) are image-batch
@@ -2445,7 +2673,146 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         return projectToLogits(forward.mixed)
     }
 
-    private func projectToLogits(_ headInput: MLXArray) -> MLXArray {
+    // MARK: - HiddenStateCaptureModel, TokenEmbedderModel & DFlash2MediaPrefillModel
+
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]?,
+        captureLayerIDs: Set<Int>
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        let forward = textModel.forward(
+            inputs, cache: cache, positionOffset: ropeDelta(for: cache),
+            autoregressive: inputs.dim(1) == 1, captureLayerIDs: captureLayerIDs)
+        return (projectToLogits(forward.mixed), forward.capturedHiddenStates)
+    }
+
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]?,
+        captureLayerIDs: Set<Int>,
+        recordPrefixCommitStates: Bool
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        let forward = textModel.forward(
+            inputs, cache: cache, recordPrefixCommitStates: recordPrefixCommitStates,
+            positionOffset: ropeDelta(for: cache), autoregressive: inputs.dim(1) == 1,
+            captureLayerIDs: captureLayerIDs)
+        return (projectToLogits(forward.mixed), forward.capturedHiddenStates)
+    }
+
+    public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public func embed(_ tokenIds: MLXArray) -> MLXArray {
+        let raw = textModel.embedding(tokenIds)
+        if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {
+            return raw.asType(computeDType)
+        }
+        return raw
+    }
+
+    public var dflash2SupportsRestoredMediaSuffix: Bool { true }
+
+    public var dflash2PositionDelta: Int { lastDFlash2MediaRopeDelta }
+
+    public func dflash2ResetPositionState() {
+        lastDFlash2MediaRopeDelta = 0
+    }
+
+    public func dflash2MediaPrefill(
+        _ input: LMInput, cache: [KVCache], captureLayerIDs: Set<Int>, stepSize: Int,
+        restoredPrefix: Int, boundary: Int?, onBoundary: () -> Void,
+        onChunk: ([Int: MLXArray]) -> Void
+    ) throws -> MLXArray {
+        let inputIds = input.text.tokens
+        guard let visionModel else {
+            throw VLMError.processing("qwen4_exp media prefill requires the vision tower")
+        }
+        let visionDType = visionModel.patchEmbed.proj.weight.dtype
+        var pixelParts: [MLXArray] = []
+        var imageFrames: [THW]?
+        var videoFrames: [THW]?
+        if let image = input.image {
+            pixelParts.append(image.pixels.asType(visionDType))
+            imageFrames = image.frames
+        }
+        if let video = input.video {
+            pixelParts.append(video.pixels.asType(visionDType))
+            videoFrames = video.frames
+        }
+        var frames: [THW] = []
+        if let imageFrames { frames.append(contentsOf: imageFrames) }
+        if let videoFrames { frames.append(contentsOf: videoFrames) }
+        guard !pixelParts.isEmpty, !frames.isEmpty else {
+            throw VLMError.processing("qwen4_exp media prefill without image or video pixels")
+        }
+
+        let total = inputIds.dim(1)
+        let start = Swift.max(0, Swift.min(restoredPrefix, total - 1))
+        let textEmbeds = textModel.embedding(inputIds)
+        let embeddings: MLXArray
+        let suffixTokens = inputIds[0..., start...].reshaped(-1).asArray(Int.self)
+        if start > 0, !input.cacheHitSuffixContainsMediaPlaceholder(suffixTokens) {
+            embeddings = textEmbeds
+        } else {
+            let (visionHidden, _) = visionModel(concatenated(pixelParts), gridTHW: frames)
+            let mergeSize = config.base.visionConfiguration?.spatialMergeSize ?? 1
+            let divisor = Swift.max(1, mergeSize * mergeSize)
+            let imageRowCount = (imageFrames ?? []).reduce(0) { $0 + $1.product / divisor }
+            embeddings = try Self.scatterMediaFeatures(
+                features: visionHidden.asType(textEmbeds.dtype),
+                imageRowCount: imageRowCount,
+                inputEmbeds: textEmbeds,
+                inputIds: inputIds,
+                imageTokenId: config.base.imageTokenIndex,
+                videoTokenId: config.base.videoTokenIndex)
+        }
+
+        let mergeSize = config.base.visionConfiguration?.spatialMergeSize ?? 1
+        let (positions, deltas) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: inputIds,
+            imageGridTHW: imageFrames,
+            videoGridTHW: videoFrames,
+            spatialMergeSize: mergeSize,
+            imageTokenId: config.base.imageTokenIndex,
+            videoTokenId: config.base.videoTokenIndex,
+            visionStartTokenId: config.base.visionStartTokenId,
+            attentionMask: nil)
+        let delta = deltas.reshaped(-1)[0].item(Int.self)
+        setRopeDelta(delta, for: cache)
+        lastDFlash2MediaRopeDelta = delta
+
+        MLX.eval(embeddings, positions)
+        let step = Swift.max(1, stepSize)
+        var offset = start
+        var lastLogits: MLXArray?
+        while offset < total {
+            try Task.checkCancellation()
+            var end = Swift.min(total, offset + step)
+            if let boundary, offset < boundary, end > boundary { end = boundary }
+            let forward = textModel.forward(
+                inputIds[0..., offset ..< end],
+                embeddings: embeddings[0..., offset ..< end, 0...],
+                cache: cache,
+                positionIds: positions[0..., 0..., offset ..< end],
+                captureLayerIDs: captureLayerIDs)
+            onChunk(forward.capturedHiddenStates)
+            if end == boundary {
+                MLX.eval(cache)
+                onBoundary()
+            }
+            if end == total {
+                lastLogits = projectToLogits(forward.mixed[0..., (end - offset - 1)..., 0...])
+            } else {
+                MLX.eval(cache)
+                MLX.Memory.clearCache()
+            }
+            offset = end
+            PrefillProgressReporter.reportCompletedUnits(offset)
+        }
+        guard let lastLogits else { throw VLMError.processing("qwen4_exp empty media prompt") }
+        return lastLogits
+    }
+
+    public func projectToLogits(_ headInput: MLXArray) -> MLXArray {
         // Verify-tile (workplan W2a): at verify width every lm_head row costs
         // a full qmv stream of the 5120x248320 head; padding M to the NAX
         // tile streams it once for all rows. Off by default.

@@ -150,6 +150,7 @@ public enum VLMTypeRegistry {
             return try Qwen35(configuration, requesting: requesting)
         },
         "qwen4_exp": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
+        "qwen4_moe": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "muse_glimmer": createSelecting(MuseGlimmerConfiguration.self, MuseGlimmer.init(_:requesting:)),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
@@ -294,6 +295,8 @@ public enum VLMProcessorTypeRegistry {
         "Qwen2_5_VLProcessor": create(
             Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
         "Qwen3VLProcessor": create(
+            Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
+        "Qwen4VLProcessor": create(
             Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
         "MiniCPMV47Processor": create(
             MiniCPMV47ProcessorConfiguration.self, MiniCPMV47Processor.init),

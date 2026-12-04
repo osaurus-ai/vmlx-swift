@@ -17,6 +17,19 @@ import MLXLMCommon
 enum Qwen4ExpQSA {
     private static let decodeMaskEnabled =
         RuntimeEnvironment.value("VMLX_QSA_DECODE_MASK") != "0"
+    static let sparseGatherEnabled =
+        RuntimeEnvironment.value("VMLX_QSA_SPARSE_GATHER") != "0"
+
+    /// Result of QSA sparse selection for attention.
+    /// - `indices`: compact `[K_sel]` Int32 token indices for `S == 1, B == 1`
+    ///   decode (length `<= blockTopK * compressRatio + compressRatio - 1`),
+    ///   allowing O(1) K/V gather + unmasked SDPA instead of O(keyLen) masked SDPA.
+    /// - `mask`: boolean `[B, 1, T, keyLen]` attention mask for `S > 1` or when
+    ///   sparse gather is disabled.
+    enum Selection {
+        case indices(MLXArray)
+        case mask(MLXArray)
+    }
 
     #if canImport(Metal)
     // One SIMD group owns a block. Lanes test disjoint selected IDs, then
@@ -46,6 +59,51 @@ enum Qwen4ExpQSA {
             "[Qwen4Exp] qsa_decode_mask=active score_math=unchanged selection=unchanged\n".utf8))
     }()
     #endif
+
+    /// Selects either compact sparse token indices (`S == 1, B == 1`) for O(1)
+    /// K/V gather + unmasked SDPA, or a boolean mask (`S > 1`). Returns `nil`
+    /// when `maxCompleteBlocks <= blockTopK` (plain causal/unmasked attention).
+    static func select(
+        query: MLXArray,
+        pooledKeys: MLXArray,
+        pastLen: Int,
+        compressRatio: Int,
+        blockTopK: Int,
+        keyLen: Int,
+        useSparseGather: Bool? = nil,
+        useDecodeMask: Bool? = nil
+    ) -> Selection? {
+        let seqLen = query.dim(2)
+        let maxCompleteBlocks = keyLen / compressRatio
+        guard maxCompleteBlocks > blockTopK else { return nil }
+
+        if (useSparseGather ?? sparseGatherEnabled),
+            query.dim(0) == 1, seqLen == 1, pastLen + 1 == keyLen
+        {
+            var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
+            scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
+            scores = scores / sqrt(Float(query.dim(3)))
+            let selectedBlocks = argPartition(scores, kth: -blockTopK, axis: -1)[
+                0, 0, (-blockTopK)...]
+            let blockOffsets = MLXArray((0 ..< compressRatio).map(Int32.init))
+                .reshaped(1, compressRatio)
+            let blockTokens = (
+                selectedBlocks.reshaped(blockTopK, 1) * Int32(compressRatio) + blockOffsets
+            ).reshaped(-1)
+            let tailStart = maxCompleteBlocks * compressRatio
+            if tailStart < keyLen {
+                let tailTokens = MLXArray((tailStart ..< keyLen).map(Int32.init))
+                return .indices(concatenated([blockTokens, tailTokens], axis: 0))
+            }
+            return .indices(blockTokens)
+        }
+
+        return selectedTokenMask(
+            query: query, pooledKeys: pooledKeys, pastLen: pastLen,
+            compressRatio: compressRatio, blockTopK: blockTopK, keyLen: keyLen,
+            useDecodeMask: useDecodeMask
+        ).map(Selection.mask)
+    }
 
     /// Boolean attention mask [B, 1, T, keyLen] from indexer scores.
     ///

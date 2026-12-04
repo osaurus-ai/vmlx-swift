@@ -513,8 +513,10 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .xmlFunction
         }
 
-        // Qwen3-Next family (qwen3_next, etc.)
-        if normalized.hasPrefix("qwen3_next") || compact.hasPrefix("qwen3next") {
+        // Qwen3-Next & Qwen4 families (qwen3_next, qwen4_moe, qwen4_exp, etc.)
+        if normalized.hasPrefix("qwen3_next") || compact.hasPrefix("qwen3next")
+            || normalized.hasPrefix("qwen4") || compact.hasPrefix("qwen4")
+        {
             return .xmlFunction
         }
 
@@ -740,7 +742,7 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         // Qwen 3.5 / 3.6 family — XML-style <tool_call>…</tool_call>
         // (vLLM ecosystem names `qwen3_coder` / `qwen3_coder_xml` aliased here).
         case "qwen", "qwen3", "qwen3_5", "qwen35", "qwen3_6", "qwen36",
-            "qwen3_coder", "qwen3_coder_xml":
+            "qwen3_coder", "qwen3_coder_xml", "qwen4", "qwen4_moe", "qwen4_exp":
             return .xmlFunction
         // StepFun Step 3.5 / 3.7 parser aliases. JANG
         // Step 3.7 VLM bundles stamp `tool_parser = "step3p5"` because the

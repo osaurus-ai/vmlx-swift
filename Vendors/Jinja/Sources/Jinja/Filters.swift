@@ -197,8 +197,8 @@ public enum Filters {
             return defaultValue
         }
 
-        // If boolean is true and input is false, return default value
-        if boolean, input == false {
+        // If boolean is true and input is falsy, return default value (matches Jinja2 `default(v, true)`)
+        if boolean, !input.isTruthy {
             return defaultValue
         }
 

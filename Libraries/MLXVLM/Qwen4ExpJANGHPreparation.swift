@@ -14,7 +14,8 @@ struct Qwen4ExpJANGHPreparation {
     /// folder-name substring. Once declared, malformed metadata is an error, not an affine fallback.
     static func loadIfDeclared(directory: URL, configurationData: Data) throws -> Self? {
         guard let root = try? JSONSerialization.jsonObject(with: configurationData) as? [String: Any],
-              root["model_type"] as? String == "qwen4_exp" else { return nil }
+              let modelType = root["model_type"] as? String,
+              modelType == "qwen4_exp" || modelType == "qwen4_moe" else { return nil }
         let sidecarURL = directory.appendingPathComponent("jang_config.json")
         let sidecar = FileManager.default.fileExists(atPath: sidecarURL.path)
             ? try Data(contentsOf: sidecarURL) : nil
@@ -28,6 +29,8 @@ struct Qwen4ExpJANGHPreparation {
         // quantization decoder, which (correctly) refuses `mode: jangtq2` before the partition
         // has replaced the custom modules with `false`.
         guard let root = try JSONSerialization.jsonObject(with: configurationData) as? [String: Any],
+              let modelType = root["model_type"] as? String,
+              modelType == "qwen4_exp" || modelType == "qwen4_moe",
               let text = root["text_config"] as? [String: Any],
               let hidden = text["hidden_size"] as? Int, let inter = text["moe_intermediate_size"] as? Int,
               let experts = text["num_experts"] as? Int, let layers = text["num_hidden_layers"] as? Int,
@@ -37,7 +40,7 @@ struct Qwen4ExpJANGHPreparation {
         else { throw Qwen4ExpJANGHError.invalidCustomTensorExclusions }
         banks = try JANGHModelPreparation(
             directory: directory, configuration: configurationData, sidecar: sidecar,
-            layout: .init(modelType: "qwen4_exp", hiddenSize: hidden, intermediateSize: inter,
+            layout: .init(modelType: modelType, hiddenSize: hidden, intermediateSize: inter,
                           expertCount: experts, sparseLayers: Set(0 ..< layers), routesPerToken: topK))
     }
 

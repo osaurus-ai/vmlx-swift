@@ -66,9 +66,11 @@ struct Qwen4ExpGDNQKNormTests {
     func unsupportedFallback() throws {
         try MLXMetalTestLock.withLock {
             let kernel = Qwen4ExpGDNQKNorm(heads: 3, headDimension: 128)
-            for shape in [[1, 2, 768], [2, 1, 768], [1, 1, 767], [768]] {
+            for shape in [[2, 1, 768], [1, 1, 767], [768]] {
                 #expect(kernel(MLXArray.zeros(shape, dtype: .bfloat16)) == nil)
             }
+            // Multi-row B=1 sequences (verify/prefill) are now admitted directly.
+            #expect(kernel(MLXArray.zeros([1, 2, 768], dtype: .bfloat16)) != nil)
             #expect(kernel(MLXArray.zeros([1, 1, 768], dtype: .float32)) == nil)
             for width in [16, 96, 192, 8192] {
                 #expect(!Qwen4ExpGDNQKNorm.eligible(
