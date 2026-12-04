@@ -570,10 +570,12 @@ enum GraniteDoclingLanguage {
     /// reproduce, bit for bit, the one-token decode step at its position. A multi-row call lets MLX choose other
     /// kernels (gemm or qmm instead of gemv or qmv), with another reduction order, so each row is computed with
     /// the call a decode step makes. On the GPU, affine-quantized weights stream once for all rows through
-    /// `RowExactAffineQMV`, admitted per shape only when it equals those per-row calls bit for bit; anything else
-    /// makes the per-row calls. Outside the verify scope this is `call(x)`.
+    /// `RowExactAffineQMV`, and a dense `[N, K]` weight (`dense`, the operand of `x @ denseᵀ`) through
+    /// `RowExactDenseGEMV`, each admitted per shape only when it equals those per-row calls bit for bit; anything
+    /// else makes the per-row calls. Outside the verify scope this is `call(x)`.
     static func rowExact(
-        _ x: MLXArray, site: String, affine: AffineWeight? = nil, _ call: (MLXArray) -> MLXArray
+        _ x: MLXArray, site: String, affine: AffineWeight? = nil, dense: MLXArray? = nil,
+        _ call: (MLXArray) -> MLXArray
     ) -> MLXArray {
         guard x.ndim == 3, FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: site)
         else { return call(x) }
@@ -594,11 +596,16 @@ enum GraniteDoclingLanguage {
         {
             return y.reshaped(1, rows, -1)
         }
+        if onGPU, let dense, let y = RowExactDenseGEMV.project(flat, weight: dense, reference: perRow) {
+            return y.reshaped(1, rows, -1)
+        }
         return perRow(flat).reshaped(1, rows, -1)
     }
 
     static func project(_ linear: Linear, _ x: MLXArray, site: String) -> MLXArray {
-        rowExact(x, site: site, affine: AffineWeight(linear)) { linear($0) }
+        // Only a plain, bias-free Linear is `x @ weightᵀ` (a QuantizedLinear or an adapter subclass is not).
+        let dense = type(of: linear) == Linear.self && linear.bias == nil ? linear.weight : nil
+        return rowExact(x, site: site, affine: AffineWeight(linear), dense: dense) { linear($0) }
     }
 
     final class Attention: Module {
@@ -774,7 +781,10 @@ enum GraniteDoclingLanguage {
                     weight: $0.weight, scales: $0.scales, biases: $0.biases, groupSize: $0.groupSize,
                     bits: $0.bits, mode: $0.mode)
             }
-            return GraniteDoclingLanguage.rowExact(hidden, site: "logits", affine: affine) { embedding.asLinear($0) }
+            let dense = type(of: embedding) == Embedding.self ? embedding.weight : nil
+            return GraniteDoclingLanguage.rowExact(hidden, site: "logits", affine: affine, dense: dense) {
+                embedding.asLinear($0)
+            }
         }
 
         func logits(_ hidden: MLXArray) -> MLXArray {
