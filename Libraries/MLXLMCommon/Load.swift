@@ -863,6 +863,16 @@ public func loadWeights(
             }
         }
     }
+    // MTP heads shipped as a nested drafter folder (mlx-vlm's split layout, Granite Docling v2).
+    if loadPreservedMTP, let nested = model as? any NativeMTPNestedDrafterModel,
+        let drafter = try NativeMTPNestedDrafter.load(at: modelDirectory, model: nested)
+    {
+        for (name, weight) in drafter {
+            guard weights.updateValue(weight, forKey: name) == nil else {
+                throw JangLoaderError.invalidConfig("MTP drafter tensor \(name) is also in the target's shards")
+            }
+        }
+    }
     weights = model.sanitize(weights: weights, metadata: metadata)
 
     // The Prism v2 runtime expects FP16 inference even though its source norms

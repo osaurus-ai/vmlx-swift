@@ -542,6 +542,62 @@ enum GraniteDoclingVision {
 enum GraniteDoclingLanguage {
     typealias Configuration = GraniteDoclingConfiguration.TextConfiguration
 
+    /// An affine-quantized weight with group biases, as `RowExactAffineQMV` takes it.
+    struct AffineWeight {
+        let weight: MLXArray
+        let scales: MLXArray
+        let biases: MLXArray
+        let groupSize: Int
+        let bits: Int
+
+        init?(weight: MLXArray, scales: MLXArray, biases: MLXArray?, groupSize: Int, bits: Int,
+              mode: QuantizationMode)
+        {
+            guard mode == .affine, let biases else { return nil }
+            (self.weight, self.scales, self.biases) = (weight, scales, biases)
+            (self.groupSize, self.bits) = (groupSize, bits)
+        }
+
+        init?(_ linear: Linear) {
+            guard let q = linear as? QuantizedLinear, q.bias == nil else { return nil }
+            self.init(
+                weight: q.weight, scales: q.scales, biases: q.biases, groupSize: q.groupSize, bits: q.bits,
+                mode: q.mode)
+        }
+    }
+
+    /// Native MTP's output law: inside its verify forward (`FlashVerificationScope`, 2...8 rows) every row must
+    /// reproduce, bit for bit, the one-token decode step at its position. A multi-row call lets MLX choose other
+    /// kernels (gemm or qmm instead of gemv or qmv), with another reduction order, so each row is computed with
+    /// the call a decode step makes. Affine-quantized weights stream once for all rows through
+    /// `RowExactAffineQMV`, admitted per shape only when it equals those per-row calls bit for bit; anything else
+    /// makes the per-row calls. Outside the verify scope this is `call(x)`.
+    static func rowExact(
+        _ x: MLXArray, site: String, affine: AffineWeight? = nil, _ call: (MLXArray) -> MLXArray
+    ) -> MLXArray {
+        guard x.ndim == 3, FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: site)
+        else { return call(x) }
+        let rows = x.dim(1)
+        let flat = x.reshaped(rows, x.dim(2))
+        func perRow(_ input: MLXArray) -> MLXArray {
+            concatenated(
+                (0 ..< rows).map { call(input[$0 ..< ($0 + 1)].reshaped(1, 1, -1)).reshaped(1, -1) },
+                axis: 0)
+        }
+        if let affine,
+            let y = RowExactAffineQMV.project(
+                flat, weight: affine.weight, scales: affine.scales, biases: affine.biases,
+                groupSize: affine.groupSize, bits: affine.bits, reference: perRow)
+        {
+            return y.reshaped(1, rows, -1)
+        }
+        return perRow(flat).reshaped(1, rows, -1)
+    }
+
+    static func project(_ linear: Linear, _ x: MLXArray, site: String) -> MLXArray {
+        rowExact(x, site: site, affine: AffineWeight(linear)) { linear($0) }
+    }
+
     final class Attention: Module {
         let heads: Int
         let kvHeads: Int
@@ -572,14 +628,32 @@ enum GraniteDoclingLanguage {
             _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
         ) -> MLXArray {
             let (b, l) = (x.dim(0), x.dim(1))
-            var q = qProj(x).reshaped(b, l, heads, -1).transposed(0, 2, 1, 3)
-            var k = kProj(x).reshaped(b, l, kvHeads, -1).transposed(0, 2, 1, 3)
-            let v = vProj(x).reshaped(b, l, kvHeads, -1).transposed(0, 2, 1, 3)
+            var q = GraniteDoclingLanguage.project(qProj, x, site: "proj").reshaped(b, l, heads, -1).transposed(0, 2, 1, 3)
+            var k = GraniteDoclingLanguage.project(kProj, x, site: "proj").reshaped(b, l, kvHeads, -1).transposed(0, 2, 1, 3)
+            let v = GraniteDoclingLanguage.project(vProj, x, site: "proj").reshaped(b, l, kvHeads, -1).transposed(0, 2, 1, 3)
             q = applyRotaryPosition(rope, to: q, cache: cache)
             k = applyRotaryPosition(rope, to: k, cache: cache)
-            let out = attentionWithCacheUpdate(
-                queries: q, keys: k, values: v, cache: cache, scale: scale, mask: mask)
-            return oProj(out.transposed(0, 2, 1, 3).reshaped(b, l, -1))
+            let out: MLXArray
+            if let cache, type(of: cache) == KVCacheSimple.self, b == 1,
+                FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
+            {
+                // Verify rows: each row attends over the keys up to its own position, unmasked, as the
+                // decode step at that position does.
+                let prefix = cache.offset
+                let (keys, values) = cache.update(keys: k, values: v)
+                out = concatenated(
+                    (0 ..< l).map { row in
+                        MLXFast.scaledDotProductAttention(
+                            queries: q[0..., 0..., row ..< (row + 1), 0...],
+                            keys: keys[0..., 0..., ..<(prefix + row + 1), 0...],
+                            values: values[0..., 0..., ..<(prefix + row + 1), 0...],
+                            scale: scale, mask: .none)
+                    }, axis: 2)
+            } else {
+                out = attentionWithCacheUpdate(
+                    queries: q, keys: k, values: v, cache: cache, scale: scale, mask: mask)
+            }
+            return GraniteDoclingLanguage.project(oProj, out.transposed(0, 2, 1, 3).reshaped(b, l, -1), site: "proj")
         }
     }
 
@@ -595,7 +669,11 @@ enum GraniteDoclingLanguage {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            GraniteDoclingLanguage.project(
+                down,
+                silu(GraniteDoclingLanguage.project(gate, x, site: "proj"))
+                    * GraniteDoclingLanguage.project(up, x, site: "proj"),
+                site: "proj")
         }
     }
 
@@ -680,9 +758,128 @@ enum GraniteDoclingLanguage {
             _ inputs: MLXArray?, inputEmbedding: MLXArray? = nil, cache: [KVCache]?,
             deepstack: DeepStack? = nil
         ) -> MLXArray {
-            let h = model(inputs, inputEmbedding: inputEmbedding, cache: cache, deepstack: deepstack)
-            let logits = lmHead.map { $0(h) } ?? model.embedTokens.asLinear(h)
-            return logits / logitsScaling
+            logits(model(inputs, inputEmbedding: inputEmbedding, cache: cache, deepstack: deepstack))
+        }
+
+        /// The vocabulary projection of normalized hidden states, before the division by
+        /// logits_scaling. The MTP heads draft from it undivided.
+        func project(_ hidden: MLXArray) -> MLXArray {
+            if let lmHead { return GraniteDoclingLanguage.project(lmHead, hidden, site: "logits") }
+            let embedding = model.embedTokens
+            let affine = (embedding as? QuantizedEmbedding).flatMap {
+                GraniteDoclingLanguage.AffineWeight(
+                    weight: $0.weight, scales: $0.scales, biases: $0.biases, groupSize: $0.groupSize,
+                    bits: $0.bits, mode: $0.mode)
+            }
+            return GraniteDoclingLanguage.rowExact(hidden, site: "logits", affine: affine) { embedding.asLinear($0) }
+        }
+
+        func logits(_ hidden: MLXArray) -> MLXArray {
+            project(hidden) / logitsScaling
+        }
+    }
+}
+
+// MARK: - MTP heads
+
+/// Granite Docling v2's chained MTP heads, a port of mlx-vlm 0.8.2's
+/// `speculative/drafters/granite_docling_mtp`. Head k at position i reads the token t[i + k + 1] and
+/// the output row of head k - 1 at i (the target's normalized hidden state h[i] for head 0), and
+/// predicts t[i + k + 2]. Each head attends to its own earlier positions, so its cache holds a row
+/// for every verified position. Drafting adds k speculative rows to head k; the next commit drops
+/// them.
+enum GraniteDoclingMTP {
+    typealias Configuration = GraniteDoclingConfiguration.TextConfiguration
+
+    /// One Granite decoder layer with an input projection and an output norm.
+    final class Head: Module {
+        let residualMultiplier: Float
+        @ModuleInfo(key: "self_attn") var attention: GraniteDoclingLanguage.Attention
+        @ModuleInfo var mlp: GraniteDoclingLanguage.MLP
+        @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
+        @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+        @ModuleInfo var enorm: RMSNorm
+        @ModuleInfo var hnorm: RMSNorm
+        @ModuleInfo(key: "eh_proj") var ehProj: Linear
+        @ModuleInfo(key: "post_norm") var postNorm: RMSNorm
+
+        init(_ config: Configuration) {
+            let dim = config.hiddenSize
+            residualMultiplier = config.residualMultiplier
+            _attention.wrappedValue = GraniteDoclingLanguage.Attention(config)
+            _mlp.wrappedValue = GraniteDoclingLanguage.MLP(config)
+            _inputLayerNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
+            _postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
+            _enorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
+            _hnorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
+            _ehProj.wrappedValue = Linear(2 * dim, dim, bias: false)
+            _postNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
+        }
+
+        /// `tokens` (1, n, D): the embedded tokens, without the target's embedding multiplier.
+        /// `hidden` (1, n, D): the rows this head reads.
+        func callAsFunction(tokens: MLXArray, hidden: MLXArray, cache: KVCache) -> MLXArray {
+            let x = ehProj(concatenated([enorm(tokens), hnorm(hidden)], axis: -1))
+            let mask = createAttentionMask(h: x, cache: cache)
+            let h = x + attention(inputLayerNorm(x), mask: mask, cache: cache) * residualMultiplier
+            return postNorm(h + mlp(postAttentionLayerNorm(h)) * residualMultiplier)
+        }
+    }
+
+    final class Heads: Module {
+        @ModuleInfo var layers: [Head]
+
+        init(_ config: Configuration) {
+            _layers.wrappedValue = (0 ..< config.numMtpLayers).map { _ in Head(config) }
+        }
+    }
+
+    /// The chain state of one request. It sits after the head caches in `makeNativeMTPCache()`,
+    /// so concurrent requests never share it, and `MLX.eval` of that cache array evaluates its
+    /// rows. It holds no keys or values.
+    final class ChainState: KVCache {
+        /// For head k: the last row of head k - 1 that head k has not read yet.
+        var pending: [MLXArray?]
+        /// For head k: the speculative rows the last draft wrote into its cache.
+        var draftRows: [Int]
+
+        init(heads: Int) {
+            pending = Array(repeating: nil, count: heads)
+            draftRows = Array(repeating: 0, count: heads)
+        }
+
+        var offset: Int { 0 }
+        var maxSize: Int? { nil }
+        var isTrimmable: Bool { true }
+        var state: [MLXArray] {
+            get { [] }
+            set {}
+        }
+        var metaState: [String] {
+            get { [] }
+            set {}
+        }
+
+        func innerState() -> [MLXArray] { pending.compactMap { $0 } }
+
+        func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+            preconditionFailure("the Granite Docling MTP chain state is not an attention cache")
+        }
+
+        @discardableResult
+        func trim(_ n: Int) -> Int { 0 }
+
+        func makeMask(n: Int, windowSize: Int?, returnArray: Bool)
+            -> MLXFast.ScaledDotProductAttentionMaskMode
+        {
+            .none
+        }
+
+        func copy() -> any KVCache {
+            let copy = ChainState(heads: pending.count)
+            copy.pending = pending
+            copy.draftRows = draftRows
+            return copy
         }
     }
 }
@@ -693,6 +890,9 @@ public final class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "vision_model") var visionModel: GraniteDoclingVision.VisionModel
     @ModuleInfo(key: "language_model") var languageModel: GraniteDoclingLanguage.LanguageModel
     @ModuleInfo(key: "density_router") var densityRouter: GraniteDoclingVision.DensityRouter?
+    /// The MTP heads, present when the configuration declares them (text_config.num_mtp_layers);
+    /// their weights come from the bundle's mtp/model.safetensors.
+    @ModuleInfo(key: "mtp") var mtp: GraniteDoclingMTP.Heads?
 
     public let config: GraniteDoclingConfiguration
 
@@ -716,6 +916,9 @@ public final class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         if let hidden = config.densityRouterHiddenSize {
             _densityRouter.wrappedValue = GraniteDoclingVision.DensityRouter(
                 visionHiddenSize: config.visionConfig.hiddenSize, hiddenSize: hidden)
+        }
+        if config.textConfig.numMtpLayers > 0 {
+            _mtp.wrappedValue = GraniteDoclingMTP.Heads(config.textConfig)
         }
     }
 
@@ -906,23 +1109,31 @@ public final class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
                 positions: local, features: (0 ..< rows.dim(1)).map { rows[0..., $0, 0...] })
         }
 
+        // Under native MTP, each window's hidden states also prime the MTP heads, image tokens
+        // included, as the reference drafter takes the whole prompt.
+        let primer = NativeMTPPromptPrimer.current
+        let promptIds = MLXArray(ids.map(Int32.init)).reshaped(1, -1)
+        func window(_ start: Int, _ end: Int) -> MLXArray {
+            let hidden = languageModel.model(
+                nil, inputEmbedding: embeddings[0..., start ..< end, 0...], cache: cache,
+                deepstack: deepstack(from: start, to: end))
+            primer?.fold(hidden: hidden, tokens: promptIds[0..., start ..< end])
+            return hidden
+        }
+
         let count = embeddings.dim(1)
         let step = (windowSize ?? 512) > 0 ? (windowSize ?? 512) : count
         var offset = 0
         while count - offset > step {
             try Task.checkCancellation()
             let end = offset + step
-            _ = languageModel(
-                nil, inputEmbedding: embeddings[0..., offset ..< end, 0...], cache: cache,
-                deepstack: deepstack(from: offset, to: end))
+            _ = window(offset, end)
             eval(cache)
             PrefillProgressReporter.reportCompletedUnits(end)
             offset = end
             MLX.Memory.clearCache()
         }
-        let logits = languageModel(
-            nil, inputEmbedding: embeddings[0..., offset..., 0...], cache: cache,
-            deepstack: deepstack(from: offset, to: count))
+        let logits = languageModel.logits(window(offset, count))
         return .logits(LMOutput(logits: logits, effectivePromptTokens: effective))
     }
 
@@ -939,8 +1150,10 @@ public final class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
         ]
         var sanitized = [String: MLXArray]()
         for (key, value) in weights {
-            // The MTP heads load as a drafter, from mtp/.
-            if key.hasPrefix("mtp.") || key.contains("position_ids") { continue }
+            // The MTP heads arrive as "mtp.layers.N.*" (the loader prefixes mtp/model.safetensors);
+            // a model built without heads drops them.
+            if key.hasPrefix("mtp."), mtp == nil { continue }
+            if key.contains("position_ids") { continue }
             var key = key
             if let (source, target) = prefixes.first(where: { key.hasPrefix($0.0) }) {
                 key = target + key.dropFirst(source.count)
@@ -959,6 +1172,145 @@ public final class GraniteDocling: Module, VLMModel, KVCacheDimensionProvider {
             sanitized[key] = value
         }
         return sanitized
+    }
+}
+
+// MARK: - Native MTP
+
+/// Granite's positions are the cache offsets (1D RoPE), so its native forwards continue after a
+/// media prefill without any position shift, and its prefill primes the heads (`prepare`).
+extension GraniteDocling: NativeMTPChainedDraftModel, NativeMTPAdaptiveCeilingModel,
+    NativeMTPPromptPrimingModel, NativeMTPMediaCapable, NativeMTPNestedDrafterModel
+{
+    public var nativeMTPPrimesMediaPrompts: Bool { true }
+    /// The bundles ship the heads in mtp/ as "layers.N.*"; the model holds them as "mtp.layers.N.*".
+    public var nativeMTPNestedDrafterDirectory: String? { mtp == nil ? nil : "mtp" }
+    public var nativeMTPNestedDrafterPrefix: String { "mtp." }
+    public var nativeMTPAvailable: Bool { mtp != nil }
+    public var nativeMTPUsesChainedDrafts: Bool { mtp != nil }
+    public var nativeMTPChainDepthLimit: Int { mtp?.layers.count ?? 0 }
+    public var nativeMTPAdaptiveDepthCeiling: Int { nativeMTPChainDepthLimit }
+
+    /// One cache per head, then the request's chain state.
+    public func makeNativeMTPCache() -> [KVCache] {
+        guard let mtp else { return [] }
+        return mtp.layers.map { _ in KVCacheSimple() } + [GraniteDoclingMTP.ChainState(heads: mtp.layers.count)]
+    }
+
+    /// Text forward. The hidden states are the normalized ones, which the MTP heads read.
+    public func nativeBackboneForward(_ inputs: MLXArray, cache: [KVCache]?) -> NativeMTPForwardResult {
+        let hidden = languageModel.model(inputs, inputEmbedding: nil, cache: cache, deepstack: nil)
+        return NativeMTPForwardResult(logits: languageModel.logits(hidden), hiddenStates: hidden)
+    }
+
+    /// The verify forward, in the row-exact scope: each of 2...8 rows reproduces its decode step bit for bit
+    /// (`GraniteDoclingLanguage.rowExact`), so greedy native MTP emits exactly what plain decoding emits.
+    public func nativeBackboneMTPVerifyForward(_ inputs: MLXArray, cache: [KVCache]?) -> NativeMTPForwardResult {
+        FlashVerificationScope.withVerification(inputShape: inputs.shape) {
+            nativeBackboneForward(inputs, cache: cache)
+        }
+    }
+
+    /// Commits the pairs and drafts one token with the first head.
+    public func nativeMTPForward(hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache]?)
+        -> NativeMTPForwardResult
+    {
+        var logits = MLXArray(0)
+        let rows = chain(
+            hiddenStates: hiddenStates, nextTokenIds: nextTokenIds, depth: 1, cache: cache ?? []
+        ) { headLogits in
+            logits = headLogits
+            return argMax(headLogits, axis: -1)
+        }.firstHeadRows
+        return NativeMTPForwardResult(logits: logits, hiddenStates: rows)
+    }
+
+    public func nativeMTPPrime(hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache]) {
+        chain(hiddenStates: hiddenStates, nextTokenIds: nextTokenIds, depth: 0, cache: cache) { $0 }
+    }
+
+    @discardableResult
+    public func nativeMTPChainDraft(
+        hiddenStates: MLXArray, nextTokenIds: MLXArray, depth: Int, cache: [KVCache],
+        sample: (MLXArray) -> MLXArray
+    ) -> Int {
+        chain(hiddenStates: hiddenStates, nextTokenIds: nextTokenIds, depth: depth, cache: cache, sample: sample)
+            .forwards
+    }
+
+    /// mlx-vlm's `GraniteDoclingMTPDraftModel._commit`, with this request's state in `cache.last`.
+    @discardableResult
+    private func chain(
+        hiddenStates: MLXArray, nextTokenIds: MLXArray, depth: Int, cache: [KVCache],
+        sample: (MLXArray) -> MLXArray
+    ) -> (forwards: Int, firstHeadRows: MLXArray) {
+        guard let heads = mtp?.layers, cache.count == heads.count + 1,
+            let state = cache.last as? GraniteDoclingMTP.ChainState
+        else {
+            preconditionFailure("Granite Docling MTP needs the caches of makeNativeMTPCache()")
+        }
+        // The last draft's speculative rows go first; these pairs are what verification kept.
+        for (k, rows) in state.draftRows.enumerated() where rows > 0 {
+            cache[k].trim(rows)
+        }
+        state.draftRows = Array(repeating: 0, count: heads.count)
+
+        // The heads embed tokens without the target's embedding multiplier.
+        let embed = languageModel.model.embedTokens
+        var tokens = embed(nextTokenIds.reshaped(1, -1))
+        var rows = hiddenStates.asType(tokens.dtype)
+        var firstHeadRows = rows
+        var drawn: [MLXArray] = []  // the draft tokens, (1, 1) each
+        var draftRows: MLXArray?  // what the head before wrote on its draft positions
+        var forwards = 0
+
+        func draw(_ hidden: MLXArray) {
+            let logits = languageModel.project(hidden[0..., (-1)...])
+            drawn.append(sample(logits).reshaped(1, 1))
+        }
+
+        for (k, head) in heads.enumerated() {
+            if k == 0 {
+                rows = head(tokens: tokens, hidden: rows, cache: cache[0])
+                forwards += 1
+                firstHeadRows = rows
+                if depth > 0 { draw(rows) }
+                continue
+            }
+            // The heads have seen fewer positions than the chain is long.
+            guard rows.dim(1) > 0 else { break }
+            // Head k reads the rows of head k - 1 one position later.
+            let last = rows[0..., (-1)...]
+            if let pending = state.pending[k] {
+                rows = concatenated([pending, rows[0..., ..<(rows.dim(1) - 1)]], axis: 1)
+            } else {
+                rows = rows[0..., ..<(rows.dim(1) - 1)]
+                tokens = tokens[0..., 1...]
+            }
+            state.pending[k] = last
+            if k >= depth {
+                if rows.dim(1) > 0 {
+                    rows = head(tokens: tokens, hidden: rows, cache: cache[k])
+                    forwards += 1
+                }
+                continue
+            }
+            // The draft positions: the pending row, then the draft rows of head k - 1, reading
+            // the draft tokens so far.
+            let verified = rows.dim(1)
+            let inputRows = [rows, last] + (draftRows.map { [$0] } ?? [])
+            let inputTokens = [tokens, embed(concatenated(drawn, axis: 1))]
+            let out = head(
+                tokens: concatenated(inputTokens.filter { $0.dim(1) > 0 }, axis: 1),
+                hidden: concatenated(inputRows.filter { $0.dim(1) > 0 }, axis: 1),
+                cache: cache[k])
+            forwards += 1
+            rows = out[0..., ..<verified]
+            draftRows = out[0..., verified...]
+            state.draftRows[k] = k
+            draw(draftRows!)
+        }
+        return (forwards, firstHeadRows)
     }
 }
 
