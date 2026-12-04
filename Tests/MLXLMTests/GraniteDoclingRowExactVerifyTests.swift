@@ -82,4 +82,20 @@ struct GraniteDoclingRowExactVerifyTests {
             }
         }
     }
+
+    /// MLX launches a custom Metal kernel only on the GPU: anywhere else, Linux included, the launch is a fatal error.
+    /// There a verify takes the one-row calls, which are its decode steps by construction, dense and affine alike.
+    @Test("On the CPU, every verify row equals its decode step through the one-row calls", arguments: [false, true])
+    func verifyRowsOnTheCPU(quantized: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try Self.model(quantized: quantized)
+            let prompt = (0 ..< 13).map { Int32(($0 * 7919 + 17) % 133_000) }
+            let continuation: [Int32] = [11, 23, 47, 95]
+            let (decoded, verified) = Self.decodeAndVerify(model, prompt: prompt, tokens: continuation)
+            #expect(verified.dim(0) == continuation.count)
+            for row in 0 ..< continuation.count {
+                #expect((decoded[row] .== verified[row]).all().item(Bool.self), "quantized \(quantized): row \(row)")
+            }
+        }
+    }
 }

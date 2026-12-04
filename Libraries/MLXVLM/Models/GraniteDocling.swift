@@ -569,7 +569,7 @@ enum GraniteDoclingLanguage {
     /// Native MTP's output law: inside its verify forward (`FlashVerificationScope`, 2...8 rows) every row must
     /// reproduce, bit for bit, the one-token decode step at its position. A multi-row call lets MLX choose other
     /// kernels (gemm or qmm instead of gemv or qmv), with another reduction order, so each row is computed with
-    /// the call a decode step makes. Affine-quantized weights stream once for all rows through
+    /// the call a decode step makes. On the GPU, affine-quantized weights stream once for all rows through
     /// `RowExactAffineQMV`, admitted per shape only when it equals those per-row calls bit for bit; anything else
     /// makes the per-row calls. Outside the verify scope this is `call(x)`.
     static func rowExact(
@@ -584,7 +584,10 @@ enum GraniteDoclingLanguage {
                 (0 ..< rows).map { call(input[$0 ..< ($0 + 1)].reshaped(1, 1, -1)).reshaped(1, -1) },
                 axis: 0)
         }
-        if let affine,
+        // MLX launches a custom Metal kernel only on the GPU (elsewhere, Linux included, the launch is a fatal
+        // error); there the per-row calls are the route.
+        let onGPU = Device.defaultDevice().deviceType == .gpu
+        if onGPU, let affine,
             let y = RowExactAffineQMV.project(
                 flat, weight: affine.weight, scales: affine.scales, biases: affine.biases,
                 groupSize: affine.groupSize, bits: affine.bits, reference: perRow)
