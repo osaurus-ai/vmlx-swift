@@ -612,6 +612,13 @@ public func loadWeights(
         #endif
         LoadDiagnostics.write(Data(
             "[loadWeights] weight_storage=owned resident_reader=direct source_files_unchanged=true\n".utf8))
+        struct ShardLoadPlan {
+            let url: URL
+            let isPrestackedShard: Bool
+            let excludedKeys: Set<String>
+        }
+        var plannedShards: [ShardLoadPlan] = []
+        plannedShards.reserveCapacity(allShardURLs.count)
         for url in allShardURLs {
             let isPrestackedShard = url.lastPathComponent == "jangpress-prestacked.safetensors"
             let headerNames = (try? loadSafetensorsHeaderNamesForBaseLoad(url)) ?? []
@@ -652,13 +659,74 @@ public func loadWeights(
                     continue
                 }
             }
-            let (w, m) = try uncachedResidentRead
-                ? ResidentSafetensorsReader.load(url: url, excludingKeys: excludedKeys)
-                : loadArraysAndMetadata(
-                    url: url,
-                    excludingKeys: excludedKeys,
-                    exactTensorBuffers: modelKeyExcluder?.requiresExactTensorMmapBuffers == true)
+            plannedShards.append(ShardLoadPlan(
+                url: url, isPrestackedShard: isPrestackedShard, excludedKeys: excludedKeys))
+        }
+
+        // Load resident shards concurrently (up to 4 workers, each streaming with F_NOCACHE=1 and a
+        // 4 MiB aligned window) to saturate NVMe bandwidth while keeping page-cache bloat at zero.
+        let loadedShards: [(plan: ShardLoadPlan, weights: [String: MLXArray], meta: [String: String])]
+        if uncachedResidentRead, plannedShards.count > 1,
+            ProcessInfo.processInfo.environment["VMLX_PARALLEL_SHARD_LOAD"] != "0"
+        {
+            let concurrency = min(4, plannedShards.count)
+            let sem = DispatchSemaphore(value: concurrency)
+            let group = DispatchGroup()
+            let queue = DispatchQueue(
+                label: "vmlx.resident.shard.load", qos: .userInitiated, attributes: .concurrent)
+            let stateLock = NSLock()
+            var slots = [(weights: [String: MLXArray], meta: [String: String])?](
+                repeating: nil, count: plannedShards.count)
+            var firstError: Error?
+            for (idx, plan) in plannedShards.enumerated() {
+                sem.wait()
+                group.enter()
+                queue.async {
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    stateLock.lock()
+                    let aborted = firstError != nil
+                    stateLock.unlock()
+                    if aborted { return }
+                    do {
+                        let pair = try ResidentSafetensorsReader.load(
+                            url: plan.url, excludingKeys: plan.excludedKeys)
+                        stateLock.lock()
+                        slots[idx] = pair
+                        stateLock.unlock()
+                    } catch {
+                        stateLock.lock()
+                        if firstError == nil { firstError = error }
+                        stateLock.unlock()
+                    }
+                }
+            }
+            group.wait()
+            if let firstError { throw firstError }
+            loadedShards = zip(plannedShards, slots).map { plan, slot in
+                (plan, slot!.weights, slot!.meta)
+            }
+        } else {
+            var sequential: [(ShardLoadPlan, [String: MLXArray], [String: String])] = []
+            sequential.reserveCapacity(plannedShards.count)
+            for plan in plannedShards {
+                let (w, m) = try uncachedResidentRead
+                    ? ResidentSafetensorsReader.load(url: plan.url, excludingKeys: plan.excludedKeys)
+                    : loadArraysAndMetadata(
+                        url: plan.url,
+                        excludingKeys: plan.excludedKeys,
+                        exactTensorBuffers: modelKeyExcluder?.requiresExactTensorMmapBuffers == true)
+                sequential.append((plan, w, m))
+            }
+            loadedShards = sequential
+        }
+
+        for (plan, w, m) in loadedShards {
+            let isPrestackedShard = plan.isPrestackedShard
             var shardWeights: [String: MLXArray] = [:]
+            shardWeights.reserveCapacity(w.count)
             for (key, value) in w {
                 if shouldFilterPreservedMTP, isPreservedMTPWeightKey(key) {
                     skippedPreservedMTPTensors += 1
@@ -681,14 +749,6 @@ public func loadWeights(
                 shardWeights[key] = value
             }
             if modelKeyExcluder?.requiresResidentSafetensorsWeights == true {
-                // Qwen3.8 Flash Next's sparse compute tensors are mmap-safe but
-                // must remain resident for usable decode.  Leaving them lazy
-                // makes throughput depend on the filesystem page cache: a
-                // freshly converted bundle is fast, then falls to SSD-streaming
-                // speed once those pages cool.  The model-owned PLE table was
-                // excluded above, so this materializes compute tensors only.
-                // `* 1` creates owned MLX storage even for already-contiguous
-                // mmap inputs (unlike `contiguous()`, which may return them as-is).
                 let resident = uncachedResidentRead ? shardWeights : shardWeights.mapValues { $0 * 1 }
                 MLX.eval(Array(resident.values))
                 residentSafetensorsBytes += resident.values.reduce(0) { $0 + $1.nbytes }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -93,18 +96,49 @@ enum JANGHHeaderAdapter {
                 throw Failure.invalid("safetensors header must be an object")
             }
             var tensors: [String: JANGHTensorIndexPlan.TensorHeader] = [:]
+            tensors.reserveCapacity(object.count)
+            func strictJSONInt(_ raw: Any) -> Int? {
+                #if canImport(CoreFoundation)
+                guard let n = raw as? NSNumber,
+                    CFGetTypeID(n) != CFBooleanGetTypeID(),
+                    !CFNumberIsFloatType(n)
+                else { return nil }
+                return Int(exactly: n.int64Value)
+                #else
+                if raw is Bool { return nil }
+                if let i = raw as? Int { return i }
+                if let i64 = raw as? Int64 { return Int(exactly: i64) }
+                if let n = raw as? NSNumber {
+                    let t = n.objCType.pointee
+                    guard t != 0x64, t != 0x66, t != 0x63, t != 0x42,
+                        Double(n.int64Value) == n.doubleValue
+                    else { return nil }
+                    return Int(exactly: n.int64Value)
+                }
+                return nil
+                #endif
+            }
             for (tensorName, rawTensor) in object where tensorName != "__metadata__" {
-                guard rawTensor is [String: Any] else {
+                guard let dict = rawTensor as? [String: Any],
+                    let dtype = dict["dtype"] as? String,
+                    let rawShape = dict["shape"] as? [Any],
+                    let rawOffsets = dict["data_offsets"] as? [Any],
+                    rawOffsets.count == 2
+                else {
                     throw Failure.invalid("invalid safetensors tensor descriptor")
                 }
-                let tensor = try JSONDecoder().decode(
-                    Tensor.self, from: JSONSerialization.data(withJSONObject: rawTensor))
-                guard tensor.data_offsets.count == 2 else {
-                    throw Failure.invalid("invalid safetensors offset count")
+                var shape: [Int] = []
+                shape.reserveCapacity(rawShape.count)
+                for elem in rawShape {
+                    guard let v = strictJSONInt(elem) else {
+                        throw Failure.invalid("invalid safetensors shape element")
+                    }
+                    shape.append(v)
                 }
-                tensors[tensorName] = .init(
-                    dtype: tensor.dtype, shape: tensor.shape,
-                    start: tensor.data_offsets[0], end: tensor.data_offsets[1])
+                guard let start = strictJSONInt(rawOffsets[0]),
+                    let end = strictJSONInt(rawOffsets[1])
+                else { throw Failure.invalid("invalid safetensors offset element") }
+                tensors[tensorName] = .init(dtype: dtype, shape: shape, start: start, end: end)
             }
             guard try identity(file) == before else {
                 throw Failure.invalid("safetensors file changed during header read")
@@ -196,13 +230,25 @@ enum JANGHHeaderAdapter {
             case 34:
                 let start = index
                 index += 1
+                var hasEscape = false
                 while index < bytes.count {
-                    if bytes[index] == 92 { index += 2; continue }
+                    if bytes[index] == 92 {
+                        hasEscape = true
+                        index += 2
+                        continue
+                    }
                     if bytes[index] == 34 { break }
                     index += 1
                 }
                 if !stack.isEmpty, stack[stack.count - 1].expectsKey {
-                    let key = try JSONDecoder().decode(String.self, from: Data(bytes[start...index]))
+                    let key: String
+                    if hasEscape {
+                        key = try JSONDecoder().decode(String.self, from: Data(bytes[start...index]))
+                    } else if start + 1 <= index {
+                        key = String(decoding: bytes[(start + 1)..<index], as: UTF8.self)
+                    } else {
+                        key = ""
+                    }
                     guard stack[stack.count - 1].keys!.insert(key).inserted else {
                         throw Failure.invalid("duplicate JSON metadata key")
                     }

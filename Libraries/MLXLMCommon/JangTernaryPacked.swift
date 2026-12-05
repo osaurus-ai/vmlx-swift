@@ -12,7 +12,7 @@ import MLX
 /// It is not a process-footprint bound or an allocator-policy override.
 /// Scales remain the original float16 array, never rounded/re-quantized.
 func expandJangTernaryPacked(
-    _ packed: MLXArray, scales: MLXArray, maximumChunkCodes: Int = 1_048_576
+    _ packed: MLXArray, scales: MLXArray, maximumChunkCodes: Int = 33_554_432
 ) throws -> (weight: MLXArray, scales: MLXArray, biases: MLXArray) {
     guard packed.dtype == .uint8, packed.ndim == 2,
         packed.dim(0) > 0, packed.dim(1) > 0, packed.dim(1) % 26 == 0,
@@ -33,13 +33,16 @@ func expandJangTernaryPacked(
         let words: MLXArray
         #if canImport(Metal)
             if Device.defaultDevice() == .gpu {
+                let wordCount = (end - start) * groups * 8
+                let tgSize = 256
+                let numTGs = (wordCount + tgSize - 1) / tgSize
                 let shape = [end - start, groups * 8]
                 let output = JangTernaryPackedMetal.expand(
-                    [bytes], grid: ((end - start) * groups * 8, 1, 1),
-                    threadGroup: (256, 1, 1), outputShapes: [shape, shape],
+                    [bytes], grid: (numTGs * tgSize, 1, 1),
+                    threadGroup: (tgSize, 1, 1), outputShapes: [shape, [numTGs]],
                     outputDTypes: [.uint32, .uint8])
-                // One readback both validates every byte and completes the
-                // shared kernel's word output. Invalid input is never returned.
+                // One readback of the compact per-TG flag buffer (256x smaller than per-word)
+                // validates every byte and completes the shared kernel's word output.
                 guard MLX.all(output[1] .== UInt8(0)).item(Bool.self) else {
                     throw JangLoaderError.loadFailed(
                         "ternary_packed_26b contains noncanonical base-3 bytes")
@@ -88,27 +91,40 @@ private func expandJangTernaryPackedChunk(_ packed: MLXArray, groups: Int) throw
         // reuse one compiled kernel. Row-contiguous normalization also covers
         // sliced/strided input arrays without interpreting padding as bytes.
         static let expand = MLXFast.metalKernel(
-            name: "jang_ternary_packed_26b_expand",
+            name: "jang_ternary_packed_26b_expand_v2",
             inputNames: ["packed"], outputNames: ["words", "invalid"],
             source: """
-                uint element = thread_position_in_grid.x;
-                uint count = uint(packed_shape[0]) * uint(packed_shape[1] / 26) * 8u;
-                if (element >= count) return;
-                uint group = element / 8u;
-                uint first = (element % 8u) * 16u;
-                constexpr uint powers[5] = {1u, 3u, 9u, 27u, 81u};
-                uint word = 0u;
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint tg_id = threadgroup_position_in_grid.x;
+                const uint element = tg_id * 256u + tid;
+                const uint count = uint(packed_shape[0]) * uint(packed_shape[1] / 26) * 8u;
                 uint bad = 0u;
-                for (uint lane = 0u; lane < 16u; ++lane) {
-                    uint code = first + lane;
-                    uint byte_index = code / 5u;
-                    uint value = uint(packed[group * 26u + byte_index]);
-                    bad |= uint(value > (byte_index == 25u ? 26u : 242u));
-                    uint trit = (value / powers[code % 5u]) % 3u;
-                    word |= trit << (2u * lane);
+                if (element < count) {
+                    const uint group = element >> 3u;
+                    const uint first = (element & 7u) << 4u;
+                    constexpr uint powers[5] = {1u, 3u, 9u, 27u, 81u};
+                    uint word = 0u;
+                    for (uint lane = 0u; lane < 16u; ++lane) {
+                        const uint code = first + lane;
+                        const uint byte_index = code / 5u;
+                        const uint value = uint(packed[group * 26u + byte_index]);
+                        bad |= uint(value > (byte_index == 25u ? 26u : 242u));
+                        const uint trit = (value / powers[code % 5u]) % 3u;
+                        word |= trit << (2u * lane);
+                    }
+                    words[element] = word;
                 }
-                words[element] = word;
-                invalid[element] = uchar(bad);
+                const uint sg_bad = simd_or(bad);
+                threadgroup uint tg_flags[8];
+                if ((tid & 31u) == 0u) {
+                    tg_flags[tid >> 5u] = sg_bad;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint any_bad = tg_flags[0] | tg_flags[1] | tg_flags[2] | tg_flags[3]
+                        | tg_flags[4] | tg_flags[5] | tg_flags[6] | tg_flags[7];
+                    invalid[tg_id] = uchar(any_bad != 0u ? 1u : 0u);
+                }
                 """)
     }
 #endif

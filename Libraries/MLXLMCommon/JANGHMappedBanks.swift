@@ -125,9 +125,17 @@ final class JANGHMappedBanks {
         guard try JANGHHeaderAdapter.identity(index) == metadata.indexIdentity else {
             throw JANGHFormatContract.ValidationError.invalid("JANGH index lease became stale before mapping")
         }
-        // Copy packed banks once into their final compute allocations.
-        func read(_ location: JANGHTensorIndexPlan.Location) throws -> MLXArray {
-            guard let file = files[location.shard],
+        // Collect every required tensor location first, batch-read each shard sequentially
+        // (1x fstat/F_NOCACHE + 4 MiB aligned streaming window, parallel across shards),
+        // then assemble Projection / JANGTProjection structs in memory.
+        struct PlannedRead {
+            let location: JANGHTensorIndexPlan.Location
+            let shape: [Int]
+            let dtype: DType
+        }
+        var byShard: [String: [PlannedRead]] = [:]
+        func enqueue(_ location: JANGHTensorIndexPlan.Location) throws {
+            guard files[location.shard] != nil,
                 let header = metadata.shards[location.shard]?.tensors[location.tensor],
                 header.shape.allSatisfy({ $0 > 0 && $0 <= Int(Int32.max) })
             else { throw JANGHFormatContract.ValidationError.invalid("invalid JANGH mapped bank shape") }
@@ -139,26 +147,113 @@ final class JANGHMappedBanks {
             case "I32": dtype = .int32
             default: throw JANGHFormatContract.ValidationError.invalid("invalid JANGH mapped bank dtype")
             }
-            let result = try ResidentSafetensorsReader.loadRegion(
-                file: file, offset: UInt64(location.fileOffset), length: location.byteCount,
-                shape: header.shape, dtype: dtype)
-            try JANGHBankLayout.requireReadyRowContiguous(result, role: location.tensor)
-            return result
+            byShard[location.shard, default: []].append(
+                PlannedRead(location: location, shape: header.shape, dtype: dtype))
+        }
+        let activeProjections = plan.projections.filter { modules == nil || modules!.contains($0.key) }
+        for (_, locations) in activeProjections {
+            try enqueue(locations.packed)
+            try enqueue(locations.scales)
+        }
+        if modules == nil {
+            for (_, t) in plan.trellis {
+                try enqueue(t.packed)
+                try enqueue(t.scale)
+                try enqueue(t.signs)
+                try enqueue(t.outlierColumns)
+                try enqueue(t.outlierWeights)
+                if let cs = t.columnScales { try enqueue(cs) }
+            }
+        }
+
+        let shardNames = byShard.keys.sorted()
+        let resultLock = NSLock()
+        var loadedByTensor: [String: MLXArray] = [:]
+        var firstError: Error?
+        let concurrency = min(4, max(1, shardNames.count))
+        if concurrency > 1,
+            ProcessInfo.processInfo.environment["VMLX_PARALLEL_SHARD_LOAD"] != "0"
+        {
+            let sem = DispatchSemaphore(value: concurrency)
+            let group = DispatchGroup()
+            let queue = DispatchQueue(
+                label: "vmlx.jangh.mapped.banks.load", qos: .userInitiated, attributes: .concurrent)
+            for shardName in shardNames {
+                sem.wait()
+                group.enter()
+                queue.async {
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    resultLock.lock()
+                    let aborted = firstError != nil
+                    resultLock.unlock()
+                    if aborted { return }
+                    do {
+                        let reads = byShard[shardName]!
+                        let file = files[shardName]!
+                        let specs = reads.map {
+                            ResidentSafetensorsReader.BatchRegionSpec(
+                                offset: UInt64($0.location.fileOffset),
+                                length: $0.location.byteCount,
+                                shape: $0.shape,
+                                dtype: $0.dtype)
+                        }
+                        let arrays = try ResidentSafetensorsReader.loadRegionsBatch(file: file, specs: specs)
+                        for (read, arr) in zip(reads, arrays) {
+                            try JANGHBankLayout.requireReadyRowContiguous(arr, role: read.location.tensor)
+                        }
+                        resultLock.lock()
+                        for (read, arr) in zip(reads, arrays) {
+                            loadedByTensor[read.location.tensor] = arr
+                        }
+                        resultLock.unlock()
+                    } catch {
+                        resultLock.lock()
+                        if firstError == nil { firstError = error }
+                        resultLock.unlock()
+                    }
+                }
+            }
+            group.wait()
+            if let firstError { throw firstError }
+        } else {
+            for shardName in shardNames {
+                let reads = byShard[shardName]!
+                let file = files[shardName]!
+                let specs = reads.map {
+                    ResidentSafetensorsReader.BatchRegionSpec(
+                        offset: UInt64($0.location.fileOffset),
+                        length: $0.location.byteCount,
+                        shape: $0.shape,
+                        dtype: $0.dtype)
+                }
+                let arrays = try ResidentSafetensorsReader.loadRegionsBatch(file: file, specs: specs)
+                for (read, arr) in zip(reads, arrays) {
+                    try JANGHBankLayout.requireReadyRowContiguous(arr, role: read.location.tensor)
+                    loadedByTensor[read.location.tensor] = arr
+                }
+            }
+        }
+
+        func take(_ location: JANGHTensorIndexPlan.Location) throws -> MLXArray {
+            guard let arr = loadedByTensor[location.tensor] else {
+                throw JANGHFormatContract.ValidationError.invalid("missing loaded JANGH bank \(location.tensor)")
+            }
+            return arr
         }
         var mapped: [String: Projection] = [:]
-        for (module, locations) in plan.projections where modules == nil || modules!.contains(module) {
-            mapped[module] = try Projection(packed: read(locations.packed), scales: read(locations.scales))
+        for (module, locations) in activeProjections {
+            mapped[module] = try Projection(packed: take(locations.packed), scales: take(locations.scales))
         }
         var trellisMapped: [String: JANGTProjection] = [:]
         if modules == nil {
             for (module, t) in plan.trellis {
-                func plain(_ location: JANGHTensorIndexPlan.Location) throws -> MLXArray {
-                    try read(location)
-                }
                 trellisMapped[module] = try JANGTProjection(
-                    k: source.contract.trellis[module]!, packed: plain(t.packed), scale: plain(t.scale),
-                    signs: plain(t.signs), outlierColumnIndices: plain(t.outlierColumns),
-                    outlierWeights: plain(t.outlierWeights), columnScales: t.columnScales.map(plain))
+                    k: source.contract.trellis[module]!, packed: take(t.packed), scale: take(t.scale),
+                    signs: take(t.signs), outlierColumnIndices: take(t.outlierColumns),
+                    outlierWeights: take(t.outlierWeights), columnScales: try t.columnScales.map(take))
             }
         }
         // Reads used the leased descriptors; validate the complete bank set

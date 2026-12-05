@@ -51,6 +51,100 @@ public enum ResidentSafetensorsReader {
         "C64": .complex64, "F8_E4M3": .uint8, "F8_E8M0": .uint8,
     ]
 
+    struct BatchRegionSpec {
+        let offset: UInt64
+        let length: Int
+        let shape: [Int]
+        let dtype: DType
+    }
+
+    /// Batch-read multiple owned MLX allocations from one verified descriptor in a single
+    /// forward streaming pass (`1x fstat`, `1x F_NOCACHE`, `4 MiB` aligned window, `1x fstat`).
+    static func loadRegionsBatch(
+        file: FileHandle,
+        specs: [BatchRegionSpec]
+    ) throws -> [MLXArray] {
+        try Task.checkCancellation()
+        guard !specs.isEmpty else { return [] }
+        let count = specs.count
+        var offsets = [UInt64]()
+        offsets.reserveCapacity(count)
+        var lengths = [Int]()
+        lengths.reserveCapacity(count)
+        var dimsFlat = [Int32]()
+        dimsFlat.reserveCapacity(count * 3)
+        var rankOffsets = [Int32]()
+        rankOffsets.reserveCapacity(count)
+        var ranks = [Int32]()
+        ranks.reserveCapacity(count)
+        var dtypesRaw = [Int32]()
+        dtypesRaw.reserveCapacity(count)
+
+        for spec in specs {
+            guard spec.length > 0, spec.shape.count <= 32,
+                spec.shape.allSatisfy({ $0 >= 0 && $0 <= Int(Int32.max) })
+            else {
+                throw InvalidFile(detail: "invalid tensor span or shape")
+            }
+            offsets.append(spec.offset)
+            lengths.append(spec.length)
+            rankOffsets.append(Int32(dimsFlat.count))
+            ranks.append(Int32(spec.shape.count))
+            for dim in spec.shape {
+                dimsFlat.append(Int32(dim))
+            }
+            dtypesRaw.append(Int32(spec.dtype.cmlxDtype.rawValue))
+        }
+
+        var rawArrays = (0 ..< count).map { _ in mlx_array_new() }
+        var rawPtrs: [UnsafeMutableRawPointer?] = rawArrays.map { $0.ctx }
+        do {
+            let status = try withError {
+                rawPtrs.withUnsafeMutableBufferPointer { resBuf in
+                    offsets.withUnsafeBufferPointer { offBuf in
+                        lengths.withUnsafeBufferPointer { lenBuf in
+                            dimsFlat.withUnsafeBufferPointer { dimBuf in
+                                rankOffsets.withUnsafeBufferPointer { roffBuf in
+                                    ranks.withUnsafeBufferPointer { rankBuf in
+                                        dtypesRaw.withUnsafeBufferPointer { dtBuf in
+                                            vmlx_resident_file_arrays_batch(
+                                                resBuf.baseAddress,
+                                                file.fileDescriptor,
+                                                offBuf.baseAddress,
+                                                lenBuf.baseAddress,
+                                                dimBuf.baseAddress,
+                                                roffBuf.baseAddress,
+                                                rankBuf.baseAddress,
+                                                dtBuf.baseAddress,
+                                                Int32(count))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            guard status == 0 else {
+                throw InvalidFile(detail: "owned batch tensor read failed")
+            }
+        } catch {
+            for i in 0 ..< count {
+                rawArrays[i].ctx = rawPtrs[i]
+                mlx_array_free(rawArrays[i])
+            }
+            throw error
+        }
+        var results = [MLXArray]()
+        results.reserveCapacity(count)
+        for i in 0 ..< count {
+            rawArrays[i].ctx = rawPtrs[i]
+            results.append(MLXArray(rawArrays[i]))
+        }
+        try Task.checkCancellation()
+        return results
+    }
+
     /// One owned MLX allocation, filled directly from the verified descriptor.
     static func loadRegion(file: FileHandle, offset: UInt64, length: Int,
                            shape: [Int], dtype: DType) throws -> MLXArray {
@@ -155,14 +249,28 @@ public enum ResidentSafetensorsReader {
         }
         guard previousEnd == dataLength else { throw InvalidFile(detail: "unindexed payload bytes") }
         var arrays: [String: MLXArray] = [:]
+        arrays.reserveCapacity(ordered.count)
+        var batchNames: [String] = []
+        var batchSpecs: [BatchRegionSpec] = []
+        batchNames.reserveCapacity(ordered.count)
+        batchSpecs.reserveCapacity(ordered.count)
         for (name, entry) in ordered where !excludingKeys.contains(name) {
-            try Task.checkCancellation()
-            try autoreleasepool {
-                let count = entry.data_offsets[1] - entry.data_offsets[0]
-                let array = count == 0
-                    ? MLXArray.zeros(entry.shape, dtype: dtypes[entry.dtype]!)
-                    : try loadRegion(file: file, offset: UInt64(dataStart + entry.data_offsets[0]),
-                                     length: count, shape: entry.shape, dtype: dtypes[entry.dtype]!)
+            let count = entry.data_offsets[1] - entry.data_offsets[0]
+            let dtype = dtypes[entry.dtype]!
+            if count == 0 {
+                arrays[name] = MLXArray.zeros(entry.shape, dtype: dtype)
+            } else {
+                batchNames.append(name)
+                batchSpecs.append(BatchRegionSpec(
+                    offset: UInt64(dataStart + entry.data_offsets[0]),
+                    length: count,
+                    shape: entry.shape,
+                    dtype: dtype))
+            }
+        }
+        if !batchSpecs.isEmpty {
+            let loaded = try loadRegionsBatch(file: file, specs: batchSpecs)
+            for (name, array) in zip(batchNames, loaded) {
                 arrays[name] = array
             }
         }
