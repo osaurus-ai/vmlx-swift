@@ -1003,3 +1003,35 @@ Full source & bundle `config.json` audit of scaling `Qwen3.8-27B`, `Qwen4-35B-A3
 - **Zero-Spill Bucketed Multi-Row QMV (`BM ∈ {4, 8}`)**: When writing multi-row row-exact QMV kernels for dynamic speculative verify widths, bucket `BM` to `{4, 8}` with runtime `M` in a tiny uniform buffer AND ALWAYS unroll `for (int m = 0; m < BM; ++m)` with an inner `if (m < M)` guard — never index `acc[m]` with a dynamic loop bound (`m < M`) or LLVM Air spills the accumulator array to stack memory! Store intermediate BF16 activations in `threadgroup bfloat` (not `float`) to halve TG SRAM.
 - **State-Only GDN Partial-Accept Commit**: Stage precomputed decay `g` alongside `(k, v, b)` during staged verify and replay accepted prefix `0..<n` through a state-only recurrence kernel (skipping `computeGatedDeltaG`, `q` reads, and `y` writes across all 36–48 GDN layers).
 - **Zero-Wipe Adaptive MTP Head Cache**: Never discard a prompt-primed MTP head cache across cold-start AR seed timing, periodic 256-token calibration, or staged-verify demotions; fold confirmed `(hidden, token)` pairs via a logits-free `nativeMTPPrime` hook and slice `nativeMTPForward` to the last row BEFORE the MTP final mixer/norm and `lm_head`.
+
+
+---
+
+### 17.14 Wave 9D Live Verification Scorecard (`erics-m5-max.local`) — Two-Tier Q4/Q8 FlashAttention-2 Prefill (Up to 1M Context), Dense `JANGH2` 128-Bit Loads & Fused Cold Prefill (`2026-12-05`)
+
+**What Wave 9D Landed (`perf/wave9d-1m-ctx-qkv-prefill-dense-h32`)**:
+1. **W9D.1 (`QuantizedFlashDecodeAttention.swift`, `KVCache.swift`) — Two-Tier Fast Quantized Prefill (`L > 16`, Up to 1M Context)**:
+   - **Tier A (`dequantBytes <= 512 MiB` & `N >= 2048 || (N >= 1024 && gqa * L >= 2 * D)`)**: Dequantizes only the compact GQA `[B, H_kv, N, D]` K/V tensors (6×–24× smaller than stock's `[B, H_q, L, N]` score tensor!) and routes directly into MLX's fused FlashAttention-2 kernel (NAX on M5+, Steel on M1–M4) with **zero `[B, H_q, L, N]` score tensor** in HBM! Covers up to `128K` context on `Qwen3.8-27B` (`H_kv=4, D=256`) and `256K` on `Qwen4-35B` (`H_kv=2, D=256`).
+   - **Tier B (`dequantBytes > 512 MiB`, 256K–1M+ contexts, `.none`/`.causal`)**: Blocked online-softmax `quantizedMM` (`attendPrefill`) tiling `N` into `512..4096`-token slabs (`~32 MiB` BF16 / `~64 MiB` FP32), skipping causal mask generation on 93%–99.9% of non-diagonal slabs, guarding all-masked `-inf` rows against `(-inf) - (-inf) = NaN`, and checkpointing every 2 slabs so physical HBM stays strictly O(1) up to 1M+ tokens.
+   - Controlled by `VMLX_QKV_FLASH_PREFILL` (default ON; `=0` disables) and `VMLX_QKV_PREFILL_MAX_DEQUANT_MB` (default `512`).
+2. **W9D.2 (`JANGHProjectionKernel.swift`, `JANGHDenseModelPreparation.swift`) — Dense `JANGH2` 128-Bit `float4`/`half4` Loads & Fused Cold Prefill (`M >= 17`)**:
+   - Vectorized activation loads/dots in `JANGHDenseFastQMV` (`singleKernel`, `multiRowKernel`, `singleGateUpKernel`, `fusedGateUpKernel`) via `vmlx_jangh_load16` / `vmlx_jangh_dot16` (`float4` 128-bit for FP32 rotated inputs, `half4` 64-bit for FP16, template fallback for BF16) while preserving exact sequential FMA order (`100%` bitwise `admitted=true`).
+   - Wired `JANGHDenseLinear.fusedMLP` for `M >= 17` (`VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M`, default `17`) directly into `JANGHPrefillKernel.projectSorted(..., upPacked:, upScales:, rotateOutput: down.rotation == .hadamard32)` → `down.project2D(fusedHidden, preRotated: rotateDown)`, eliminating separate `up_proj`, `swiglu`, and `down.rowRotation` dispatches + `5.7 GB` of wasted HBM per 512-token cold prefill chunk across 64 dense layers on `Qwen3.8-27B-JANGH2`.
+   - *Kernel Engineering Lessons (Rejected via Single-Knob A/B Isolation)*:
+     1. **Rejected scalar-FMA QKV prefill kernel (`vmlx_qkv_flash_prefill_v1`)**: At `L = 512`, attention is matrix-unit compute-bound (`NAX` / `simdgroup_matrix`); scalar FP32 FMA ran `5×–6×` slower than `quantizedMM` (`118.2 ms` vs `18.9 ms` at `N=32K`). Switching to Two-Tier `dequantized(K/V) + MLXFast.scaledDotProductAttention` flipped that from `0.16×` to **`1.51×–3.31× FASTER`** AND **`3.0×–5.6×` LESS RAM** on both NAX and M1–M4!
+     2. **Rejected 256-thread fused H32 epilogue (`M=1..4`)**: Widening `singleGateUpKernel` from `64` threads (`4,352` TGs, zero barriers) to `256` threads (`544` TGs + `threadgroup_barrier` + `4` rows/SG) lost `-2.4%` AR (`24.67 → 24.08`) and `-4.0%` B=4 (`7.92 s → 8.24 s`), outweighing `<1 ms` of `rowRotation` savings; reverted cleanly.
+     3. **Verified universal `M >= 17` crossover (`M=5..16` Split-K vs Fused)**: On `Qwen3.8-27B-JANGH2` `DFlash2` (`H32` reverted), Split-K beat unsplit Fused at `M=5..16` on **both** M5 Max NAX (`46.31/64.48` vs `42.42/51.16`) **and** M1–M4 `NO_NAX=1` (`31.12/42.54` vs `30.29/38.75`), while Fused `M >= 17` won cold prefill on both (`-4.9%..-5.1%` NAX, `-1.5%` M1–M4).
+
+| Benchmark (`erics-m5-max.local`, Release) | Control / Stock | **Wave 9D Default** | Delta / RAM |
+|---|---:|---:|---|
+| **QKV Flash Prefill `N=2K` (`Qwen3.8-27B`, `D=256`, Q4, `L=512`, NAX)** | `3.65 ms` (`87.7 MB`) | **`1.10 ms` (`28.6 MB`)** | **`3.31×` faster**, **`3.1×` less RAM** (`maxDiff 2.4e-4`) |
+| **QKV Flash Prefill `N=4K` (`L=512`, NAX / M1–M4 `NO_NAX=1`)** | `4.77` / `4.82 ms` (`139 MB`) | **`1.59` / `1.57 ms` (`38.9 MB`)** | **`3.00×` / `3.07×` faster**, **`3.6×` less RAM** |
+| **QKV Flash Prefill `N=16K` (`L=512`, NAX / M1–M4 `NO_NAX=1`)** | `13.39` / `13.00 ms` (`447 MB`) | **`6.12` / `6.07 ms` (`100.4 MB`)** | **`2.19×` / `2.14×` faster**, **`4.4×` less RAM** |
+| **QKV Flash Prefill `N=32K` (`L=512`, NAX / M1–M4 `NO_NAX=1`)** | `26.66` / `26.73 ms` (`857 MB`) | **`12.11` / `12.04 ms` (`182.6 MB`)** | **`2.20×` / `2.22×` faster**, **`4.7×` less RAM** |
+| **QKV Flash Prefill `N=64K` (`L=512`, NAX / M1–M4 `NO_NAX=1`)** | `39.31` / `40.03 ms` (`1,677 MB`) | **`26.11` / `25.91 ms` (`346.6 MB`)** | **`1.51×` / `1.54×` faster**, **`4.8×` less RAM** |
+| **QKV Flash Prefill `N=128K` (`L=512`, NAX / M1–M4 `NO_NAX=1`)** | `>3.8 GB` transient | **`50.41` / `49.59 ms` (`674.6 MB`)** | **`>5.6×` less RAM**, linear scaling |
+| **`Qwen3.8-27B-JANGH2` Cold Prefill `4K` (NAX, TokenIter / BatchEngine)** | `6,177` / `6,523 ms` | **`5,875` / `6,192 ms`** | **`-4.9%` / `-5.1%` TTFT**, identical tokens |
+| **`Qwen3.8-27B-JANGH2` Cold Prefill `4K` (`NO_NAX=1`, TokenIter / BatchEngine)** | `14,740` / `15,511 ms` | **`14,526` / `15,319 ms`** | **`-1.5%` / `-1.2%` TTFT**, identical tokens |
+| **`Qwen3.8-27B-JANGH2` `DFlash2` (`200` tok, NAX prose / code)** | `43.74` / `62.87 tok/s` | **`46.31` / `64.48 tok/s`** | **`+5.9%` prose / `+2.6%` code** |
+| **`Qwen3.8-27B-JANGH2` `DFlash2` (`200` tok, M1–M4 `NO_NAX=1` prose / code)** | `31.12` / `42.54 tok/s` | **`31.12` / `42.54 tok/s`** | Zero regression; preserves Split-K `M=5..16` |
+| **Unit Suites (`Wave9D` + `Wave8G` + `Wave8D`, NAX & `NO_NAX=1`)** | — | **16/16 PASSED** (`5.69 s` / `2.36 s`) | Tier-A + Tier-B NaN-free + bitwise `admitted=true` |

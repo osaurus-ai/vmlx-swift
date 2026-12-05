@@ -187,8 +187,26 @@ final class JANGHDenseFastQMV {
     let bits: Int
     let codebookSignature: String
 
-    static let multiRowEnabled = RuntimeEnvironment.value("VMLX_JANGH_DENSE_MULTIROW") != "0"
-    static let fusedGateUpEnabled = RuntimeEnvironment.value("VMLX_JANGH_DENSE_FUSED_GATE_UP") != "0"
+    nonisolated(unsafe) static var multiRowEnabled =
+        RuntimeEnvironment.value("VMLX_JANGH_DENSE_MULTIROW") != "0"
+    nonisolated(unsafe) static var fusedGateUpEnabled =
+        RuntimeEnvironment.value("VMLX_JANGH_DENSE_FUSED_GATE_UP") != "0"
+    /// Wave 9D: optional override for minimum row count routed through fused `JANGHPrefillKernel.projectSorted`
+    /// (`VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M`). Default `17` keeps Split-K NAX/Steel on `M=5..16` DFlash2
+    /// verify windows (proven faster on both M5+ NAX and M1-M4 Steel) and routes `M>=17` cold prefill through
+    /// fused Gate+Up+SiLU(+H32). Set to `0` to disable fused prefill for A/B testing.
+    nonisolated(unsafe) static var fusedPrefillMinRowsOverride: Int? = {
+        if let raw = RuntimeEnvironment.value("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M"),
+            let v = Int(raw)
+        {
+            return v
+        }
+        return nil
+    }()
+
+    static func effectiveFusedPrefillMinRows() -> Int {
+        fusedPrefillMinRowsOverride ?? 17
+    }
     static let multiRowMaxM: Int = {
         if let raw = RuntimeEnvironment.value("VMLX_JANGH_DENSE_MULTIROW_MAX_M"),
             let v = Int(raw), v >= 1
@@ -224,6 +242,60 @@ final class JANGHDenseFastQMV {
                 u += 0x7fffu + ((u >> 16) & 1u);
                 return as_type<float>(u & 0xffff0000u);
             }
+            inline void vmlx_jangh_load16(const device float* p, thread float* v) {
+                const device float4* q = reinterpret_cast<const device float4*>(p);
+                float4 a = q[0], b = q[1], c = q[2], d = q[3];
+                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                v[8] = c.x; v[9] = c.y; v[10] = c.z; v[11] = c.w;
+                v[12] = d.x; v[13] = d.y; v[14] = d.z; v[15] = d.w;
+            }
+            inline void vmlx_jangh_load16(const device half* p, thread float* v) {
+                const device half4* q = reinterpret_cast<const device half4*>(p);
+                float4 a = float4(q[0]), b = float4(q[1]), c = float4(q[2]), d = float4(q[3]);
+                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                v[8] = c.x; v[9] = c.y; v[10] = c.z; v[11] = c.w;
+                v[12] = d.x; v[13] = d.y; v[14] = d.z; v[15] = d.w;
+            }
+            template <typename X_T>
+            inline void vmlx_jangh_load16(const device X_T* p, thread float* v) {
+                for (uint i = 0; i < 16u; ++i) v[i] = float(p[i]);
+            }
+            inline float vmlx_jangh_dot16(const device float* p, thread const float* w) {
+                const device float4* q = reinterpret_cast<const device float4*>(p);
+                float4 a = q[0], b = q[1], c = q[2], d = q[3];
+                float partial = 0.0f;
+                partial = fma(a.x, w[0], partial); partial = fma(a.y, w[1], partial);
+                partial = fma(a.z, w[2], partial); partial = fma(a.w, w[3], partial);
+                partial = fma(b.x, w[4], partial); partial = fma(b.y, w[5], partial);
+                partial = fma(b.z, w[6], partial); partial = fma(b.w, w[7], partial);
+                partial = fma(c.x, w[8], partial); partial = fma(c.y, w[9], partial);
+                partial = fma(c.z, w[10], partial); partial = fma(c.w, w[11], partial);
+                partial = fma(d.x, w[12], partial); partial = fma(d.y, w[13], partial);
+                partial = fma(d.z, w[14], partial); partial = fma(d.w, w[15], partial);
+                return partial;
+            }
+            inline float vmlx_jangh_dot16(const device half* p, thread const float* w) {
+                const device half4* q = reinterpret_cast<const device half4*>(p);
+                float4 a = float4(q[0]), b = float4(q[1]), c = float4(q[2]), d = float4(q[3]);
+                float partial = 0.0f;
+                partial = fma(a.x, w[0], partial); partial = fma(a.y, w[1], partial);
+                partial = fma(a.z, w[2], partial); partial = fma(a.w, w[3], partial);
+                partial = fma(b.x, w[4], partial); partial = fma(b.y, w[5], partial);
+                partial = fma(b.z, w[6], partial); partial = fma(b.w, w[7], partial);
+                partial = fma(c.x, w[8], partial); partial = fma(c.y, w[9], partial);
+                partial = fma(c.z, w[10], partial); partial = fma(c.w, w[11], partial);
+                partial = fma(d.x, w[12], partial); partial = fma(d.y, w[13], partial);
+                partial = fma(d.z, w[14], partial); partial = fma(d.w, w[15], partial);
+                return partial;
+            }
+            template <typename X_T>
+            inline float vmlx_jangh_dot16(const device X_T* p, thread const float* w) {
+                float partial = 0.0f;
+                for (uint i = 0; i < 16u; ++i) partial = fma(float(p[i]), w[i], partial);
+                return partial;
+            }
             """
         let laneWords = 16 * bits / 32
         let singleSource = """
@@ -233,7 +305,7 @@ final class JANGHDenseFastQMV {
             float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (uint block = 0; block < K; block += 512u) {
                 float values[16];
-                for (uint i = 0; i < 16u; ++i) values[i] = float(x[size_t(t) * K + block + lane * 16u + i]);
+                vmlx_jangh_load16(x + size_t(t) * K + block + lane * 16u, values);
                 uint w0 = ((block + lane * 16u) * BITS) >> 5u;
                 for (uint r = 0; r < 4u; ++r) {
                     size_t row = size_t(row0 + r) * WORDS;
@@ -285,11 +357,7 @@ final class JANGHDenseFastQMV {
                     }
                     for (uint t = 0; t < M_ROWS; ++t) {
                         size_t xOff = size_t(t) * K + xBase;
-                        float partial = 0.0f;
-                        for (uint i = 0; i < 16u; ++i) {
-                            partial = fma(float(x[xOff + i]), w[i], partial);
-                        }
-                        accum[t][r] += partial;
+                        accum[t][r] += vmlx_jangh_dot16(x + xOff, w);
                     }
                 }
             }
@@ -318,7 +386,7 @@ final class JANGHDenseFastQMV {
             for (uint block = 0; block < K; block += 512u) {
                 float values[16];
                 size_t xBase = size_t(block + lane * 16u);
-                for (uint i = 0; i < 16u; ++i) values[i] = float(x[xBase + i]);
+                vmlx_jangh_load16(x + xBase, values);
                 uint w0 = ((block + lane * 16u) * BITS) >> 5u;
                 for (uint r = 0; r < 2u; ++r) {
                     size_t row = size_t(row0 + r) * WORDS;
@@ -401,9 +469,7 @@ final class JANGHDenseFastQMV {
                         }
                         for (uint t = 0; t < M_ROWS; ++t) {
                             size_t xOff = size_t(t) * K + xBase;
-                            float gp = 0.0f;
-                            for (uint i = 0; i < 16u; ++i) gp = fma(float(x[xOff + i]), w[i], gp);
-                            gAccum[t][r] += gp;
+                            gAccum[t][r] += vmlx_jangh_dot16(x + xOff, w);
                         }
                     }
                     {
@@ -416,9 +482,7 @@ final class JANGHDenseFastQMV {
                         }
                         for (uint t = 0; t < M_ROWS; ++t) {
                             size_t xOff = size_t(t) * K + xBase;
-                            float upv = 0.0f;
-                            for (uint i = 0; i < 16u; ++i) upv = fma(float(x[xOff + i]), w[i], upv);
-                            uAccum[t][r] += upv;
+                            uAccum[t][r] += vmlx_jangh_dot16(x + xOff, w);
                         }
                     }
                 }

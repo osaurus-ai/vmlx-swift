@@ -42,8 +42,223 @@ public enum QuantizedFlashDecodeAttention {
         ProcessInfo.processInfo.environment["VMLX_QKV_FLASH_DECODE"] != "0"
     }()
 
-    /// Counter of calls routed through the fused kernel (useful for tests & telemetry).
+    /// Default ON; set `VMLX_QKV_FLASH_PREFILL=0` to disable the O(1)-RAM blocked online-softmax
+    /// quantized prefill path (`L > 16`, `N > blockCols`) for A/B testing.
+    public nonisolated(unsafe) static var prefillEnabled: Bool = {
+        ProcessInfo.processInfo.environment["VMLX_QKV_FLASH_PREFILL"] != "0"
+    }()
+
+    /// Counter of calls routed through the fused decode kernel (useful for tests & telemetry).
     public nonisolated(unsafe) static var servedCalls: Int = 0
+
+    /// Counter of `L > 16` long-context prefill calls routed through the O(1)-RAM blocked
+    /// online-softmax quantized prefill path.
+    public nonisolated(unsafe) static var servedPrefillCalls: Int = 0
+
+    /// Target score-tile elements per K/V block in Tier-B extreme-context blocked prefill
+    /// (`~32 MiB` BF16 / `~64 MiB` FP32). Guarantees O(1) peak transient HBM even at 1M+ context.
+    private static let prefillTargetScoreElements = 16 * 1024 * 1024
+
+    /// Maximum dequantized K+V transient byte budget (`512 MiB`) for Tier-A FlashAttention-2
+    /// prefill (`dequantized(K/V) + MLXFast.scaledDotProductAttention`, which covers up to
+    /// 128K–256K context with zero `[B, H_q, L, N]` score tensor). Contexts whose dequantized
+    /// K+V exceed this budget automatically step down to Tier-B blocked online-softmax `quantizedMM`.
+    public nonisolated(unsafe) static var prefillMaxDequantBytes: Int = {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_QKV_PREFILL_MAX_DEQUANT_MB"],
+            let mb = Int(raw), mb >= 0
+        {
+            return mb * 1024 * 1024
+        }
+        return 512 * 1024 * 1024
+    }()
+
+    /// Choose the K/V block width `CK` (multiple of 512 in `[512, 4096]`) for Tier-B blocked prefill.
+    public static func prefillBlockSize(batch: Int, nQHeads: Int, queryLength: Int) -> Int {
+        let rows = max(1, batch * nQHeads * queryLength)
+        let raw = prefillTargetScoreElements / rows
+        let aligned = (raw / 512) * 512
+        return min(4096, max(512, aligned))
+    }
+
+    /// Whether a `quantizedScaledDotProductAttention` invocation should run on the fast O(1)-score
+    /// prefill path (`L > 16`):
+    /// - **Tier A** (`2 * B * H_kv * N * D * sizeof(T) <= prefillMaxDequantBytes`, default 512 MiB):
+    ///   Dequantizes only the compact `[B, H_kv, N, D]` K/V tensors (GQA-smaller than `[B, H_q, L, N]`)
+    ///   and runs MLX's fused FlashAttention-2 kernel (NAX on M5+, Steel on M1–M4) with ZERO
+    ///   `[B, H_q, L, N]` score matrix in HBM.
+    /// - **Tier B** (extreme 256K–1M contexts exceeding `prefillMaxDequantBytes`, `.none`/`.causal`
+    ///   masks with `N > blockCols`): Blocked online-softmax `quantizedMM` capping score slabs at O(1).
+    public static func isPrefillEligible(
+        queries: MLXArray,
+        quantizedKeys: (MLXArray, MLXArray, MLXArray?),
+        quantizedValues: (MLXArray, MLXArray, MLXArray?),
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> Bool {
+        guard prefillEnabled else { return false }
+        guard queries.ndim == 4, quantizedKeys.0.ndim == 4, quantizedValues.0.ndim == 4 else {
+            return false
+        }
+        let B = queries.dim(0)
+        let nQHeads = queries.dim(1)
+        let L = queries.dim(2)
+        let D = queries.dim(3)
+        let nKVHeads = quantizedKeys.0.dim(1)
+        let N = quantizedKeys.0.dim(2)
+        guard B >= 1, L > 16, N >= L, D > 0, nKVHeads > 0,
+            nQHeads >= nKVHeads, nQHeads % nKVHeads == 0,
+            quantizedValues.0.dim(2) == N
+        else { return false }
+
+        let gqa = nQHeads / nKVHeads
+        let dequantBytes = 2 * B * nKVHeads * N * D * queries.dtype.size
+        if dequantBytes <= prefillMaxDequantBytes,
+            N >= 2048 || (N >= 1024 && gqa * L >= 2 * D)
+        {
+            return true
+        }
+        switch mask {
+        case .none, .causal:
+            let blockCols = prefillBlockSize(batch: B, nQHeads: nQHeads, queryLength: L)
+            return N > blockCols
+        default:
+            return false
+        }
+    }
+
+    /// Execute two-tier fast quantized prefill attention (`L > 16`).
+    public static func attendPrefill(
+        queries: MLXArray,
+        quantizedKeys: (MLXArray, MLXArray, MLXArray?),
+        quantizedValues: (MLXArray, MLXArray, MLXArray?),
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        groupSize: Int,
+        bits: Int,
+        mode: QuantizationMode
+    ) -> MLXArray {
+        servedPrefillCalls += 1
+        let B = queries.dim(0)
+        let nQHeads = queries.dim(1)
+        let L = queries.dim(2)
+        let D = queries.dim(3)
+        let nKVHeads = quantizedKeys.0.dim(1)
+        let N = quantizedKeys.0.dim(2)
+        let qDType = queries.dtype
+
+        // Tier A: Dequantize compact GQA K/V and run MLX's fused NAX/Steel FlashAttention-2
+        // (zero [B, H_q, L, N] score tensor; 3-5x faster and 6-24x lower RAM than quantizedMM).
+        let dequantBytes = 2 * B * nKVHeads * N * D * qDType.size
+        if dequantBytes <= prefillMaxDequantBytes {
+            let dk = dequantized(
+                quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
+            let dv = dequantized(
+                quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
+        }
+
+        // Tier B: Extreme-context (256K-1M+) blocked online-softmax `quantizedMM` capping peak
+        // score-slab residency at O(1).
+        let nRepeats = nQHeads / nKVHeads
+        let isCausal: Bool = {
+            if case .causal = mask { return true }
+            return false
+        }()
+
+        var scaledQueries = queries * scale
+        var qK = quantizedKeys
+        var qV = quantizedValues
+        if nRepeats > 1 {
+            scaledQueries = scaledQueries.reshaped([B, nKVHeads, nRepeats, L, D])
+            qK = (
+                expandedDimensions(qK.0, axis: -3),
+                expandedDimensions(qK.1, axis: -3),
+                qK.2.map { expandedDimensions($0, axis: -3) }
+            )
+            qV = (
+                expandedDimensions(qV.0, axis: -3),
+                expandedDimensions(qV.1, axis: -3),
+                qV.2.map { expandedDimensions($0, axis: -3) }
+            )
+        }
+
+        let blockCols = prefillBlockSize(batch: B, nQHeads: nQHeads, queryLength: L)
+        let causalStart = N - L
+        let qIndices =
+            isCausal
+            ? expandedDimensions(MLXArray(0 ..< L) + MLXArray(causalStart), axis: -1) : nil
+        let negInf = MLXArray(-Float.infinity, dtype: .float32)
+        let zeroF32 = MLXArray(Float(0.0), dtype: .float32)
+
+        var mAcc: MLXArray?
+        var lAcc: MLXArray?
+        var oAcc: MLXArray?
+
+        var start = 0
+        var blockIdx = 0
+        while start < N {
+            let end = min(N, start + blockCols)
+            let kWBlk = qK.0[.ellipsis, start ..< end, 0...]
+            let kSBlk = qK.1[.ellipsis, start ..< end, 0...]
+            let kBBlk = qK.2.map { $0[.ellipsis, start ..< end, 0...] }
+
+            var scores = quantizedMM(
+                scaledQueries, kWBlk, scales: kSBlk, biases: kBBlk,
+                transpose: true, groupSize: groupSize, bits: bits, mode: mode
+            )
+
+            // Only slabs overlapping the causal diagonal [N - L, N) require masking.
+            if isCausal && end > causalStart {
+                let kIndices = expandedDimensions(MLXArray(start ..< end), axis: -2)
+                let causalMask = greaterEqual(qIndices!, kIndices)
+                scores = MLX.where(causalMask, scores.asType(.float32), negInf)
+            }
+
+            let scoresF32 = scores.dtype == .float32 ? scores : scores.asType(.float32)
+            let blockMax = max(scoresF32, axis: -1, keepDims: true)
+            // Guard fully-masked causal rows where blockMax == -inf so (-inf) - (-inf) never yields NaN.
+            let safeBlockMax = MLX.where(blockMax .== negInf, zeroF32, blockMax)
+            let probsF32 = exp(scoresF32 - safeBlockMax)
+            let blockL = sum(probsF32, axis: -1, keepDims: true)
+
+            let vWBlk = qV.0[.ellipsis, start ..< end, 0...]
+            let vSBlk = qV.1[.ellipsis, start ..< end, 0...]
+            let vBBlk = qV.2.map { $0[.ellipsis, start ..< end, 0...] }
+            let blockO = quantizedMM(
+                probsF32.asType(qDType), vWBlk, scales: vSBlk, biases: vBBlk,
+                transpose: false, groupSize: groupSize, bits: bits, mode: mode
+            ).asType(.float32)
+
+            if let prevM = mAcc, let prevL = lAcc, let prevO = oAcc {
+                let mNew = maximum(prevM, blockMax)
+                let safeMNew = MLX.where(mNew .== negInf, zeroF32, mNew)
+                let alpha = exp(prevM - safeMNew)
+                let beta = exp(blockMax - safeMNew)
+                oAcc = prevO * alpha + blockO * beta
+                lAcc = prevL * alpha + blockL * beta
+                mAcc = mNew
+            } else {
+                mAcc = blockMax
+                lAcc = blockL
+                oAcc = blockO
+            }
+
+            blockIdx += 1
+            // Bound lazy graph & physical slab residency on ultra-long contexts (256K..1M).
+            if end < N && blockIdx % 2 == 0 {
+                eval(mAcc!, lAcc!, oAcc!)
+            }
+            start = end
+        }
+
+        var output = (oAcc! / lAcc!).asType(qDType)
+        if nRepeats > 1 {
+            output = output.reshaped([B, nQHeads, L, D])
+        }
+        return output
+    }
 
     /// Whether a `quantizedScaledDotProductAttention` invocation can run on the fused kernel.
     public static func isEligible(
@@ -473,6 +688,12 @@ public enum QuantizedFlashDecodeAttention {
                 return 0
             }()
 
+            let meta = MLXArray([
+                Int32(B), Int32(nQHeads), Int32(nKVHeads),
+                Int32(L), Int32(N), isCausal,
+            ])
+            let scaleArr = MLXArray([scale])
+
             // Up to 8 simdgroups (256 threads) share one (b, h_kv) head in L1 cache.
             let sgPerTG = min(8, P)
             let tgThreads = sgPerTG * 32
@@ -483,18 +704,13 @@ public enum QuantizedFlashDecodeAttention {
             let nblk = min(128, min(maxBlocksByN, max(desiredBlocks, N >= 32_768 ? 64 : 1)))
 
             let totalQ = B * nQHeads * L
-            let pass1Meta = MLXArray([
-                Int32(B), Int32(nQHeads), Int32(nKVHeads),
-                Int32(L), Int32(N), isCausal,
-            ])
-            let scaleArr = MLXArray([scale])
 
             let p1 = pass1Kernel(
                 [
                     queries,
                     quantizedKeys.0, quantizedKeys.1, quantizedKeys.2!,
                     quantizedValues.0, quantizedValues.1, quantizedValues.2!,
-                    pass1Meta, scaleArr,
+                    meta, scaleArr,
                 ],
                 template: [("D", D), ("BITS", bits), ("G", groupSize)],
                 grid: (B * nKVHeads * tgThreads, nblk, pairGroups),

@@ -247,6 +247,52 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
         input: MLXArray,
         swiglu: (MLXArray, MLXArray) -> MLXArray
     ) -> MLXArray {
+        precondition(input.ndim >= 1 && input.dim(-1) == gate.inputDimensions)
+        let count = input.size / gate.inputDimensions
+        let outputs = gate.storage.bank.scales.dim(1)
+        let outShape = Array(input.shape.dropLast()) + [down.storage.bank.scales.dim(1)]
+        if count == 0 { return MLXArray.zeros(outShape, dtype: input.dtype) }
+
+        let paired =
+            gate.inputDimensions == up.inputDimensions
+            && gate.rotation == up.rotation
+            && outputs == up.storage.bank.scales.dim(1)
+            && down.inputDimensions == outputs
+
+        // Wave 9D: Fused NAX/Steel Gate+Up+SiLU(+H32) via `JANGHPrefillKernel.projectSorted`
+        // feeding directly into `down.project2D(preRotated: rotateDown)`.
+        // Default threshold `17` keeps Split-K NAX/Steel on M=5..16 DFlash2 verify windows
+        // (proven faster on both M5+ NAX and M1-M4 Steel) and accelerates M>=17 cold prefill.
+        let fusedMinRows = JANGHDenseFastQMV.effectiveFusedPrefillMinRows()
+        if paired,
+            fusedMinRows > 0,
+            count >= fusedMinRows,
+            !CompiledDecodeTrace.isActive,
+            gate.bits == up.bits,
+            gate.inputDimensions.isMultiple(of: 64),
+            down.inputDimensions.isMultiple(of: 64),
+            outputs.isMultiple(of: 32),
+            count >= gate.sortedThreshold,
+            count >= up.sortedThreshold,
+            count >= down.sortedThreshold
+        {
+            let x = input.reshaped(count, gate.inputDimensions)
+            let indices = MLXArray.zeros([count], type: UInt32.self)
+            let rotateDown = down.rotation == .hadamard32
+            if let rotated = try? (gate.rotation == .hadamard32 ? gate.rowRotation(x) : x),
+                let fusedHidden = try? gate.prefill.projectSorted(
+                    rotated,
+                    packed: gate.storage.bank.packed, scales: gate.storage.bank.scales,
+                    indices: indices,
+                    upPacked: up.storage.bank.packed, upScales: up.storage.bank.scales,
+                    rotateOutput: rotateDown)
+            {
+                return down.project2D(
+                    fusedHidden, preRotated: rotateDown, outputShape: outShape,
+                    outputDType: input.dtype)
+            }
+        }
+
         let activated = fusedGateUpSiLU(gate: gate, up: up, input: input, swiglu: swiglu)
         return down(activated)
     }

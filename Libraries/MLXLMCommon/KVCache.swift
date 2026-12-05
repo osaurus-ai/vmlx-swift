@@ -2623,6 +2623,23 @@ public func quantizedScaledDotProductAttention(
             bits: bits)
     }
 
+    if QuantizedFlashDecodeAttention.isPrefillEligible(
+        queries: queries,
+        quantizedKeys: quantizedKeys,
+        quantizedValues: quantizedValues,
+        mask: mask)
+    {
+        return QuantizedFlashDecodeAttention.attendPrefill(
+            queries: queries,
+            quantizedKeys: quantizedKeys,
+            quantizedValues: quantizedValues,
+            scale: scale,
+            mask: mask,
+            groupSize: groupSize,
+            bits: bits,
+            mode: mode)
+    }
+
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
     let nKVHeads = quantizedKeys.0.dim(-3)
     let nRepeats = nQHeads / nKVHeads
