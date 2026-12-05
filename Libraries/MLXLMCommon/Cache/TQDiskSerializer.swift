@@ -505,6 +505,43 @@ public enum TQDiskSerializer {
         serializeMambaState(mamba, prefix: "mamba_\(i)", into: &result)
     }
 
+    /// Block-32 symmetric INT8 disk compaction for FP32 SSM/GDN recurrent state slots (`slot > 0`).
+    /// Cuts recurrent SSD footprint ~3.56x (4.0 -> 1.125 B/elem with exact FP32 per-block-32 scales).
+    /// Opt-in via `VMLX_DISK_CACHE_INT8_SSM=1`; deserialization always reads both raw FP32 and INT8.
+    static var int8SSMCompactionEnabled: Bool {
+        ProcessInfo.processInfo.environment["VMLX_DISK_CACHE_INT8_SSM"] == "1"
+    }
+
+    static func quantizeSSMBlock32(_ state: MLXArray) -> (q: MLXArray, scales: MLXArray)? {
+        guard state.dtype == .float32, state.ndim >= 2, state.size >= 4096 else { return nil }
+        let origShape = state.shape
+        let lastDim = origShape[origShape.count - 1]
+        guard lastDim >= 32, lastDim % 32 == 0 else { return nil }
+        let blocks = lastDim / 32
+        let groupedShape = Array(origShape.dropLast()) + [blocks, 32]
+        let grouped = state.reshaped(groupedShape)
+        let maxAbs = MLX.max(MLX.abs(grouped), axis: -1, keepDims: true)
+        let rawScale = maxAbs / Float(127.0)
+        let safeScale = MLX.where(rawScale .> Float(0), rawScale, MLXArray(Float(1.0)))
+        let q = MLX.clip(MLX.round(grouped / safeScale), min: Float(-127.0), max: Float(127.0))
+            .asType(.int8)
+            .reshaped(origShape)
+        let scales = safeScale.squeezed(axis: -1)
+        return (q, scales)
+    }
+
+    static func dequantizeSSMBlock32(q: MLXArray, scales: MLXArray) -> MLXArray? {
+        guard q.dtype == .int8, scales.dtype == .float32, q.ndim >= 2 else { return nil }
+        let origShape = q.shape
+        let lastDim = origShape[origShape.count - 1]
+        guard lastDim >= 32, lastDim % 32 == 0 else { return nil }
+        let expectedScaleShape = Array(origShape.dropLast()) + [lastDim / 32]
+        guard scales.shape == expectedScaleShape else { return nil }
+        let groupedShape = Array(origShape.dropLast()) + [lastDim / 32, 32]
+        return (q.reshaped(groupedShape).asType(.float32) * scales.expandedDimensions(axis: -1))
+            .reshaped(origShape)
+    }
+
     /// An explicit occupancy map preserves nil holes and distinguishes a
     /// missing tensor from an intentionally empty slot. Slot geometry comes
     /// from the cache owner, never the model name or quantization preset.
@@ -512,10 +549,16 @@ public enum TQDiskSerializer {
         _ mamba: MambaCache, prefix: String, into result: inout [String: MLXArray]
     ) {
         guard mamba[0] != nil else { return }
+        let compactSSM = int8SSMCompactionEnabled
         var occupied: [Int32] = []
         for slot in 0..<mamba.persistentSlotCount {
             if let state = mamba[slot] {
-                result["\(prefix)_state\(slot)"] = state
+                if compactSSM, slot > 0, let (q, scales) = quantizeSSMBlock32(state) {
+                    result["\(prefix)_q8_\(slot)"] = q
+                    result["\(prefix)_q8s_\(slot)"] = scales
+                } else {
+                    result["\(prefix)_state\(slot)"] = state
+                }
                 occupied.append(Int32(slot))
             }
         }
@@ -1610,17 +1653,42 @@ public enum TQDiskSerializer {
                   occupied.allSatisfy({ $0 >= 0 && $0 < Int(slotCount) })
             else { return nil }
             states = [:]
+            var expectedKeys = Set<String>()
             for slot in occupied {
-                guard let state = arrays["\(prefix)_state\(slot)"] else { return nil }
-                states[slot] = state
+                let rawKey = "\(prefix)_state\(slot)"
+                let q8Key = "\(prefix)_q8_\(slot)"
+                let q8sKey = "\(prefix)_q8s_\(slot)"
+                if let state = arrays[rawKey] {
+                    guard arrays[q8Key] == nil, arrays[q8sKey] == nil else { return nil }
+                    states[slot] = state
+                    expectedKeys.insert(rawKey)
+                } else if let q = arrays[q8Key], let s = arrays[q8sKey],
+                          let restored = dequantizeSSMBlock32(q: q, scales: s)
+                {
+                    states[slot] = restored
+                    expectedKeys.insert(q8Key)
+                    expectedKeys.insert(q8sKey)
+                } else {
+                    return nil
+                }
             }
-            let payloadKeys = Set(arrays.keys.filter { $0.hasPrefix("\(prefix)_state") })
-            guard payloadKeys == Set(occupied.map { "\(prefix)_state\($0)" }) else { return nil }
+            let payloadKeys = Set(arrays.keys.filter {
+                $0.hasPrefix("\(prefix)_state")
+                    || $0.hasPrefix("\(prefix)_q8_")
+                    || $0.hasPrefix("\(prefix)_q8s_")
+            })
+            guard payloadKeys == expectedKeys else { return nil }
             count = Int(slotCount)
         } else {
             // Legacy records do not describe extended layouts. Restoration
             // permits these only into ordinary one/two-slot cache geometry.
-            if let state1 = arrays["\(prefix)_state1"] { states[1] = state1 }
+            if let state1 = arrays["\(prefix)_state1"] {
+                states[1] = state1
+            } else if let q = arrays["\(prefix)_q8_1"], let s = arrays["\(prefix)_q8s_1"],
+                      let restored = dequantizeSSMBlock32(q: q, scales: s)
+            {
+                states[1] = restored
+            }
             count = nil
         }
         return MambaLayerComponents(

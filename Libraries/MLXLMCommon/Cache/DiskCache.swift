@@ -316,6 +316,10 @@ public final class DiskCache: @unchecked Sendable {
                 prefixes.insert("mamba_" + name.dropFirst("__cache_list_".count).dropLast("_kind__".count))
             } else if name.hasPrefix("mamba_"), let range = name.range(of: "_state") {
                 prefixes.insert(String(name[..<range.lowerBound]))
+            } else if name.hasPrefix("mamba_"), let range = name.range(of: "_q8_") {
+                prefixes.insert(String(name[..<range.lowerBound]))
+            } else if name.hasPrefix("mamba_"), let range = name.range(of: "_q8s_") {
+                prefixes.insert(String(name[..<range.lowerBound]))
             }
         }
         guard !prefixes.isEmpty else { return .absent }
@@ -330,10 +334,33 @@ public final class DiskCache: @unchecked Sendable {
                   let occupied = readInts("__\(prefix)_occupied__"), !occupied.isEmpty,
                   occupied.count <= Int(slots[0]), Set(occupied).count == occupied.count,
                   occupied.contains(0), occupied.allSatisfy({ $0 >= 0 && $0 < slots[0] }),
-                  let offset = readInts("__\(prefix)_offset__"), offset.count == 1, offset[0] >= 0,
-                  Set(names.filter { $0.hasPrefix("\(prefix)_state") })
-                    == Set(occupied.map { "\(prefix)_state\($0)" })
+                  let offset = readInts("__\(prefix)_offset__"), offset.count == 1, offset[0] >= 0
             else { return .incomplete }
+            // Each occupied slot must be stored EITHER as raw `\(prefix)_state\(s)` OR as
+            // block-32 INT8 `\(prefix)_q8_\(s)` + `\(prefix)_q8s_\(s)` (never both, no stray keys).
+            var expectedKeys = Set<String>()
+            for s in occupied {
+                let rawKey = "\(prefix)_state\(s)"
+                let q8Key = "\(prefix)_q8_\(s)"
+                let q8sKey = "\(prefix)_q8s_\(s)"
+                let hasRaw = names.contains(rawKey)
+                let hasQ8 = names.contains(q8Key)
+                let hasQ8s = names.contains(q8sKey)
+                if hasRaw && !hasQ8 && !hasQ8s {
+                    expectedKeys.insert(rawKey)
+                } else if !hasRaw && hasQ8 && hasQ8s {
+                    expectedKeys.insert(q8Key)
+                    expectedKeys.insert(q8sKey)
+                } else {
+                    return .incomplete
+                }
+            }
+            let actualKeys = Set(names.filter {
+                $0.hasPrefix("\(prefix)_state")
+                    || $0.hasPrefix("\(prefix)_q8_")
+                    || $0.hasPrefix("\(prefix)_q8s_")
+            })
+            guard actualKeys == expectedKeys else { return .incomplete }
         }
         return .native
     }
@@ -2020,60 +2047,74 @@ public final class DiskCache: @unchecked Sendable {
         }
 
         do {
-            // Fail closed on a short file BEFORE the lazy map: the reader's
-            // short-read error never reaches the caller, so a truncated row
-            // would otherwise restore as zeros at a valid offset.
-            switch Self.inspectSafetensors(url: url) {
-            case .complete:
-                break
-            case .shortOrMalformed:
-                throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
-            case .unreadable(let code):
-                return _unreadablePayloadMissLocked(
-                    hash: hash, url: url, tokenCount: tokens.count,
-                    reason: String(cString: strerror(code)))
-            }
-            try loadFaultForTesting?(url)
-            Self.adviseReadAhead(url: url)
-            let readStart = DispatchTime.now().uptimeNanoseconds
-            let (arrays, _) = try loadArraysAndMetadata(url: url)
-            // Materialize the payload HERE, on the CPU stream the loader put
-            // every tensor on, before anything on the GPU can depend on it.
-            // The loader returns lazy `Load` nodes (one `pread` each). Left
-            // lazy, the first GPU consumer — the finite screen below, then
-            // the engine's restore graph (`asType`, owned copies, SSM
-            // seating) evaluated as one `MLX.eval(cache)` — is encoded with
-            // a cross-stream wait on the read, so one Metal command buffer
-            // can wait on the disk read on a cold or contended volume.
-            // Materializing here removes that dependency wait; identifying
-            // the cause of a particular GPU watchdog event still requires
-            // a trace. This eval touches no GPU encoder (CPU primitives
-            // run on the CPU scheduler), costs the read the restore was
-            // about to do anyway, and leaves every array signaled, so the
-            // restore's buffers carry only their own kernels. The screen
-            // below already forced the floating-point tensors; this is a
-            // reordering plus the integer tensors, not a second read.
-            MLX.eval(Array(arrays.values))
-            let readMs = Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000
-            // A record written before the store-side check (or by a build that
-            // computed NaN) must never be restored: it is removed on first touch
-            // so an installed user recovers on the next prefill without clearing
-            // anything by hand.
-            // Optional drafter conditioning is screened by its consumer before
-            // use. Corruption there must not discard independently valid target
-            // state. Required tensors retain the same finite-value gate; stores
-            // still screen the entire payload before publishing it.
             let fingerprint = _fileFingerprint(url: url)
             let alreadyValidated =
                 fingerprint != nil && validatedFiles[hash]?.file == fingerprint
-            if !alreadyValidated {
+            let readStart = DispatchTime.now().uptimeNanoseconds
+            let arrays: [String: MLXArray]
+            var screenedInReader = false
+
+            if SafetensorsByteWriter.fastReadEnabled && loadFaultForTesting == nil {
+                // Single-pass contiguous safetensors read with fused hot-cache SIMD NaN/Inf
+                // screening. Replaces 3 separate opens + 160–400 lazy MLX Load nodes + CPU-stream
+                // MLX.eval with one open + F_RDAHEAD + parallel contiguous pread into MLX buffers.
+                let skipKeys: Set<String> = [
+                    DFlash2PrefixContext.hiddenKey,
+                    DFlash2PrefixContext.metadataKey,
+                ]
+                do {
+                    let result = try SafetensorsByteWriter.read(
+                        from: url,
+                        screenNonFinite: !alreadyValidated,
+                        skipScreenKeys: skipKeys)
+                    if !result.nonFinite.isEmpty {
+                        refusedNonFiniteFetches += 1
+                        throw DiskCacheIntegrityError.nonFinitePayload(
+                            result.nonFinite.joined(separator: ","))
+                    }
+                    arrays = result.arrays
+                    screenedInReader = !alreadyValidated
+                } catch SafetensorsByteWriter.ReadError.unsupportedDType {
+                    // Rare dtype (e.g. complex64): fall back cleanly to MLX loader.
+                    Self.adviseReadAhead(url: url)
+                    let (loaded, _) = try loadArraysAndMetadata(url: url)
+                    MLX.eval(Array(loaded.values))
+                    arrays = loaded
+                } catch SafetensorsByteWriter.ReadError.openFailed(let code) {
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                } catch SafetensorsByteWriter.ReadError.ioError(let code) {
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                }
+            } else {
+                // Fail closed on a short file BEFORE the lazy map: the reader's
+                // short-read error never reaches the caller, so a truncated row
+                // would otherwise restore as zeros at a valid offset.
+                switch Self.inspectSafetensors(url: url) {
+                case .complete:
+                    break
+                case .shortOrMalformed:
+                    throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
+                case .unreadable(let code):
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                }
+                try loadFaultForTesting?(url)
+                Self.adviseReadAhead(url: url)
+                let (loaded, _) = try loadArraysAndMetadata(url: url)
+                MLX.eval(Array(loaded.values))
+                arrays = loaded
+            }
+            let readMs = Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000
+            if !alreadyValidated && !screenedInReader {
                 let targetArrays = arrays.filter {
                     $0.key != DFlash2PrefixContext.hiddenKey
                         && $0.key != DFlash2PrefixContext.metadataKey
                 }
-                // Screen on the host CPU with the same multi-threaded SIMD scanner used by
-                // write-behind: `arrays` were just materialized on the CPU stream above, so
-                // host screening avoids 90+ GPU `sum()` kernels and a cross-stream Metal sync.
                 let nonFinite: [String]
                 if let hostTensors = SafetensorsByteWriter.tensors(from: targetArrays) {
                     nonFinite = SafetensorsByteWriter.nonFiniteTensorNames(hostTensors)
@@ -2159,6 +2200,12 @@ public final class DiskCache: @unchecked Sendable {
     private static func isPositiveCorruption(_ error: Error, url: URL) -> Bool {
         switch error {
         case DiskCacheIntegrityError.incompleteFile, DiskCacheIntegrityError.nonFinitePayload:
+            return true
+        case SafetensorsByteWriter.ReadError.openFailed, SafetensorsByteWriter.ReadError.ioError:
+            return false
+        case SafetensorsByteWriter.ReadError.truncated,
+            SafetensorsByteWriter.ReadError.malformedHeader,
+            SafetensorsByteWriter.ReadError.offsetOutOfBounds:
             return true
         default:
             if "\(error)".contains(loaderCouldNotOpenMarker) { return false }

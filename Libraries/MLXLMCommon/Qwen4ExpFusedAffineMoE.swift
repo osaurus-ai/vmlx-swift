@@ -420,8 +420,10 @@ public enum Qwen4ExpFusedAffineMoE {
             // Keep ordinary prefill and other model geometries on their existing routes.
             let isSpeculativeDFlash2 =
                 DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope
+            let isBatchedDecode =
+                input.ndim == 3 && input.dim(0) >= 2 && input.dim(1) == 1
             let rowLimit: Int
-            if isSpeculativeDFlash2 {
+            if isSpeculativeDFlash2 || isBatchedDecode {
                 rowLimit = max(16, maximumRows)
             } else if [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
                 && FlashVerificationScope.usesRowExactVerification(

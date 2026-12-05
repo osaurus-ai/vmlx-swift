@@ -452,4 +452,348 @@ enum SafetensorsByteWriter {
             return total
         }
     }
+
+    // MARK: - Single-Pass Contiguous Safetensors Reader
+
+    /// `VMLX_DISK_CACHE_FAST_READ=0`: fall back to MLX's per-tensor lazy `loadArraysAndMetadata`
+    /// (A/B control).
+    static var fastReadEnabled: Bool {
+        ProcessInfo.processInfo.environment["VMLX_DISK_CACHE_FAST_READ"] != "0"
+    }
+
+    enum ReadError: Error {
+        case openFailed(Int32)
+        case ioError(Int32)
+        case malformedHeader(String)
+        case truncated
+        case unsupportedDType(String)
+        case offsetOutOfBounds(String)
+    }
+
+    struct ReadResult {
+        let arrays: [String: MLXArray]
+        let nonFinite: [String]
+    }
+
+    private struct TensorEntry: Sendable {
+        let name: String
+        let dtypeName: String
+        let dtype: DType
+        let shape: [Int]
+        let start: Int
+        let end: Int
+
+        var byteCount: Int { end - start }
+    }
+
+    static func dtype(fromName name: String) -> DType? {
+        switch name {
+        case "BOOL": return .bool
+        case "U8": return .uint8
+        case "U16": return .uint16
+        case "U32": return .uint32
+        case "U64": return .uint64
+        case "I8": return .int8
+        case "I16": return .int16
+        case "I32": return .int32
+        case "I64": return .int64
+        case "F16": return .float16
+        case "BF16": return .bfloat16
+        case "F32": return .float32
+        case "F64": return .float64
+        default: return nil
+        }
+    }
+
+    private static func isFloatDTypeName(_ name: String) -> Bool {
+        name == "BF16" || name == "F16" || name == "F32" || name == "F64"
+    }
+
+    /// Read exact `count` bytes from `fd` starting at `fileOffset` into `dst`, retrying `EINTR`
+    /// and short reads. Throws `.truncated` on premature EOF or `.ioError(errno)` on OS error.
+    private static func preadExact(
+        fd: Int32, into dst: UnsafeMutableRawPointer, count: Int, fileOffset: off_t
+    ) throws {
+        var done = 0
+        while done < count {
+            let n = pread(fd, dst + done, count - done, fileOffset + off_t(done))
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw ReadError.ioError(errno)
+            }
+            if n == 0 {
+                throw ReadError.truncated
+            }
+            done += n
+        }
+    }
+
+    /// Parallel contiguous `pread` for large spans (`>= 8 MiB`), single `preadExact` for smaller ones.
+    private static func preadContiguous(
+        fd: Int32, into dst: UnsafeMutableRawPointer, count: Int, fileOffset: off_t
+    ) throws {
+        guard count > 0 else { return }
+        let parallelThreshold = 8 << 20
+        let minChunk = 4 << 20
+        if count < parallelThreshold {
+            try preadExact(fd: fd, into: dst, count: count, fileOffset: fileOffset)
+            return
+        }
+        let stripeCount = min(4, max(1, count / minChunk))
+        if stripeCount <= 1 {
+            try preadExact(fd: fd, into: dst, count: count, fileOffset: fileOffset)
+            return
+        }
+        let baseChunk = ((count / stripeCount) + 4095) & ~4095
+        var ranges: [(offset: Int, length: Int)] = []
+        ranges.reserveCapacity(stripeCount)
+        var pos = 0
+        while pos < count {
+            let len = min(baseChunk, count - pos)
+            ranges.append((pos, len))
+            pos += len
+        }
+        struct SendableBase: @unchecked Sendable { let ptr: UnsafeMutableRawPointer }
+        let sBase = SendableBase(ptr: dst)
+        let lock = NSLock()
+        nonisolated(unsafe) var firstError: Error?
+        let work = ranges
+        DispatchQueue.concurrentPerform(iterations: work.count) { i in
+            let r = work[i]
+            do {
+                try preadExact(
+                    fd: fd,
+                    into: sBase.ptr + r.offset,
+                    count: r.length,
+                    fileOffset: fileOffset + off_t(r.offset))
+            } catch {
+                lock.lock()
+                if firstError == nil { firstError = error }
+                lock.unlock()
+            }
+        }
+        if let err = firstError {
+            throw err
+        }
+    }
+
+    /// Single-pass contiguous safetensors reader for disk cache payloads.
+    ///
+    /// Replaces MLX's `loadArraysAndMetadata` (which creates one lazy `Load`/`pread` graph node per
+    /// tensor — 160 to 400+ nodes for hybrid caches — plus a full CPU-stream `MLX.eval` graph) with:
+    ///   1. One `open(O_RDONLY)` + Darwin `F_RDAHEAD` hint + `fstat`
+    ///   2. Header parse & strict bounds/shape validation (fail-closed)
+    ///   3. Bounded-memory (<= 64 MiB scratch) contiguous (4-way parallel for >= 8 MiB) `pread`
+    ///   4. Optional inline multi-threaded SIMD NaN/Inf screening on the hot host buffer before
+    ///      materializing `MLXArray`s (aborts immediately on first non-finite batch)
+    ///   5. Direct `MLXArray(Data(bytesNoCopy:), shape, dtype:)` construction into MLX buffers
+    ///      (already evaluated — zero lazy `Load` nodes, zero extra `MLX.eval`).
+    static func read(
+        from url: URL,
+        screenNonFinite: Bool = false,
+        skipScreenKeys: Set<String> = [],
+        nonFiniteLimit: Int = 4
+    ) throws -> ReadResult {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { throw ReadError.openFailed(errno) }
+        defer { close(fd) }
+
+        #if canImport(Darwin)
+            _ = fcntl(fd, F_RDAHEAD, 1)
+        #endif
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw ReadError.ioError(errno) }
+        let fileSize = Int(st.st_size)
+        guard fileSize >= 8 else { throw ReadError.truncated }
+
+        var headerLenLE: UInt64 = 0
+        try withUnsafeMutableBytes(of: &headerLenLE) { raw in
+            try preadExact(fd: fd, into: raw.baseAddress!, count: 8, fileOffset: 0)
+        }
+        let headerLen64 = UInt64(littleEndian: headerLenLE)
+        guard headerLen64 > 0, headerLen64 <= 100_000_000 else {
+            throw ReadError.malformedHeader("invalid header length \(headerLen64)")
+        }
+        let headerLen = Int(headerLen64)
+        let dataBase = 8 + headerLen
+        guard dataBase <= fileSize else { throw ReadError.truncated }
+        let dataSize = fileSize - dataBase
+
+        var headerData = Data(count: headerLen)
+        try headerData.withUnsafeMutableBytes { raw in
+            try preadExact(fd: fd, into: raw.baseAddress!, count: headerLen, fileOffset: 8)
+        }
+        guard let root = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+            throw ReadError.malformedHeader("header root is not a JSON object")
+        }
+
+        var entries: [TensorEntry] = []
+        entries.reserveCapacity(root.count)
+        for (name, value) in root {
+            if name == "__metadata__" { continue }
+            guard let desc = value as? [String: Any],
+                  let dtypeStr = desc["dtype"] as? String,
+                  let shapeRaw = desc["shape"] as? [Any],
+                  let offsetsRaw = desc["data_offsets"] as? [Any],
+                  offsetsRaw.count == 2
+            else {
+                throw ReadError.malformedHeader("malformed tensor entry '\(name)'")
+            }
+            guard let dt = dtype(fromName: dtypeStr) else {
+                throw ReadError.unsupportedDType(dtypeStr)
+            }
+            var shape: [Int] = []
+            shape.reserveCapacity(shapeRaw.count)
+            var elements: Int = 1
+            for dimAny in shapeRaw {
+                guard let dim = (dimAny as? Int) ?? (dimAny as? NSNumber)?.intValue else {
+                    throw ReadError.malformedHeader("non-numeric dim in '\(name)'")
+                }
+                guard dim >= 0 else {
+                    throw ReadError.malformedHeader("negative dim in '\(name)'")
+                }
+                let (next, overflow) = elements.multipliedReportingOverflow(by: dim)
+                if overflow {
+                    throw ReadError.malformedHeader("shape overflow in '\(name)'")
+                }
+                elements = next
+                shape.append(dim)
+            }
+            guard let start = (offsetsRaw[0] as? Int) ?? (offsetsRaw[0] as? NSNumber)?.intValue,
+                  let end = (offsetsRaw[1] as? Int) ?? (offsetsRaw[1] as? NSNumber)?.intValue
+            else {
+                throw ReadError.malformedHeader("non-numeric offsets in '\(name)'")
+            }
+            let (expectedBytes, byteOverflow) = elements.multipliedReportingOverflow(by: dt.size)
+            guard !byteOverflow,
+                  start >= 0, end >= start, end <= dataSize,
+                  end - start == expectedBytes
+            else {
+                throw ReadError.offsetOutOfBounds(name)
+            }
+            entries.append(TensorEntry(
+                name: name, dtypeName: dtypeStr, dtype: dt,
+                shape: shape, start: start, end: end))
+        }
+
+        // Sort by file offset so every batch covers a single contiguous span in the file.
+        entries.sort { $0.start < $1.start }
+
+        // Group sorted entries into contiguous file-span batches capped at 64 MiB (or a single
+        // entry if one tensor exceeds 64 MiB) so peak transient read RAM stays bounded even on
+        // multi-GB long-context caches.
+        let maxBatchBytes = 64 << 20
+        var batches: [(spanStart: Int, spanEnd: Int, range: Range<Int>)] = []
+        var idx = 0
+        while idx < entries.count {
+            let batchStartIdx = idx
+            let spanStart = entries[idx].start
+            var spanEnd = entries[idx].end
+            idx += 1
+            while idx < entries.count {
+                let candidateEnd = max(spanEnd, entries[idx].end)
+                if candidateEnd - spanStart > maxBatchBytes { break }
+                spanEnd = candidateEnd
+                idx += 1
+            }
+            batches.append((spanStart: spanStart, spanEnd: spanEnd, range: batchStartIdx ..< idx))
+        }
+
+        let maxSpan = batches.reduce(0) { max($0, $1.spanEnd - $1.spanStart) }
+        var scratch: UnsafeMutableRawPointer?
+        if maxSpan > 0 {
+            scratch = UnsafeMutableRawPointer.allocate(byteCount: maxSpan, alignment: 64)
+        }
+        defer { scratch?.deallocate() }
+
+        var arrays: [String: MLXArray] = [:]
+        arrays.reserveCapacity(entries.count)
+        var nonFiniteNames: [String] = []
+
+        for batch in batches {
+            let spanBytes = batch.spanEnd - batch.spanStart
+            if spanBytes > 0, let buf = scratch {
+                try preadContiguous(
+                    fd: fd,
+                    into: buf,
+                    count: spanBytes,
+                    fileOffset: off_t(dataBase + batch.spanStart))
+            }
+
+            if screenNonFinite, let buf = scratch {
+                struct SliceWork: @unchecked Sendable {
+                    let entryIndex: Int
+                    let base: UnsafeRawPointer
+                    let bytes: Int
+                    let dtypeName: String
+                }
+                struct FlagOut: @unchecked Sendable { let base: UnsafeMutablePointer<Bool> }
+                let sliceBytes = 8 << 20
+                var slices: [SliceWork] = []
+                for eIdx in batch.range {
+                    let e = entries[eIdx]
+                    guard e.byteCount > 0, isFloatDTypeName(e.dtypeName),
+                          !skipScreenKeys.contains(e.name)
+                    else { continue }
+                    let base = UnsafeRawPointer(buf + (e.start - batch.spanStart))
+                    var off = 0
+                    let item = e.dtype.size
+                    while off < e.byteCount {
+                        let n = min(sliceBytes, e.byteCount - off)
+                        slices.append(SliceWork(
+                            entryIndex: eIdx,
+                            base: base + off,
+                            bytes: n - n % item,
+                            dtypeName: e.dtypeName))
+                        off += n
+                    }
+                }
+                if !slices.isEmpty {
+                    let flagsPtr = UnsafeMutablePointer<Bool>.allocate(capacity: slices.count)
+                    flagsPtr.initialize(repeating: false, count: slices.count)
+                    defer { flagsPtr.deallocate() }
+                    let out = FlagOut(base: flagsPtr)
+                    let work = slices
+                    if work.count == 1 {
+                        out.base[0] = containsNonFinite(
+                            work[0].base, bytes: work[0].bytes, dtype: work[0].dtypeName)
+                    } else {
+                        DispatchQueue.concurrentPerform(iterations: work.count) { i in
+                            let s = work[i]
+                            out.base[i] = containsNonFinite(s.base, bytes: s.bytes, dtype: s.dtypeName)
+                        }
+                    }
+                    var flaggedIndices = Set<Int>()
+                    for i in 0 ..< work.count where flagsPtr[i] {
+                        flaggedIndices.insert(work[i].entryIndex)
+                    }
+                    if !flaggedIndices.isEmpty {
+                        for eIdx in flaggedIndices.sorted() {
+                            let e = entries[eIdx]
+                            let base = UnsafeRawPointer(buf + (e.start - batch.spanStart))
+                            let count = countNonFinite(base, bytes: e.byteCount, dtype: e.dtypeName)
+                            nonFiniteNames.append("\(e.name)(\(count))")
+                            if nonFiniteNames.count >= nonFiniteLimit { break }
+                        }
+                        // Fail fast before allocating MLXArrays for a corrupt file.
+                        return ReadResult(arrays: [:], nonFinite: nonFiniteNames)
+                    }
+                }
+            }
+
+            for eIdx in batch.range {
+                let e = entries[eIdx]
+                if e.byteCount == 0 {
+                    arrays[e.name] = MLXArray.zeros(e.shape, dtype: e.dtype)
+                } else if let buf = scratch {
+                    let ptr = buf + (e.start - batch.spanStart)
+                    let sliceData = Data(bytesNoCopy: ptr, count: e.byteCount, deallocator: .none)
+                    arrays[e.name] = MLXArray(sliceData, e.shape, dtype: e.dtype)
+                }
+            }
+        }
+
+        return ReadResult(arrays: arrays, nonFinite: nonFiniteNames)
+    }
 }

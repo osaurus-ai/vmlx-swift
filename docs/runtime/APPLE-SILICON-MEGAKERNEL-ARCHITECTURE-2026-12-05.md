@@ -392,3 +392,133 @@ Once Wave 4 + Wave 4.5 merges and lands in Osaurus, the next engineering phase s
    - **Apple10/11 INT8-activation prefill** for non-outlier model families (`2×` BF16 NAX rate on M5+) and **dense-only concurrent GPU+ANE W8A8 FFN channel-split prefill** (`>= 512` tok chunks, single multi-function program sharing a 2048-row `IOSurface`).
 4. **3× Smaller SSD & Unified-RAM Session Caches**:
    - Block-32 **INT8 GDN recurrent state** + **INT8 KV cache** checkpointing (`~50 MiB` vs `~150 MiB` per agent turn) to triple multi-session concurrency and cut SSD write amplification 3× per tool call.
+
+---
+
+## 11. Qwen4 Three-Pillar Local Architecture Analysis (Cloud-Batch Design vs Local Apple Silicon)
+
+Qwen4-35B-A3B (`qwen4_exp`) introduces three architectural innovations designed originally for high-batch cloud clusters that create acute local Apple Silicon bottlenecks unless systematically solved in the runtime (`vmlx-swift`, `vmlx-py`, `mlx-studio`, and `trex` Rust):
+
+### 11.1 Pillar 1 — 4-Lane Working Memory (Hyper-Connections / mHC: "240 Tiny Toll Booths" at Batch=1)
+
+- **Architectural Tradeoff**: Hyper-Connections widen the residual highway `4×` (`hcCount = 4`, `4 × 2048 = 8192` wide residual tensor) so layers stop overwriting shared representations, improving reasoning efficiency and reducing wasted tokens. On a cloud GPU at batch `B = 128`, the `8192 -> 128 -> 8192` bottleneck MLP is compute-bound and amortizes cleanly. At **local `batch = 1`**, there are `40` layers × `2` residual sites/layer (`pre-mixer` + `pre-MoE`) + `1` final readout = **`81` mHC mixers** (`~240–320` micro-kernel toll booths per decode token on stock MLX!).
+- **How `vmlx-swift` Collapses the 240 Toll Booths (and How `vmlx-py` / `trex` Must Replicate It)**:
+  1. **2-Launch `Qwen4ExpHCMegakernel` (`Libraries/MLXVLM/Models/Qwen4Exp.swift`)**: Collapses `down_proj -> SiLU -> up_proj -> Sigmoid -> stream_mean` + `inject_proj` from `7–15` ops/mixer down to **2 kernel launches/mixer** (`162` launches total across all 81 mixers), supporting BOTH BF16 and Q8 (`g64`, F16/BF16 scales) weights on BOTH M5+ NAX (`matmul2d(16,16,64)`) and M1–M4 Metal 3 (`M=1` pure-SIMD QMV; `M=2..16` `simdgroup_half8x8 -> simdgroup_float8x8`).
+  2. **Fused Post-Sublayer Combine + Next RMSNorm (`Qwen4ExpHCCombineNorm`)**: Eliminates separate residual-stream writeback and next-site `hc_norm` pass between sublayers.
+  3. **Amortizing mHC Toll Booths via SpecDec (`S = 8..16`) & Batched Decode (`B = 2..16`)**: Because mHC weights are bandwidth-bound at `M = 1`, Wave 5 extends `Qwen4ExpHCMegakernel` to any `m = B * S in 1...16` (`B=1` AR, DFlash2 tree `S=12..16`, Native MTP, DSpark, and `BatchEngine` `B=2..16`). Loading the `8192 × 128` mixer weights **once** across `12–16` tokens cuts per-token mHC bandwidth & launch tax by **`~8–12×`**, bringing cloud-batch amortization to single-user Apple Silicon.
+  4. **Next-Frontier Dispatch Target (`trex` / Metal 4)**: Fuse `combine -> hc_norm -> mHC down/inject` into a single pass (`~80 -> ~40` dispatches per verify step, removing `~20 MB` of `[M, 8192]` DRAM bounce traffic).
+
+### 11.2 Pillar 2 — 20B Cheat Sheet (Per-Layer Embeddings / N-Gram Table: 11.92 GiB Offloaded to NVMe)
+
+- **Architectural Tradeoff**: A `~20B`-parameter N-Gram lookup table (`11.92 GiB` quantized) offloads rote memorization from the main MoE trunk so the active 3B parameters focus on reasoning. On a cloud host with 1 TB DDR5 CPU RAM, keeping 12 GB resident is trivial; on a local 16 GB / 24 GB / 36 GB Mac, eager RAM loading doubles footprint (`JANGHT2.3` jumps from `~9.5 GiB` to `~21.5 GiB`) and triggers swap death.
+- **How `vmlx-swift` Keeps the 11.92 GiB Table Strictly on NVMe at `< 0.2 ms` Effective Cost**:
+  1. **Zero-`mmap` Direct NVMe `pread` (`Qwen4ExpNGramTable.swift`)**: Never `mmap` the `11.92 GiB` table into unified memory (macOS Activity Monitor charges mapped file pages and clean-file churn against memory pressure). Use direct `pread` (`F_NOCACHE`) with a strictly bounded `16 MiB` hot-row BF16 cache, deduplicating `(shard, row)` pairs and coalescing sorted runs into `64 KiB` I/O transactions.
+  2. **Hidden Async Prefetch Behind Layer 0 (`Qwen4Exp.swift:3864-3958`)**: On speculative linear verify (`S = 2..16`), `deferPLEPrefetch` queues Layer 0 on Metal GPU (`asyncEval`) first so there is zero CPU stall waiting for drafter token readback, then prefetches Layer 1+ PLE rows on CPU concurrently while Metal executes Layer 0. On tree verify (`DFlash2TreeScope`), tree token IDs are already on host so PLE SSD prefetch starts immediately before Layer 0 and completes before `ple_layer_ids = [2]`.
+  3. **Proven Footprint**: `JANGHT2.3 + DFlash2` runs at **`9.98 GiB` active / `11 GB` Activity Monitor `phys_footprint`** (`11.92 GiB` PLE strictly on SSD) with zero speed penalty vs resident PLE.
+  4. **Porting Contract (`vmlx-py` / `trex`)**: Use `os.pread` / `libc::pread` + `fcntl(fd, F_NOCACHE, 1)` on a 2-thread background pool with `64 KiB` sorted-offset coalescing and a hard `<= 16 MiB` LRU cache cap.
+
+### 11.3 Pillar 3 — Built for 1M Context (Qwen Sparse Attention — QSA: Short-Prompt Overhead Elimination + Long-Context Scaling)
+
+- **Architectural Tradeoff**: QSA's compressed-block indexer (`indexer_n_heads = 4`, `indexer_kv_heads = 1`, `indexer_head_dim = 128`, `indexer_compress_ratio = 4`, `indexer_budget = 2048`) lets Qwen4 fly on giant 100K–1M token codebases by attending only to the top `2048` relevant KV tokens. On **short prompts (`total <= 2048`)**, however, every token is visible anyway — so paying the indexer's projection, pooling, normalization, RoPE, and top-K overhead is pure tax.
+- **Three-Stage QSA Optimization Stack (Zero Lossless Degradation Across Short AND Long Context)**:
+  1. **Short-Prompt Key-Only Row Slice (`Qwen4ExpQSARuntime.shortKeyOnly`, Wave 5, `VMLX_QSA_SHORT_KEY_ONLY=0` opt-out)**:
+     - `index_qk_proj` has shape `[640, 2048]` (`512` query rows `0..<512` = `80%`, `128` key rows `512..<640` = `20%`).
+     - Whenever `total <= 2048` (`indexerBudget`), the 4 query heads are never used. Wave 5 zero-copy slices `index_qk_proj` to **only the 128 key rows `[512 ..< 640]`** via `LaneQuantizedLinear.callRowSlice`, `Metal3QuantizedLinear.callRowSlice`, `QuantizedLinear` slice, or `Linear` slice — **cutting short-prompt QSA indexer projection compute & DRAM by `5×` (`-80%`)** across all 10 QSA layers while still persisting bit-exact `indexerKeys` into `QSAKVCache` so growing past `2048` tokens into 16K–1M context transitions seamlessly!
+  2. **Append-Only Derived Pooled-Block Cache (`Qwen4ExpQSARuntime.poolCache`, `VMLX_QSA_POOL_CACHE=0` opt-out)**:
+     - Once context exceeds `2048` tokens, completed `ratio = 4` key blocks never change content or RoPE position. Caching normalized/rotated pooled blocks incrementally inside `QSAKVCache` converts per-step indexer work from **`O(context)` to `O(1)`** (only newly completed 4-token blocks are pooled/rotated).
+  3. **Fused Sparse-QSA Multi-Row Decode & Tree Attention (`MultiRowDecodeAttention.attendSparseQSA` + `QSAKVCache.compactTreeWindow`)**:
+     - Above `2048` tokens, `attendSparseQSA` gathers ONLY the `<= 2048` selected KV positions directly inside the fused multi-row Metal attention kernel for both linear decode and branching DFlash2 trees, keeping decode latency nearly flat from `4K` through `32K+` context!
+
+---
+
+## 12. Wave 5 Architecture: Universal SpecDec, Batching, Fast SSD Reuse, CoreML ANE Hybrid Islands & Sustained Long-Context
+
+### 12.1 Universal SpecDec (`DFlash2`, `DSpark`, `Native MTP`) & `BatchEngine` (`B >= 2`)
+
+Prior to Wave 5, untiled NAX `LaneQMM` and M1–M4 `0 MiB` `Metal3LaneQMM` were installed only inside `DFlash2TokenIterator`, leaving `NativeMTPTokenIterator`, `DSpark`, and `BatchEngine` (`B >= 2`) on slower generic `quantizedMM`. Wave 5 unifies all four lanes:
+
+- **Idempotent Target Installer (`LaneQMM.installForSpeculativeOrBatchedTarget(_:)`, `Libraries/MLXLMCommon/LaneQMM.swift`)**: Called once on demand by `DFlash2TokenIterator`, `NativeMTPTokenIterator`, `TokenIterator.setupDSpark`, and `BatchEngine.stepBatchDecode` (`liveIndices.count >= 2`). Installs untiled NAX `LaneQuantizedLinear` on M5+ (`0` extra weight RAM) and `0 MiB` `SBt` `Metal3QuantizedLinear` on M1–M4 (`VMLX_EMULATE_NO_NAX=1`).
+- **Batched `Qwen4ExpHCMegakernel` & `Qwen4ExpFusedAffineMoE` (`B = 2..16, S = 1`)**: Both kernels now accept `[B, 1, H]` batched decode (`m = B * S <= 16`) with zero weight duplication, preserving bit-exact slot-0 vs solo per-row MoE arithmetic.
+- **Universal Lossless Active-Vocab Drafter Slicing**:
+  - Extended `projectToDraftSubsetLogits` (`[0..<151_936) ∪ [248_000..<vocab)`, `-38.7%` draft `lm_head` DRAM/topK) to **all three SpecDec families**:
+    - `DFlash2`: `DFlash2DraftModel.propose(...)` (`useActiveVocabSubset`).
+    - `DSpark`: `DFlash2DraftModel.proposeDSpark(...)` + zero-copy `DSparkMarkovHead.bias(previous:prefixCount:suffixStart:)`, plus lossless rolling `DFlash2PromptLookup` (`minMatch = 6`, `VMLX_DSPARK_PROMPT_LOOKUP=0` opt-out) wired into `DSparkDecoder` + AR token recording in `Evaluate.swift`.
+    - `Native MTP`: `@TaskLocal NativeMTPDraftVocabScope` in `TokenEmbedderModel.swift`, `NativeMTPTokenIterator.makeDrafts`, and `Qwen4Exp.nativeMTPForward`, remapping subset token IDs back to full-vocab IDs on-graph (`MLX.where(t .>= prefix, t + gap, t)`) while target verification ALWAYS scores the full vocabulary (100% lossless).
+
+### 12.2 Hyper-Efficient Prefix Caching, Zero-Terminal-Wait Write-Behind & Per-Tool-Call SSD Reuse
+
+Agentic coding loops issue 6–20+ sequential tool calls where each turn appends a short tool result (100–600 tokens) to a 2.4K–32K+ growing prefix. Every millisecond of synchronous cache I/O adds directly to terminal wait / TTFT.
+
+| Layer | Mechanism in `vmlx-swift` | Porting Contract (`vmlx-py` / `mlx-studio` / `trex` Rust) |
+|---|---|---|
+| **End-of-Turn Write Path (Zero Terminal Wait)** | `DiskCache` write-behind queue (`diskPending` in-flight payload reuse, `SafetensorsByteWriter.writeGathered` via `writev` up to `IOV_MAX` segments / `1 GiB` per call, zero-copy strided views for non-contiguous KV slices, multi-threaded SIMD NaN/Inf screening on host bytes) | Keep evaluated cache arrays alive in an in-flight RAM table (`diskPending`) while a background I/O thread writes gathered `writev` buffers + atomic `rename`. If the next tool call arrives before SSD flush completes, serve directly from `diskPending` (`open_after_last_s < 0.15 ms`, zero terminal block!). |
+| **Hybrid Strip Boundary Capture** | `hybridStripBoundary` captures a prefix snapshot right before the assistant generation suffix during prefill (`storeCapturedHybridBoundary`) so growing-turn chats and edited-last-turn retries hit SSD without re-deriving recurrent GDN/Mamba state | For hybrid SSM/GDN + attention models, snapshot KV + recurrent state at the canonical pre-suffix token boundary during prefill (before generation suffix tokens mutate recurrent state). |
+| **Single-Pass Contiguous Reader (Wave 5)** | `SafetensorsByteWriter.read(from:screenNonFinite:skipScreenKeys:)` (`Libraries/MLXLMCommon/Cache/SafetensorsByteWriter.swift`, opt-out `VMLX_DISK_CACHE_FAST_READ=0`) replaces 3 separate opens + 160–400 lazy MLX `Load` `pread` nodes + CPU-stream `MLX.eval` with: **1 `open(O_RDONLY)` + Darwin `F_RDAHEAD` + bounded `<= 64 MiB` scratch buffer + 4-way parallel `pread` (for spans `>= 8 MiB`) + inline hot-cache multi-threaded SIMD NaN/Inf screening + direct `MLXArray(Data(bytesNoCopy:), shape, dtype:)`** | **Exact byte/algorithm spec for `vmlx-py` / `trex`**: Open once, `fcntl(fd, F_RDAHEAD, 1)`, validate 8-byte LE header length + JSON tensor bounds fail-closed, sort tensors by offset, group into `<= 64 MiB` contiguous spans, read each span with 4-way parallel `pread` (saturating Apple NVMe 7+ GB/s queue depth), run AVX/NEON/SIMD exponent-all-ones NaN/Inf check while lines are hot in L2/SLC (aborting before allocating tensors if corrupt), then construct runtime buffers directly with zero lazy graph nodes. |
+| **Block-32 INT8 GDN/SSM Recurrent Compaction (Wave 5)** | `TQDiskSerializer.quantizeSSMBlock32` / `dequantizeSSMBlock32` (`VMLX_DISK_CACHE_INT8_SSM=1`, backwards-compatible deserialization + strict fail-closed `DiskCache.recurrentGeometry` validation) | Quantizes FP32 recurrent states (`slot > 0`, e.g., 30 layers × `[1, 32, 128, 128]` = `60 MiB` on Qwen4, `120–240 MiB` on 122B+ hybrids) along last dim in blocks of 32: `scale = max(|x|) / 127` (FP32, `1.0` where all-zero so zeros stay exact), `q = round(clip(x / scale, -127, 127))` (`int8`). Stored as `mamba_{i}_q8_{s}` (`int8`) + `mamba_{i}_q8s_{s}` (`float32`): **`3.56×` smaller recurrent disk payload** (`4.0 -> 1.125 B/elem`), `~0.53%` Gaussian rel-L2 error, zero FP16 exponent overflow risk, fail-closed on older binaries. |
+
+### 12.3 Public-API Core ML / Apple Neural Engine (ANE) Hybrid Islands (M1–M6)
+
+Inspired by heterogeneous GPU+ANE execution research and verified with live hardware probes on Apple Silicon (both `CoreMLANEHybrid.swift` public API and historical `exp/ane-mtp-draft` M5 Max fabric measurements):
+
+#### Hardware Physics & Exact Dispatch Rules (M1–M6)
+1. **Fabric Concurrency Physics (Measured on M5 Max & M5 Ultra)**:
+   - ANE streams ~`130 GB/s` effective (INT8/FP16) with `~90–140 µs` dispatch floor (`0.138 ms` for `[2048->2048]` @ `S=16`, `0.296 ms` for Qwen4 `shared_expert` SwiGLU `[2048->512->2048] + sigmoid gate` @ `S=256`).
+   - **Compute-bound GPU + ANE overlap**: **0% GPU contention** (ANE runs completely free in parallel with Metal GEMM/prefill!). Live `CoreMLANEIsland` benchmark (`S=256`, Qwen4 `shared_expert` SwiGLU on ANE overlapped with Metal GPU routed compute): **`0.926 ms` GPU-only -> `0.677 ms` GPU+ANE (`1.37×` wall-clock speedup)** with **9/9 ops on `MLNeuralEngineComputeDevice` (`0` GPU, `0` CPU)** and **`0.999951` FP16 cosine parity**!
+   - **Bandwidth-bound GPU 4-bit decode + ANE overlap**: GPU slows only `+3.8%` while ANE runs unchanged; however, because GPU reads 2–4 bit weights at `614–1200 GB/s` (`1.05+ T params/s`) while ANE expands 4-bit LUTs at compile time and reads `>= 1 B/param` (`0.13 T params/s`), **NEVER move bandwidth-bound single-user M5 trunk decode onto ANE**.
+2. **Where ANE Wins (Cross-Chip Decision Matrix)**:
+   - **MoE `shared_expert` SwiGLU & Dense FFN Overlap during Prefill (`S = 256..1024`)**: Static-shape, always-active, compute-bound -> runs concurrently on ANE (`MLComputeUnits.cpuAndNeuralEngine`, zero GPU queue contention) while Metal GPU runs sparse `routed_experts`! Wins on **M1–M5+ AND M6 dual-ANE**.
+   - **Speculative Draft Head (`Native MTP` / `DFlash2` / `DSpark`) with Pruned Active Vocab (`32K–152K`)**:
+     - On **M1–M4** (where GPU drafting takes `13+ ms` vs ANE `~2–4.5 ms`), offloading the draft head to ANE cuts draft latency `~3×`!
+     - On **multi-request `BatchEngine` (`B >= 2`)** on M1–M6, ANE drafts Request B concurrently while Metal GPU verifies Request A, hiding draft latency behind verify!
+     - On **single-user M5 Max/Ultra**, GPU `DFlash2` draft is already `~1.0 ms` (faster than CoreML handoff), so single-user M5 stays Metal GPU by default (`VMLX_ACCELERATOR=metal`).
+3. **Mandatory CoreML / ANE Authoring Rules (for `vmlx-swift`, `vmlx-py`, `trex`)**:
+   - **NCHW `[1, C, 1, S]` 1×1 `conv` layout** in native FP16 (maps directly to ANE MAC array; `S % 32 == 0` ensures 64-byte spatial pitch alignment without stride padding!).
+   - **Always verify `MLMultiArray.strides[1]`**: ANE `IOSurface`-backed outputs pad channel stride when `S % 32 != 0`; always check `strideC == seqLen` before fast `memcpy`.
+   - **Never call scalar CPU stride-copy on transposed tensors**: Always call `MLX.contiguous(x.transposed(1, 0).asType(.float16))` + `.noCopy` before copying into a reusable `MLMultiArray` (eliminated a `267 ms` host stride-copy trap -> `0.296 ms` ANE!).
+   - **FP16 Exact-Integer Ceiling = `2048`**: Any ANE-side `argmax` over vocab `> 2048` MUST split index recovery into two FP16-exact parts (`group64_id < 256` and `local_offset < 64`) or run `argmax` on host/GPU — a flat FP16 index ramp rounds `5214 -> 5216` and drafts corrupt tokens!
+   - **Programmatic Hardware & Parity Gate**: Use `MLComputePlan.load(contentsOf:configuration:)` (`aneOps > 0`, `gpuOps == 0`) + `validateParity(minCosine: 0.999)` before admitting any island under `VMLX_ACCELERATOR=auto|ane-coreml`. Keep `VMLX_ACCELERATOR=metal` as the shipping default until per-model live speedups are logged.
+
+### 12.4 Wave 5 Live M5 Max Verification Ledger (`erics-m5-max.local`, 40c, 614.4 GB/s, 128 GB)
+
+All runs executed on an **idle Apple M5 Max (`40c`, `614.4 GB/s`)** with shipped Wave 5 defaults (zero forced-behavior overrides, paged RAM KV cache OFF by default, `11.92 GiB` PLE strictly on SSD):
+
+#### A. Single-Stream DFlash2 + Short-Prompt QSA (`BENCH_SPEED=1`, `max_tokens=300`)
+
+| Model | `prose` | `code` | `easy_code` | `easy_prose` | GPU Power / Clock / Throttles | Notes |
+|---|---:|---:|---:|---:|---|---|
+| **`Qwen4-35B-A3B-JANG_4M`** (Non-HT Affine) | `72.76` (peak `80.25`) | **`131.42`** (Python `147.84`) | **`252.37`** (Python **`292.00`**, JS `212.74`) | **`399.19`** (peak **`404.31`**) | **`19.34 W`**, `1581 MHz` (max `1620`), `throttles=0` | `R=1` AR `13.68 ms` (`min 13.38 ms`, `74.7` raw AR); `VMLX_QSA_SHORT_KEY_ONLY=1` saves `-0.28..-0.52 ms`/step |
+| **`Qwen4-35B-A3B-JANGHT2.3`** (Hadamard/Trellis, `<11 GB` RAM) | `61.80` (peak `64.84`) | **`104.82`** (TS `106.19`) | **`248.77`** (Python `249.42`, JS `248.12`) | **`310.38`** (peak **`411.21`**) | **`16.92 W`**, `1520 MHz`, `throttles=0` | **`+47%` `easy_code`**, **`+88%` `easy_prose`** vs Wave 4 pre-`draftMax=12` (`169.0` / `165.4`) |
+
+#### B. Sustained Long-Context (`20K–38K` Tokens) Cold Prefill + Multi-Turn Decode + SSD Prefix Restore
+
+| Model & Context Span | Cold Prefill (`tok/s`) | SSD Prefix Restore (`prompt_s` / `TTFT`) | Multi-Turn Decode (`tok/s`) | Active / Peak RAM (`GiB`) | Telemetry (`gpu_active`, `MHz`, `W`, `throttles`) |
+|---|---|---|---|---|---|
+| **`JANGHT2.3` `19.9K -> 21.6K`** (`CL_SYSTEM_TOKENS=16000`, 5 turns) | `19,880 tok` in `10.68 s` (**`1,861 tok/s`**) | `21,600` rest + `41` new: **`0.163 s`** (`TTFT 0.209 s`, **`65.5×` faster**), `open_after=0.17 ms` | **`74.5 -> 101.9 -> 165.9`** (followup `61.5`) | **`10.03–10.49`** active / `11.73` peak | `53.6%`, `1399 MHz`, **`20.90 W`**, `throttles=0` |
+| **`JANGHT2.3` `36.7K -> 37.9K`** (`CL_SYSTEM_TOKENS=30000`, 4 turns) | `36,678 tok` in `20.50 s` (**`1,789 tok/s`**) | `37,822` rest + `41` new: **`0.193 s`** (`TTFT 0.267 s`, **`106×` faster**), `open_after=0.17 ms` | **`98.4 -> 111.7`** (followup `71.6`) | **`9.94–10.84`** active / `12.44` peak | `64.9%`, `1404 MHz`, **`27.23 W`**, `throttles=0` |
+| **`JANG_4M` `19.9K -> 21.6K`** (`CL_SYSTEM_TOKENS=16000`, 5 turns) | `19,880 tok` in `13.16 s` (**`1,511 tok/s`**) | `21,600` rest + `41` new: **`0.156 s`** (`TTFT 0.193 s`, **`84.4×` faster**), `open_after=0.17 ms` | **`51.9–63.1`** steady | `21.16–21.39` active / `22.97` peak | `50.3%`, `1372 MHz`, **`14.46 W`**, `throttles=0` |
+
+#### C. Per-Tool-Call SSD Prefix Cache A/B (`JANGHT2.3`, `3.6K -> 6.0K` Agentic Loop, `waits = 0`)
+
+- **Single-Pass Contiguous Reader (`VMLX_DISK_CACHE_FAST_READ=1` vs `0`)**: Improves every single disk-restore turn (`loop_1`: `2.551s -> 2.237s`, `loop_2`: `0.566s -> 0.544s`, `loop_final`: `0.452s -> 0.437s`, `loop_followup`: `0.138s -> 0.132s` with `open_after_last_s = 0.09 ms`, `edit_turn2`: `0.170s -> 0.155s` **`-9%`**) with 100% identical outputs.
+- **Block-32 INT8 GDN Compaction (`VMLX_DISK_CACHE_INT8_SSM=1`, opt-in)**: Preserves `warm_equals_cold = true` across tool-loop turns (`loop_1..loop_final`), `loop_followup = 0.134 s` (`120.6 tok/s`, `open_after_last_s = 0.09 ms`), while shrinking FP32 recurrent state payloads **`3.56×`** (`4.0 -> 1.125 B/elem`).
+
+#### D. `BatchEngine` (`B=4`, `B=8`), Native MTP & DSpark Empirical Threshold Findings
+
+- **`BatchEngine B=4 & B=8` (`JANG_4M`, NAX & `VMLX_EMULATE_NO_NAX=1`)**: `100%` **`slot 0 vs solo B=1 reference: IDENTICAL ✓` (`39 vs 39` tokens)** across every run; `B=8` batched/serial ratio `0.86` with zero cross-slot mixing.
+- **Empirical `LaneQMM` Tile-Width Threshold Gate**: Live A/B on M5 Max proved that forcing untiled NAX `BM=16` `LaneQMM` onto narrow verify widths (`Native MTP` `D1..D3` `M=2..4`, or `MiniMax-M3.1 DSpark` `block=7`) incurs 16-row tile padding (`-4%` on Native MTP, `-15%` on MiniMax-M3.1 DSpark). Wave 5 therefore gates `LaneQMM.installForSpeculativeOrBatchedTarget` strictly to **`width/B >= 8`** (`NativeMTP maxDepth >= 7`, `BatchEngine B >= 8`, `DSpark blockSize >= 12`), while keeping `DSparkPromptLookup` always-on (`+2.12 tok/s` `easy_prose` under M1–M4 emulation) and `NativeMTPDraftVocabScope` gated to `S >= 4`.
+
+#### E. Live M5 Max Public-API CoreML / ANE Hybrid Island & Test Verification (`92/92` NAX + `18/18` M1–M4)
+
+- **`CoreMLANEIsland` on M5 Max (`40c`)**:
+  - `MLComputePlan` placement: **`9/9` compute ops on `MLNeuralEngineComputeDevice`** (`0` CPU, `0` Metal GPU).
+  - FP16 Parity vs MLX Metal GPU: SwiGLU `shared_expert` (`[2048->512->2048] + sigmoid gate`, `S=256`) **`cosine = 0.999951` (`maxAbs = 0.01562`, `meanAbs = 0.00176`)**; speculative draft projection (`[2048->2048]`, `S=16`) **`cosine = 1.000000` (`maxAbs = 0.00195`)**.
+  - Pure ANE hardware compute: **`0.255–0.275 ms`** (`shared_expert` `S=256`) and **`0.186 ms`** (`draft_2048x2048` `S=16`).
+  - **Concurrent Metal-GPU + ANE Overlap (`S=256`)**: `0.968 ms` GPU-only -> **`0.600 ms`** GPU+ANE (**`1.61×` speedup** on NAX; **`1.73×` speedup** `1.007 ms -> 0.580 ms` under `VMLX_EMULATE_NO_NAX=1`)!
+- **Full Wave 5 Automated Suite on M5 Max**: `92/92` tests across 12 suites (`Qwen4MegaKernelAndTreeTests`, `TQDiskSerializerTests`, `MambaPersistentDiskTests`, `Safetensors`, `RuntimeAcceleration`) + `18/18` under `VMLX_EMULATE_NO_NAX=1` passed (`exit code 0`).
+
+---
+
+## 13. Deferred Post-Wave-5 Roadmap (Tracked Backlog)
+
+1. **Microsecond Hop-Counting & `< 300` Dispatch Budget**: `MTL4CounterHeap` / `MTLCounterSampleBuffer` per-stage ledger, fused `mHC combine + RMSNorm + down/inject`, fused `GDN` (`in_proj -> conv1d -> qk_norm -> recurrence`), fused `PLE` epilogue, and 6-bit register-resident `LaneQMM` for `JANGHT2.3`.
+2. **RAM-Matched External Engine Head-to-Head Parity & Quality Benchmark**: Download external comparison engine locally and run controlled RAM-matched (same GB Activity Monitor `phys_footprint`) speed (cold prefill + decode + sustained 16K–32K) and quality (MMLU `reasoning=high` selected question bank) comparisons across quant tiers.

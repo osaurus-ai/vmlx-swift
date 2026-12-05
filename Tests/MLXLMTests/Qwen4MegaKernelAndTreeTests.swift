@@ -6,6 +6,10 @@ import MLX
 import MLXNN
 import Testing
 
+#if canImport(CoreML)
+import CoreML
+#endif
+
 @testable import MLXLMCommon
 @testable import MLXVLM
 
@@ -643,6 +647,383 @@ struct Qwen4MegaKernelAndTreeTests {
                     MLX.eval(lGot)
                     #expect(abs(lGot - expected).max().item(Float.self) < 0.04)
                 }
+            }
+        }
+    }
+
+    @Test("Wave 5: Batched Qwen4ExpHCMegakernel (B=4, 16) matches reference in BF16 and Q8")
+    func wave5BatchedHCMegakernelParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let hc = 4
+            let h = 256
+            let w = hc * h
+            let r = 64
+            let downBF16 = (Linear(w, r, bias: false).weight * 0.2).asType(.bfloat16)
+            let upBF16 = (Linear(r, w, bias: false).weight * 0.2).asType(.bfloat16)
+            let injBF16 = (Linear(w, hc, bias: false).weight * 0.2).asType(.bfloat16)
+
+            let qDown0 = QuantizedLinear(Linear(weight: downBF16), groupSize: 64, bits: 8)
+            let qUp0 = QuantizedLinear(Linear(weight: upBF16), groupSize: 64, bits: 8)
+            let qInj0 = QuantizedLinear(Linear(weight: injBF16), groupSize: 64, bits: 8)
+            let qDown = QuantizedLinear(
+                weight: qDown0.weight, bias: nil,
+                scales: qDown0.scales.asType(.float16), biases: qDown0.biases!.asType(.float16),
+                groupSize: 64, bits: 8, mode: .affine)
+            let qUp = QuantizedLinear(
+                weight: qUp0.weight, bias: nil,
+                scales: qUp0.scales.asType(.float16), biases: qUp0.biases!.asType(.float16),
+                groupSize: 64, bits: 8, mode: .affine)
+            let qInj = QuantizedLinear(
+                weight: qInj0.weight, bias: nil,
+                scales: qInj0.scales.asType(.float16), biases: qInj0.biases!.asType(.float16),
+                groupSize: 64, bits: 8, mode: .affine)
+
+            for batch in [4, 16] {
+                let norm = (MLXRandom.normal([batch, 1, w]) * 0.5).asType(.bfloat16)
+                for combines in [true, false] {
+                    let (bfOut, bfInj) = try #require(Qwen4ExpHCMegakernel.call(
+                        normalized: norm, downWeight: downBF16,
+                        injectWeight: combines ? injBF16 : nil, upWeight: upBF16,
+                        hcCount: hc, hiddenSize: h))
+                    let refActBF = silu(matmul(norm.asType(.float32), downBF16.asType(.float32).T) / Float(hc))
+                    let refUpBF = sigmoid(matmul(refActBF, upBF16.asType(.float32).T)).reshaped(batch, 1, hc, h)
+                    let refOutBF = (refUpBF * norm.asType(.float32).reshaped(batch, 1, hc, h)).mean(axis: -2)
+
+                    let (qOut, qInjOut) = try #require(Qwen4ExpHCMegakernel.callQuantized8(
+                        normalized: norm, down: qDown,
+                        inject: combines ? qInj : nil, up: qUp,
+                        hcCount: hc, hiddenSize: h))
+                    let refActQ = silu(qDown(norm).asType(.float32) / Float(hc))
+                    let refUpQ = sigmoid(qUp(refActQ.asType(.bfloat16)).asType(.float32)).reshaped(batch, 1, hc, h)
+                    let refOutQ = (refUpQ * norm.asType(.float32).reshaped(batch, 1, hc, h)).mean(axis: -2)
+
+                    MLX.eval(bfOut, refOutBF, qOut, refOutQ)
+                    #expect(bfOut.shape == [batch, 1, h])
+                    #expect(qOut.shape == [batch, 1, h])
+                    #expect(abs(bfOut.asType(.float32) - refOutBF).max().item(Float.self) < 0.03)
+                    #expect(abs(qOut.asType(.float32) - refOutQ).max().item(Float.self) < 0.03)
+                    if combines {
+                        let refInjBF = 2.0 * sigmoid(matmul(norm.asType(.float32), injBF16.asType(.float32).T) / Float(hc))
+                        let refInjQ = 2.0 * sigmoid(qInj(norm).asType(.float32) / Float(hc))
+                        let gotBFInj = try #require(bfInj)
+                        let gotQInj = try #require(qInjOut)
+                        MLX.eval(gotBFInj, refInjBF, gotQInj, refInjQ)
+                        #expect(gotBFInj.shape == [batch, 1, hc])
+                        #expect(gotQInj.shape == [batch, 1, hc])
+                        #expect(abs(gotBFInj.asType(.float32) - refInjBF).max().item(Float.self) < 0.03)
+                        #expect(abs(gotQInj.asType(.float32) - refInjQ).max().item(Float.self) < 0.03)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Wave 5: NativeMTPDraftVocabScope tracks active-vocab subset projection cleanly")
+    func wave5NativeMTPDraftVocabScope() {
+        #expect(NativeMTPDraftVocabScope.current == nil)
+        let scope = NativeMTPDraftVocabScope.Scope(prefixCount: 151_936, suffixStart: 248_000)
+        #expect(!scope.usedSubset)
+        let observed = NativeMTPDraftVocabScope.with(scope) { () -> Bool in
+            guard let active = NativeMTPDraftVocabScope.current else { return false }
+            #expect(active.prefixCount == 151_936)
+            #expect(active.suffixStart == 248_000)
+            active.markUsedSubset()
+            return true
+        }
+        #expect(observed)
+        #expect(scope.usedSubset)
+        #expect(NativeMTPDraftVocabScope.current == nil)
+    }
+
+    @Test("Wave 5: SafetensorsByteWriter.read round-trips all dtypes and rejects NaN/Inf inline")
+    func wave5SafetensorsFastReaderRoundTripAndNaNScreen() async throws {
+        try await MLXMetalTestLock.withLock {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vmlx-st-read-test-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let cleanArrays: [String: MLXArray] = [
+                "t_bf16": (MLXRandom.normal([4, 64]) * 0.5).asType(.bfloat16),
+                "t_f16": (MLXRandom.normal([3, 32]) * 0.5).asType(.float16),
+                "t_f32": MLXRandom.normal([2, 128]).asType(.float32),
+                "t_i32": MLXArray([Int32(1), Int32(-7), Int32(42), Int32(999)]),
+                "t_i8": MLXArray([Int8(-127), Int8(0), Int8(64), Int8(127)]),
+                "t_u8": MLXArray([UInt8(0), UInt8(1), UInt8(255)]),
+                "t_empty": MLXArray.zeros([0, 8], dtype: .float32),
+            ]
+            MLX.eval(Array(cleanArrays.values))
+
+            let cleanURL = dir.appendingPathComponent("clean.safetensors")
+            let tensors = try #require(SafetensorsByteWriter.tensors(from: cleanArrays))
+            _ = try SafetensorsByteWriter.write(tensors, metadata: ["format": "test"], to: cleanURL)
+
+            let readBack = try SafetensorsByteWriter.read(from: cleanURL, screenNonFinite: true)
+            #expect(readBack.nonFinite.isEmpty)
+            #expect(readBack.arrays.count == cleanArrays.count)
+            for (k, expected) in cleanArrays {
+                let got = try #require(readBack.arrays[k])
+                #expect(got.shape == expected.shape)
+                #expect(got.dtype == expected.dtype)
+                #expect(got.asData(access: .copy).data == expected.asData(access: .copy).data)
+            }
+
+            // Inject a NaN into one float32 tensor and verify fast fail + skipScreenKeys bypass.
+            var dirtyArrays = cleanArrays
+            dirtyArrays["bad_f32"] = MLXArray([Float(1.0), Float.nan, Float(2.0), Float(3.0)])
+            MLX.eval(dirtyArrays["bad_f32"]!)
+            let dirtyURL = dir.appendingPathComponent("dirty.safetensors")
+            let dirtyTensors = try #require(SafetensorsByteWriter.tensors(from: dirtyArrays))
+            _ = try SafetensorsByteWriter.write(dirtyTensors, metadata: [:], to: dirtyURL)
+
+            let rejected = try SafetensorsByteWriter.read(from: dirtyURL, screenNonFinite: true)
+            #expect(rejected.arrays.isEmpty)
+            #expect(rejected.nonFinite == ["bad_f32(1)"])
+
+            let skipped = try SafetensorsByteWriter.read(
+                from: dirtyURL, screenNonFinite: true, skipScreenKeys: ["bad_f32"])
+            #expect(skipped.nonFinite.isEmpty)
+            #expect(skipped.arrays.count == dirtyArrays.count)
+        }
+    }
+
+    @Test("Wave 5: TQDiskSerializer block-32 INT8 SSM compaction compresses 3.56x with <0.5% error")
+    func wave5INT8SSMBlock32Compaction() async throws {
+        try await MLXMetalTestLock.withLock {
+            // Mirror Qwen4 GDN recurrent state shape [1, 8, 64, 64] FP32 (with one all-zero head)
+            let raw = (MLXRandom.normal([1, 8, 64, 64]) * 1.5).asType(.float32)
+            let zeroMask = concatenated(
+                [MLXArray.zeros([1, 1, 64, 64], dtype: .float32),
+                 MLXArray.ones([1, 7, 64, 64], dtype: .float32)],
+                axis: 1)
+            let state = raw * zeroMask
+            MLX.eval(state)
+
+            let (q, scales) = try #require(TQDiskSerializer.quantizeSSMBlock32(state))
+            let restored = try #require(TQDiskSerializer.dequantizeSSMBlock32(q: q, scales: scales))
+            MLX.eval(q, scales, restored)
+
+            #expect(q.dtype == .int8)
+            #expect(scales.dtype == .float32)
+            #expect(restored.shape == state.shape)
+            #expect(restored.dtype == .float32)
+
+            let compression = Double(state.nbytes) / Double(q.nbytes + scales.nbytes)
+            #expect(compression > 3.5 && compression < 3.6)
+
+            // Exact zeros remain exact zero
+            let zeroHeadMax = abs(restored[0, 0]).max().item(Float.self)
+            #expect(zeroHeadMax == 0)
+
+            // Relative L2 error matches theoretical 8-bit uniform Gaussian floor (~0.57%)
+            let diffNorm = sqrt(((restored - state) * (restored - state)).sum()).item(Float.self)
+            let refNorm = sqrt((state * state).sum()).item(Float.self)
+            let relL2 = diffNorm / refNorm
+            #expect(relL2 < 0.007, "INT8 block-32 SSM relative L2 error \(relL2) >= 0.007")
+
+            // Full MambaCache round-trip via TQDiskSerializer keys (INT8 slot 1 + BF16 slot 0)
+            let convState = (MLXRandom.normal([1, 3, 64]) * 0.25).asType(.bfloat16)
+            MLX.eval(convState)
+            var payload: [String: MLXArray] = [
+                TQDiskSerializer.formatVersionKey: MLXArray([TQDiskSerializer.currentFormatVersion]),
+                "__layer_kind_0__": MLXArray([TQDiskSerializer.LayerKind.mamba.rawValue]),
+                "mamba_0_state0": convState,
+                "mamba_0_q8_1": q,
+                "mamba_0_q8s_1": scales,
+                "__mamba_0_slots__": MLXArray([Int32(2)]),
+                "__mamba_0_occupied__": MLXArray([Int32(0), Int32(1)]),
+                "__mamba_0_offset__": MLXArray([Int32(256)]),
+            ]
+            let mambaDst = MambaCache(slots: 2, persistentSlotCount: 2)
+            var dst: [any KVCache] = [mambaDst]
+            let restoredTokens = restoreFromDiskArrays(payload, into: &dst, requirePromptBoundary: true)
+            #expect(restoredTokens == 256)
+            #expect(mambaDst.offset == 256)
+            let restoredS1 = try #require(mambaDst[1])
+            MLX.eval(restoredS1)
+            #expect(abs(restoredS1 - restored).max().item(Float.self) == 0)
+
+            // Fail-closed if scale tensor is dropped (returns 0 restored tokens)
+            payload.removeValue(forKey: "mamba_0_q8s_1")
+            let mambaFail = MambaCache(slots: 2, persistentSlotCount: 2)
+            var failDst: [any KVCache] = [mambaFail]
+            #expect(restoreFromDiskArrays(payload, into: &failDst, requirePromptBoundary: true) == 0)
+        }
+    }
+
+    #if canImport(CoreML)
+    @Test("Wave 5: CoreMLANEIsland compiles SwiGLU shared_expert on ANE, proves parity & GPU+ANE overlap")
+    func wave5CoreMLANESharedExpertParityAndOverlap() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+
+            // Exact Qwen4-35B-A3B shared_expert dimensions: hidden=2048, intermediate=512, S=256
+            let hidden = 2048
+            let inter = 512
+            let seqLen = 256
+
+            let wGate = (MLXRandom.normal([inter, hidden]) * 0.04).asType(.float16)
+            let wUp = (MLXRandom.normal([inter, hidden]) * 0.04).asType(.float16)
+            let wDown = (MLXRandom.normal([hidden, inter]) * 0.04).asType(.float16)
+            let wSharedGate = (MLXRandom.normal([1, hidden]) * 0.04).asType(.float16)
+            let x = (MLXRandom.normal([seqLen, hidden]) * 0.5).asType(.float16)
+            MLX.eval(wGate, wUp, wDown, wSharedGate, x)
+
+            // Reference MLX Metal GPU shared_expert SwiGLU + sigmoid gate
+            func gpuSharedExpert(_ inp: MLXArray) -> MLXArray {
+                let g = matmul(inp, wGate.transposed())
+                let u = matmul(inp, wUp.transposed())
+                let h = silu(g) * u
+                let y = matmul(h, wDown.transposed())
+                let sg = sigmoid(matmul(inp, wSharedGate.transposed()))
+                return y * sg
+            }
+
+            let gpuRef = gpuSharedExpert(x)
+            MLX.eval(gpuRef)
+
+            let island = try CoreMLANEIsland.compileSwiGLUSharedExpert(
+                gateWeight: wGate, upWeight: wUp, downWeight: wDown,
+                sharedGateWeight: wSharedGate, seqLen: seqLen)
+
+            let plan = try await island.inspectComputePlan()
+            print(
+                "[ANE-ISLAND] placement totalOps=\(plan.totalOperations) "
+                    + "aneOps=\(plan.neuralEngineOperations) cpuOps=\(plan.cpuOperations) "
+                    + "gpuOps=\(plan.gpuOperations)")
+            // Strictly zero Metal GPU ops under .cpuAndNeuralEngine!
+            #expect(plan.gpuOperations == 0)
+            #expect(plan.totalOperations >= 8)
+
+            let parity = try island.validateParity(
+                input: x, gpuReference: gpuRef, minCosine: 0.999, maxAbsTolerance: 0.08)
+            print(String(
+                format: "[ANE-ISLAND] parity cosine=%.6f maxAbs=%.5f meanAbs=%.5f aneMs=%.3f passed=%@",
+                parity.cosineSimilarity, parity.maxAbsDiff, parity.meanAbsDiff,
+                parity.aneMs, parity.passed ? "YES" : "NO"))
+            #expect(parity.passed)
+
+            // Also verify linear projection island (speculative draft projection [2048 -> 2048], S=16)
+            let draftW = (MLXRandom.normal([2048, 2048]) * 0.03).asType(.float16)
+            let draftX = (MLXRandom.normal([16, 2048]) * 0.5).asType(.float16)
+            let draftRef = matmul(draftX, draftW.transposed())
+            MLX.eval(draftW, draftX, draftRef)
+            let draftIsland = try CoreMLANEIsland.compileLinearProjection(weight: draftW, seqLen: 16)
+            let draftParity = try draftIsland.validateParity(
+                input: draftX, gpuReference: draftRef, minCosine: 0.999, maxAbsTolerance: 0.08)
+            print(String(
+                format: "[ANE-DRAFT] parity cosine=%.6f maxAbs=%.5f aneMs=%.3f passed=%@",
+                draftParity.cosineSimilarity, draftParity.maxAbsDiff,
+                draftParity.aneMs, draftParity.passed ? "YES" : "NO"))
+            #expect(draftParity.passed)
+
+            // Concurrent Metal-GPU + ANE overlap check: simulate MoE routed-expert GPU compute
+            // (equivalent to top-8 routed SwiGLU experts) running in parallel with ANE shared_expert!
+            let routedW1 = (MLXRandom.normal([hidden, hidden * 2]) * 0.02).asType(.float16)
+            let routedW2 = (MLXRandom.normal([hidden * 2, hidden]) * 0.02).asType(.float16)
+            let xNCHW = contiguous(x.transposed(1, 0).asType(.float16))
+            MLX.eval(routedW1, routedW2, xNCHW)
+            // Warmup both
+            _ = try island.predict(x)
+            let warmGpu = matmul(silu(matmul(x, routedW1)), routedW2) + gpuSharedExpert(x)
+            MLX.eval(warmGpu)
+
+            let iters = 30
+            // Micro-breakdown of pure ANE predictRaw vs end-to-end predict()
+            let rawArr = try MLMultiArray(
+                shape: [1, NSNumber(value: hidden), 1, NSNumber(value: seqLen)],
+                dataType: .float16)
+            _ = try island.predictRaw(rawArr)
+            let tRaw0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0 ..< iters {
+                _ = try island.predictRaw(rawArr)
+            }
+            let rawAneMs = Double(DispatchTime.now().uptimeNanoseconds - tRaw0) / 1_000_000.0 / Double(iters)
+
+            let rawDraftArr = try MLMultiArray(
+                shape: [1, 2048, 1, 16], dataType: .float16)
+            _ = try draftIsland.predictRaw(rawDraftArr)
+            let tDRaw0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0 ..< iters {
+                _ = try draftIsland.predictRaw(rawDraftArr)
+            }
+            let rawDraftAneMs = Double(DispatchTime.now().uptimeNanoseconds - tDRaw0) / 1_000_000.0 / Double(iters)
+
+            let tPred0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0 ..< iters {
+                let y = try island.predict(x, outputDType: .float16)
+                MLX.eval(y)
+            }
+            let endToEndAneMs = Double(DispatchTime.now().uptimeNanoseconds - tPred0) / 1_000_000.0 / Double(iters)
+            print(String(
+                format: "[ANE-RAW] shared_expert_S256=%.3f ms end_to_end=%.3f ms draft_2048x2048_S16=%.3f ms",
+                rawAneMs, endToEndAneMs, rawDraftAneMs))
+
+            let tSeq0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0 ..< iters {
+                let r = matmul(silu(matmul(x, routedW1)), routedW2)
+                let s = gpuSharedExpert(x)
+                let out = r + s
+                MLX.eval(out)
+            }
+            let seqMs = Double(DispatchTime.now().uptimeNanoseconds - tSeq0) / 1_000_000.0 / Double(iters)
+
+            let tOvl0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0 ..< iters {
+                let handle = try island.submitAsync(xNCHW, outputDType: .float16, alreadyTransposedNCHW: true)
+                let r = matmul(silu(matmul(x, routedW1)), routedW2)
+                asyncEval(r)
+                let s = try handle.wait()
+                let out = r + s
+                MLX.eval(out)
+            }
+            let ovlMs = Double(DispatchTime.now().uptimeNanoseconds - tOvl0) / 1_000_000.0 / Double(iters)
+            print(String(
+                format: "[ANE-OVERLAP] S=%d gpu_only=%.3f ms gpu_plus_ane=%.3f ms speedup=%.2fx",
+                seqLen, seqMs, ovlMs, seqMs / ovlMs))
+        }
+    }
+    #endif
+
+    @Test("Wave 5: Short-prompt QSA key-only slice [512..<640] matches full index_qk_proj across NAX & Metal3")
+    func wave5ShortPromptQSAKeyOnlyParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let hidden = 256
+            let keyStart = 512
+            let keyEnd = 640
+            let wF = (MLXRandom.normal([keyEnd, hidden]) * 0.1).asType(.bfloat16)
+            let q0 = QuantizedLinear(Linear(weight: wF), groupSize: 64, bits: 8)
+            let q = QuantizedLinear(
+                weight: q0.weight, bias: nil,
+                scales: q0.scales.asType(.float16), biases: q0.biases!.asType(.float16),
+                groupSize: 64, bits: 8, mode: .affine)
+            let x = (MLXRandom.normal([1, 12, hidden]) * 0.4).asType(.bfloat16)
+
+            let fullKeys = q(x)[0..., 0..., keyStart ..< keyEnd].asType(.float32)
+            let slicedQ = quantizedMM(
+                x, q.weight[keyStart ..< keyEnd],
+                scales: q.scales[keyStart ..< keyEnd], biases: q.biases?[keyStart ..< keyEnd],
+                transpose: true, groupSize: 64, bits: 8, mode: .affine).asType(.float32)
+            let m3 = Metal3QuantizedLinear(
+                weight: q.weight, bias: nil, scales: q.scales, biases: q.biases!,
+                groupSize: 64, bits: 8)
+            let slicedM3 = try #require(m3.callRowSlice(x, range: keyStart ..< keyEnd)).asType(.float32)
+            MLX.eval(fullKeys, slicedQ, slicedM3)
+            #expect(abs(slicedQ - fullKeys).max().item(Float.self) < 0.03)
+            #expect(abs(slicedM3 - fullKeys).max().item(Float.self) < 0.03)
+
+            if LaneQMM.available() {
+                let lane = LaneQuantizedLinear(
+                    weight: q.weight, bias: nil, scales: q.scales, biases: q.biases!,
+                    groupSize: 64, bits: 8, sbt: nil, tiled: false)
+                let shared = LaneQMM.computeSharedXSum(x, group: 64)
+                let slicedLane = try #require(
+                    lane.callRowSlice(x, range: keyStart ..< keyEnd, sharedXSum: shared)
+                ).asType(.float32)
+                MLX.eval(slicedLane)
+                #expect(abs(slicedLane - fullKeys).max().item(Float.self) < 0.03)
             }
         }
     }

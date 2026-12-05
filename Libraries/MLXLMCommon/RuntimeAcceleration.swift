@@ -67,6 +67,14 @@ public enum AccelerationTarget: String, Sendable, Equatable {
 
     /// Bounded media encoder island, e.g. RADIO vision or Parakeet audio.
     case mediaEncoder = "media-encoder"
+
+    /// MoE shared-expert MLP island running on ANE concurrently with Metal GPU routed experts
+    /// during chunked prefill or batched decode.
+    case sharedExpertPrefill = "shared-expert-prefill"
+
+    /// Speculative draft projection / head island running on ANE concurrently with Metal GPU
+    /// target verification (e.g. M1–M4 single-stream or multi-request BatchEngine overlap).
+    case speculativeDraft = "speculative-draft"
 }
 
 /// Effective backend selected for a runtime surface.

@@ -1560,13 +1560,15 @@ internal enum Qwen4ExpHCMegakernel {
         hiddenSize: Int
     ) -> (MLXArray, MLXArray?)? {
         guard enabled, !CompiledDecodeTrace.isActive,
-            normalized.ndim == 3, normalized.dim(0) == 1,
-            (1 ... 16).contains(normalized.dim(1)),
+            normalized.ndim == 3,
             normalized.dtype == .bfloat16,
             downWeight.dtype == .bfloat16, upWeight.dtype == .bfloat16,
             injectWeight.map({ $0.dtype == .bfloat16 && $0.shape == [hcCount, hcCount * hiddenSize] }) ?? true
         else { return nil }
-        let m = normalized.dim(1)
+        let batch = normalized.dim(0)
+        let seq = normalized.dim(1)
+        let m = batch * seq
+        guard batch >= 1, seq >= 1, (1 ... 16).contains(m) else { return nil }
         let w = hcCount * hiddenSize
         let r = downWeight.dim(0)
         guard normalized.dim(2) == w,
@@ -1616,7 +1618,7 @@ internal enum Qwen4ExpHCMegakernel {
                     grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                     outputShapes: [[1, hiddenSize], [1, hcCount]],
                     outputDTypes: [.bfloat16, .bfloat16])
-                return (upOuts[0].reshaped(1, 1, hiddenSize), combines ? upOuts[1].reshaped(1, 1, hcCount) : nil)
+                return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
             }
             let bm = m <= 8 ? 8 : 16
             let skSG = 4
@@ -1652,7 +1654,7 @@ internal enum Qwen4ExpHCMegakernel {
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                 outputShapes: [[m, hiddenSize], [m, hcCount]],
                 outputDTypes: [.bfloat16, .bfloat16])
-            return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
+            return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
 
         let rTiles = r / 16
@@ -1700,8 +1702,8 @@ internal enum Qwen4ExpHCMegakernel {
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                 outputShapes: [[m, hiddenSize], [m, hcCount]],
                 outputDTypes: [.bfloat16, .bfloat16])
-            let mixed = upOuts[0].reshaped(1, m, hiddenSize)
-            let inj: MLXArray? = combines ? upOuts[1].reshaped(1, m, hcCount) : nil
+            let mixed = upOuts[0].reshaped(batch, seq, hiddenSize)
+            let inj: MLXArray? = combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil
             return (mixed, inj)
         }
 
@@ -1721,7 +1723,7 @@ internal enum Qwen4ExpHCMegakernel {
             grid: (totalTiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
             outputShapes: [[m, r], [m, hcCount]], outputDTypes: [.bfloat16, .bfloat16])
         let act = downOuts[0]
-        let inj: MLXArray? = combines ? downOuts[1].reshaped(1, m, hcCount) : nil
+        let inj: MLXArray? = combines ? downOuts[1].reshaped(batch, seq, hcCount) : nil
 
         let upK = kernel(
             key: Key(kind: 2, hc: hcCount, h: hiddenSize, r: r, sk: 1, extra: 0),
@@ -1734,7 +1736,7 @@ internal enum Qwen4ExpHCMegakernel {
             [act, upWeight, x2, mb],
             grid: ((hiddenSize / 16) * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
             outputShapes: [[m, hiddenSize]], outputDTypes: [.bfloat16])[0]
-            .reshaped(1, m, hiddenSize)
+            .reshaped(batch, seq, hiddenSize)
         return (mixed, inj)
     }
 
@@ -1749,8 +1751,7 @@ internal enum Qwen4ExpHCMegakernel {
         hiddenSize: Int
     ) -> (MLXArray, MLXArray?)? {
         guard enabled, !CompiledDecodeTrace.isActive,
-            normalized.ndim == 3, normalized.dim(0) == 1,
-            (1 ... 16).contains(normalized.dim(1)),
+            normalized.ndim == 3,
             normalized.dtype == .bfloat16,
             (down as? LaneQuantizedLinear)?.laneTiled != true,
             (up as? LaneQuantizedLinear)?.laneTiled != true,
@@ -1766,7 +1767,10 @@ internal enum Qwen4ExpHCMegakernel {
             upBiases.dtype == up.scales.dtype
         else { return nil }
 
-        let m = normalized.dim(1)
+        let batch = normalized.dim(0)
+        let seq = normalized.dim(1)
+        let m = batch * seq
+        guard batch >= 1, seq >= 1, (1 ... 16).contains(m) else { return nil }
         let w = hcCount * hiddenSize
         let r = down.weight.dim(0)
         guard normalized.dim(2) == w,
@@ -1829,7 +1833,7 @@ internal enum Qwen4ExpHCMegakernel {
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                 outputShapes: [[1, hiddenSize], [1, hcCount]],
                 outputDTypes: [.bfloat16, .bfloat16])
-            return (upOuts[0].reshaped(1, 1, hiddenSize), combines ? upOuts[1].reshaped(1, 1, hcCount) : nil)
+            return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
         if !LaneQMM.available() {
             let bm = m <= 8 ? 8 : 16
@@ -1866,7 +1870,7 @@ internal enum Qwen4ExpHCMegakernel {
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                 outputShapes: [[m, hiddenSize], [m, hcCount]],
                 outputDTypes: [.bfloat16, .bfloat16])
-            return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
+            return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
 
         // Metal 4 NAX 2-launch Q8 megakernel (M5+).
@@ -1905,7 +1909,7 @@ internal enum Qwen4ExpHCMegakernel {
             grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
             outputShapes: [[m, hiddenSize], [m, hcCount]],
             outputDTypes: [.bfloat16, .bfloat16])
-        return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
+        return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
     }
 }
 
@@ -1960,11 +1964,15 @@ private final class Qwen4ExpGatedResidual: Module {
         // 2-kernel megakernel (Metal 4 NAX on M5+, Metal 3 QMV/MMA on M1-M4) for all 81 BF16
         // AND Q8 (g64) mixers (including final readout `combines == false`), eliminating
         // intermediate `[S, 8192]` DRAM writes and working with zero weight copy.
+        let m = hyper.ndim == 3 ? hyper.dim(0) * hyper.dim(1) : 0
+        let isBatchedDecode = hyper.ndim == 3 && hyper.dim(0) >= 2 && hyper.dim(1) == 1
         let hcMegaScope =
-            hyper.ndim == 3 && hyper.dim(0) == 1
-            && (hyper.dim(1) == 1
-                || ((2 ... 16).contains(hyper.dim(1))
+            hyper.ndim == 3 && hyper.dim(0) >= 1 && hyper.dim(1) >= 1
+            && (m == 1
+                || isBatchedDecode
+                || ((2 ... 16).contains(m)
                     && (DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope)))
+            && (1 ... 16).contains(m)
             && RuntimeEnvironment.value("VMLX_MHC_CORRECTED_REPLAY") != "1"
             && !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcjoin")
             && !CompiledDecodeTrace.isActive
@@ -2853,6 +2861,14 @@ enum Qwen4ExpQSARuntime {
     // existing RotaryEmbedding default; explicit media positions are unchanged.
     static let textPositionFastPath =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_TEXT_ROPE_FAST_PATH") != "0"
+
+    /// Short-prompt QSA fast path (total <= indexerBudget = 2048): project ONLY the 128 key rows
+    /// (`[512 ..< 640]`) of `index_qk_proj` instead of all 640 rows (-80% QSA indexer projection
+    /// compute & DRAM) while still persisting bit-exact `indexerKeys` for seamless transition
+    /// past 2048 tokens. Opt-out via `VMLX_QSA_SHORT_KEY_ONLY=0`.
+    nonisolated(unsafe) static var shortKeyOnly: Bool = {
+        ProcessInfo.processInfo.environment["VMLX_QSA_SHORT_KEY_ONLY"] != "0"
+    }()
 }
 
 private final class Qwen4ExpQSAIndexer: Module {
@@ -2894,6 +2910,27 @@ private final class Qwen4ExpQSAIndexer: Module {
         let B = x.dim(0), S = x.dim(1)
         precondition(B == 1, "qwen4_exp QSA currently supports batch size 1")
         let past = cache?.offset ?? 0
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        let keyEnd = keyStart + extras.indexerHeadDim
+        let treeMaxLen: Int? = DFlash2TreeScope.current.flatMap { scope in
+            S == scope.plan.rows ? (past + (scope.plan.depths.max() ?? 0) + 1) : nil
+        }
+        let needsQueries = (treeMaxLen ?? (past + S)) > extras.indexerBudget
+
+        // Short-prompt fast path (<= indexerBudget = 2048 tokens): all tokens remain visible so
+        // the 4 query heads (rows 0..<512, 80% of `index_qk_proj`) would be discarded immediately.
+        // Project only the 128 key rows (`keyStart ..< keyEnd`) to keep `QSAKVCache.indexerKeys`
+        // bit-exact for seamless growth past 2048 tokens at 1/5th the weight bandwidth.
+        if !needsQueries && Qwen4ExpQSARuntime.shortKeyOnly
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
+        {
+            guard let cache else { return nil }
+            if let rawKeys = projectKeyRowsOnly(x, range: keyStart ..< keyEnd, sharedXSum: sharedXSum) {
+                _ = cache.updateIndexerKeys(rawKeys)
+                return nil
+            }
+        }
+
         let qk: MLXArray
         if let sharedXSum, let lane = projection as? LaneQuantizedLinear,
             let fast = lane.callWithSharedXSum(sharedXSum)
@@ -2903,7 +2940,7 @@ private final class Qwen4ExpQSAIndexer: Module {
             qk = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(projection, $0) }
         }
         let split = MLX.split(
-            qk, indices: [extras.indexerNHeads * extras.indexerHeadDim], axis: -1)
+            qk, indices: [keyStart], axis: -1)
         let rawKeys = split[1]
         let allKeys = cache?.updateIndexerKeys(rawKeys) ?? rawKeys
         let total = allKeys.dim(1)
@@ -3052,6 +3089,42 @@ private final class Qwen4ExpQSAIndexer: Module {
             pastLen: past, compressRatio: extras.indexerCompressRatio,
             blockTopK: extras.indexerBudget / extras.indexerCompressRatio,
             keyLen: total)
+    }
+
+    /// Project only `range` (`[512 ..< 640]`, key rows) of `index_qk_proj` via zero-copy row slice.
+    private func projectKeyRowsOnly(
+        _ x: MLXArray, range: Range<Int>, sharedXSum: LaneQMM.SharedXSum?
+    ) -> MLXArray? {
+        guard projection.bias == nil else { return nil }
+        if let lane = projection as? LaneQuantizedLinear {
+            guard !lane.laneTiled else { return nil }
+            if let fast = lane.callRowSlice(x, range: range, sharedXSum: sharedXSum) {
+                return fast
+            }
+            return quantizedMM(
+                x, lane.weight[range],
+                scales: lane.scales[range], biases: lane.biases?[range],
+                transpose: true, groupSize: lane.groupSize, bits: lane.bits, mode: lane.mode)
+        }
+        if let m3 = projection as? Metal3QuantizedLinear {
+            if let fast = m3.callRowSlice(x, range: range) {
+                return fast
+            }
+            return quantizedMM(
+                x, m3.weight[range],
+                scales: m3.scales[range], biases: m3.biases?[range],
+                transpose: true, groupSize: m3.groupSize, bits: m3.bits, mode: m3.mode)
+        }
+        if type(of: projection) == QuantizedLinear.self, let q = projection as? QuantizedLinear {
+            return quantizedMM(
+                x, q.weight[range],
+                scales: q.scales[range], biases: q.biases?[range],
+                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        }
+        if type(of: projection) == Linear.self {
+            return matmul(x, projection.weight[range].T)
+        }
+        return nil
     }
 }
 
@@ -4759,6 +4832,12 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             let raw = proposalHead(mixed)
             logits =
                 config.declaredComputeDType.map { raw.dtype == $0 ? raw : raw.asType($0) } ?? raw
+        } else if mixed.dim(1) >= 4, let scope = NativeMTPDraftVocabScope.current,
+            let subset = projectToDraftSubsetLogits(
+                mixed, prefixCount: scope.prefixCount, suffixStart: scope.suffixStart)
+        {
+            scope.markUsedSubset()
+            logits = subset
         } else {
             logits = projectToLogits(mixed)
         }

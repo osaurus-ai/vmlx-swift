@@ -603,6 +603,13 @@ extension LaneQMM {
     }
     nonisolated(unsafe) public private(set) static var lastInstallReport: InstallReport?
 
+    /// Universal entry point for speculative targets (`DFlash2`, `DSpark`, `NativeMTP`) and
+    /// multi-request batched decode (`BatchEngine` at `B >= 2`). Idempotent per model instance:
+    /// installs zero-weight-copy NAX `LaneQMM` on M5+ and zero-SBt `Metal3LaneQMM` on M1-M4.
+    public static func installForSpeculativeOrBatchedTarget(_ target: Any) {
+        installForDFlash2Target(target)
+    }
+
     /// Install once per live DFlash2 target (VMLX_LANE_QMM=0 opts out). A target conforming
     /// to ``LaneQMMTargetPolicy`` chooses tiling and the untiled row threshold from its own measured
     /// row costs; other targets keep the defaults below.
