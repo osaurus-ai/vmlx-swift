@@ -132,8 +132,7 @@ struct Qwen4ExpHCCombineNormTests {
     func fallback() throws {
         try MLXMetalTestLock.withLock {
             for (batch, rows, width, dtype) in [
-                (2, 1, 128, DType.bfloat16),
-                (1, 1, 31, .bfloat16), (1, 1, 8192, .bfloat16), (1, 1, 128, .float32),
+                (1, 1, 31, DType.bfloat16), (1, 1, 8192, .bfloat16), (1, 1, 128, .float32),
             ] {
                 let kernel = Qwen4ExpHCCombineNorm(hiddenSize: width, eps: 1e-6)
                 #expect(
@@ -143,6 +142,20 @@ struct Qwen4ExpHCCombineNormTests {
                         injection: MLXArray.zeros([batch, rows, 4], dtype: dtype),
                         weight: MLXArray.ones([4 * width], dtype: dtype)) == nil)
             }
+            // Batched B>=2 sequences (BatchEngine) are admitted directly when shapes match; mismatched batch falls back.
+            let batchKernel = Qwen4ExpHCCombineNorm(hiddenSize: 128, eps: 1e-6)
+            #expect(
+                batchKernel(
+                    residual: MLXArray.zeros([2, 1, 512], dtype: .bfloat16),
+                    block: MLXArray.zeros([2, 1, 128], dtype: .bfloat16),
+                    injection: MLXArray.zeros([2, 1, 4], dtype: .bfloat16),
+                    weight: MLXArray.ones([512], dtype: .bfloat16)) != nil)
+            #expect(
+                batchKernel(
+                    residual: MLXArray.zeros([2, 1, 512], dtype: .bfloat16),
+                    block: MLXArray.zeros([1, 1, 128], dtype: .bfloat16),
+                    injection: MLXArray.zeros([2, 1, 4], dtype: .bfloat16),
+                    weight: MLXArray.ones([512], dtype: .bfloat16)) == nil)
             let kernel = Qwen4ExpHCCombineNorm(hiddenSize: 128, eps: 1e-6)
             let residual = MLXArray.zeros([1, 1, 512], dtype: .bfloat16)
             let block = MLXArray.zeros([1, 1, 128], dtype: .bfloat16)

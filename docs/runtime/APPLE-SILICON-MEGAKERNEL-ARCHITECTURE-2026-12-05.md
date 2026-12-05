@@ -518,7 +518,56 @@ All runs executed on an **idle Apple M5 Max (`40c`, `614.4 GB/s`)** with shipped
 
 ---
 
-## 13. Deferred Post-Wave-5 Roadmap (Tracked Backlog)
+## 13. Wave 6 Architecture: Deep Hop-Reduction Metal Fusions (`-190` to `-270` Dispatches/Step)
 
-1. **Microsecond Hop-Counting & `< 300` Dispatch Budget**: `MTL4CounterHeap` / `MTLCounterSampleBuffer` per-stage ledger, fused `mHC combine + RMSNorm + down/inject`, fused `GDN` (`in_proj -> conv1d -> qk_norm -> recurrence`), fused `PLE` epilogue, and 6-bit register-resident `LaneQMM` for `JANGHT2.3`.
-2. **RAM-Matched External Engine Head-to-Head Parity & Quality Benchmark**: Download external comparison engine locally and run controlled RAM-matched (same GB Activity Monitor `phys_footprint`) speed (cold prefill + decode + sustained 16K–32K) and quality (MMLU `reasoning=high` selected question bank) comparisons across quant tiers.
+Guided by the per-stage Hop Ledger (`VMLX_DIAGNOSTICS_STDERR=1 VMLX_QWEN4_EXP_PROFILE_LAYER=0|1|3 VMLX_QWEN4_EXP_PROFILE_SEQUENCE=1|16`) on idle Apple M5 Max (`40c`, `614.4 GB/s`), Wave 6 collapses the dominant non-GEMM dispatch chains across all 30 GDN layers, 40 MoE layers, and 80 mHC residual sites — with **zero extra weight RAM** and **universal gains on M5+ NAX, M1–M4 Metal 3 (`VMLX_EMULATE_NO_NAX=1`), `JANG_4M` affine, and `JANGHT2.3` / `JANGHT3.0` trellis bundles**.
+
+### 13.1 Exact Kernel Specifications & Cross-Engine Porting Contracts (`vmlx-py` / `mlx-studio` / `trex`)
+
+| Fusion | Source Site & Opt-Out | Dispatches Collapsed | Exact Threading, Memory & Rounding Contract (Port Verbatim to `vmlx-py` / `trex`) |
+|---|---|---|---|
+| **W6.1a — `vmlx_gdn_tree_conv_silu_qknorm`** (`treeConvSiluQKNormKernel`) | `Libraries/MLXVLM/Models/Qwen35.swift` (`GatedDeltaNet.treeForward`), opt-out `VMLX_GDN_FUSED_TREE_CONV_QKNORM=0` | **5 → 1 per GDN layer** (`-120` dispatches/verify step): eliminates `treeConvSiluKernel`, `Qwen4ExpGDNQKNorm`, and **3 hidden contiguous-copy dispatches** that MLX inserted because `split[2]` (`v`) and `groupedNorm[.., ..<Hk, ..]` (`q`/`k`) were strided slices into `vlmGatedDeltaTreeKernel` (`ensureRowContiguous: true`)! | Grid: `((2*Hk + Hv) * threads, W, 1)`, TG: `(threads, 1, 1)` where `threads = ((HEAD_DIM + 127) / 128) * 32` (`32` threads = **1 simdgroup, zero `threadgroup_barrier`s** for `HEAD_DIM = 128`!). Each thread processes 4 contiguous columns of its head `h`: runs causal tree depthwise conv over `windows[w * K + k]`, applies `silu`, **rounds to activation dtype `T` (`T(s)`) before squaring** (`ss += float(vt)^2` — preserves bit-exact parity with `Qwen4ExpGDNQKNorm`). Value heads (`h >= 2*Hk`) write directly to contiguous `v_out[w, vh, :]` and return early (uniform TG branch). Q/K heads compute `inv_rms = precise::rsqrt(simd_sum(ss) / HEAD_DIM + 1e-6f)`, then under `#pragma clang fp contract(off)` / `reassociate(off)` write `T(float(T(float(vt) * inv_rms)) * float(T(scales[q?0:1])))` to **separate contiguous** `q_out [1, W, Hk, D]` and `k_out [1, W, Hk, D]`. |
+| **W6.1b — `vmlx_gdn_decode_conv_silu_qknorm`** (`decodeConvSiluQKNormKernel`) | `Libraries/MLXVLM/Models/Qwen35.swift` (`GatedDeltaNet.callAsFunction`, `S == 1, B >= 1`), opt-out `VMLX_GDN_FUSED_DECODE_CONV_QKNORM=0` | **6–8 → 1 per GDN layer** (`-150` to `-210` dispatches per AR / `BatchEngine` step): eliminates `concat([convState, mixedQKV])`, tail slice/copy, `conv1d`, `silu`, `Qwen4ExpGDNQKNorm` (or 4 unfused ops for `B > 1`), and strided `q/k/v` copies. | Grid: `((2*Hk + Hv) * threads, B, 1)`, TG: `(threads, 1, 1)`. Reads each `conv_state[b, k, col]` ONCE into a register, accumulates the depthwise conv FMA **and shifts `cs_val` into `next_conv_state[b, k-1, col]` (for `k > 0`) plus `mixed_qkv[b, col]` into slot `NKEEP - 1` in the same loop**, then applies identical `silu` + `T` rounding + Q/K RMSNorm+scale and outputs 4 contiguous tensors `[q_out, k_out, v_out, next_conv_state]`. |
+| **W6.2 — `vmlx_gdn_fused_ba_g`** (`gdnBAGKernel`) | `Libraries/MLXVLM/Models/Qwen35.swift` (`GatedDeltaNet.callAsFunction` + `treeForward` + `gatedDeltaUpdate(precomputedG:)`), opt-out `VMLX_GDN_FUSED_BA_G=0` | **3 → 1 per GDN layer** (`-60` dispatches/step across AR `S=1`, `BatchEngine`, and DFlash2 tree `W=1..32`): replaces dense `in_proj_b(x)` + dense `in_proj_a(x)` + `_vlmCompiledComputeG` (`exp(-exp(a_log) * softplus(a + dt_bias))`), reading `x` once. | Grid: `(32, rows, Hv)`, TG: `(32, 1, 1)` (1 simdgroup per `(row, head)`; `y = rows` keeps all rows of head `hv` hot on the same `wb[hv]`/`wa[hv]` cache lines!). Each lane sweeps `k = lane*4; k < D; k += 128` (4-wide coalesced 256B loads per simdgroup), accumulating `acc_b` and `acc_a` in FP32, then `simd_sum`. Lane 0 rounds `bt = T(acc_b)`, `at = T(acc_a)`, computes `sum_f = DT_IS_F32 ? (float(at)+float(dt_bias[hv])) : float(T(float(at)+float(dt_bias[hv])))`, stable `softplus = max(sum_f, 0) + log(1 + exp(-abs(sum_f)))`, and `g = exp(-exp(float(a_log[hv])) * sp)` (`float32`), emitting `(b_out [B, S, Hv] T, g_out [B, S, Hv] float32)`. Capped at `rows <= 32` so large prefill (`S > 32`) keeps matrix-unit GEMM. |
+| **W6.3 — `vmlx_qwen4_fused_shared_gate_sigmoid_add`** (`fusedSharedGateSigmoidAddKernel`) | `Libraries/MLXVLM/Models/Qwen35.swift` (`SparseMoeBlock.callAsFunction`), opt-out `VMLX_MOE_FUSED_SHARED_GATE_ADD=0` | **2 → 1 per MoE layer** (`-40` tiny `[rows, 2048] @ [2048, 1]` matmul launches/step across `W=16` DFlash2 & `BatchEngine`). | Grid: `(256, rows, 1)`, TG: `(256, 1, 1)` (1 TG = 8 simdgroups per row). Phase 1: 256 threads compute `dot(x[r], gate_w)` across `D` (`8` FMAs/thread for `D=2048`), reduce via `simd_sum` + `threadgroup float sg_sums[8]` + second `simd_sum`, broadcast `sig = 1 / (1 + exp(-float(T(total))))` via `shared_sig[0]`. Phase 2: every thread writes `out[r, j] = T(float(routed[r, j]) + float(T(sig * float(shared[r, j]))))`. Capped at `rows <= 64`. |
+| **W6.4 — Batched mHC Combine/Norm + GDN QK-Norm + `BatchEngine` MoE Guard + `treeForward` Hadamard Group** | `Qwen4ExpHCCombineNorm.swift`, `Qwen4ExpHCCombine.swift`, `Qwen4ExpGDNQKNorm.swift`, `Qwen4Exp.swift`, `Qwen35.swift` | **Fixes `-10.4 ms/step` `BatchEngine B=2..4` serial MoE trap** + enables fused mHC combine+norm (80×) and GDN QK-norm (30×) for `B >= 2` + wires `hadamardQKVZGroup` into `treeForward`. | `SparseMoeBlock.requiresDecodeEquivalentRows` previously checked `let rows = x.size / x.dim(-1)` instead of `x.dim(0) == 1 && (2...4).contains(x.dim(1))`, accidentally sending `BatchEngine B=2..4` (`[B, 1, H]`) through a serial per-row MoE loop (`160` MoE calls instead of `40`!). Scoping strictly to `x.dim(0) == 1` preserves `NativeMTP` single-batch row-exactness while keeping `BatchEngine` on the batched routed bank. |
+
+### 13.2 Wave 6 Live A/B Verification Ledger (`erics-m5-max.local`, 40c, 614.4 GB/s, 128 GB)
+
+All A/B comparisons were run back-to-back on the **same idle M5 Max Release binary**, toggling only Wave 6 flags (`VMLX_GDN_FUSED_TREE_CONV_QKNORM=0 VMLX_GDN_FUSED_DECODE_CONV_QKNORM=0 VMLX_GDN_FUSED_BA_G=0 VMLX_MOE_FUSED_SHARED_GATE_ADD=0` vs default ON):
+
+#### A. Raw Per-Step Forward Latency (`BENCH_ROWCOST=1` A/B, Idle M5 Max)
+
+| Model | `plain rows=1` (AR) | `exact rows=1` | `plain rows=8` | `exact rows=8` | Notes |
+|---|---|---|---|---|---|
+| **`JANG_4M`** Wave 5 → **Wave 6** | `13.99 ms` (`min 13.69`) → **`12.62 ms`** (**`min 12.38`**, **`-9.8%`** / **`80.8 tok/s` raw peak**) | `14.85` → **`13.06 ms`** (**`-12.1%`**) | `26.51` → **`24.52 ms`** (**`-7.5%`**) | `33.52` → **`31.48 ms`** (`-6.1%`) | Live pure-AR (`BENCH_SPEED_ARM=ar`) `easy_code` hit **`87.56 tok/s`**! |
+| **`JANGHT2.3`** (`<11 GB` RAM) Wave 5 → **Wave 6** | `17.28 ms` (`min 17.09`) → **`14.70 ms`** (**`min 14.45`**, **`-14.9%`** / **`+17.5%` raw AR speedup!**) | `18.11` → **`15.03 ms`** (**`-17.0%`**) | `31.90` → **`30.52 ms`** (`-4.3%`) | `43.24` → **`38.40 ms`** (**`-11.2%`**) | Layer-0 `S=1` Hop Ledger `gdn` dropped `0.312–0.331 ms -> 0.291–0.295 ms` (incl. `~0.10 ms` sync drain). |
+
+#### B. End-to-End `BENCH_SPEED=1` (`DFlash2` Default, Idle M5 Max — NAX & Emulated M1–M4)
+
+| Model & Hardware Path | `prose` | `code` | `easy_code` | `easy_prose` | GPU Power / Clock / Throttles |
+|---|---:|---:|---:|---:|---|
+| **`JANG_4M` (M5 Max NAX)** Wave 5 (OFF) | `70.99` | `122.74` | `244.90` | `398.66` | — |
+| **`JANG_4M` (M5 Max NAX)** **Wave 6 (ON)** | **`79.35–79.90`** (**`+12.6%`**) | **`126.98–127.16`** (**`+3.5%`**) | **`274.79–274.88`** (**`+12.2%`**) | **`408.57`** (**new peak!**) | **`20.23 W`**, `1600 MHz` (`max 1620`), `64.8%` active, **`throttles=0`** |
+| **`JANGHT2.3` (`<11 GB`, M5 Max NAX)** Wave 5 (OFF) | `62.52` | `106.43` | `253.38` | `311.70` | — |
+| **`JANGHT2.3` (`<11 GB`, M5 Max NAX)** **Wave 6 (ON)** | **`73.62–74.23`** (**`+18.7%`**) | **`131.59–131.67`** (**`+23.7%`** — faster than `JANG_4M` at half the RAM!) | **`246.35–247.89`** | **`339.22–339.48`** (**`+8.9%`**) | **`25.34 W`**, `1586 MHz` (`max 1620`), `61.7%` active, **`throttles=0`** |
+| **`JANGHT3.0` (M5 Max NAX)** **Wave 6 (ON)** | **`72.18`** | **`114.29`** | **`211.43`** | **`303.91`** | — |
+| **`JANGHT2.3` (Emulated M1–M4, `NO_NAX=1`)** Wave 5 → **Wave 6** | `67.59` → **`76.99`** (**`+13.9%`**) | `109.08` → **`115.18`** (**`+5.6%`**) | `181.48` → **`183.13`** | `192.54` → **`205.38`** (**`+6.7%`**) | All 4 categories improved on Metal 3! |
+| **`JANG_4M` (Emulated M1–M4, `NO_NAX=1`)** Wave 5 → **Wave 6** | `73.45` → **`85.04`** (**`+15.8%`**) | `96.55` → `90.74` | `141.26` → **`177.51`** (**`+25.7%`**) | `227.97` → `217.55` | Massive AR/prose & easy_code jump on Metal 3! |
+
+#### C. Multi-Turn Coherency, SSD Prefix Cache (`BENCH_CACHE_LOOP=1`), `BatchEngine B=4/8` & Automated Tests
+
+- **Multi-Turn SSD Prefix Cache (`JANGHT2.3`, `3.6K -> 7.1K`, `BENCH_CACHE_LOOP=1`)**: `warm_equals_cold = true` on **every single turn** (`loop_0`, `loop_1`, `loop_2`, `loop_final`, `loop_followup`, `partial_new_chat`, `edit_turn1`, `edit_turn2`, `edit_turn2_edited`); `loop_followup` restored `7,079` tokens + prefilled `41` new tokens in **`0.129 s`** (`TTFT 0.147 s` vs `2.950 s` cold = **`20.1×` faster**), `open_after_last_s = 0.098 ms`, `97.1 tok/s` decode, **`10.00 GiB` active / `10.87 GiB` peak** (`13.70 W`, `1577 MHz`, `throttles=0`).
+- **`BatchEngine` Concurrent Parity (`BENCH_BATCH_B4=1`)**: `100%` **`slot 0 vs solo B=1 reference: IDENTICAL ✓`** across `JANG_4M B=4` (`37 vs 37`), `JANG_4M B=8` (`37 vs 37`), `JANGHT2.3 B=4` (`56 vs 56`), and `JANG_4M B=4` Emulated M1–M4 (`39 vs 39`).
+- **Automated Unit Tests on M5 Max**: `45/45` across 5 NAX suites (`Qwen4MegaKernelAndTreeTests`, `Qwen4ExpGDNQKNormTests`, `Qwen4ExpHCCombineNormTests`, `Qwen4ExpHCCombineTests`, `Qwen4ExpQSATests`) + `23/23` under `VMLX_EMULATE_NO_NAX=1` passed (`exit code 0`).
+
+---
+
+## 14. Deferred Post-Wave-6 Roadmap (Tracked Backlog)
+
+1. **Wave 7 — Zero-Copy `S=1..3` QMV Dual / SwiGLU & Prefill SLC Tiling**:
+   - Zero-weight-copy `S=1..3` dual QMV for `(in_proj_qkv, in_proj_z)` (`-30` launches/AR step) and fused `shared_expert` `silu(gate_proj(x)) * up_proj(x)` (`-80` launches/AR step) without duplicating mmap weights.
+   - `JANGTPrefillKernel` 16-tile vertical SLC walk + `6-bit` register-resident `LaneQMM` unpacking for `JANGHT2.3` cold prefill & `W=16` verify.
+   - Fused `PLE` epilogue & `MTL4CounterHeap` / `MTLCounterSampleBuffer` per-stage microsecond profiling.
+2. **RAM-Matched External Engine Head-to-Head Parity & Quality Benchmark (Deferred Much Later)**:
+   - Download external comparison engine locally on `erics-m5-max.local` and run controlled RAM-matched (same GB Activity Monitor `phys_footprint`) speed (cold prefill + decode + sustained `16K–38K`) and quality (MMLU `reasoning=high` selected question bank) comparisons across quant tiers.

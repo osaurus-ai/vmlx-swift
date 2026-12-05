@@ -78,12 +78,17 @@ struct Qwen4ExpHCCombineTests {
     @Test("prefill, verification, batches, mixed dtypes and opt-out retain the original graph")
     func fallbackBoundaries() throws {
         try MLXMetalTestLock.withLock {
+            // Batched B>=2 sequences (BatchEngine) are admitted directly when shapes match; mismatched batch falls back.
             for (batch, sequence) in [(2, 1), (2, 4)] {
                 #expect(Qwen4ExpHCCombine.call(
                     residual: MLXArray.zeros([batch, sequence, 64]),
                     block: MLXArray.zeros([batch, sequence, 32]),
-                    injection: MLXArray.zeros([batch, sequence, 2]), enabled: true) == nil)
+                    injection: MLXArray.zeros([batch, sequence, 2]), enabled: true) != nil)
             }
+            #expect(Qwen4ExpHCCombine.call(
+                residual: MLXArray.zeros([2, 1, 64]),
+                block: MLXArray.zeros([1, 1, 32]),
+                injection: MLXArray.zeros([2, 1, 2]), enabled: true) == nil)
             let residual = MLXArray.zeros([1, 1, 64], dtype: .bfloat16)
             let block = MLXArray.zeros([1, 1, 32], dtype: .bfloat16)
             let injection = MLXArray.zeros([1, 1, 2], dtype: .bfloat16)

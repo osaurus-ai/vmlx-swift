@@ -48,15 +48,15 @@ enum Qwen4ExpHCCombine {
         #if canImport(Metal)
         guard override ?? enabled, !CompiledDecodeTrace.isActive,
             residual.ndim == 3, block.ndim == 3, injection.ndim == 3,
-            residual.dim(0) == 1, residual.dim(1) >= 1,
-            block.dim(0) == 1, block.dim(1) == residual.dim(1),
-            injection.dim(0) == 1, injection.dim(1) == residual.dim(1),
+            residual.dim(0) >= 1, residual.dim(1) >= 1,
+            block.dim(0) == residual.dim(0), block.dim(1) == residual.dim(1),
+            injection.dim(0) == residual.dim(0), injection.dim(1) == residual.dim(1),
             residual.dtype == .float16 || residual.dtype == .bfloat16
                 || residual.dtype == .float32,
             block.dtype == residual.dtype, injection.dtype == residual.dtype,
             Device.defaultDevice().deviceType == .gpu
         else { return nil }
-        let rows = residual.dim(1)
+        let rows = residual.dim(0) * residual.dim(1)
         let streams = injection.dim(2), hidden = block.dim(2)
         guard streams > 0, hidden > 0, residual.dim(2) == streams * hidden else { return nil }
         let result = kernel(
