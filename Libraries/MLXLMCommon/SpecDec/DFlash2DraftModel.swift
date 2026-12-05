@@ -460,13 +460,29 @@ final class DFlash2Attention: Module {
         var queries = wq(x).reshaped(b, l, numHeads, headDim)
         queries = qNorm(queries).transposed(0, 2, 1, 3)
 
-        var ctxKeys = wk(xCtx).reshaped(b, s, numKVHeads, headDim)
-        ctxKeys = kNorm(ctxKeys).transposed(0, 2, 1, 3)
-        let ctxValues = wv(xCtx).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        var ctxKeys: MLXArray
+        let ctxValues: MLXArray
+        var propKeys: MLXArray
+        let propValues: MLXArray
+        if s > 0 {
+            let kvInput = concatenated([xCtx, x], axis: 1)
+            let allKeys = kNorm(wk(kvInput).reshaped(b, s + l, numKVHeads, headDim))
+                .transposed(0, 2, 1, 3)
+            let allValues = wv(kvInput).reshaped(b, s + l, numKVHeads, headDim)
+                .transposed(0, 2, 1, 3)
+            ctxKeys = allKeys[0..., 0..., ..<s, 0...]
+            propKeys = allKeys[0..., 0..., s..., 0...]
+            ctxValues = allValues[0..., 0..., ..<s, 0...]
+            propValues = allValues[0..., 0..., s..., 0...]
+        } else {
+            ctxKeys = wk(xCtx).reshaped(b, s, numKVHeads, headDim)
+            ctxKeys = kNorm(ctxKeys).transposed(0, 2, 1, 3)
+            ctxValues = wv(xCtx).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
 
-        var propKeys = wk(x).reshaped(b, l, numKVHeads, headDim)
-        propKeys = kNorm(propKeys).transposed(0, 2, 1, 3)
-        let propValues = wv(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+            propKeys = wk(x).reshaped(b, l, numKVHeads, headDim)
+            propKeys = kNorm(propKeys).transposed(0, 2, 1, 3)
+            propValues = wv(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        }
 
         let offset = cache.offset
         if usesRope {
@@ -722,22 +738,84 @@ final class DFlash2CandidateSelector: Module {
         let denseCodebooks =
             type(of: predecessorCodebook) == Embedding.self
             && type(of: successorCodebook) == Embedding.self
+        let q4Codebooks: (QuantizedEmbedding, MLXArray, QuantizedEmbedding, MLXArray)? = {
+            guard let pq = predecessorCodebook as? QuantizedEmbedding,
+                let sq = successorCodebook as? QuantizedEmbedding,
+                pq.bits == 4, pq.groupSize == 64, pq.mode == .affine,
+                sq.bits == 4, sq.groupSize == 64, sq.mode == .affine,
+                let pb = pq.biases, let sb = sq.biases
+            else { return nil }
+            return (pq, pb, sq, sb)
+        }()
         let capValue = postSoftcap ?? 0
 
-        if temperature <= 0, denseCodebooks,
-            let fastPath = DFlash2Kernels.markovSelectGreedy(
-                unary: unary,
-                candidates: candidates,
-                hiddenProj: projected,
-                predWeight: predecessorCodebook.weight,
-                succWeight: successorCodebook.weight,
-                anchorIds: anchorIds,
-                cap: capValue)
-        {
-            return DFlash2Proposal(
-                tokens: fastPath,
-                candidates: candidates,
-                probabilities: nil)
+        if temperature <= 0 {
+            if denseCodebooks,
+                let fastPath = DFlash2Kernels.markovSelectGreedy(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    anchorIds: anchorIds,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fastPath,
+                    candidates: candidates,
+                    probabilities: nil)
+            }
+            if let (pq, pb, sq, sb) = q4Codebooks,
+                let fastPath = DFlash2Kernels.markovSelectGreedyQ4(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: pq.weight, predScales: pq.scales, predBiases: pb,
+                    succWeight: sq.weight, succScales: sq.scales, succBiases: sb,
+                    anchorIds: anchorIds,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fastPath,
+                    candidates: candidates,
+                    probabilities: nil)
+            }
+        } else {
+            let uniforms = MLXRandom.uniform(low: 0, high: 1, [length])
+            if denseCodebooks,
+                let fast = DFlash2Kernels.markovSelectSampled(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    anchorIds: anchorIds,
+                    uniforms: uniforms,
+                    temperature: temperature,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fast.tokens,
+                    candidates: candidates,
+                    probabilities: fast.probabilities)
+            }
+            if let (pq, pb, sq, sb) = q4Codebooks,
+                let fast = DFlash2Kernels.markovSelectSampledQ4(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: pq.weight, predScales: pq.scales, predBiases: pb,
+                    succWeight: sq.weight, succScales: sq.scales, succBiases: sb,
+                    anchorIds: anchorIds,
+                    uniforms: uniforms,
+                    temperature: temperature,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fast.tokens,
+                    candidates: candidates,
+                    probabilities: fast.probabilities)
+            }
         }
 
         var predecessor = anchorIds

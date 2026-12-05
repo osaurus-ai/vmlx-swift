@@ -44,16 +44,28 @@ struct SpeculativeTopKAcceptance {
     }
 
     /// The device half: per row, the K largest scaled logits as (ids, log-probabilities over
-    /// the FULL vocabulary). `logits` is `[R, V]` or `[1, R, V]`.
+    /// the FULL vocabulary, or scaled raw top-K logits when `nucleusWithinTopK` renormalizes
+    /// strictly within top-K). `logits` is `[R, V]` or `[1, R, V]`.
     static func topK(logits: MLXArray, filter: Filter) -> (ids: MLXArray, logprobs: MLXArray) {
         let vocab = logits.dim(-1)
         let rows = logits.size / vocab
-        let x = logits.reshaped(rows, vocab).asType(.float32) * (1 / filter.temperature)
-        let lse = logSumExp(x, axis: -1, keepDims: true)
         let k = Swift.min(filter.topK, vocab)
+        if filter.nucleusWithinTopK, k <= 24 {
+            let logits3D = logits.ndim == 3 ? logits : logits.reshaped(1, rows, vocab)
+            if let fast = DFlash2Kernels.topK(logits: logits3D, topK: k) {
+                let ids = fast.candidates.reshaped(rows, k).asType(.int32)
+                let scaled = fast.unary.reshaped(rows, k) * (1 / filter.temperature)
+                return (ids, scaled)
+            }
+        }
+        let x = logits.reshaped(rows, vocab).asType(.float32) * (1 / filter.temperature)
         let ids = argPartition(-x, kth: k - 1, axis: -1)[0..., ..<k]
-        let logprobs = takeAlong(x, ids, axis: -1) - lse
-        return (ids.asType(.int32), logprobs)
+        let topVals = takeAlong(x, ids, axis: -1)
+        if filter.nucleusWithinTopK {
+            return (ids.asType(.int32), topVals)
+        }
+        let lse = logSumExp(x, axis: -1, keepDims: true)
+        return (ids.asType(.int32), topVals - lse)
     }
 
     /// One row's target distribution on its kept ids (renormalized), host side.

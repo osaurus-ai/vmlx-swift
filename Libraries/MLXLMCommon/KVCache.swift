@@ -997,6 +997,30 @@ public class QSAKVCache: KVCacheSimple {
         return trimmed
     }
 
+    public override func compactTreeWindow(window: Int, keptRows: [Int]) -> Bool {
+        let start = offset - window
+        guard start >= 0, keptRows.count <= window else { return false }
+        let keep = keptRows.count
+        guard super.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+        if let storage = indexerKeyStorage, indexerKeyCount >= start + window {
+            if keptRows != Array(0 ..< keep) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let moved = take(storage[0..., ..<indexerKeyCount, 0...], index, axis: 1)
+                indexerKeyStorage?[0..., start ..< (start + keep), 0...] = moved
+            }
+            indexerKeyCount = start + keep
+        } else {
+            indexerKeyCount = min(indexerKeyCount, offset)
+        }
+        if derivedPooledCompressRatio > 0 {
+            derivedPooledBlockCount = min(
+                derivedPooledBlockCount, offset / derivedPooledCompressRatio)
+        } else {
+            dropDerivedPooledBlocks()
+        }
+        return true
+    }
+
     public override func copy() -> any KVCache {
         let new = QSAKVCache(useIndexerCapacity: useIndexerCapacity)
         new.requiresMediaPositionOffset = requiresMediaPositionOffset
@@ -1908,6 +1932,10 @@ public class MambaCache: ArraysCache {
     /// synchronous GPU->CPU `asArray` readbacks on every decode token. Automatically
     /// cleared on any direct write to slot 2 or `state` restore.
     public var pleHostHistory: [Int32]?
+    /// Host-side mirror of staged verify `[priorHistory + blockIds]` for PLE so
+    /// `commitVerifyStaged` updates `pleHostHistory` on host without forcing a
+    /// GPU->CPU readback on the next cycle.
+    public var pleStagedHostHistory: [Int32]?
 
     public override subscript(idx: Int) -> MLXArray? {
         get { super[idx] }
@@ -2037,6 +2065,7 @@ public class MambaCache: ArraysCache {
     public func clearVerifyStaging() {
         verifyStagingSlots = Array(repeating: nil, count: verifyStagingSlots.count)
         verifyStagedRowStates = nil
+        pleStagedHostHistory = nil
     }
 
     /// Row-exact staged verify only: the recurrent state after each verify row, so a partial

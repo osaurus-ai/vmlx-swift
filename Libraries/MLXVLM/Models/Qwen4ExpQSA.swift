@@ -26,9 +26,23 @@ enum Qwen4ExpQSA {
     ///   allowing O(1) K/V gather + unmasked SDPA instead of O(keyLen) masked SDPA.
     /// - `mask`: boolean `[B, 1, T, keyLen]` attention mask for `S > 1` or when
     ///   sparse gather is disabled.
+    /// - `packedSparseBlocks`: GPU-compacted active committed block indices (`activeBlocks`),
+    ///   per-block row visibility bitmasks (`activeVis`), exact committed-tail + tree-window
+    ///   token visibility bitmasks (`tailVis`), and active block count (`activeCount`) for
+    ///   `MultiRowDecodeAttention.attendSparseQSA`, keeping attention O(budget) constant time
+    ///   from 2K to 128K+ context for any `compressRatio` (including `ratio = 4`) and 100% of
+    ///   block-boundary-crossing trees.
     enum Selection {
         case indices(MLXArray)
         case mask(MLXArray)
+        case packedSparseBlocks(
+            activeBlocks: MLXArray,
+            activeVis: MLXArray,
+            tailVis: MLXArray,
+            activeCount: MLXArray,
+            tailStart: Int,
+            ratio: Int,
+            tailLen: Int)
     }
 
     #if canImport(Metal)
@@ -53,6 +67,160 @@ enum Qwen4ExpQSA {
                 if (token < key_length) mask[token] = member;
             }
             """)
+
+    private static let multiRowMaskKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_multi_row_block_mask",
+        inputNames: ["selected", "limits"], outputNames: ["mask"],
+        source: """
+            const uint block = thread_position_in_grid.x / 32u;
+            const uint row = thread_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint key_length = uint(limits[0]);
+            const uint block_top_k = uint(limits[1]);
+            const uint past_len = uint(limits[2]);
+            const uint query_end = past_len + row + 1u;
+            const uint complete_blocks = query_end / uint(RATIO);
+            const uint tail_start = complete_blocks * uint(RATIO);
+            const bool use_sparse = complete_blocks > block_top_k;
+            bool member = !use_sparse || (block == complete_blocks);
+            if (use_sparse && block < complete_blocks) {
+                const size_t row_off = size_t(row) * size_t(block_top_k);
+                for (uint i = lane; i < block_top_k; i += 32u) {
+                    member = member || (uint(selected[row_off + i]) == block);
+                }
+                member = simd_any(member);
+            }
+            const size_t mask_row = size_t(row) * size_t(key_length);
+            for (uint i = lane; i < uint(RATIO); i += 32u) {
+                const uint token = block * uint(RATIO) + i;
+                if (token < key_length) {
+                    const bool causal = token < query_end;
+                    const bool in_tail = token >= tail_start && causal;
+                    mask[mask_row + token] = use_sparse ? (causal && (member || in_tail)) : causal;
+                }
+            }
+            """)
+
+    /// Single-threadgroup (256 threads) exact active-block compaction + committed-tail/window
+    /// visibility bitmask builder for QSA tree verify. Handles any `compressRatio` (including
+    /// `ratio = 4`) and any number of block boundaries crossed inside the speculative tree.
+    private static let packActiveKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_tree_pack_active",
+        inputNames: ["selected", "row_complete", "win_vis", "win_depths", "limits"],
+        outputNames: ["active_blocks", "active_vis", "tail_vis", "active_count", "block_vis"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = tid / 32u;
+            const int committed_blocks = limits[0];
+            const int max_complete_blocks = limits[1];
+            const uint W = uint(limits[2]);
+            const int block_top_k = limits[3];
+            const int past_len = limits[4];
+            const int ratio = limits[5];
+            const int tail_len = limits[6];
+
+            uint dense_mask = 0u;
+            for (uint r = 0u; r < W; ++r) {
+                if (row_complete[r] <= block_top_k) {
+                    dense_mask |= (1u << r);
+                }
+            }
+
+            for (int b = int(tid); b < max_complete_blocks; b += 256) {
+                block_vis[b] = (b < committed_blocks) ? dense_mask : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+
+            const int total_sel = int(W) * block_top_k;
+            device atomic_uint* atomic_vis = (device atomic_uint*)block_vis;
+            for (int idx = int(tid); idx < total_sel; idx += 256) {
+                const uint r = uint(idx / block_top_k);
+                if (((dense_mask >> r) & 1u) != 0u) continue;
+                const int b = selected[idx];
+                if (b >= 0 && b < max_complete_blocks) {
+                    atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+
+            threadgroup uint sg_counts[8];
+            threadgroup uint sg_offsets[8];
+            int out_count = 0;
+            for (int base = 0; base < committed_blocks; base += 256) {
+                const int b = base + int(tid);
+                const uint v = (b < committed_blocks) ? block_vis[b] : 0u;
+                const uint nz = (v != 0u) ? 1u : 0u;
+                const uint in_sg = simd_prefix_exclusive_sum(nz);
+                const uint sg_tot = simd_sum(nz);
+                if (lane == 0u) sg_counts[sg] = sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint acc = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        sg_offsets[s] = acc;
+                        acc += sg_counts[s];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (nz != 0u) {
+                    const int dst = out_count + int(sg_offsets[sg] + in_sg);
+                    active_blocks[dst] = b;
+                    active_vis[dst] = v;
+                }
+                out_count += int(sg_offsets[7] + sg_counts[7]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0u) {
+                active_count[0] = out_count;
+            }
+
+            const int tail_start = committed_blocks * ratio;
+            for (int k = int(tid); k < tail_len; k += 256) {
+                const int t = tail_start + k;
+                uint mask = 0u;
+                if (t < past_len) {
+                    const int blk = committed_blocks;
+                    const uint blk_sel = (blk < max_complete_blocks) ? block_vis[blk] : 0u;
+                    for (uint r = 0u; r < W; ++r) {
+                        const int cb_r = row_complete[r];
+                        if (cb_r <= block_top_k || blk >= cb_r || (((blk_sel >> r) & 1u) != 0u)) {
+                            mask |= (1u << r);
+                        }
+                    }
+                } else {
+                    const uint a = uint(t - past_len);
+                    const int blk = (past_len + win_depths[a]) / ratio;
+                    const uint blk_sel = (blk < max_complete_blocks) ? block_vis[blk] : 0u;
+                    for (uint r = 0u; r < W; ++r) {
+                        if (((win_vis[r] >> a) & 1u) == 0u) continue;
+                        const int cb_r = row_complete[r];
+                        if (cb_r <= block_top_k || blk >= cb_r || (((blk_sel >> r) & 1u) != 0u)) {
+                            mask |= (1u << r);
+                        }
+                    }
+                }
+                tail_vis[k] = mask;
+            }
+            """,
+        header: "#include <metal_atomic>\n",
+        ensureRowContiguous: true)
+
+    private static let expandPackedMaskKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_expand_packed_mask",
+        inputNames: ["block_vis", "tail_vis", "limits"],
+        outputNames: ["mask"],
+        source: """
+            const int t = int(thread_position_in_grid.x);
+            const uint r = thread_position_in_grid.y;
+            const int total_len = limits[0];
+            const int tail_start = limits[1];
+            const int ratio = limits[2];
+            if (t >= total_len) return;
+            const uint bits = (t < tail_start) ? block_vis[t / ratio] : tail_vis[t - tail_start];
+            mask[size_t(r) * size_t(total_len) + size_t(t)] = (((bits >> r) & 1u) != 0u);
+            """,
+        ensureRowContiguous: true)
 
     private static let reportDecodeMask: Void = {
         RuntimeDiagnostics.write(Data(
@@ -171,6 +339,22 @@ enum Qwen4ExpQSA {
             .ellipsis, (-blockTopK)...]
         // selectedBlocks: [B, T, blockTopK]
 
+        #if canImport(Metal)
+        if useDecodeMask ?? decodeMaskEnabled,
+            query.dim(0) == 1, seqLen >= 2, seqLen <= 16,
+            Device.defaultDevice().deviceType == .gpu
+        {
+            let blocks = (keyLen + compressRatio - 1) / compressRatio
+            let result = multiRowMaskKernel(
+                [selectedBlocks.reshaped(seqLen, blockTopK).asType(.int32),
+                 MLXArray([Int32(keyLen), Int32(blockTopK), Int32(pastLen)])],
+                template: [("RATIO", compressRatio)],
+                grid: (blocks * 32, seqLen, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, 1, seqLen, keyLen]], outputDTypes: [.bool])[0]
+            return result
+        }
+        #endif
+
         let tokenIdx = MLXArray((0 ..< keyLen).map(Int32.init))  // [keyLen]
         let selectedTokens = tokenMembership(
             selectedBlocks: selectedBlocks, keyLen: keyLen, compressRatio: compressRatio)
@@ -219,5 +403,236 @@ enum Qwen4ExpQSA {
             expandedDimensions(membership, axis: -1),
             to: [batch, queries, blocks, compressRatio])
             .reshaped(batch, queries, blocks * compressRatio)[.ellipsis, ..<keyLen]
+    }
+
+    private struct BranchBlockKey: Hashable {
+        let blockIndex: Int
+        let tokens: [Int32]
+    }
+
+    /// Exact sparse QSA selection for a DFlash2 draft tree above the QSA budget.
+    /// Deduplicates newly completed branch blocks across all tree rows in one batched pass,
+    /// runs a single `argPartition`, and packs active committed blocks + exact tail/window
+    /// visibility in a single Metal dispatch so attention runs in O(budget) constant time from
+    /// 2K to 128K+ context for any `compressRatio` (including `ratio = 4`).
+    static func selectTree(
+        query: MLXArray,
+        committedPooled: MLXArray,
+        allKeys: MLXArray,
+        pastLen: Int,
+        compressRatio: Int,
+        blockTopK: Int,
+        plan: DFlash2TreePlan,
+        windowBits: MLXArray,
+        allowSparseBlocks: Bool,
+        processBranchBlocks: (_ rawMeanBlocks: MLXArray, _ blockPositions: MLXArray) -> MLXArray
+    ) -> Selection? {
+        let W = plan.rows
+        let maxDepth = plan.depths.max() ?? 0
+        let committedBlocks = pastLen / compressRatio
+        let maxCompleteBlocks = (pastLen + maxDepth + 1) / compressRatio
+        guard maxCompleteBlocks > blockTopK else { return nil }
+
+        let scale = sqrt(Float(query.dim(3)))
+        let totalLen = pastLen + W
+        let extraMax = maxCompleteBlocks - committedBlocks
+        let rowComplete = (0 ..< W).map { Int32((pastLen + plan.paths[$0].count) / compressRatio) }
+
+        let baseScores = committedBlocks > 0
+            ? maximum(
+                matmul(query, committedPooled.transposed(0, 1, 3, 2)).asType(.float32),
+                MLXArray(Float(0))
+            ).sum(axis: 1) / scale
+            : nil
+
+        let fullScores: MLXArray
+        if extraMax == 0 {
+            fullScores = baseScores!
+        } else {
+            // Deduplicate every newly completed `compressRatio`-token block across all tree paths
+            // so all branch blocks are mean-pooled, normed, rotated, and scored in ONE batched GPU pass.
+            var uniqueMap: [BranchBlockKey: Int] = [:]
+            var flatTokenIndices: [Int32] = []
+            var uniqueBlockPositions: [Int32] = []
+            var slotToUnique = [Int32](repeating: -1, count: W * extraMax)
+
+            for r in 0 ..< W {
+                let path = plan.paths[r]
+                let completeR = Int(rowComplete[r])
+                guard completeR > committedBlocks else { continue }
+                for b in committedBlocks ..< completeR {
+                    var tokens: [Int32] = []
+                    tokens.reserveCapacity(compressRatio)
+                    let blockStart = b * compressRatio
+                    for j in 0 ..< compressRatio {
+                        let pos = blockStart + j
+                        if pos < pastLen {
+                            tokens.append(Int32(pos))
+                        } else {
+                            tokens.append(Int32(pastLen + path[pos - pastLen]))
+                        }
+                    }
+                    let key = BranchBlockKey(blockIndex: b, tokens: tokens)
+                    let uid: Int
+                    if let existing = uniqueMap[key] {
+                        uid = existing
+                    } else {
+                        uid = uniqueBlockPositions.count
+                        uniqueMap[key] = uid
+                        flatTokenIndices.append(contentsOf: tokens)
+                        uniqueBlockPositions.append(Int32(blockStart))
+                    }
+                    slotToUnique[r * extraMax + (b - committedBlocks)] = Int32(uid)
+                }
+            }
+
+            let U = uniqueBlockPositions.count
+            let gathered = take(allKeys, MLXArray(flatTokenIndices), axis: 1)
+                .reshaped(1, U, compressRatio, allKeys.dim(2))
+            let extraMean = gathered.asType(.float32).mean(axis: 2).asType(allKeys.dtype)
+            let extraPooled = expandedDimensions(
+                processBranchBlocks(extraMean, MLXArray(uniqueBlockPositions).reshaped(1, U)),
+                axis: 1)
+            let extraScoresAll = maximum(
+                matmul(query, extraPooled.transposed(0, 1, 3, 2)).asType(.float32),
+                MLXArray(Float(0))
+            ).sum(axis: 1) / scale  // [1, W, U]
+
+            let slotMap = MLXArray(slotToUnique).reshaped(W, extraMax)
+            let validSlot = MLX.greaterEqual(slotMap, MLXArray(Int32(0)))
+            let safeSlot = MLX.where(validSlot, slotMap, MLXArray(Int32(0)))
+            let rowOffsets = MLXArray((0 ..< W).map { Int32($0 * U) }).reshaped(W, 1)
+            let gatheredScores = take(
+                extraScoresAll.reshaped(W * U),
+                (rowOffsets + safeSlot).reshaped(-1),
+                axis: 0
+            ).reshaped(W, extraMax)
+            let extraScores = MLX.where(
+                validSlot, gatheredScores, MLXArray(-Float.infinity)
+            ).reshaped(1, W, extraMax)
+            fullScores = baseScores.map { concatenated([$0, extraScores], axis: 2) } ?? extraScores
+        }
+
+        // Valid scores are ReLU(...) >= 0.0, strictly above -inf padding for incomplete extra slots,
+        // so argPartition always selects only valid completed blocks for every sparse row.
+        let selected = argPartition(fullScores, kth: -blockTopK, axis: -1)[
+            .ellipsis, (-blockTopK)...]  // [1, W, blockTopK]
+
+        let tailStart = committedBlocks * compressRatio
+        let tailLen = totalLen - tailStart
+
+        #if canImport(Metal)
+        if W <= 32, Device.defaultDevice().deviceType == .gpu {
+            let packed = packActiveKernel(
+                [
+                    selected.reshaped(W, blockTopK).asType(.int32),
+                    MLXArray(rowComplete),
+                    windowBits,
+                    MLXArray(plan.depths.map(Int32.init)),
+                    MLXArray([
+                        Int32(committedBlocks), Int32(maxCompleteBlocks), Int32(W),
+                        Int32(blockTopK), Int32(pastLen), Int32(compressRatio), Int32(tailLen),
+                    ]),
+                ],
+                grid: (256, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [
+                    [max(1, committedBlocks)],
+                    [max(1, committedBlocks)],
+                    [max(1, tailLen)],
+                    [1],
+                    [max(1, maxCompleteBlocks)],
+                ],
+                outputDTypes: [.int32, .uint32, .uint32, .int32, .uint32])
+            if allowSparseBlocks {
+                return .packedSparseBlocks(
+                    activeBlocks: packed[0],
+                    activeVis: packed[1],
+                    tailVis: packed[2],
+                    activeCount: packed[3],
+                    tailStart: tailStart,
+                    ratio: compressRatio,
+                    tailLen: tailLen)
+            }
+            let gridX = ((totalLen + 127) / 128) * 128
+            let boolMask = expandPackedMaskKernel(
+                [
+                    packed[4],
+                    packed[2],
+                    MLXArray([Int32(totalLen), Int32(tailStart), Int32(compressRatio)]),
+                ],
+                grid: (gridX, W, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[1, 1, W, totalLen]],
+                outputDTypes: [.bool])[0]
+            return .mask(boolMask)
+        }
+        #endif
+
+        // CPU / W > 32 fallback: build exact per-row boolean mask.
+        var rowMasks: [MLXArray] = []
+        rowMasks.reserveCapacity(W)
+        for r in 0 ..< W {
+            let path = plan.paths[r]
+            let completeBlocks = Int(rowComplete[r])
+            var winBool = [Bool](repeating: false, count: W)
+            for a in path { winBool[a] = true }
+
+            if completeBlocks <= blockTopK {
+                rowMasks.append(concatenated(
+                    [MLXArray.ones([1, 1, 1, pastLen], type: Bool.self),
+                     MLXArray(winBool).reshaped(1, 1, 1, W)],
+                    axis: 3))
+                continue
+            }
+            let rowSel = selected[0, r, 0...]
+            let valid = MLX.logicalAnd(
+                MLX.greaterEqual(rowSel, MLXArray(Int32(0))),
+                MLX.less(rowSel, MLXArray(Int32(completeBlocks))))
+            let safeIDs = MLX.where(valid, rowSel, MLXArray(Int32(0))).reshaped(-1)
+            let blockMember = MLXArray.zeros([completeBlocks], dtype: .int32)
+                .at[safeIDs].maximum(valid.reshaped(-1).asType(.int32))
+                .asType(.bool)
+            let rowTailStart = completeBlocks * compressRatio
+            let prefixTokenMask: MLXArray
+            if pastLen > 0 {
+                let totalPrefixBlocks = (pastLen + compressRatio - 1) / compressRatio
+                let paddedBlocks: MLXArray
+                if totalPrefixBlocks > completeBlocks {
+                    paddedBlocks = concatenated(
+                        [blockMember, MLXArray.ones([totalPrefixBlocks - completeBlocks], type: Bool.self)],
+                        axis: 0)
+                } else {
+                    paddedBlocks = blockMember[..<totalPrefixBlocks]
+                }
+                let expanded = broadcast(
+                    expandedDimensions(paddedBlocks, axis: -1),
+                    to: [totalPrefixBlocks, compressRatio]
+                ).reshaped(-1)[..<pastLen]
+                if rowTailStart < pastLen {
+                    let tailMask = MLX.greaterEqual(
+                        MLXArray.arange(0, pastLen, dtype: .int32), MLXArray(Int32(rowTailStart)))
+                    prefixTokenMask = MLX.logicalOr(expanded, tailMask).reshaped(1, 1, 1, pastLen)
+                } else {
+                    prefixTokenMask = expanded.reshaped(1, 1, 1, pastLen)
+                }
+            } else {
+                prefixTokenMask = MLXArray.zeros([1, 1, 1, 0], type: Bool.self)
+            }
+            let winBlocks = (0 ..< W).map { a -> Int32 in
+                let pos = pastLen + plan.depths[a]
+                return Int32(Swift.min(pos / compressRatio, Swift.max(0, completeBlocks - 1)))
+            }
+            let winInTail = (0 ..< W).map { a -> Bool in
+                (pastLen + plan.depths[a]) >= rowTailStart
+            }
+            let winBlockSelected = take(blockMember, MLXArray(winBlocks), axis: 0)
+            let winVisible = MLX.logicalAnd(
+                MLXArray(winBool),
+                MLX.logicalOr(MLXArray(winInTail), winBlockSelected)
+            ).reshaped(1, 1, 1, W)
+            rowMasks.append(concatenated([prefixTokenMask, winVisible], axis: 3))
+        }
+        return .mask(concatenated(rowMasks, axis: 2))
     }
 }

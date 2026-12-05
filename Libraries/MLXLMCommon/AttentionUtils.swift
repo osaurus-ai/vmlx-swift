@@ -126,8 +126,14 @@ public func attentionWithCacheUpdate(
         let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
 
         // Opt-in multi-row decode attention for 2–16-row speculative blocks (see MultiRowDecodeAttention). Causal,
-        // or an array mask the caller declared linear-chain causal; plain KVCacheSimple only (compile-path caches return full fixed-size buffers that need their mask).
-        if queries.dim(2) >= 2, MultiRowDecodeAttention.active, type(of: cache) == KVCacheSimple.self,
+        // or an array mask the caller declared linear-chain causal; plain KVCacheSimple (or QSAKVCache strictly
+        // with `.causal`, never a sparse `.array` mask). Compile-path caches return full fixed-size buffers that need their mask.
+        let multiRowCacheEligible: Bool = {
+            if type(of: cache) == KVCacheSimple.self { return true }
+            if cache is QSAKVCache, case .causal = mask { return true }
+            return false
+        }()
+        if queries.dim(2) >= 2, MultiRowDecodeAttention.active, multiRowCacheEligible,
             MultiRowDecodeAttention.eligible(queries: queries, keys: cachedKeys, values: cachedValues),
             MultiRowDecodeAttention.maskAllowed(
                 mask, queryLength: queries.dim(2), keyLength: cachedKeys.dim(2))

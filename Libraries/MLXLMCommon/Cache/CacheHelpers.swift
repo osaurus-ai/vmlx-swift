@@ -928,19 +928,14 @@ public func restoreFromDiskArrays(
     if version < 2, arrays.keys.contains(where: { $0.hasPrefix("__layer_kind_") }) {
         return 0
     }
-    if requirePromptBoundary {
-        var staged = cache.map { $0.copy() }
-        let restored = version >= 2
-            ? restoreFromV2Arrays(arrays, into: &staged)
-            : restoreFromLegacyArrays(arrays, into: staged)
-        guard restored > 0 else { return 0 }
-    }
-    // Keep object identity for callers that retain references to individual
-    // layers (including CacheList children). The staged pass has validated
-    // the entire payload for generation. Low-level snapshot users can still
-    // round-trip valid zero-offset state without claiming a prompt-cache hit.
     if version >= 2 {
-        return restoreFromV2Arrays(arrays, into: &cache)
+        return restoreFromV2Arrays(
+            arrays, into: &cache, requirePromptBoundary: requirePromptBoundary)
+    }
+    if requirePromptBoundary {
+        let staged = cache.map { $0.copy() }
+        let restored = restoreFromLegacyArrays(arrays, into: staged)
+        guard restored > 0 else { return 0 }
     }
     return restoreFromLegacyArrays(arrays, into: cache)
 }
@@ -953,7 +948,8 @@ public func restoreFromDiskArrays(
 @discardableResult
 private func restoreFromV2Arrays(
     _ arrays: [String: MLXArray],
-    into cache: inout [any KVCache]
+    into cache: inout [any KVCache],
+    requirePromptBoundary: Bool = false
 ) -> Int {
     let preserveStandardKVStorageDType: Bool
     if let marker = arrays[TQDiskSerializer.preserveStandardKVStorageDTypeKey] {
@@ -991,6 +987,8 @@ private func restoreFromV2Arrays(
     var zayaBoundary: Int?
     var validatedDeepseekV4Indices = Set<Int>()
     var deepseekV4Boundary: Int?
+    var preflightTokens = 0
+    var needsStagedPreflight = false
     for entry in indexed {
         guard entry.index < cache.count else {
             if case .deepseekV4 = entry.data { return 0 }
@@ -1006,12 +1004,26 @@ private func restoreFromV2Arrays(
             }
         }
         switch entry.data {
+        case .standard(let kv):
+            guard kv.keys.shape.count >= 3, kv.values.shape.count >= 3,
+                !(cache[entry.index] is QSAKVCache)
+            else { return 0 }
+            if preflightTokens == 0 { preflightTokens = kv.keys.dim(2) }
+            if !(cache[entry.index] is KVCacheSimple) { needsStagedPreflight = true }
         case .qsaKV(let component):
             guard let qsa = cache[entry.index] as? QSAKVCache,
-                  !qsa.requiresMediaPositionOffset || component.mediaPositionOffset != nil
+                  !qsa.requiresMediaPositionOffset || component.mediaPositionOffset != nil,
+                  component.keys.shape.count >= 3, component.values.shape.count >= 3,
+                  component.indexerKeys.shape.count >= 3,
+                  component.indexerKeys.dim(1) == component.keys.dim(2)
             else { return 0 }
-        case .mamba, .cacheList:
+            if preflightTokens == 0 { preflightTokens = component.keys.dim(2) }
+        case .mamba(let comp):
             guard canRestoreMambaRecords(entry.data, into: cache[entry.index]) else { return 0 }
+            if preflightTokens == 0 { preflightTokens = comp.offset }
+        case .cacheList:
+            guard canRestoreMambaRecords(entry.data, into: cache[entry.index]) else { return 0 }
+            needsStagedPreflight = true
         case .qkv(let comp):
             // Quantized-KV layers share the atomic contract: a record whose
             // group size / bit width no longer matches the runtime cache (or
@@ -1020,6 +1032,7 @@ private func restoreFromV2Arrays(
             // layers, so skipping just this layer would report a "hit" that
             // leaves it empty.
             guard canRestoreQKVLayer(comp, into: cache[entry.index]) else { return 0 }
+            if preflightTokens == 0 { preflightTokens = comp.offset }
         case .deepseekV4(let comp):
             let staged = cache[entry.index].copy()
             guard canRestoreDeepseekV4Layer(comp, into: staged),
@@ -1029,6 +1042,7 @@ private func restoreFromV2Arrays(
                 return 0
             }
             deepseekV4Boundary = comp.offset
+            if preflightTokens == 0 { preflightTokens = comp.offset }
             validatedDeepseekV4Indices.insert(entry.index)
         case .zayaCCA(let comp):
             let staged = cache[entry.index].copy()
@@ -1039,6 +1053,7 @@ private func restoreFromV2Arrays(
                 return 0
             }
             zayaBoundary = comp.offset
+            if preflightTokens == 0 { preflightTokens = comp.offset }
             validatedZayaIndices.insert(entry.index)
         case .zayaCCATQ(let comp):
             let staged = cache[entry.index].copy()
@@ -1049,11 +1064,23 @@ private func restoreFromV2Arrays(
                 return 0
             }
             zayaBoundary = comp.tq.offset
+            if preflightTokens == 0 { preflightTokens = comp.tq.offset }
             validatedZayaIndices.insert(entry.index)
         case .requiredMiss:
             return 0
-        default:
+        case .skip:
             break
+        default:
+            needsStagedPreflight = true
+        }
+    }
+    if requirePromptBoundary {
+        if needsStagedPreflight {
+            var staged = cache.map { $0.copy() }
+            let ok = restoreFromV2Arrays(arrays, into: &staged, requirePromptBoundary: false)
+            guard ok > 0 else { return 0 }
+        } else if preflightTokens <= 0 {
+            return 0
         }
     }
 
@@ -1886,12 +1913,20 @@ private func restoreMambaLayer(
     // Restore by index: compactMap would shift an occupied slot across a nil
     // hole. Also clear scratch left over from a previous verify request.
     for slot in 0..<mamba.slotCount {
-        // ArraysCache updates occupied wrappers in place. Adopting the disk
-        // dictionary's wrapper lets one continuation mutate the source and
-        // sibling restores. Own the recurrent state just as cache.copy() does.
-        mamba[slot] = comp.occupiedStates[slot].map(ownedStateCopy)
+        // ArraysCache updates occupied Swift wrappers in place via `_updateInternal`.
+        // MambaCache slots are always replaced as whole arrays (never in-place slice-mutated),
+        // so a distinct Swift handle (`reshaped(shape)`) isolates the disk/resident dictionary
+        // without launching 60-120 GPU `x * 1` memcpy kernels over ~65 MB of FP32 GDN states.
+        mamba[slot] = comp.occupiedStates[slot].map { $0.reshaped($0.shape) }
     }
     mamba.clearVerifyStaging()
+    // Pre-populate host PLE history mirror when present (8 bytes already in CPU RAM) so the
+    // very first token after SSD restore avoids a GPU->CPU `asArray` stall.
+    if mamba.persistentSlotCount >= 4, let pleSlot = mamba[2], pleSlot.dtype == .int32 {
+        mamba.pleHostHistory = pleSlot.asArray(Int32.self)
+    } else {
+        mamba.pleHostHistory = nil
+    }
     mamba.offset = comp.offset
     return true
 }

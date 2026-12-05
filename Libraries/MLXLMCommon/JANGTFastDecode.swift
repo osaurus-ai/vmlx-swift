@@ -545,10 +545,111 @@ public enum JANGTFastDecode {
                     limit: t.limit, activation: t.activation, outputDType: .float32)
     }
 
+    /// Fused trellis gate+up+SwiGLU + H32 Hadamard rotation in threadgroup memory for mixed
+    /// trellis-gateUp / H32-codebook-down layers (29/40 of Qwen4 JANGHT3.0, 40/40 of JANGHT2.3).
+    /// 8 simdgroups (256 threads) compute one 32-element block, synchronize in shared memory, and
+    /// simdgroup 0 applies the exact 5-stage `simd_shuffle_xor` H32 butterfly * (1/sqrt(32)) before
+    /// writing float32 directly — eliminating the separate `JANGHRowRotation` launch & DRAM pass.
+    static func gateUpH32Source(
+        kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, limit: Float,
+        activation: JANGTActivation
+    ) -> String {
+        let o = 4
+        let (mu0, mu1, isd0, isd1) = stats(k)
+        let pl = JANGTCode.laneBits(k)
+        let nb = kin / 512
+        let loop = mainLoop(k, l, projs: [("g", "g"), ("u", "u")], ptrs: ["g": "wp", "u": "up"], o: o, w: words, adv: pl)
+        let outl = outliers == 0 ? "" : "\n    if (lane < \(outliers)u) { int c = ocol[(size_t)e * \(outliers)u + lane];"
+            + "\n      if (c >= 0) { float xo = float(x[(size_t)t * \(kin)u + uint(c)]);"
+            + "\n        \(unroll) for (uint r = 0; r < \(o)u; r++) {"
+            + "\n          g[r] += xo * float(woutg[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / sg[(size_t)e * \(n)u + row0 + r];"
+            + "\n          u[r] += xo * float(woutu[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / su_[(size_t)e * \(n)u + row0 + r]; } } }"
+        let value = activation.metalValue(g: "gg", u: "uu")
+        return "\n" + [
+            "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
+            "    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
+            "    uint block = threadgroup_position_in_grid.z;",
+            "    uint row0 = block * 32u + sgi * \(o)u; uint ts = threadgroup_position_in_grid.y;",
+            "    uint t = ts / KS; uint e = idx[ts];",
+            "    const uint nbp = \(nb)u;",
+            "    const uint lb = lane * \(pl)u; const uint sh = lb & 31u; (void)sh;",
+            "    const device uint32_t* wp = wg + ((size_t)e * \(n)u + row0) * \(words)u + (lb >> 5);",
+            "    const device uint32_t* up = wu + ((size_t)e * \(n)u + row0) * \(words)u + (lb >> 5);",
+            "    const device uint4* xq4 = (const device uint4*)(xq + (size_t)t * \(kin / 2)u) + lane * 2u;",
+            "    const device float* xinv_p = xinv + (size_t)t * \(kin / 16)u + lane;",
+            "    float g[\(o)], u[\(o)];",
+            "    \(unroll) for (uint r = 0; r < \(o)u; r++) { g[r] = 0.0f; u[r] = 0.0f; }",
+            "    \(loop)",
+            "    \(outl)",
+            "    float G[\(o)], U[\(o)];",
+            "    \(unroll) for (uint r = 0; r < \(o)u; r++) { G[r] = simd_sum(g[r]); U[r] = simd_sum(u[r]); }",
+            "    const float SE = st[t * 2u], SO = st[t * 2u + 1u];",
+            "    const float cst = \(lit(mu0)) * ISD0 * SE + \(lit(mu1)) * ISD1 * SO;",
+            "    threadgroup float h32[32];",
+            "    if (lane == 0u) {",
+            "      \(unroll) for (uint r = 0; r < \(o)u; r++) {",
+            "        float gg = (G[r] - cst) * sg[(size_t)e * \(n)u + row0 + r];",
+            "        float uu = (U[r] - cst) * su_[(size_t)e * \(n)u + row0 + r];",
+            "        \(clamp(limit))",
+            "        h32[sgi * \(o)u + r] = \(value);",
+            "      }",
+            "    }",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    if (sgi == 0u) {",
+            "      float v = h32[lane];",
+            "      for (ushort stage = 1; stage < 32; stage <<= 1) {",
+            "        float other = simd_shuffle_xor(v, stage);",
+            "        v = (lane & stage) ? (other - v) : (v + other);",
+            "      }",
+            "      out[(size_t)ts * \(n)u + block * 32u + lane] = v * 0.17677669529663687f;",
+            "    }",
+            "    ",
+        ].joined(separator: "\n")
+    }
+
+    static func gateUpH32Kernel(
+        kin: Int, n: Int, k: Double, outliers: Int, words: Int, xdt: String,
+        limit: Float, activation: JANGTActivation
+    ) -> Kernel {
+        Kernel(
+            name: "jtf4_guh32_k\(kin)_n\(n)_K\(kname(k))_o\(outliers)_w\(words)_\(xdt)"
+                + "\(actTag(activation, limit: limit))_O4_G8_S1",
+            inputs: ["xq", "xinv", "st", "x", "idx", "wg", "sg", "wu", "su_"]
+                + (outliers > 0 ? ["ocol", "woutg", "woutu"] : []),
+            outputs: ["out"],
+            source: gateUpH32Source(
+                kin: kin, n: n, k: k, l: JANGTCode.stateBits, outliers: outliers, words: words,
+                limit: limit, activation: activation))
+    }
+
+    /// Fused fast trellis gate/up + H32 output rotation for mixed trellis/codebook layers.
+    public static func gateUpH32Group(
+        _ x2: MLXArray, ids: MLXArray, gate: JANGTProjection, up: JANGTProjection, signs: MLXArray,
+        limit: Float, activation: JANGTActivation
+    ) -> MLXArray {
+        let (xq, xinv, st) = packRows1(x2, signs: signs)
+        let rows = x2.dim(0), kin = x2.dim(1), slots = ids.dim(1)
+        let n = gate.outputs, words = gate.words, outliers = gate.outlierColumns
+        let xdt = JANGTKernels.metalType(x2.dtype)
+        var inputs: [MLXArray] = [
+            xq, xinv, st, x2, ids.flattened().asType(.uint32), gate.packed, gate.scale, up.packed, up.scale,
+        ]
+        if outliers > 0 { inputs += [gate.outlierColumnIndices, gate.outlierWeights, up.outlierWeights] }
+        let name = "jtf4_guh32_k\(kin)_n\(n)_K\(kname(gate.k))_o\(outliers)_w\(words)_\(xdt)"
+            + "\(actTag(activation, limit: limit))_O4_G8_S1"
+        let kernel = compile(
+            gateUpH32Kernel(
+                kin: kin, n: n, k: gate.k, outliers: outliers, words: words, xdt: xdt,
+                limit: limit, activation: activation), name: name)
+        return kernel(
+            inputs, template: [("KS", slots)], grid: (256, rows * slots, n / 32), threadGroup: (256, 1, 1),
+            outputShapes: [[rows * slots, n]], outputDTypes: [.float32])[0]
+    }
+
     /// Per-group fast trellis down supporting mixed trellis/codebook layers and optional per-slot BF16 rounding.
     public static func downGroup(
         _ h: MLXArray, ids: MLXArray, weights: MLXArray, projection d: JANGTProjection, signs: MLXArray,
-        roundSlotToBFloat16: Bool = false
+        roundSlotToBFloat16: Bool = false, combinedMultiRow: Bool = false
     ) -> MLXArray {
         let (xq, xinv, st) = packRows1(h, signs: signs, rowExperts: ids.flattened())
         let rows = ids.dim(0), slots = ids.dim(1), kin = h.dim(1)
@@ -557,7 +658,7 @@ public enum JANGTFastDecode {
         let idx = ids.flattened().asType(.uint32)
         let rw = weights.flattened().asType(.float32)
         let tag = roundSlotToBFloat16 ? "_rbf16" : ""
-        if rows == 1 && 2 * slots <= 32 {
+        if (rows == 1 || combinedMultiRow) && 2 * slots <= 32 {
             let name = "jtf4c_dn_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)\(tag)_O4_G2_s\(slots)_scalar"
             let kernel = compile(
                 downCombinedKernel(kin: kin, n: n, k: d.k, outliers: outliers, words: words, hdt: hdt, slots: slots,

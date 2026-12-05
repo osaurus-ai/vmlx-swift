@@ -2063,19 +2063,34 @@ public final class DiskCache: @unchecked Sendable {
             // use. Corruption there must not discard independently valid target
             // state. Required tensors retain the same finite-value gate; stores
             // still screen the entire payload before publishing it.
-            let targetArrays = arrays.filter {
-                $0.key != DFlash2PrefixContext.hiddenKey
-                    && $0.key != DFlash2PrefixContext.metadataKey
+            let fingerprint = _fileFingerprint(url: url)
+            let alreadyValidated =
+                fingerprint != nil && validatedFiles[hash]?.file == fingerprint
+            if !alreadyValidated {
+                let targetArrays = arrays.filter {
+                    $0.key != DFlash2PrefixContext.hiddenKey
+                        && $0.key != DFlash2PrefixContext.metadataKey
+                }
+                // Screen on the host CPU with the same multi-threaded SIMD scanner used by
+                // write-behind: `arrays` were just materialized on the CPU stream above, so
+                // host screening avoids 90+ GPU `sum()` kernels and a cross-stream Metal sync.
+                let nonFinite: [String]
+                if let hostTensors = SafetensorsByteWriter.tensors(from: targetArrays) {
+                    nonFinite = SafetensorsByteWriter.nonFiniteTensorNames(hostTensors)
+                } else {
+                    nonFinite = Self.nonFiniteTensorNames(in: targetArrays)
+                }
+                if !nonFinite.isEmpty {
+                    refusedNonFiniteFetches += 1
+                    throw DiskCacheIntegrityError.nonFinitePayload(nonFinite.joined(separator: ","))
+                }
             }
-            let nonFinite = Self.nonFiniteTensorNames(in: targetArrays)
-            if !nonFinite.isEmpty {
-                refusedNonFiniteFetches += 1
-                throw DiskCacheIntegrityError.nonFinitePayload(nonFinite.joined(separator: ","))
-            }
-            if let fingerprint = _fileFingerprint(url: url), fingerprint.size > 0 {
-                validatedFiles[hash] = ValidatedRecord(
-                    file: fingerprint, layout: Self.payloadLayout(arrays),
-                    recurrentGeometry: Self.recurrentGeometry(arrays))
+            if let fingerprint, fingerprint.size > 0 {
+                if !alreadyValidated {
+                    validatedFiles[hash] = ValidatedRecord(
+                        file: fingerprint, layout: Self.payloadLayout(arrays),
+                        recurrentGeometry: Self.recurrentGeometry(arrays))
+                }
                 // Read and screened once: the next turn of this chat takes it from RAM.
                 _retainResidentLocked(hash: hash, arrays: arrays, tokenCount: tokens.count, file: fingerprint)
             }
