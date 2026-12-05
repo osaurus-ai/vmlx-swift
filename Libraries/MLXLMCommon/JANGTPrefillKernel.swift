@@ -339,6 +339,7 @@ enum JANGTPrefillKernel {
                     + " dst[\(2 * j + 1)] = half(fma(float(v_.y), sc1, bs1)); }")
         }
         let dec16 = "{ uint wi_ = bp >> 5u; uint sh = bp & 31u; (void)sh; \(load) \(steps.joined(separator: " ")) }"
+        let inType = dtype == .bfloat16 ? "bfloat16_t" : "half"
         let outType = floatOutput ? "float" : (dtype == .bfloat16 ? "bfloat" : "half")
         let actVal = activation.metalValue(g: "gg", u: "uu")
         let rowHeader = expertAligned
@@ -485,10 +486,18 @@ enum JANGTPrefillKernel {
 
               uint bp = w_hf * \(pl16)u;
               for (int k0 = 0; k0 < K; k0 += 32) {
-                for (int idx = int(ltid); idx < 16 * 32; idx += 128) {
-                  const int r = idx >> 5;
-                  const int kk = idx & 31;
-                  X_sh[r * LD + kk] = (r >= offset && r < offset_next) ? half(x[size_t(y_row + r) * K + k0 + kk]) : half(0.0h);
+                {
+                  const int r = int(ltid >> 3u);
+                  const int kk = int((ltid & 7u) << 2u);
+                  threadgroup half* xdst = X_sh + r * LD + kk;
+                  if (r >= offset && r < offset_next) {
+                    const device \(inType)* xsrc = x + size_t(y_row + r) * K + k0 + kk;
+                    const vec<\(inType), 4> xv = *(const device vec<\(inType), 4>*)xsrc;
+                    xdst[0] = half(xv[0]); xdst[1] = half(xv[1]);
+                    xdst[2] = half(xv[2]); xdst[3] = half(xv[3]);
+                  } else {
+                    *(threadgroup half4*)xdst = half4(0.0h);
+                  }
                 }
                 if (valid_w) {
                   \(dec16)

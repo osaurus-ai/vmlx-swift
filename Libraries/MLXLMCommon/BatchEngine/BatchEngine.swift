@@ -408,6 +408,7 @@ public actor BatchEngine {
         let slotIDs: [BatchRequestID]
         let batchArraysCaches: [Int: BatchArraysCache]
         let batchCacheLists: [Int: BatchCacheList]
+        let batchKVCaches: [Int: BatchKVCache]
     }
     private var persistentBatchSSMGroups: [PersistentBatchSSMGroup] = []
 
@@ -3734,6 +3735,7 @@ public actor BatchEngine {
             }
             var newBatchArraysByLayer = [Int: BatchArraysCache]()
             var newBatchListsByLayer = [Int: BatchCacheList]()
+            var newBatchKVByLayer = [Int: BatchKVCache]()
 
             for layer in 0 ..< numLayers {
                 if let group = existingGroup {
@@ -3745,6 +3747,11 @@ public actor BatchEngine {
                     if let cachedCL = group.batchCacheLists[layer] {
                         layerCaches.append(cachedCL)
                         batchCacheLists.append(cachedCL)
+                        continue
+                    }
+                    if let cachedKV = group.batchKVCaches[layer] {
+                        cachedKV.syncOffsetsFromSlots()
+                        layerCaches.append(cachedKV)
                         continue
                     }
                 }
@@ -3769,17 +3776,22 @@ public actor BatchEngine {
                     let zayaCaches = slotCachesForLayer.map { $0 as! ZayaCCACache }
                     layerCaches.append(BatchZayaCCACache(slotCaches: zayaCaches))
                 } else {
-                    layerCaches.append(BatchKVCache(slotCaches: slotCachesForLayer))
+                    let batchKV = BatchKVCache(slotCaches: slotCachesForLayer)
+                    layerCaches.append(batchKV)
+                    if Self.persistentBatchSSMEnabled { newBatchKVByLayer[layer] = batchKV }
                 }
             }
             if Self.persistentBatchSSMEnabled {
                 if existingGroup != nil {
                     persistentGroupActive = true
-                } else if !newBatchArraysByLayer.isEmpty || !newBatchListsByLayer.isEmpty {
+                } else if !newBatchArraysByLayer.isEmpty || !newBatchListsByLayer.isEmpty
+                    || !newBatchKVByLayer.isEmpty
+                {
                     persistentBatchSSMGroups.append(PersistentBatchSSMGroup(
                         slotIDs: liveSlotIDs,
                         batchArraysCaches: newBatchArraysByLayer,
-                        batchCacheLists: newBatchListsByLayer
+                        batchCacheLists: newBatchListsByLayer,
+                        batchKVCaches: newBatchKVByLayer
                     ))
                     persistentGroupActive = true
                 }

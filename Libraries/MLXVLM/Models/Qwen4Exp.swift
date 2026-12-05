@@ -3393,6 +3393,8 @@ private final class Qwen4ExpQSAIndexer: Module {
     let extras: Qwen4ExpConfiguration.TextExtras
     let hiddenSize: Int
     let eps: Float
+    let rotaryDim: Int
+    let ropeTheta: Float
     let rotary: Qwen35Language.RotaryEmbedding
     @ModuleInfo(key: "index_qk_proj") var projection: Linear
     @ModuleInfo(key: "q_layernorm") var qNorm: RMSNorm
@@ -3412,9 +3414,11 @@ private final class Qwen4ExpQSAIndexer: Module {
         // collapsed [Int.max/4, 0, 0] section; with media present the h/w
         // channels carry the vision grid geometry, matching the reference
         // runtime's mrope_section=[11, 11, 10] contract.
+        rotaryDim = Int(Float(text.headDim ?? 256) * text.partialRotaryFactor)
+        ropeTheta = text.ropeTheta
         rotary = Qwen35Language.RotaryEmbedding(
-            dim: Int(Float(text.headDim ?? 256) * text.partialRotaryFactor),
-            base: text.ropeTheta, mropeSection: config.extras.mropeSection,
+            dim: rotaryDim,
+            base: ropeTheta, mropeSection: config.extras.mropeSection,
             textPositionFastPath: Qwen4ExpQSARuntime.textPositionFastPath)
         super.init()
     }
@@ -3711,6 +3715,89 @@ private final class Qwen4ExpQSAIndexer: Module {
             allowSparseBlocks: false)
     }
 
+    /// Prepare pooled indexer keys and rotated indexer queries `[1, H_idx, S, D]` for chunked
+    /// `BQ = 16` O(budget) sparse prefill (`past + S >= sparsePrefillMinCtx`), avoiding the
+    /// `[1, S, N_blk]` score matrix and `[1, 1, S, keyLen]` boolean mask allocation.
+    func prepareChunkedSparsePrefill(
+        _ x: MLXArray, cache: QSAKVCache, rotaryContext: Qwen4ExpRotaryContext?,
+        sharedXSum: LaneQMM.SharedXSum?
+    ) -> (queries: MLXArray, pooled: MLXArray, total: Int)? {
+        let B = x.dim(0), S = x.dim(1)
+        precondition(B == 1)
+        let past = cache.offset
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        let qk: MLXArray
+        if let sharedXSum, let lane = projection as? LaneQuantizedLinear,
+            let fast = lane.callWithSharedXSum(sharedXSum)
+        {
+            qk = fast
+        } else {
+            qk = qwen4ExpProjection(projection, x)
+        }
+        let split = MLX.split(qk, indices: [keyStart], axis: -1)
+        let allKeys = cache.updateIndexerKeys(split[1])
+        let total = allKeys.dim(1)
+        guard total > extras.indexerBudget else { return nil }
+        let ratio = extras.indexerCompressRatio
+        let blocks = total / ratio
+        guard blocks > 0 else { return nil }
+
+        func processBlocks(_ range: Range<Int>) -> MLXArray {
+            var chunk = allKeys[0..., (range.lowerBound * ratio) ..< (range.upperBound * ratio), 0...]
+                .reshaped(B, range.count, ratio, extras.indexerHeadDim)
+                .asType(.float32).mean(axis: 2).asType(allKeys.dtype)
+            chunk = kNorm(chunk)
+            let chunk4 = expandedDimensions(chunk, axis: 1)
+            let factors: (MLXArray, MLXArray)
+            if let rotaryContext {
+                factors = rotaryContext.factors(
+                    rotary: rotary, like: chunk4,
+                    start: range.lowerBound * ratio, end: range.upperBound * ratio,
+                    step: ratio)
+            } else {
+                let positions = MLXArray(stride(
+                    from: range.lowerBound * ratio, to: range.upperBound * ratio,
+                    by: ratio)).asType(.int32).reshaped(1, range.count)
+                factors = rotary(x: chunk4, positionIds: positions)
+            }
+            let (kCos, kSin) = factors
+            return Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: chunk4, k: chunk4, cos: kCos, sin: kSin).0[0..., 0, 0..., 0...]
+        }
+
+        let pooled: MLXArray
+        if Qwen4ExpQSARuntime.poolCache {
+            if cache.derivedPooledBlockCount > blocks { cache.dropDerivedPooledBlocks() }
+            var have = cache.derivedPooledBlockCount
+            let blockChunk = 16_384
+            while blocks > have {
+                let end = min(blocks, have + blockChunk)
+                let fresh = processBlocks(have ..< end)
+                cache.appendDerivedPooledBlocks(fresh, compressRatio: ratio)
+                if end < blocks { MLX.eval(cache.derivedPooledBlocks!) }
+                have = end
+            }
+            pooled = cache.derivedPooledBlocks![0..., ..<blocks, 0...]
+        } else {
+            pooled = processBlocks(0 ..< blocks)
+        }
+
+        var query = qNorm(split[0].reshaped(B, S, extras.indexerNHeads, extras.indexerHeadDim))
+            .transposed(0, 2, 1, 3)
+        let queryFactors: (MLXArray, MLXArray)
+        if let rotaryContext {
+            queryFactors = rotaryContext.factors(
+                rotary: rotary, like: query, start: past, end: past + S)
+        } else {
+            let qPositions = MLXArray(past ..< (past + S)).asType(.int32).reshaped(1, S)
+            queryFactors = rotary(x: query, positionIds: qPositions)
+        }
+        let (qCos, qSin) = queryFactors
+        query = Qwen35Language.applyMultimodalRotaryPosEmb(
+            q: query, k: query, cos: qCos, sin: qSin).0
+        return (query, expandedDimensions(pooled, axis: 1), total)
+    }
+
     /// Batched `S == 1` QSA indexer selection across `B` independent `QSAKVCache` slots.
     ///
     /// Projects `index_qk_proj` once across `[B, 1, D]` (using the 1/5th key-only slice whenever
@@ -3740,6 +3827,20 @@ private final class Qwen4ExpQSAIndexer: Module {
         let ratio = extras.indexerCompressRatio
         let blockTopK = extras.indexerBudget / ratio
         var selections = [MLXArray?](repeating: nil, count: B)
+
+        // Hoist indexer query normalization + RoPE into ONE batched call across all B slots
+        // instead of running `rotary` + `applyMultimodalRotaryPosEmb` B separate times.
+        let batchedQueriesNorm = qNorm(
+            allRawQueries.reshaped(B, 1, extras.indexerNHeads, extras.indexerHeadDim)
+        ).transposed(0, 2, 1, 3)
+        let slotOffsetsHost = slotCaches.map { Int32($0.offset) }
+        let hoistedQueries = MLXFast.RoPE(
+            batchedQueriesNorm,
+            dimensions: rotaryDim,
+            traditional: false,
+            base: ropeTheta,
+            scale: 1.0,
+            offset: MLXArray(slotOffsetsHost))
 
         for b in 0 ..< B {
             let slotCache = slotCaches[b]
@@ -3781,14 +3882,7 @@ private final class Qwen4ExpQSAIndexer: Module {
                 pooled = processSlotBlocks(0 ..< blocks)
             }
 
-            var slotQuery = qNorm(
-                allRawQueries[b ..< (b + 1)].reshaped(1, 1, extras.indexerNHeads, extras.indexerHeadDim)
-            ).transposed(0, 2, 1, 3)
-            let qPos = MLXArray([Int32(slotPast)]).reshaped(1, 1)
-            let (qCos, qSin) = rotary(x: slotQuery, positionIds: qPos)
-            slotQuery = Qwen35Language.applyMultimodalRotaryPosEmb(
-                q: slotQuery, k: slotQuery, cos: qCos, sin: qSin).0
-
+            let slotQuery = hoistedQueries[b ..< (b + 1)]
             if case .indices(let idx)? = Qwen4ExpQSA.select(
                 query: slotQuery, pooledKeys: expandedDimensions(pooled, axis: 1),
                 pastLen: slotPast, compressRatio: ratio, blockTopK: blockTopK,
@@ -3890,13 +3984,16 @@ private final class Qwen4ExpAttention: Module {
         source: """
             const uint col = thread_position_in_grid.x;
             const uint s = thread_position_in_grid.y;
+            const uint b = thread_position_in_grid.z;
             if (col >= uint(TOTAL_D)) return;
+            const size_t nh = size_t(attended_shape[1]);
             const size_t seq = size_t(attended_shape[2]);
             const uint h = col / uint(HEAD_D);
             const uint d = col - h * uint(HEAD_D);
-            const float a = float(attended[(size_t(h) * seq + size_t(s)) * uint(HEAD_D) + d]);
-            const float g = float(gate[size_t(s) * uint(TOTAL_D) + col]);
-            out[size_t(s) * uint(TOTAL_D) + col] = T(a / (1.0f + metal::exp(-g)));
+            const float a = float(attended[((size_t(b) * nh + size_t(h)) * seq + size_t(s)) * uint(HEAD_D) + d]);
+            const size_t g_off = (size_t(b) * seq + size_t(s)) * uint(TOTAL_D) + col;
+            const float g = float(gate[g_off]);
+            out[g_off] = T(a / (1.0f + metal::exp(-g)));
             """,
         ensureRowContiguous: true)
 
@@ -4049,8 +4146,34 @@ private final class Qwen4ExpAttention: Module {
             }
             batchCache.syncOffsetsFromSlots()
             let attended = concatenated(slotAttended, axis: 0)
+            let gated: MLXArray
+            #if canImport(Metal)
+            if !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
+                Device.defaultDevice().deviceType == .gpu,
+                (attended.dtype == .bfloat16 || attended.dtype == .float16),
+                gate.dtype == attended.dtype,
+                RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+            {
+                let totalD = text.attentionHeads * headDim
+                gated = Self.transposeSigmoidGateKernel(
+                    [attended, gate],
+                    template: [
+                        ("T", attended.dtype),
+                        ("HEAD_D", headDim),
+                        ("TOTAL_D", totalD),
+                    ],
+                    grid: (totalD, 1, B),
+                    threadGroup: (256, 1, 1),
+                    outputShapes: [[B, 1, totalD]],
+                    outputDTypes: [attended.dtype])[0]
+            } else {
+                let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
+                gated = (output * sigmoid(gate)).asType(x.dtype)
+            }
+            #else
             let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
-            let gated = (output * sigmoid(gate)).asType(x.dtype)
+            gated = (output * sigmoid(gate)).asType(x.dtype)
+            #endif
             return qwen4ExpProjection(oProj, gated)
         }
         let cache = cache as? QSAKVCache
@@ -4069,9 +4192,29 @@ private final class Qwen4ExpAttention: Module {
             && (headDim == 128 || headDim == 256)
             && text.kvHeads > 0 && text.attentionHeads % text.kvHeads == 0
             && (text.attentionHeads / text.kvHeads) * S <= 256
-        let sparseSelection = indexer(
-            x, cache: cache, rotaryContext: rotaryContext, sharedXSum: sharedXSum,
-            allowSparseBlocks: allowMultiRowTree)
+        let useChunkedSparsePrefill = Qwen4ExpQSA.sparsePrefillEnabled
+            && ProcessInfo.processInfo.environment["VMLX_MULTIROW_ATTENTION"] != "0"
+            && cache != nil && cacheKVIsBF16
+            && B == 1 && S > 16 && (past + S) >= Qwen4ExpQSA.sparsePrefillMinCtx
+            && DFlash2TreeScope.current == nil
+            && !CompiledDecodeTrace.isActive
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
+            && (x.dtype == .bfloat16 || x.dtype == .float16)
+            && (headDim == 128 || headDim == 256)
+            && text.kvHeads > 0 && text.attentionHeads % text.kvHeads == 0
+            && (text.attentionHeads / text.kvHeads) * 16 <= 256
+        let chunkedPrefillState: (queries: MLXArray, pooled: MLXArray, total: Int)?
+        let sparseSelection: Qwen4ExpQSA.Selection?
+        if useChunkedSparsePrefill, let cache {
+            chunkedPrefillState = indexer.prepareChunkedSparsePrefill(
+                x, cache: cache, rotaryContext: rotaryContext, sharedXSum: sharedXSum)
+            sparseSelection = nil
+        } else {
+            chunkedPrefillState = nil
+            sparseSelection = indexer(
+                x, cache: cache, rotaryContext: rotaryContext, sharedXSum: sharedXSum,
+                allowSparseBlocks: allowMultiRowTree)
+        }
         // Verify-tile (workplan W2a): the projections are row-independent
         // weight matmuls, so their M dimension may be padded to the NAX tile
         // and sliced back before any reshape, rope, cache, or SDPA touches
@@ -4260,6 +4403,55 @@ private final class Qwen4ExpAttention: Module {
                     queries: query, keys: cachedKeys, values: cachedValues,
                     scale: scale, mask: .causal)
             }
+        } else if let prefillState = chunkedPrefillState, let cache {
+            // Query-block-grouped O(budget) sparse QSA prefill (`BQ = 16`, ctx >= 16K up to 1M):
+            // updates KV cache once for all S rows, then attends 16 query rows at a time through
+            // `packActiveKernel` + `MultiRowDecodeAttention.attendSparseQSA` with ZERO `[1, S, N_blk]`
+            // score matrix, ZERO `[1, 1, S, keyLen]` boolean mask, and ZERO CPU readbacks.
+            let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
+            let ratio = indexer.extras.indexerCompressRatio
+            let blockTopK = indexer.extras.indexerBudget / ratio
+            var chunks: [MLXArray] = []
+            chunks.reserveCapacity((S + 15) / 16)
+            for q0 in stride(from: 0, to: S, by: 16) {
+                let q1 = min(q0 + 16, S)
+                let subLen = q1 - q0
+                let subQ = query[0..., 0..., q0 ..< q1, 0...]
+                let subIdxQ = prefillState.queries[0..., 0..., q0 ..< q1, 0...]
+                let subSel = Qwen4ExpQSA.select(
+                    query: subIdxQ,
+                    pooledKeys: prefillState.pooled,
+                    pastLen: past + q0,
+                    compressRatio: ratio,
+                    blockTopK: blockTopK,
+                    keyLen: prefillState.total,
+                    allowSparseBlocks: subLen >= 2)
+                if subLen >= 2,
+                    case .packedSparseBlocks(
+                        let activeBlocks, let activeVis, let tailVis, let activeCount,
+                        let tailStart, let r, let tailLen)? = subSel,
+                    MultiRowDecodeAttention.eligible(
+                        queries: subQ, keys: cachedKeys, values: cachedValues)
+                {
+                    chunks.append(MultiRowDecodeAttention.attendSparseQSA(
+                        queries: subQ, keys: cachedKeys, values: cachedValues, scale: scale,
+                        activeBlocks: activeBlocks, activeVis: activeVis,
+                        tailVis: tailVis, activeCount: activeCount,
+                        tailStart: tailStart, compressRatio: r, tailLen: tailLen))
+                } else if subLen == 1, case .indices(let selectedIndices)? = subSel {
+                    let gK = cachedKeys[0..., 0..., selectedIndices, 0...]
+                    let gV = cachedValues[0..., 0..., selectedIndices, 0...]
+                    chunks.append(MLXFast.scaledDotProductAttention(
+                        queries: subQ, keys: gK, values: gV, scale: scale, mask: .none))
+                } else {
+                    let visKeys = cachedKeys[0..., 0..., ..<(past + q1), 0...]
+                    let visVals = cachedValues[0..., 0..., ..<(past + q1), 0...]
+                    chunks.append(MLXFast.scaledDotProductAttention(
+                        queries: subQ, keys: visKeys, values: visVals,
+                        scale: scale, mask: subLen == 1 ? .none : .causal))
+                }
+            }
+            attended = concatenated(chunks, axis: 2)
         } else {
             let sparseMask: MLXArray? = {
                 if case .mask(let m)? = sparseSelection { return m }
@@ -4271,9 +4463,11 @@ private final class Qwen4ExpAttention: Module {
                 // Below the QSA budget this is the optimized no-mask SDPA path;
                 // above it, the sparse selector alone is the complete mask.
                 mask = sparseMask.map { .array($0) } ?? .none
-            } else if sparseMask == nil,
-                !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
-            {
+            } else if let sparseMask {
+                // `Qwen4ExpQSA.selectedTokenMask` already enforces exact `token < past + row + 1`
+                // causality — skip constructing a duplicate `[1, 1, S, keyLen]` causal mask!
+                mask = .array(sparseMask)
+            } else if !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn") {
                 // Below QSA budget (`ctx <= 2048`): plain bottom-right causal attention needs no
                 // materialized boolean mask and routes straight into MultiRowDecodeAttention on DFlash2.
                 mask = .causal
@@ -4283,8 +4477,7 @@ private final class Qwen4ExpAttention: Module {
                 // measurable host time on the native-MTP verify path (and grows with the context).
                 let queryPositions = MLXArray.arange(past, past + S, dtype: .int32).reshaped(S, 1)
                 let keyPositions = MLXArray.arange(0, keyLength, dtype: .int32).reshaped(1, keyLength)
-                var causal = MLX.lessEqual(keyPositions, queryPositions).reshaped(1, 1, S, keyLength)
-                if let sparseMask { causal = MLX.logicalAnd(causal, sparseMask) }
+                let causal = MLX.lessEqual(keyPositions, queryPositions).reshaped(1, 1, S, keyLength)
                 mask = .array(causal)
             }
             if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
@@ -4309,7 +4502,7 @@ private final class Qwen4ExpAttention: Module {
         }
         let gated: MLXArray
         #if canImport(Metal)
-        if B == 1, !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
+        if B >= 1, !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
             Device.defaultDevice().deviceType == .gpu,
             (attended.dtype == .bfloat16 || attended.dtype == .float16),
             gate.dtype == attended.dtype,
@@ -4323,9 +4516,9 @@ private final class Qwen4ExpAttention: Module {
                     ("HEAD_D", headDim),
                     ("TOTAL_D", totalD),
                 ],
-                grid: (totalD, S, 1),
+                grid: (totalD, S, B),
                 threadGroup: (256, 1, 1),
-                outputShapes: [[1, S, totalD]],
+                outputShapes: [[B, S, totalD]],
                 outputDTypes: [attended.dtype])[0]
         } else {
             let output = attended.transposed(0, 2, 1, 3).reshaped(B, S, -1)

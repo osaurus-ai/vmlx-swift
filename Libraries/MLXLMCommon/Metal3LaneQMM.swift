@@ -145,10 +145,17 @@ public enum Metal3LaneQMM {
 
             for (uint ch = c_begin; ch < c_end; ++ch) {
               const uint k0 = ch * 32u;
-              for (uint idx = sub_tid; idx < \(bm)u * 32u; idx += 64u) {
-                const uint m = idx >> 5u;
-                const uint kk = idx & 31u;
-                A_sh[ks][m * LD + kk] = (int(m) < M) ? half(X[(size_t)m * \(k)u + k0 + kk]) : half(0.0h);
+              for (uint idx4 = sub_tid; idx4 < \(bm)u * 8u; idx4 += 64u) {
+                const uint m = idx4 >> 3u;
+                const uint kk = (idx4 & 7u) << 2u;
+                threadgroup half* adst = A_sh[ks] + m * LD + kk;
+                if (int(m) < M) {
+                  const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(X + (size_t)m * \(k)u + k0 + kk);
+                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
+                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                } else {
+                  *(threadgroup half4*)adst = half4(0.0h);
+                }
               }
               if (col_ok) {
                 const uint g = k0 / \(groupSize)u;
@@ -326,10 +333,17 @@ public enum Metal3LaneQMM {
 
             for (uint ch = c_begin; ch < c_end; ++ch) {
               const uint k0 = ch * 32u;
-              for (uint idx = sub_tid; idx < \(bm)u * 32u; idx += 64u) {
-                const uint m = idx >> 5u;
-                const uint kk = idx & 31u;
-                A_sh[ks][m * LD + kk] = (int(m) < M) ? half(X[(size_t)m * \(k)u + k0 + kk]) : half(0.0h);
+              for (uint idx4 = sub_tid; idx4 < \(bm)u * 8u; idx4 += 64u) {
+                const uint m = idx4 >> 3u;
+                const uint kk = (idx4 & 7u) << 2u;
+                threadgroup half* adst = A_sh[ks] + m * LD + kk;
+                if (int(m) < M) {
+                  const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(X + (size_t)m * \(k)u + k0 + kk);
+                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
+                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                } else {
+                  *(threadgroup half4*)adst = half4(0.0h);
+                }
               }
               if (col_ok) {
                 const uint g = k0 / \(groupSize)u;
