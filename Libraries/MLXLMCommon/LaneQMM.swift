@@ -136,11 +136,14 @@ extension LaneQMM {
 
     /// Metal 4 tensor ops compile here and give the right answer (checked once per process).
     /// Set `VMLX_EMULATE_NO_NAX=1` to force the Metal 3 (`M1`–`M4`) non-NAX path on M5+ hardware
-    /// for emulation testing and regression verification.
+    /// for emulation testing and regression verification. False off the GPU, without probing: the probe
+    /// launches the lane kernel, and MLX launches a custom Metal kernel only on the GPU (elsewhere, Linux
+    /// included, the launch is a fatal error). Nothing is cached then, so a later GPU call still probes.
     public static func available() -> Bool {
         if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
             return false
         }
+        guard Device.defaultDevice().deviceType == .gpu else { return false }
         lock.lock()
         if let a = availability {
             lock.unlock()
@@ -578,10 +581,12 @@ extension LaneQMM {
     /// Every draft forward is an 8-16-row block, where MLX's quantized matmul leaves its 1-row bandwidth
     /// behind (27B MLP shape, 4-bit g64, 925 MHz: 1 row 0.10 ms, 8 rows 0.27 ms, 16 rows 0.18-0.46 ms;
     /// lane 0.12-0.13 ms at 8-16 rows). The drafter's numerics never reach the target's tokens: only
-    /// how many proposals are accepted.
+    /// how many proposals are accepted. Off the GPU it installs nothing and leaves the drafter unmarked, as
+    /// ``installForDFlash2Target`` does.
     public static func installForDFlash2Drafter(_ drafter: Any) {
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
             ProcessInfo.processInfo.environment["VMLX_LANE_QMM_DRAFTER"] != "0",
+            Device.defaultDevice().deviceType == .gpu,
             let module = drafter as? Module
         else { return }
         lock.lock()
@@ -623,10 +628,13 @@ extension LaneQMM {
 
     /// Install once per live DFlash2 target (VMLX_LANE_QMM=0 opts out). A target conforming
     /// to ``LaneQMMTargetPolicy`` chooses tiling and the untiled row threshold from its own measured
-    /// row costs; other targets keep the defaults below.
+    /// row costs; other targets keep the defaults below. Off the GPU it installs nothing: both lane
+    /// matmuls are custom Metal kernels, which MLX launches only on the GPU (elsewhere, Linux included,
+    /// the launch is a fatal error). The target stays unmarked, so a later GPU start still installs.
     public static func installForDFlash2Target(_ target: Any) {
         PrefillQMMNAX.installQuantizedLinearHook()
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
+            Device.defaultDevice().deviceType == .gpu,
             let module = target as? Module,
             (target as? LaneQMMTargetPolicy)?.laneQMMEnabled ?? true
         else { return }
