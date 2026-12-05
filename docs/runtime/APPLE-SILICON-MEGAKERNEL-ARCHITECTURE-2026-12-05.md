@@ -929,13 +929,41 @@ Full source & bundle `config.json` audit of scaling `Qwen3.8-27B`, `Qwen4-35B-A3
 - Gate sparse MoE decode vs sorted prefill tiles on `avgRowsPerExpert = (M * routes) / numExperts < 1.5` rather than a fixed `pairs < 64` threshold.
 
 #### Next Wave Roadmap (Wave 9B–9D)
-- **Wave 9B (Multi-Batch Core & `JANGHT`/`JANGH` MoE `M=2..16`)**:
-  - Slot-indexed persistent GDN/conv pool in `BatchArraysCache` (eliminates `0.5–4.6 GB/step` concat+splitBack state copies across `Qwen3.8-27B`, `Qwen4-35B`, `Allosaurus-125B`).
-  - Generalize `JANGTFastDecode` inline H128 + FP16-hidden (`gateUpH32InlineGroup`, `downCombinedInlineGroup`) from `M <= 4` to `M = 1..16` & arbitrary `D % 512 == 0, I % 128 == 0, routes <= 16` + `combinedMultiRow` on pure-trellis `down` (`Qwen4-35B-JANGHT3.0`, `MiniMax-M3.1-JANGHT1.9`, `DeepSeek-V4.1-Flash-JANGHT1.4`).
-  - Zero-copy circular-ring `DFlash2SplitKVAttention` kernel (eliminates 2× sliding KV copies + Bool mask every draft round).
-- **Wave 9C (Sustained `128K → 1M` & `DeepSeek-V4.1`)**:
+- **Wave 9B (Shipped Below)**: `JANGTFastDecode` `M=1..16` inline H128 + direct `outputDType` + generalized routes, Zero-Copy Circular-Ring `DFlash2` Split-KV Attention, and Persistent `BatchEngine` SSM Pool.
+- **Wave 9C (Adaptive Native MTP Megakernels, Cache-Wipe Fixes & Controller Upgrades)**:
+  - Eliminate cold-start, 256-token calibration, and hybrid `MambaCache` demotion `mtpCache` wipes + copy-proposer `lm_head` waste + `consumerWaitTotal` clock mismatch (`NativeMTPTokenIterator.swift`).
+  - Row-exact multi-row Metal 3 `Qwen4ExpHCMegakernel` (BF16 & Q8), 4-bit `RowExactAffineQMV` `L=5..8`, QSA `shortKeyOnly` + fused `transposeSigmoidGateKernel` during verify, `nativeMTPForward` last-row slice + `nativeMTPPrime` head skip (`Qwen4Exp.swift`, `Qwen35.swift`).
+  - Batched GDN `callTailGated` + `outProj` during verify & state-only `vlmGatedDeltaCommitTree` (`-65%` partial-accept commit cost across 36–48 GDN layers).
+  - Expert-deduplicated row-exact `JANGH2` MoE (`MoEExpertBucketizer`) for `2 <= T <= 16` + clock-tracking `NativeMTPDepthChooser`.
+- **Wave 9D (Sustained `128K → 1M`, Dense `JANGH2` `M=5..8`, Cold Prefill & `DeepSeek-V4.1`)**:
   - Tiled Q4/Q8 FlashAttention prefill (`L > 16`, O(1) scratch RAM) + fused TurboQuant Split-KV attention deleting persistent FP16 `unifiedKeys`/`unifiedValues` (`77 GiB → 15 GiB` at 1M on `Qwen3.8-27B`).
   - `Qwen4ExpQSA` fused indexer score + 2-stage block-64 top-k + `QuantizedQSAKVCache` (discarding committed raw `indexerKeys`).
-  - `DeepSeek-V4.1` Q4-direct Indexer (`L = 1..16`) + `L = 2..8` MLA SplitAttention + Metal 3 slab prefill + CPU-thread FP8 Engram dequant.
-- **Wave 9D (Cold Prefill & Native MTP Verify Polish)**:
-  - `< 16 KB` NAX Gate+Up prefill (2 TGs/core), 64-thread Steel `JANGTPrefillKernel` + inline `H32` `JANGHPrefillSource.steel`, 4-bit LUT `TQBlockLoader`, fused unpermute-combine (`-670 MB/layer`), and single-dispatch fused Metal Chunk-32 WY GDN prefill.
+  - `< 16 KB` NAX Gate+Up prefill (2 TGs/core), 64-thread Steel `JANGTPrefillKernel` + inline `H32` `JANGHPrefillSource.steel`, single-dispatch fused Metal Chunk-32 WY GDN prefill, and `DeepSeek-V4.1` Q4-direct Indexer + `L=2..8` MLA SplitAttention.
+
+---
+
+### 17.12 Wave 9B Live Verification Scorecard (`erics-m5-max.local`) — `JANGHT` `M=1..16` Inline + Direct Dtype, Zero-Copy `DFlash2` Ring Attention & Persistent `BatchEngine` SSM Pool (`2026-12-05`)
+
+**What Wave 9B Landed (`perf/wave9b-janght-m16-dflash2-ring-ssm-pool`)**:
+1. **W9B.1 (`JANGTFastDecode.swift`, `JANGTRoutedExpertLayer.swift`) — `M=1..16` Inline H128, Direct `outputDType`, Generalized Routes & Pure-Trellis `combinedMultiRow`**:
+   - Raised inline H128 gate/up & down max rows from `4 → 16` (`VMLX_JANGT_INLINE_GU_MAX_M`, `VMLX_JANGT_INLINE_DN_MAX_M`, default `16`), generalized `downCombinedInlinePSG(slots:)` (`4/3/2/1`) to support arbitrary route counts (`4, 6, 8, 12, 16`, unlocking `MiniMax-M3.1` `routes=4` and `DeepSeek-V4.1` `routes=6`), emitted directly in `outputDType` (`bfloat16`/`float16`/`float32`, eliminating `40–64` trailing `.asType` launches/step), emitted `outputDType: .float16` from `gateUpH32Group` fallback (`2×` less hidden DRAM), and enabled `combinedMultiRow: true` on pure-trellis `JANGTFastDecode.down`.
+2. **W9B.2 (`KVCache.swift`, `DFlash2Kernels.swift`, `DFlash2DraftModel.swift`) — Pure Metal 3 Zero-Copy Circular-Ring `DFlash2` Attention**:
+   - Added `RotatingKVCache.RawRingView` + `rawRingView()` exposing exact zero-copy circular-ring bounds matching `temporallyOrderedKV()`.
+   - Added pure Metal 3 (`<= 8 KB` TG SRAM, NAX-free, Linux `#if canImport(Metal)` guarded) `ringBlockAttnSinglePassKernel` (`activeCtx < 256`) and 2-stage Split-KV `ringBlockAttnSplitStage1Kernel` / `ringBlockAttnSplitStage2Kernel` (`activeCtx >= 256`, opt-out `VMLX_DFLASH2_RING_ATTN=0`) that directly attend over the circular ring + transient `propKeys`/`propValues` with analytical sliding + causal/bidirectional masking — **0 `temporallyOrderedKV` copies, 0 `concatenated` copies, 0 Bool mask allocations**.
+   - *Numerical Precision Finding*: M5 Max NAX FP32 SDPA truncates inputs to TF32 (`~1.5e-3` error vs CPU FP64), whereas `DFlash2Kernels.ringBlockAttention` accumulates in full IEEE-754 FP32 (`3e-8` max error vs CPU FP64 across wrapped `keep=0/4`, sliding/causal/bidirectional, `D=64/128/256`, and Split-KV!).
+3. **W9B.3 (`BatchArraysCache.swift`, `BatchCacheList.swift`, `BatchEngine.swift`) — Persistent `BatchEngine` SSM/Mamba Pool**:
+   - Added `BatchArraysCache.syncStepOffsets()` and `PersistentBatchSSMGroup` reuse across consecutive `B > 1` decode steps with unchanged `slotIDs` (`VMLX_BATCH_PERSISTENT_SSM=0` opt-out), flushing `splitBack()` ONLY on batch-membership change, slot finish/cancel/finishEarly/error, `B == 1` transition, or shutdown — eliminating `0.5–4.6 GB/step` of per-step GDN/conv concat + slice copies across hybrid models while keeping graph depth `O(1)` via `asyncEval`.
+
+| Benchmark / Model (`erics-m5-max.local`) | Control Arm | **Wave 9B Default** | **Measured Delta** | Parity & Tests |
+|---|---|---|---|---|
+| **`Qwen4-35B-A3B-JANGHT3.0` `B=4`** (M5 Max NAX) | `PERSISTENT_SSM=0`: `4.53 s` (`90.1 tok/s` agg) | **`3.35 s` (`121.8 tok/s` agg)** | **`-26.0%` wall / `+35.2%` throughput!** | `IDENTICAL ✓` (`[36,208,78,86]`) |
+| **`Qwen4-35B-A3B-JANGHT3.0` `B=4`** (M1–M4 `NO_NAX=1`) | `PERSISTENT_SSM=0`: `4.40 s` (`90.9 tok/s` agg) | **`3.87 s` (`103.4 tok/s` agg)** | **`-12.0%` wall / `+13.7%` throughput!** | `IDENTICAL ✓` (`[36,219,57,88]`) |
+| **`Qwen3.8-27B-JANGH2` `B=4`** (M1–M4 `NO_NAX=1`) | `PERSISTENT_SSM=0`: `7.52 s` | **`7.36 s`** | **`-2.1%` wall** | `IDENTICAL ✓` (`[76,136,63,84]`) |
+| **`Qwen4-35B-A3B-JANGHT3.0` `DFlash2`** (`2200`-tok wrapped ring, NAX) | `RING_ATTN=0`: `code 100.31`, `easy_code 148.05` | **`code 111.21`**, **`easy_code 165.31`** | **`+10.9%` code / `+11.7%` easy_code** | `prose 66.06`, `easy_prose 339.72`; exact parity |
+| **`Qwen4-35B-A3B-JANGHT3.0` `DFlash2`** (`2200`-tok wrapped ring, M1–M4 `NO_NAX=1`) | `RING_ATTN=0`: `code 81.89`, `easy_prose 205.26` | **`code 87.18`**, **`easy_prose 226.76`** | **`+6.5%` code / `+10.5%` easy_prose** | `easy_code 122.26`, `prose 67.15`; exact parity |
+| **Unit Suites (`Wave9BJANGTDFlash2RingAndSSMPoolTests`, `JANGTFastDecodeTests`)** | — | **4/4 NAX + 4/4 `NO_NAX=1` + 6/6 `JANGT` PASSED** | `0.38 s` / `0.37 s` / `9.37 s` | CPU FP64 `maxDiff = 3e-8`; `R=1..16` & DSpark verify == decode |
+
+#### Porting Blueprint (`vmlx-py` / `mlx-studio` / `trex`)
+- **Zero-Copy Circular-Ring SpecDec Attention**: Expose `(ringKeys, ringValues, ringLen, keep, writePos, totalTokens)` directly from `RotatingKVCache` and map logical token index `t` to physical slot `t < keep ? t : keep + ((startPos + (t - keep)) % (ringLen - keep))` inside a pure Metal 3 single-pass (`activeCtx < 256`) / 2-stage Split-KV (`activeCtx >= 256`) kernel, reading transient `[B, H_kv, qLen, D]` proposed KV directly without ever calling `temporallyOrderedKV()` or `concatenated()`.
+- **Persistent Batched Recurrent State Pool**: For hybrid GDN/Mamba continuous batching, keep the merged `[B, ...]` recurrent state live across consecutive `B > 1` decode steps whenever `activeSlotIDs` is unchanged (only syncing `slot.offset` each step and appending the merged tensors to `asyncEval`), and flush `splitBack()` strictly on membership changes, slot completion/cancellation, `B == 1` transitions, or shutdown.
+- **Inline H128 Trellis Epilogue**: Emit directly in `outputDType` (`bfloat16`/`float16`) inside fused trellis down-combine kernels and emit `.float16` hidden activations from `gateUp` so both inline (`M <= 16`) and multi-row fallback paths halve hidden DRAM traffic and eliminate trailing `.asType` launches.

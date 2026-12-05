@@ -69,10 +69,24 @@ public final class BatchCacheList: CacheList {
         self.offset = slotCacheLists.map(\.offset).max() ?? 0
     }
 
+    /// Advance per-sequence offsets on wrapped `BatchArraysCache` sub-caches
+    /// after a batched forward pass without splitting states back.
+    public func syncStepOffsets() {
+        for subCache in batchedSubCaches {
+            if let batchArrays = subCache as? BatchArraysCache {
+                batchArrays.syncStepOffsets()
+            } else if let batchKV = subCache as? BatchKVCache {
+                batchKV.syncOffsetsFromSlots()
+            }
+        }
+        self.offset = batchedSubCaches.map(\.offset).max() ?? self.offset
+    }
+
     /// Split batched states back to per-sequence CacheLists.
     ///
-    /// Call this AFTER the model forward pass. Writes updated SSM states
-    /// back to each sequence's original MambaCache sub-caches.
+    /// Call this AFTER the model forward pass (or when a persistent batch group
+    /// is flushed). Writes updated SSM states back to each sequence's original
+    /// MambaCache sub-caches.
     public func splitBack() {
         for subCache in batchedSubCaches {
             if let batchArrays = subCache as? BatchArraysCache {

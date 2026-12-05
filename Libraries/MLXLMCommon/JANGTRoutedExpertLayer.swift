@@ -63,6 +63,12 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     static let sortThreshold = 512
     /// `VMLX_JANGT_PREFILL=0` keeps the decode kernels for every batch (A/B and diagnosis).
     static let prefillEnabled = ProcessInfo.processInfo.environment["VMLX_JANGT_PREFILL"] != "0"
+    /// Max token row count for zero-pack inline-H128 trellis gate/up (`VMLX_JANGT_INLINE_GU_MAX_M`, default 16).
+    static let inlineGateUpMaxRows: Int =
+        Int(ProcessInfo.processInfo.environment["VMLX_JANGT_INLINE_GU_MAX_M"] ?? "") ?? 16
+    /// Max token row count for zero-pack inline-H128 trellis down (`VMLX_JANGT_INLINE_DN_MAX_M`, default 16).
+    static let inlineDownMaxRows: Int =
+        Int(ProcessInfo.processInfo.environment["VMLX_JANGT_INLINE_DN_MAX_M"] ?? "") ?? 16
 
     /// True when `callRouted` runs every one of `pairs` routed (token, slot) pairs of a `dtype` input on the decode
     /// kernels, the kernels a one-token call uses (a DSpark verify batches its rows' routed experts only then).
@@ -364,10 +370,12 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         {
             // Packed-row fast JANGT decode kernels for pure-trellis production layers
             // (MiniMax-M3.1 6144x3072, GLM-5.3 4096x1536, etc.; opt-out VMLX_JANGT_FAST=0).
-            return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
+            let y = JANGTFastDecode.routed(x, ids: ids, weights: weights, t, outputDType: input.dtype)
+            return (y.dtype == input.dtype ? y : y.asType(input.dtype)).reshaped(input.shape)
         }
         if JANGTFastDecode.isEnabled, let t = trellisTensors, JANGTFastDecode.supported(t) {
-            return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
+            let y = JANGTFastDecode.routed(x, ids: ids, weights: weights, t, outputDType: input.dtype)
+            return (y.dtype == input.dtype ? y : y.asType(input.dtype)).reshaped(input.shape)
         }
         // Fast trellis path for Qwen4-35B / mixed trellis+codebook layers (`inline` H32/down kernels
         // on 2048x512, generic `gateUpGroup`/`downGroup` on wider mixed layers).
@@ -418,14 +426,16 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                         kernel.inputRotation == .hadamard32,
                         gate.outputs.isMultiple(of: 32)
                     {
-                        if x.dim(0) <= 4 && hiddenSize == 2048 && routes >= 8 && routes.isMultiple(of: 4) {
+                        if x.dim(0) <= Self.inlineGateUpMaxRows && hiddenSize == 2048
+                            && routes >= 8 && routes.isMultiple(of: 4)
+                        {
                             hidden = JANGTFastDecode.gateUpH32InlineGroup(
                                 x, ids: ids, gate: gate, up: up, signs: signs,
                                 limit: limit, activation: activation, outputDType: .float16)
                         } else {
                             hidden = JANGTFastDecode.gateUpH32Group(
                                 x, ids: ids, gate: gate, up: up, signs: signs,
-                                limit: limit, activation: activation)
+                                limit: limit, activation: activation, outputDType: .float16)
                         }
                         preRotatedH32 = true
                     } else {
@@ -454,17 +464,18 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             switch down {
             case .trellis(let projection, let signs):
                 if qwen4FastAllowed, JANGTFastDecode.supportsProjection(projection) {
-                    if x.dim(0) <= 4 && intermediateSize == 512 && routes == 8
+                    if x.dim(0) <= Self.inlineDownMaxRows && intermediateSize == 512
+                        && routes >= 2 && (routes.isMultiple(of: 4) || routes.isMultiple(of: 3) || routes.isMultiple(of: 2))
                         && projection.outputs.isMultiple(of: 4)
                     {
                         y = JANGTFastDecode.downCombinedInlineGroup(
                             hidden, ids: ids, weights: weights, projection: projection, signs: signs,
                             outputDType: input.dtype)
                     } else {
-                        y = JANGTFastDecode.downGroup(
+                        let out = JANGTFastDecode.downGroup(
                             hidden, ids: ids, weights: weights, projection: projection, signs: signs,
-                            roundSlotToBFloat16: false, combinedMultiRow: true
-                        ).asType(input.dtype)
+                            roundSlotToBFloat16: false, combinedMultiRow: true, outputDType: input.dtype)
+                        y = out.dtype == input.dtype ? out : out.asType(input.dtype)
                     }
                 } else {
                     let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())

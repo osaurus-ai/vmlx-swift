@@ -501,28 +501,65 @@ final class DFlash2Attention: Module {
         }
 
         var (keys, values) = cache.update(keys: ctxKeys, values: ctxValues)
-        // A wrapped ring buffer comes back in rotation order, which would
-        // misalign the position-derived mask below. The rotating cache
-        // exposes a temporally-ordered view for exactly this case.
-        if let rotating = cache as? RotatingKVCache,
-            let ordered = rotating.temporallyOrderedKV()
+        let activeWindow = isSliding ? slidingWindow : nil
+        let attnOut: MLXArray
+        if let rotating = cache as? RotatingKVCache, let view = rotating.rawRingView(),
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: view.keys,
+                contextValues: view.values,
+                proposalKeys: propKeys,
+                proposalValues: propValues,
+                keepCount: view.keepCount,
+                ringStart: view.ringStart,
+                ringCapacity: view.ringCapacity,
+                contextLength: view.contextLength,
+                scale: scale,
+                isCausal: isCausal,
+                slidingWindow: activeWindow)
         {
-            keys = ordered.keys
-            values = ordered.values
+            attnOut = fast
+        } else if !(cache is RotatingKVCache), keys.dim(2) > 0,
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: keys,
+                contextValues: values,
+                proposalKeys: propKeys,
+                proposalValues: propValues,
+                keepCount: 0,
+                ringStart: 0,
+                ringCapacity: keys.dim(2),
+                contextLength: keys.dim(2),
+                scale: scale,
+                isCausal: isCausal,
+                slidingWindow: activeWindow)
+        {
+            attnOut = fast
+        } else {
+            // Fallback (CPU/non-Metal, empty context, or non-standard headDim/L):
+            // materialize temporally ordered ring + concatenated proposal block.
+            if let rotating = cache as? RotatingKVCache,
+                let ordered = rotating.temporallyOrderedKV()
+            {
+                keys = ordered.keys
+                values = ordered.values
+            }
+            let ctxLen = keys.dim(2)
+            keys = concatenated([keys, propKeys], axis: 2)
+            values = concatenated([values, propValues], axis: 2)
+
+            let mask = Self.mask(
+                queryLength: l, contextLength: ctxLen,
+                isCausal: isCausal, slidingWindow: activeWindow)
+
+            attnOut = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale, mask: mask
+            )
         }
-        let ctxLen = keys.dim(2)
-        keys = concatenated([keys, propKeys], axis: 2)
-        values = concatenated([values, propValues], axis: 2)
 
-        let mask = Self.mask(
-            queryLength: l, contextLength: ctxLen,
-            isCausal: isCausal, slidingWindow: isSliding ? slidingWindow : nil)
-
-        let output = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: mask
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(b, l, -1)
+        let output = attnOut
+            .transposed(0, 2, 1, 3)
+            .reshaped(b, l, -1)
         return wo(output)
     }
 

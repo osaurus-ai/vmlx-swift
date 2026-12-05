@@ -974,7 +974,525 @@ enum DFlash2Kernels {
             """,
         header: metalHeader,
         ensureRowContiguous: true)
+
+    /// Wave 9B zero-copy circular-ring + transient-block single-pass attention (`numSplits == 1`).
+    /// Eliminates `RotatingKVCache.temporallyOrderedKV()`, `concatenated([keys, propKeys])`, and
+    /// `[L, ctxLen + L]` Bool mask materialization across every DFlash2/dSpark drafter layer on
+    /// both M5 NAX and M1-M4 Metal 3 (`<= 8 KB` TG SRAM for BF16/FP16).
+    private static let ringBlockAttnSinglePassKernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_ring_attn_1pass",
+        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta"],
+        outputNames: ["out"],
+        source: """
+            constexpr uint D_PER_LANE = uint(HEAD_DIM) / 32u;
+            const uint sgi  = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint q_tile = threadgroup_position_in_grid.y;
+            const uint bhkv   = threadgroup_position_in_grid.z;
+
+            const uint Hq  = uint(q_shape[1]);
+            const uint L   = uint(q_shape[2]);
+            const uint Hkv = uint(ctx_k_shape[1]);
+            const uint gqa = Hq / Hkv;
+            const uint b   = bhkv / Hkv;
+            const uint hkv = bhkv % Hkv;
+
+            const uint ctx_len        = uint(meta[0]);
+            const uint keep_cnt       = uint(meta[1]);
+            const uint ring_start     = uint(meta[2]);
+            const uint ring_cap       = uint(meta[3]);
+            const int  sliding_w      = meta[4];
+            const bool is_causal      = meta[5] != 0;
+            const uint global_ctx_min = uint(meta[6]);
+            const float scale         = scale_buf[0];
+
+            const uint qg     = q_tile * 8u + sgi;
+            const bool active = qg < (gqa * L);
+            const uint hq     = hkv * gqa + (active ? (qg / L) : 0u);
+            const uint q_idx  = active ? (qg % L) : 0u;
+            const int q_ctx_min = (sliding_w > 0)
+                ? max(0, int(ctx_len) + int(q_idx) - sliding_w + 1)
+                : 0;
+
+            float q_reg[D_PER_LANE];
+            float o_reg[D_PER_LANE];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                o_reg[i] = 0.0f;
+            }
+            if (active) {
+                const size_t q_base = ((size_t(b) * size_t(Hq) + size_t(hq)) * size_t(L) + size_t(q_idx)) * size_t(HEAD_DIM)
+                    + size_t(lane) * size_t(D_PER_LANE);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    q_reg[i] = float(q[q_base + i]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    q_reg[i] = 0.0f;
+                }
+            }
+
+            float m_i = -INFINITY;
+            float l_i = 0.0f;
+
+            threadgroup T k_sh[TILE_K * HEAD_DIM];
+            threadgroup T v_sh[TILE_K * HEAD_DIM];
+
+            const size_t ctx_head_base  = (size_t(b) * size_t(Hkv) + size_t(hkv)) * size_t(ring_cap) * size_t(HEAD_DIM);
+            const size_t prop_head_base = (size_t(b) * size_t(Hkv) + size_t(hkv)) * size_t(L) * size_t(HEAD_DIM);
+            const uint rot_span = ring_cap - keep_cnt;
+
+            for (uint tile_start = global_ctx_min; tile_start < ctx_len; tile_start += uint(TILE_K)) {
+                const uint tile_count = min(uint(TILE_K), ctx_len - tile_start);
+                for (uint kl = sgi; kl < tile_count; kl += 8u) {
+                    const uint j = tile_start + kl;
+                    uint p;
+                    if (j < keep_cnt) {
+                        p = j;
+                    } else {
+                        const uint pos = ring_start + (j - keep_cnt);
+                        p = (pos < ring_cap) ? pos : (pos - rot_span);
+                    }
+                    const size_t src = ctx_head_base + size_t(p) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                    const uint dst = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < D_PER_LANE; ++i) {
+                        k_sh[dst + i] = ctx_k[src + i];
+                        v_sh[dst + i] = ctx_v[src + i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (active) {
+                    for (uint kl = 0u; kl < tile_count; ++kl) {
+                        if (int(tile_start + kl) < q_ctx_min) continue;
+                        const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                        float dot_val = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            dot_val = fma(q_reg[i], float(k_sh[sh_off + i]), dot_val);
+                        }
+                        const float score = simd_sum(dot_val) * scale;
+                        const float m_new = metal::max(m_i, score);
+                        const float rescale = (l_i > 0.0f) ? metal::exp(m_i - m_new) : 0.0f;
+                        const float p_val = metal::exp(score - m_new);
+                        l_i = l_i * rescale + p_val;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            o_reg[i] = fma(p_val, float(v_sh[sh_off + i]), o_reg[i] * rescale);
+                        }
+                        m_i = m_new;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            for (uint p0 = 0u; p0 < L; p0 += uint(TILE_K)) {
+                const uint p_count = min(uint(TILE_K), L - p0);
+                for (uint kl = sgi; kl < p_count; kl += 8u) {
+                    const uint pp = p0 + kl;
+                    const size_t src = prop_head_base + size_t(pp) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                    const uint dst = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < D_PER_LANE; ++i) {
+                        k_sh[dst + i] = prop_k[src + i];
+                        v_sh[dst + i] = prop_v[src + i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (active) {
+                    for (uint kl = 0u; kl < p_count; ++kl) {
+                        const uint pp = p0 + kl;
+                        if (is_causal && pp > q_idx) continue;
+                        const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                        float dot_val = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            dot_val = fma(q_reg[i], float(k_sh[sh_off + i]), dot_val);
+                        }
+                        const float score = simd_sum(dot_val) * scale;
+                        const float m_new = metal::max(m_i, score);
+                        const float rescale = (l_i > 0.0f) ? metal::exp(m_i - m_new) : 0.0f;
+                        const float p_val = metal::exp(score - m_new);
+                        l_i = l_i * rescale + p_val;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            o_reg[i] = fma(p_val, float(v_sh[sh_off + i]), o_reg[i] * rescale);
+                        }
+                        m_i = m_new;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (active) {
+                const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+                const size_t o_base = ((size_t(b) * size_t(Hq) + size_t(hq)) * size_t(L) + size_t(q_idx)) * size_t(HEAD_DIM)
+                    + size_t(lane) * size_t(D_PER_LANE);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    out[o_base + i] = T(o_reg[i] * inv_l);
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Wave 9B Split-KV Stage 1 for long DFlash2/dSpark context (`activeCtx >= 256`, `numSplits > 1`).
+    private static let ringBlockAttnSplitStage1Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_ring_attn_split_s1",
+        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta"],
+        outputNames: ["part_o", "part_m", "part_l"],
+        source: """
+            constexpr uint D_PER_LANE = uint(HEAD_DIM) / 32u;
+            const uint sgi  = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint bhkv = threadgroup_position_in_grid.z;
+
+            const uint Hq  = uint(q_shape[1]);
+            const uint L   = uint(q_shape[2]);
+            const uint Hkv = uint(ctx_k_shape[1]);
+            const uint gqa = Hq / Hkv;
+            const uint b   = bhkv / Hkv;
+            const uint hkv = bhkv % Hkv;
+
+            const uint ctx_len        = uint(meta[0]);
+            const uint keep_cnt       = uint(meta[1]);
+            const uint ring_start     = uint(meta[2]);
+            const uint ring_cap       = uint(meta[3]);
+            const int  sliding_w      = meta[4];
+            const bool is_causal      = meta[5] != 0;
+            const uint global_ctx_min = uint(meta[6]);
+            const uint num_splits     = uint(meta[7]);
+            const float scale         = scale_buf[0];
+
+            const uint split  = threadgroup_position_in_grid.y % num_splits;
+            const uint q_tile = threadgroup_position_in_grid.y / num_splits;
+
+            const uint qg     = q_tile * 8u + sgi;
+            const bool active = qg < (gqa * L);
+            const uint hq     = hkv * gqa + (active ? (qg / L) : 0u);
+            const uint q_idx  = active ? (qg % L) : 0u;
+            const int q_ctx_min = (sliding_w > 0)
+                ? max(0, int(ctx_len) + int(q_idx) - sliding_w + 1)
+                : 0;
+
+            float q_reg[D_PER_LANE];
+            float o_reg[D_PER_LANE];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                o_reg[i] = 0.0f;
+            }
+            if (active) {
+                const size_t q_base = ((size_t(b) * size_t(Hq) + size_t(hq)) * size_t(L) + size_t(q_idx)) * size_t(HEAD_DIM)
+                    + size_t(lane) * size_t(D_PER_LANE);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    q_reg[i] = float(q[q_base + i]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    q_reg[i] = 0.0f;
+                }
+            }
+
+            float m_i = -INFINITY;
+            float l_i = 0.0f;
+
+            threadgroup T k_sh[TILE_K * HEAD_DIM];
+            threadgroup T v_sh[TILE_K * HEAD_DIM];
+
+            const size_t ctx_head_base  = (size_t(b) * size_t(Hkv) + size_t(hkv)) * size_t(ring_cap) * size_t(HEAD_DIM);
+            const size_t prop_head_base = (size_t(b) * size_t(Hkv) + size_t(hkv)) * size_t(L) * size_t(HEAD_DIM);
+            const uint rot_span = ring_cap - keep_cnt;
+
+            const uint active_ctx = ctx_len - global_ctx_min;
+            const uint chunk = (active_ctx + num_splits - 1u) / num_splits;
+            const uint s_start = global_ctx_min + min(split * chunk, active_ctx);
+            const uint s_end   = global_ctx_min + min((split + 1u) * chunk, active_ctx);
+
+            for (uint tile_start = s_start; tile_start < s_end; tile_start += uint(TILE_K)) {
+                const uint tile_count = min(uint(TILE_K), s_end - tile_start);
+                for (uint kl = sgi; kl < tile_count; kl += 8u) {
+                    const uint j = tile_start + kl;
+                    uint p;
+                    if (j < keep_cnt) {
+                        p = j;
+                    } else {
+                        const uint pos = ring_start + (j - keep_cnt);
+                        p = (pos < ring_cap) ? pos : (pos - rot_span);
+                    }
+                    const size_t src = ctx_head_base + size_t(p) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                    const uint dst = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < D_PER_LANE; ++i) {
+                        k_sh[dst + i] = ctx_k[src + i];
+                        v_sh[dst + i] = ctx_v[src + i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (active) {
+                    for (uint kl = 0u; kl < tile_count; ++kl) {
+                        if (int(tile_start + kl) < q_ctx_min) continue;
+                        const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                        float dot_val = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            dot_val = fma(q_reg[i], float(k_sh[sh_off + i]), dot_val);
+                        }
+                        const float score = simd_sum(dot_val) * scale;
+                        const float m_new = metal::max(m_i, score);
+                        const float rescale = (l_i > 0.0f) ? metal::exp(m_i - m_new) : 0.0f;
+                        const float p_val = metal::exp(score - m_new);
+                        l_i = l_i * rescale + p_val;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            o_reg[i] = fma(p_val, float(v_sh[sh_off + i]), o_reg[i] * rescale);
+                        }
+                        m_i = m_new;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (split == 0u) {
+                for (uint p0 = 0u; p0 < L; p0 += uint(TILE_K)) {
+                    const uint p_count = min(uint(TILE_K), L - p0);
+                    for (uint kl = sgi; kl < p_count; kl += 8u) {
+                        const uint pp = p0 + kl;
+                        const size_t src = prop_head_base + size_t(pp) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                        const uint dst = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0u; i < D_PER_LANE; ++i) {
+                            k_sh[dst + i] = prop_k[src + i];
+                            v_sh[dst + i] = prop_v[src + i];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (active) {
+                        for (uint kl = 0u; kl < p_count; ++kl) {
+                            const uint pp = p0 + kl;
+                            if (is_causal && pp > q_idx) continue;
+                            const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
+                            float dot_val = 0.0f;
+                            #pragma clang loop unroll(full)
+                            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                                dot_val = fma(q_reg[i], float(k_sh[sh_off + i]), dot_val);
+                            }
+                            const float score = simd_sum(dot_val) * scale;
+                            const float m_new = metal::max(m_i, score);
+                            const float rescale = (l_i > 0.0f) ? metal::exp(m_i - m_new) : 0.0f;
+                            const float p_val = metal::exp(score - m_new);
+                            l_i = l_i * rescale + p_val;
+                            #pragma clang loop unroll(full)
+                            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                                o_reg[i] = fma(p_val, float(v_sh[sh_off + i]), o_reg[i] * rescale);
+                            }
+                            m_i = m_new;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (active) {
+                const size_t ml_idx = (((size_t(b) * size_t(Hq) + size_t(hq)) * size_t(L) + size_t(q_idx)) * size_t(num_splits) + size_t(split));
+                const size_t po_base = ml_idx * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < D_PER_LANE; ++i) {
+                    part_o[po_base + i] = o_reg[i];
+                }
+                if (lane == 0u) {
+                    part_m[ml_idx] = m_i;
+                    part_l[ml_idx] = l_i;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Wave 9B Split-KV Stage 2 reduction combining `numSplits` partial online-softmax accumulators.
+    private static let ringBlockAttnSplitStage2Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_ring_attn_split_s2",
+        inputNames: ["part_o", "part_m", "part_l"],
+        outputNames: ["out"],
+        source: """
+            constexpr uint D_PER_LANE = uint(HEAD_DIM) / 32u;
+            const uint lane  = thread_index_in_simdgroup;
+            const uint q_idx = threadgroup_position_in_grid.y;
+            const uint bh    = threadgroup_position_in_grid.z;
+
+            const uint L          = uint(part_m_shape[2]);
+            const uint num_splits = uint(part_m_shape[3]);
+            const size_t ml_base  = (size_t(bh) * size_t(L) + size_t(q_idx)) * size_t(num_splits);
+
+            float m_max = -INFINITY;
+            for (uint s = 0u; s < num_splits; ++s) {
+                if (part_l[ml_base + s] > 0.0f) {
+                    m_max = metal::max(m_max, part_m[ml_base + s]);
+                }
+            }
+
+            float l_sum = 0.0f;
+            float o_sum[D_PER_LANE];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                o_sum[i] = 0.0f;
+            }
+
+            for (uint s = 0u; s < num_splits; ++s) {
+                const float ls = part_l[ml_base + s];
+                if (ls > 0.0f) {
+                    const float alpha = metal::exp(part_m[ml_base + s] - m_max);
+                    l_sum += ls * alpha;
+                    const size_t po_base = (ml_base + size_t(s)) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < D_PER_LANE; ++i) {
+                        o_sum[i] = fma(alpha, part_o[po_base + i], o_sum[i]);
+                    }
+                }
+            }
+
+            const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            const size_t out_base = (size_t(bh) * size_t(L) + size_t(q_idx)) * size_t(HEAD_DIM) + size_t(lane) * size_t(D_PER_LANE);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < D_PER_LANE; ++i) {
+                out[out_base + i] = T(o_sum[i] * inv_l);
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
     #endif
+
+    /// Opt-out switch (`VMLX_DFLASH2_RING_ATTN=0`) for zero-copy ring + transient-block attention.
+    static let ringBlockAttentionEnabled =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_RING_ATTN"] != "0"
+
+    /// Zero-copy circular-ring + transient-block Flash/Split-KV attention for DFlash2 & dSpark.
+    /// Returns `nil` when Metal GPU is unavailable or shapes fall outside the specialized path,
+    /// allowing the caller to fall back seamlessly to standard MLX SDPA.
+    static func ringBlockAttention(
+        queries: MLXArray,
+        contextKeys: MLXArray,
+        contextValues: MLXArray,
+        proposalKeys: MLXArray,
+        proposalValues: MLXArray,
+        keepCount: Int,
+        ringStart: Int,
+        ringCapacity: Int,
+        contextLength: Int,
+        scale: Float,
+        isCausal: Bool,
+        slidingWindow: Int?
+    ) -> MLXArray? {
+        guard ringBlockAttentionEnabled else { return nil }
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu else { return nil }
+        guard queries.ndim == 4, contextKeys.ndim == 4, contextValues.ndim == 4,
+            proposalKeys.ndim == 4, proposalValues.ndim == 4
+        else { return nil }
+        let dtype = queries.dtype
+        guard [.bfloat16, .float16, .float32].contains(dtype),
+            contextKeys.dtype == dtype, contextValues.dtype == dtype,
+            proposalKeys.dtype == dtype, proposalValues.dtype == dtype
+        else { return nil }
+
+        let b = queries.dim(0)
+        let hq = queries.dim(1)
+        let l = queries.dim(2)
+        let headDim = queries.dim(3)
+        let hkv = contextKeys.dim(1)
+        guard b >= 1, l >= 1, l <= 64, hkv >= 1, hq >= hkv, hq.isMultiple(of: hkv),
+            headDim == 64 || headDim == 128 || headDim == 256,
+            contextLength > 0, ringCapacity >= contextLength,
+            contextKeys.dim(2) == ringCapacity, contextValues.dim(2) == ringCapacity,
+            contextKeys.dim(3) == headDim, contextValues.dim(3) == headDim,
+            proposalKeys.dim(0) == b, proposalKeys.dim(1) == hkv,
+            proposalKeys.dim(2) == l, proposalKeys.dim(3) == headDim,
+            proposalValues.shape == proposalKeys.shape,
+            keepCount >= 0, keepCount <= ringCapacity,
+            ringStart >= keepCount, ringStart <= ringCapacity
+        else { return nil }
+
+        let gqa = hq / hkv
+        let tileK = headDim <= 128 ? 16 : 8
+        let qTiles = (gqa * l + 7) / 8
+        let slidingW = slidingWindow ?? 0
+        let globalCtxMin = slidingW > 0 ? Swift.max(0, contextLength - slidingW + 1) : 0
+        let activeCtx = contextLength - globalCtxMin
+
+        let numSplits: Int
+        if activeCtx < 256 {
+            numSplits = 1
+        } else {
+            let baseTGs = Swift.max(1, b * hkv * qTiles)
+            let wantSplits = (160 + baseTGs - 1) / baseTGs
+            let maxUseful = Swift.max(1, activeCtx / 128)
+            numSplits = Swift.min(16, Swift.min(maxUseful, Swift.max(2, wantSplits)))
+        }
+
+        let scaleBuf = MLXArray([scale])
+        let meta = MLXArray([
+            Int32(contextLength),
+            Int32(keepCount),
+            Int32(ringStart),
+            Int32(ringCapacity),
+            Int32(slidingW),
+            Int32(isCausal ? 1 : 0),
+            Int32(globalCtxMin),
+            Int32(numSplits),
+        ])
+
+        if numSplits == 1 {
+            return ringBlockAttnSinglePassKernel(
+                [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta],
+                template: [
+                    ("T", dtype),
+                    ("HEAD_DIM", headDim),
+                    ("TILE_K", tileK),
+                ],
+                grid: (256, qTiles, b * hkv),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[b, hq, l, headDim]],
+                outputDTypes: [dtype])[0]
+        }
+
+        let stage1 = ringBlockAttnSplitStage1Kernel(
+            [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta],
+            template: [
+                ("T", dtype),
+                ("HEAD_DIM", headDim),
+                ("TILE_K", tileK),
+            ],
+            grid: (256, qTiles * numSplits, b * hkv),
+            threadGroup: (256, 1, 1),
+            outputShapes: [
+                [b, hq, l, numSplits, headDim],
+                [b, hq, l, numSplits],
+                [b, hq, l, numSplits],
+            ],
+            outputDTypes: [.float32, .float32, .float32])
+
+        return ringBlockAttnSplitStage2Kernel(
+            [stage1[0], stage1[1], stage1[2]],
+            template: [
+                ("T", dtype),
+                ("HEAD_DIM", headDim),
+            ],
+            grid: (32, l, b * hq),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[b, hq, l, headDim]],
+            outputDTypes: [dtype])[0]
+        #else
+        return nil
+        #endif
+    }
 
     /// Losslessly applies `repetition_penalty` (sliding window over prompt + generated + row
     /// ancestors) and/or unbounded `presence_penalty` (generated + row ancestors) to `[1, W, V]`

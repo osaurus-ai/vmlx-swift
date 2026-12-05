@@ -121,21 +121,32 @@ public final class BatchArraysCache: MambaCache {
         }
     }
 
-    /// Split batched states back to per-sequence caches.
+    /// Advance per-sequence offsets and rebuild `offsetArray` after a batched
+    /// forward pass without splitting batched states back to per-sequence caches.
     ///
-    /// Call this AFTER the model forward pass to write updated states back
-    /// to each sequence's original MambaCache.
-    public func splitBack() {
-        // The model mutates `offset` on this BatchArraysCache wrapper after
-        // recurrent update. Push the same decode-step advance back to every
-        // wrapped per-sequence cache; otherwise B>1 hybrid SSM decode updates
-        // the state arrays while leaving each slot's logical position stale.
+    /// Used when `BatchEngine` keeps a `BatchArraysCache` persistent across
+    /// consecutive decode steps with unchanged batch membership (`B > 1`),
+    /// eliminating the per-step `concatenated` + `splitBack` DRAM copy.
+    public func syncStepOffsets() {
         let previousMaxOffset = offsets.max() ?? 0
         let advancedBy = max(0, offset - previousMaxOffset)
         if advancedBy > 0 {
             offsets = offsets.map { $0 + advancedBy }
             offsetArray = MLXArray(offsets.map { Int32($0) })
         }
+        offset = offsets.max() ?? 0
+    }
+
+    /// Split batched states back to per-sequence caches.
+    ///
+    /// Call this AFTER the model forward pass (or when a persistent batch group
+    /// is flushed) to write updated states back to each sequence's original MambaCache.
+    public func splitBack() {
+        // The model mutates `offset` on this BatchArraysCache wrapper after
+        // recurrent update. Push the same decode-step advance back to every
+        // wrapped per-sequence cache; otherwise B>1 hybrid SSM decode updates
+        // the state arrays while leaving each slot's logical position stale.
+        syncStepOffsets()
 
         let mergedPLEHost = self.pleHostHistory
         let pleStride =
