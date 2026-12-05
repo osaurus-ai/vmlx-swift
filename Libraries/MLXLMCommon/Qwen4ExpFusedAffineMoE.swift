@@ -40,7 +40,7 @@ public enum Qwen4ExpFusedAffineMoE {
     private static let glm5NextShape = Shape(
         inputDimensions: 4096, expertDimensions: 2048, routes: 8)
     private static let supportedShapes = [qwen4ExpShape, ornith35Shape, ornith122BShape, glm5NextShape]
-    private static let supportedBits = Set([2, 3, 4, 5, 6])
+    private static let supportedBits = Set([2, 3, 4, 5, 6, 8])
     /// 128 joins 32 and 64 for GLM-5.3, whose 2-bit expert projections are grouped at 128.
     ///
     /// Nothing in either kernel is sized by the group: it appears only as `GROUP_SIZE / VALUES_PER_PACK`
@@ -443,6 +443,23 @@ public enum Qwen4ExpFusedAffineMoE {
             else {
                 reportInvocationRejection(input: input, indices: indices, scores: scores)
                 return nil
+            }
+
+            if isSpeculativeDFlash2, rows >= 2,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
+                let grouped = Qwen4ExpGroupedAffineMoE.reduce(
+                    input: input, indices: indices, scores: scores,
+                    gateWeight: gateWeight, gateScales: gateScales, gateBiases: gateBiases,
+                    gateBits: gateUpBits, gateGroupSize: gateGroupSize,
+                    upWeight: upWeight, upScales: upScales, upBiases: upBiases,
+                    upBits: upBits, upGroupSize: upGroupSize,
+                    downWeight: downWeight, downScales: downScales, downBiases: downBiases,
+                    downBits: downBits, downGroupSize: downGroupSize,
+                    inputDim: shape.inputDimensions, expertDim: shape.expertDimensions,
+                    routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray)
+            {
+                reportActivation(shape: shape, rows: rows)
+                return grouped
             }
 
             let pairShape =

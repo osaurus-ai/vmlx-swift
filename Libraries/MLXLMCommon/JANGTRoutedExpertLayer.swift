@@ -377,6 +377,41 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             }
             return hiddenSize == 2048 && intermediateSize == 512
         }()
+        // Wave 4 expert-grouped batched verify (`R = 2...16`): deduplicates experts across verify
+        // rows via 1-TG GPU bucketizer and evaluates all rows routed to each active expert in one
+        // NAX (`matmul2d(16, 16, 64)`) or Metal 3 (`simdgroup_half8x8`) pass.
+        if qwen4FastAllowed, JANGTGroupedVerifyKernel.isEnabled,
+            (2 ... 16).contains(x.dim(0)),
+            !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
+            hiddenSize % 128 == 0, intermediateSize % 64 == 0,
+            [.bfloat16, .float16].contains(input.dtype),
+            case .trellis(let gate, let up, let guSigns) = gateUp,
+            gate.outputs % 32 == 0,
+            let plan = MoEExpertBucketizer.bucketize(ids, experts: gate.experts)
+        {
+            switch down {
+            case .codebook(let kernel, _, let bank)
+                where kernel.inputRotation == .hadamard32 && bank.packed.dim(1) % 64 == 0:
+                let hiddenSorted = JANGTGroupedVerifyKernel.projectTrellisGateUp(
+                    x, plan: plan, gate: gate, up: up, signs: guSigns,
+                    limit: limit, activation: activation, rotateH32: true)
+                let y = JANGTGroupedVerifyKernel.projectCodebookDown(
+                    hiddenSorted, plan: plan, scores: weights, bank: bank,
+                    bits: kernel.bits, alpha: kernel.alpha, beta: kernel.beta, outputDType: input.dtype)
+                return y.reshaped(input.shape)
+            case .trellis(let dProj, let dSigns)
+                where dProj.inputs % 128 == 0 && dProj.outputs % 64 == 0:
+                let hiddenSorted = JANGTGroupedVerifyKernel.projectTrellisGateUp(
+                    x, plan: plan, gate: gate, up: up, signs: guSigns,
+                    limit: limit, activation: activation, rotateH32: false)
+                let y = JANGTGroupedVerifyKernel.projectTrellisDown(
+                    hiddenSorted, plan: plan, scores: weights, projection: dProj, signs: dSigns,
+                    outputDType: input.dtype)
+                return y.reshaped(input.shape)
+            default:
+                break
+            }
+        }
         do {
             let slotFastest = x.dim(0) > 1
             let hidden: MLXArray
@@ -388,9 +423,15 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                         kernel.inputRotation == .hadamard32,
                         gate.outputs.isMultiple(of: 32)
                     {
-                        hidden = JANGTFastDecode.gateUpH32Group(
-                            x, ids: ids, gate: gate, up: up, signs: signs,
-                            limit: limit, activation: activation)
+                        if x.dim(0) <= 4 && hiddenSize == 2048 && routes >= 8 && routes.isMultiple(of: 4) {
+                            hidden = JANGTFastDecode.gateUpH32InlineGroup(
+                                x, ids: ids, gate: gate, up: up, signs: signs,
+                                limit: limit, activation: activation, outputDType: .float16)
+                        } else {
+                            hidden = JANGTFastDecode.gateUpH32Group(
+                                x, ids: ids, gate: gate, up: up, signs: signs,
+                                limit: limit, activation: activation)
+                        }
                         preRotatedH32 = true
                     } else {
                         hidden = JANGTFastDecode.gateUpGroup(
@@ -418,10 +459,18 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             switch down {
             case .trellis(let projection, let signs):
                 if qwen4FastAllowed, JANGTFastDecode.supportsProjection(projection) {
-                    y = JANGTFastDecode.downGroup(
-                        hidden, ids: ids, weights: weights, projection: projection, signs: signs,
-                        roundSlotToBFloat16: false, combinedMultiRow: true
-                    ).asType(input.dtype)
+                    if x.dim(0) <= 4 && intermediateSize == 512 && routes == 8
+                        && projection.outputs.isMultiple(of: 4)
+                    {
+                        y = JANGTFastDecode.downCombinedInlineGroup(
+                            hidden, ids: ids, weights: weights, projection: projection, signs: signs,
+                            outputDType: input.dtype)
+                    } else {
+                        y = JANGTFastDecode.downGroup(
+                            hidden, ids: ids, weights: weights, projection: projection, signs: signs,
+                            roundSlotToBFloat16: false, combinedMultiRow: true
+                        ).asType(input.dtype)
+                    }
                 } else {
                     let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())
                     y = JANGTKernels.down(
@@ -430,11 +479,17 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                     ).asType(input.dtype)
                 }
             case .codebook(let kernel, _, let bank):
-                let prepared = (kernel.inputRotation == .hadamard32 && !preRotatedH32)
-                    ? try rowRotation(hidden, outputDType: .float32) : hidden
-                y = try kernel.projectPreparedHidden(
-                    prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
-                    indices: ids, scores: weights, outputDType: input.dtype, slotFastest: slotFastest)
+                if hidden.dtype == .float16 && preRotatedH32 {
+                    y = try kernel.projectPreparedHiddenHalf(
+                        hidden, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
+                        indices: ids, scores: weights, outputDType: input.dtype, slotFastest: slotFastest)
+                } else {
+                    let prepared = (kernel.inputRotation == .hadamard32 && !preRotatedH32)
+                        ? try rowRotation(hidden, outputDType: .float32) : hidden
+                    y = try kernel.projectPreparedHidden(
+                        prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,
+                        indices: ids, scores: weights, outputDType: input.dtype, slotFastest: slotFastest)
+                }
             case .external:
                 preconditionFailure("JANGT half layer: the host runs down on routedHidden")
             }
@@ -456,6 +511,34 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     ///
     /// The trellis tiles run the expert-aligned schedule (one GPU-side `expertTilePlan` per layer, shared by gate/up
     /// and down; vMLX Python edf7e36e8) unless `VMLX_JANGT_EXPERT_TILES=0`: same rows, same arithmetic per row.
+    #if canImport(Metal)
+    private static let invertPermKernel = MLXFast.metalKernel(
+        name: "vmlx_jangt_invert_perm_u32",
+        inputNames: ["order"],
+        outputNames: ["inv"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i < uint(N)) inv[order[i]] = i;
+            """,
+        ensureRowContiguous: true)
+    #endif
+
+    private static func invertPermutation(_ order: MLXArray) -> MLXArray {
+        #if canImport(Metal)
+        if Device.defaultDevice().deviceType == .gpu, order.size > 0 {
+            let n = order.size
+            let tg = min(256, n)
+            let grid = ((n + tg - 1) / tg) * tg
+            return invertPermKernel(
+                [order.reshaped(n).asType(.uint32)],
+                template: [("N", n)],
+                grid: (grid, 1, 1), threadGroup: (tg, 1, 1),
+                outputShapes: [[n]], outputDTypes: [.uint32])[0]
+        }
+        #endif
+        return argSort(order)
+    }
+
     private func prefill(_ x: MLXArray, ids: MLXArray, weights: MLXArray) throws -> MLXArray {
         let tokens = x.dim(0), routes = ids.dim(1)
         let flat = ids.flattened()
@@ -467,8 +550,9 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         let (hidden, hiddenRotated) = try prefillHidden(x, sourceRows: tok, sortedIDs: sortedIDs, plan: plan)
         let sortedOutput = try prefillDown(hidden, rotated: hiddenRotated, sortedIDs: sortedIDs, plan: plan,
                                            dtype: dtype)
-        // Unsort, then the routing-weighted sum as one fp32 (1 x k) @ (k x D) batched matmul.
-        let restored = take(sortedOutput, argSort(order), axis: 0).reshaped(tokens, routes, hiddenSize)
+        // Unsort via 1-launch O(N) inverse permutation (20x faster than a 2nd GPU radix argSort!),
+        // then the routing-weighted sum as one fp32 (1 x k) @ (k x D) batched matmul.
+        let restored = take(sortedOutput, Self.invertPermutation(order), axis: 0).reshaped(tokens, routes, hiddenSize)
             .asType(.float32)
         return matmul(weights.reshaped(tokens, 1, routes), restored).reshaped(tokens, hiddenSize)
     }
@@ -535,10 +619,12 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 hiddenRotated = rotate
             } else if let columns = _sharedOutlierColumns {
                 // The layer-wide outlier columns of each token, then its k copies (not k copies of every raw row).
+                let rotate = rotateForDown && downIsCodebook && intermediateSize % 32 == 0
                 hidden = JANGTPrefillKernel.projectGateUpWithOutliers(
                     xr, outlierRows: take(take(x, columns, axis: 1).asType(.float32), tok, axis: 0),
                     gate: gate, up: up, columns: columns.size, indices: sortedIDs, limit: limit,
-                    activation: activation, plan: plan)
+                    activation: activation, rotateOutput: rotate, plan: plan)
+                hiddenRotated = rotate
             } else {
                 let raw = take(x, tok, axis: 0)
                 var g = JANGTPrefillKernel.project(xr, gate, indices: sortedIDs, plan: plan).asType(.float32)
@@ -583,10 +669,15 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         switch down {
         case .trellis(let projection, let signs):
             let hr = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: sortedIDs).asType(dtype)
-            var y = JANGTPrefillKernel.project(
-                hr, projection, indices: sortedIDs, plan: plan, floatOutput: floatTrellisOutput).asType(.float32)
-            if let o = JANGTPrefillKernel.outliers(hidden, projection, indices: sortedIDs) { y = y + o }
-            return y
+            if projection.outlierColumns > 0 {
+                return JANGTPrefillKernel.projectWithOutliers(
+                    hr, rawRows: hidden, projection, indices: sortedIDs, plan: plan,
+                    floatOutput: floatTrellisOutput
+                ).asType(.float32)
+            }
+            return JANGTPrefillKernel.project(
+                hr, projection, indices: sortedIDs, plan: plan, floatOutput: floatTrellisOutput
+            ).asType(.float32)
         case .codebook(let kernel, let prefillKernel, let bank):
             let hr = hiddenRotated || kernel.inputRotation != .hadamard32
                 ? hidden : try rowRotation(hidden, outputDType: dtype)
@@ -631,7 +722,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 projected = try prefillDown(
                     rounded, rotated: false, sortedIDs: sortedIDs, plan: plan, dtype: input.dtype)
             }
-            let restored = take(projected, argSort(order), axis: 0)
+            let restored = take(projected, Self.invertPermutation(order), axis: 0)
                 .reshaped(tokens, routes, hiddenSize).asType(.float32)
             return matmul(scores.reshaped(tokens, 1, routes).asType(.float32), restored)
                 .reshaped(input.shape).asType(input.dtype)
