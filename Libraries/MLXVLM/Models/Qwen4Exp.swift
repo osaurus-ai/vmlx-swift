@@ -3935,10 +3935,13 @@ private final class Qwen4ExpTextModel: Module {
         // Calling `ple.prefetch` before Layer 0 would stall CPU on `inputIds.asArray` before Layer 0
         // is even queued. Defer PLE prefetch until right after Layer 0 is built and submitted via
         // `asyncEval` so GPU flows directly from drafter -> Layer 0 with zero bubble while CPU
-        // hashes/gathers PLE rows for Layer 1+.
+        // hashes/gathers PLE rows for Layer 1+. Enabled for both DFlash2 and staged native MTP
+        // (`VMLX_DEFER_PLE_PREFETCH_MTP=0` restores pre-Layer-0 prefetch for native MTP A/B).
+        let deferPLEPrefetchMTP = !recordPrefixCommitStates
+            || RuntimeEnvironment.value("VMLX_DEFER_PLE_PREFETCH_MTP") != "0"
         let deferPLEPrefetch = singleBatch && (2...16).contains(seqLen)
             && DFlash2TreeScope.current == nil
-            && !recordPrefixCommitStates && pleEmbeddings == nil
+            && deferPLEPrefetchMTP && pleEmbeddings == nil
             && !CompiledDecodeTrace.isActive && layers.first?.ple == nil
         let stridedVerifyFlush = !earlySubmit && singleBatch && (2...16).contains(seqLen)
             && !recordPrefixCommitStates && pleEmbeddings == nil

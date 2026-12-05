@@ -416,6 +416,14 @@ enum Qwen4ExpCompiledMoE {
     nonisolated(unsafe) private static var denseRouterRegions: [DenseRouterKey: Region] = [:]
     nonisolated(unsafe) private static var denseRouterRowsRegions: [DenseRouterRowsKey: Region] =
         [:]
+    private struct DenseRouterLogitsRowsKey: Hashable {
+        let hiddenSize: Int
+        let experts: Int
+        let weightDType: DType
+        let rows: Int
+    }
+    nonisolated(unsafe) private static var denseRouterLogitsRowsRegions:
+        [DenseRouterLogitsRowsKey: Region] = [:]
     nonisolated(unsafe) private static var sharedRegions: [String: Region] = [:]
     nonisolated(unsafe) private static var didReportRouter = false
     nonisolated(unsafe) private static var didReportShared = false
@@ -534,6 +542,39 @@ enum Qwen4ExpCompiledMoE {
         else { return nil }
         let rows = window.dim(1)
         let experts = weight.dim(0)
+        // Wave 8 W8.2: For E % 4 == 0 && 32 <= E <= 4096, compile only the row-exact
+        // singleton matmuls `[1, 1, K] @ [K, E]` and dispatch ONE parallel `Qwen35RouterTail`
+        // across all `rows` instead of `rows × 5` GPU merge-sort/softmax/takeAlong ops.
+        // Bit-for-bit identical to the per-row AR router (`Qwen35RouterTailTests`).
+        if Qwen35RouterTail.enabled,
+            RuntimeEnvironment.value("VMLX_MOE_ROUTER_TAIL_S1") != "0",
+            experts % 4 == 0, experts >= 32, experts <= 4096, (1 ... 32).contains(topK)
+        {
+            let logitsKey = DenseRouterLogitsRowsKey(
+                hiddenSize: window.dim(2), experts: experts,
+                weightDType: weight.dtype, rows: rows)
+            lock.lock()
+            var logitsRegion = denseRouterLogitsRowsRegions[logitsKey]
+            if logitsRegion == nil {
+                logitsRegion = vmlxTrustedCompile { (args: [MLXArray]) -> [MLXArray] in
+                    var rowLogits: [MLXArray] = []
+                    rowLogits.reserveCapacity(rows)
+                    for row in 0 ..< rows {
+                        let input = args[0][0..., row ..< (row + 1), 0...]
+                        rowLogits.append(matmul(input, args[1].transposed()))
+                    }
+                    return [concatenated(rowLogits, axis: 1)]
+                }
+                denseRouterLogitsRowsRegions[logitsKey] = logitsRegion
+            }
+            lock.unlock()
+            let logitsOut = logitsRegion!([window, weight])
+            if logitsOut.count == 1,
+                let fused = Qwen35RouterTail.call(logitsOut[0], topK: topK, normalize: normTopK)
+            {
+                return fused
+            }
+        }
         let key = DenseRouterRowsKey(
             geometry: DenseRouterKey(
                 hiddenSize: window.dim(2), experts: experts, topK: topK,
@@ -1054,9 +1095,12 @@ let routerTailKernel: MLXFast.MLXFastKernel = {
         auto lane = thread_index_in_simdgroup;
         auto sg = simdgroup_index_in_threadgroup;
         constexpr int N_READS = 4;
+        constexpr int THREADS = ((E / 4 + 31) / 32) * 32;
+        constexpr int NUM_SG = THREADS / 32;
         threadgroup float local_max[32];
         threadgroup float local_normalizer[32];
-        threadgroup uint keys[E];
+        threadgroup uint local_best[32];
+        threadgroup uint winner_shared;
         threadgroup uint picks[K];
 
         float ld[N_READS];
@@ -1067,6 +1111,7 @@ let routerTailKernel: MLXFast.MLXFastKernel = {
         if (sg == 0) {
           local_max[lane] = Limits<float>::min;
           local_normalizer[lane] = 0;
+          local_best[lane] = 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float maxval = Limits<float>::finite_min;
@@ -1097,38 +1142,53 @@ let routerTailKernel: MLXFast.MLXFastKernel = {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         normalizer = 1 / local_normalizer[0];
+        uint my_keys[N_READS];
         for (int i = 0; i < N_READS; i++) {
-          int e = lid * N_READS + i;
+          int e = int(lid) * N_READS + i;
           if (e < E) {
             T p = T(ld[i] * normalizer);
-            keys[e] = (uint(as_type<ushort>(p)) << 16) | uint(e);
+            my_keys[i] = (uint(as_type<ushort>(p)) << 16) | uint(e);
+          } else {
+            my_keys[i] = 0u;
           }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Top-K by repeated max over (value bits, index); probabilities are >= 0 so their bf16/f16
-        // bit patterns order like the values. Simdgroup 0 selects.
-        if (sg == 0) {
-          for (int k = 0; k < K; k++) {
-            uint best = 0;
-            for (int e = lane; e < E; e += 32) { best = max(best, keys[e]); }
-            best = simd_max(best);
-            if (lane == 0) {
-              picks[K - 1 - k] = best;
-              keys[best & 0xFFFF] = 0;
+        // Top-K by repeated max over register-resident (value bits, index) across all simdgroups;
+        // probabilities are >= 0 so their bf16/f16 bit patterns order like the values and unique
+        // low-16-bit indices make max associative and deterministic. Zero threadgroup `keys[E]`.
+        for (int k = 0; k < K; k++) {
+          uint best = max(max(my_keys[0], my_keys[1]), max(my_keys[2], my_keys[3]));
+          best = simd_max(best);
+          uint winner;
+          if (NUM_SG == 1) {
+            winner = best;
+            if (lane == 0) { picks[K - 1 - k] = winner; }
+          } else {
+            if (lane == 0) { local_best[sg] = best; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+              uint w = simd_max(local_best[lane]);
+              if (lane == 0) {
+                picks[K - 1 - k] = w;
+                winner_shared = w;
+              }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            winner = winner_shared;
           }
-          if (lane == 0) {
-            // MLX `sum` over a short BF16 row (row_reduce_small): a T accumulator, slot order, each add
-            // rounded to T.
-            T sum = T(0);
-            for (int k = 0; k < K; k++) { sum = as_type<T>(ushort(picks[k] >> 16)) + sum; }
-            for (int k = 0; k < K; k++) {
-              T v = as_type<T>(ushort(picks[k] >> 16));
-              indices[row * K + k] = picks[k] & 0xFFFF;
-              scores[row * K + k] = NORM ? T(v / sum) : v;
-            }
+          for (int i = 0; i < N_READS; i++) {
+            if (my_keys[i] == winner) { my_keys[i] = 0u; }
+          }
+        }
+        if (sg == 0 && lane == 0) {
+          // MLX `sum` over a short BF16 row (row_reduce_small): a T accumulator, slot order, each add
+          // rounded to T.
+          T sum = T(0);
+          for (int k = 0; k < K; k++) { sum = as_type<T>(ushort(picks[k] >> 16)) + sum; }
+          for (int k = 0; k < K; k++) {
+            T v = as_type<T>(ushort(picks[k] >> 16));
+            indices[row * K + k] = picks[k] & 0xFFFF;
+            scores[row * K + k] = NORM ? T(v / sum) : v;
           }
         }
         """
@@ -4408,6 +4468,9 @@ enum Qwen35Language {
             super.init()
         }
 
+        private static let gdnQKNormEnabled =
+            RuntimeEnvironment.value("VMLX_QWEN35_GDN_QK_NORM") != "0"
+
         func callAsFunction(
             _ x: MLXArray,
             attentionMask: MLXArray?,
@@ -4417,6 +4480,8 @@ enum Qwen35Language {
             recordPrefixCommitStates: Bool = false,
             decisionStateTokenCount: Int? = nil
         ) -> MLXArray {
+            let fuseGDNQKNorm = Self.gdnQKNormEnabled && !recordPrefixCommitStates
+                && !CompiledDecodeTrace.isActive
             let r: MLXArray
             if NativeMTPPhaseDiagnostics.enabled {
                 let phase = isLinear ? "vlm_gdn" : "vlm_attention"
@@ -4426,7 +4491,8 @@ enum Qwen35Language {
                         inputLayerNorm(x),
                         mask: ssmMask,
                         cache: cache as? MambaCache,
-                        recordPrefixCommitStates: recordPrefixCommitStates)
+                        recordPrefixCommitStates: recordPrefixCommitStates,
+                        fuseQKNormalization: fuseGDNQKNorm)
                 } else {
                     r = selfAttn!(
                         inputLayerNorm(x), mask: attentionMask, cache: cache,
@@ -4444,7 +4510,8 @@ enum Qwen35Language {
                     normed,
                     mask: ssmMask,
                     cache: cache as? MambaCache,
-                    recordPrefixCommitStates: recordPrefixCommitStates)
+                    recordPrefixCommitStates: recordPrefixCommitStates,
+                    fuseQKNormalization: fuseGDNQKNorm)
             } else {
                 Qwen4ExpRowExactCapture.currentLayer = layerIndex
                 let normed = inputLayerNorm(x)

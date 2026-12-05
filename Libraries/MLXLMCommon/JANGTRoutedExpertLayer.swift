@@ -523,7 +523,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         ensureRowContiguous: true)
     #endif
 
-    private static func invertPermutation(_ order: MLXArray) -> MLXArray {
+    static func invertPermutation(_ order: MLXArray) -> MLXArray {
         #if canImport(Metal)
         if Device.defaultDevice().deviceType == .gpu, order.size > 0 {
             let n = order.size
