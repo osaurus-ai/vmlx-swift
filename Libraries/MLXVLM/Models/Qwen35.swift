@@ -4364,6 +4364,7 @@ enum Qwen35Language {
                 guard let q = m as? QuantizedLinear else { return nil }
                 if type(of: q) == QuantizedLinear.self { return q }
                 if let lane = q as? LaneQuantizedLinear, !lane.laneTiled { return lane }
+                if q is Metal3QuantizedLinear { return q }
                 return nil
             }
             if compileDecodeRegions,

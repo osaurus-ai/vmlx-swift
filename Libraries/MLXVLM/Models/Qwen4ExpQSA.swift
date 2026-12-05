@@ -21,6 +21,10 @@ enum Qwen4ExpQSA {
         RuntimeEnvironment.value("VMLX_QSA_SPARSE_GATHER") != "0"
     static let fusedIndexerScoreEnabled =
         RuntimeEnvironment.value("VMLX_QSA_FUSED_SCORE") != "0"
+    static let sparsePrefillEnabled =
+        RuntimeEnvironment.value("VMLX_QSA_SPARSE_PREFILL") != "0"
+    static let sparsePrefillMinCtx: Int =
+        RuntimeEnvironment.value("VMLX_QSA_SPARSE_PREFILL_MIN_CTX").flatMap(Int.init) ?? 16_384
 
     /// Result of QSA sparse selection for attention.
     /// - `indices`: compact `[K_sel]` Int32 token indices for `S == 1, B == 1`
@@ -485,9 +489,14 @@ enum Qwen4ExpQSA {
         guard maxCompleteBlocks > blockTopK else { return nil }
 
         if (useSparseGather ?? sparseGatherEnabled),
-            query.dim(0) == 1, seqLen == 1, pastLen + 1 == keyLen
+            query.dim(0) == 1, seqLen == 1, pastLen + 1 <= keyLen
         {
-            let scores = computeIndexerScores(query: query, pooledKeys: pooledKeys)
+            let subKeyLen = pastLen + 1
+            let subComplete = subKeyLen / compressRatio
+            guard subComplete > blockTopK else { return nil }
+            let subPooled = pooledKeys.dim(2) > subComplete
+                ? pooledKeys[0..., 0..., ..<subComplete, 0...] : pooledKeys
+            let scores = computeIndexerScores(query: query, pooledKeys: subPooled)
             let selectedBlocks = argPartition(scores, kth: -blockTopK, axis: -1)[
                 0, 0, (-blockTopK)...]
             let blockOffsets = MLXArray((0 ..< compressRatio).map(Int32.init))
@@ -495,9 +504,9 @@ enum Qwen4ExpQSA {
             let blockTokens = (
                 selectedBlocks.reshaped(blockTopK, 1) * Int32(compressRatio) + blockOffsets
             ).reshaped(-1)
-            let tailStart = maxCompleteBlocks * compressRatio
-            if tailStart < keyLen {
-                let tailTokens = MLXArray((tailStart ..< keyLen).map(Int32.init))
+            let tailStart = subComplete * compressRatio
+            if tailStart < subKeyLen {
+                let tailTokens = MLXArray((tailStart ..< subKeyLen).map(Int32.init))
                 return .indices(concatenated([blockTokens, tailTokens], axis: 0))
             }
             return .indices(blockTokens)
@@ -506,19 +515,23 @@ enum Qwen4ExpQSA {
         #if canImport(Metal)
         if allowSparseBlocks,
             query.dim(0) == 1, (2 ... 16).contains(seqLen),
-            pastLen + seqLen == keyLen,
+            pastLen + seqLen <= keyLen,
             Device.defaultDevice().deviceType == .gpu,
             RuntimeEnvironment.value("VMLX_QSA_LINEAR_PACKED") != "0"
         {
+            let subKeyLen = pastLen + seqLen
+            let subMaxComplete = subKeyLen / compressRatio
+            let subPooled = pooledKeys.dim(2) > subMaxComplete
+                ? pooledKeys[0..., 0..., ..<subMaxComplete, 0...] : pooledKeys
             let rowComplete = (0 ..< seqLen).map { Int32((pastLen + $0 + 1) / compressRatio) }
             let completeCounts = MLXArray(rowComplete)
             let scores = computeIndexerScores(
-                query: query, pooledKeys: pooledKeys, rowComplete: completeCounts)
+                query: query, pooledKeys: subPooled, rowComplete: completeCounts)
             let selected = argPartition(scores, kth: -blockTopK, axis: -1)[
                 .ellipsis, (-blockTopK)...]
             let committedBlocks = pastLen / compressRatio
             let tailStart = committedBlocks * compressRatio
-            let tailLen = keyLen - tailStart
+            let tailLen = subKeyLen - tailStart
             let allRowsSparse = rowComplete.allSatisfy { Int($0) > blockTopK }
             let activeCap = allRowsSparse
                 ? max(1, min(committedBlocks, seqLen * blockTopK))
@@ -530,7 +543,7 @@ enum Qwen4ExpQSA {
                     MultiRowDecodeAttention.causalWindowBits(seqLen),
                     MLXArray((0 ..< seqLen).map(Int32.init)),
                     MLXArray([
-                        Int32(committedBlocks), Int32(maxCompleteBlocks), Int32(seqLen),
+                        Int32(committedBlocks), Int32(subMaxComplete), Int32(seqLen),
                         Int32(blockTopK), Int32(pastLen), Int32(compressRatio), Int32(tailLen),
                         Int32(1),
                     ]),
@@ -542,7 +555,7 @@ enum Qwen4ExpQSA {
                     [activeCap],
                     [max(1, tailLen)],
                     [1],
-                    [max(1, maxCompleteBlocks)],
+                    [max(1, subMaxComplete)],
                 ],
                 outputDTypes: [.int32, .uint32, .uint32, .int32, .uint32])
             return .packedSparseBlocks(
