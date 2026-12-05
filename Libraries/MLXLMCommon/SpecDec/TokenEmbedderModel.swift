@@ -68,3 +68,29 @@ extension TokenEmbedderModel {
         _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray? { nil }
 }
+
+/// Task-local scope signaling to `NativeMTPModel.nativeMTPForward` that greedy MTP drafting may
+/// project only the active vocabulary subset `[0 ..< prefixCount) ∪ [suffixStart ..< vocab)`.
+/// Target verification never enters this scope, keeping speculation 100% lossless.
+public enum NativeMTPDraftVocabScope {
+    public final class Scope: @unchecked Sendable {
+        public let prefixCount: Int
+        public let suffixStart: Int
+        public private(set) var usedSubset: Bool = false
+
+        public init(prefixCount: Int, suffixStart: Int) {
+            self.prefixCount = prefixCount
+            self.suffixStart = suffixStart
+        }
+
+        public func markUsedSubset() {
+            usedSubset = true
+        }
+    }
+
+    @TaskLocal public static var current: Scope? = nil
+
+    public static func with<T>(_ scope: Scope, _ body: () -> T) -> T {
+        $current.withValue(scope, operation: body)
+    }
+}

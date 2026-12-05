@@ -467,6 +467,13 @@ public struct DSparkDecoder {
     /// Priced Adaptive width (`DSparkPricedWidth`); nil = the acceptance rule. The measured planner takes precedence.
     public private(set) var pricedWidth: DSparkPricedWidth?
     let clock: () -> Double
+    /// Rolling suffix-match proposer for zero-draft-cost verbatim continuations in greedy mode
+    /// (`VMLX_DSPARK_PROMPT_LOOKUP=0` opts out). 100% lossless: every proposed token is verified
+    /// against the target backbone's exact argmax in `speculate`.
+    private var promptLookup: DFlash2PromptLookup?
+    private static let promptLookupEnabled =
+        ProcessInfo.processInfo.environment["VMLX_DSPARK_PROMPT_LOOKUP"] != "0"
+
     /// The step in flight; `timed` is false when it ran a forward width this process had not run yet.
     private var last: (mode: DSparkGovernor.Mode, emitted: Int, start: Double, timed: Bool, drafts: Int)?
     /// Start time of the step ``begin(remaining:)`` opened.
@@ -479,6 +486,7 @@ public struct DSparkDecoder {
         ladderTop: Int? = nil, pinnedWidth: Int? = nil,
         measuredWidth: Bool = DSparkWidthPlanner.enabledByEnvironment,
         widthCostPerRow: Double? = nil,
+        initialPromptTokens: [Int] = [],
         clock: @escaping () -> Double = { Date.timeIntervalSinceReferenceDate }
     ) {
         precondition(blockSize >= 1, "dSpark block size must be at least 1")
@@ -496,6 +504,15 @@ public struct DSparkDecoder {
         if !measuredWidth, let widthCostPerRow {
             pricedWidth = DSparkPricedWidth(ladderTop: self.ladderTop, costPerRow: widthCostPerRow)
         }
+        if Self.promptLookupEnabled, sampling == nil {
+            self.promptLookup = DFlash2PromptLookup(minMatch: 6, initialTokens: initialPromptTokens)
+        }
+    }
+
+    /// Record tokens emitted outside `speculate` (e.g. AR governor steps) so the suffix-match index
+    /// stays synchronized with the full stream.
+    public mutating func recordAutoregressiveToken(_ token: Int) {
+        promptLookup?.append([token])
     }
 
     /// Current draft width.
@@ -565,7 +582,19 @@ public struct DSparkDecoder {
         // Rows the session drafts: at least the head's block (a DSV4.1 head drafts exactly that many),
         // `w` for a block drafter asked for more.
         let span = Swift.max(blockSize, w)
-        if let sampling, let vocab = session.vocabularySize {
+        // Lossless zero-compute draft bypass when a strong verbatim >= 6-token suffix match covers
+        // the requested width in greedy mode (still verified against exact target argmax below).
+        promptLookup?.append([seed])
+        if sampling == nil, let lookup = promptLookup {
+            let prop = lookup.propose(maxLength: w)
+            if prop.matchLength >= 6, prop.tokens.count >= w,
+                !prop.tokens.prefix(w).contains(where: { stopTokenIDs.contains($0) })
+            {
+                drafts = Array(prop.tokens.prefix(w))
+            } else {
+                drafts = session.draft(seed: seed, cache: cache, count: w)
+            }
+        } else if let sampling, let vocab = session.vocabularySize {
             let rows = sampling.noise(first: position + 1, count: span + 1, vocab: vocab)
             noise = rows
             drafts = session.draft(
@@ -656,6 +685,9 @@ public struct DSparkDecoder {
             stats.commitForwards += 1
         }
         stats.specEmitted += emit.count
+        if emit.count > 1 {
+            promptLookup?.append(emit.dropFirst())
+        }
         var newWidth = DSparkForwardWidths.firstUse(feed.count)
         if let commitWidth {
             newWidth = DSparkForwardWidths.firstUse(commitWidth) || newWidth

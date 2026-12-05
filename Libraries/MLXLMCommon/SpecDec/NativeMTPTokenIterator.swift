@@ -284,6 +284,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private var nextMain: MLXArray?
     private var drafts: [MLXArray] = []
     private var draftProbabilities: [MLXArray] = []
+    /// Optional active-vocabulary split for greedy MTP drafting (cuts LM-head projection ~39%
+    /// on Qwen4 while target verification always scores the full vocabulary).
+    private let draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)?
+    private var draftActiveVocabInRange: Bool
     /// Sampled requests with a top-k filter: batched lossless acceptance on the host from one
     /// readback per cycle (SpeculativeTopKAcceptance.swift). `nil` = greedy or no top-k.
     private let topKAcceptance: SpeculativeTopKAcceptance.Filter?
@@ -691,6 +695,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let depthCap = NativeMTPDepthPolicy.runtimeTopRung(model: model)
         let resolvedDepth = try effectiveParameters.nativeMTPDepthPolicy.resolve(
             requestedDepth: requestedDepth, runtimeCap: depthCap)
+        // Untiled NAX BM=16 / Metal3LaneQMM only beats MLX QMV at verify widths >= 8; for narrow
+        // Native MTP depths (D1..D3, verify width 2..4), keep stock QMV so M=4 isn't padded to 16.
+        if resolvedDepth.maximumDepth >= 7 {
+            LaneQMM.installForSpeculativeOrBatchedTarget(model)
+        }
         self.adaptiveDepthCeiling = resolvedDepth.maximumDepth
         self.depth = resolvedDepth.initialDepth
         self.currentDepth = resolvedDepth.initialDepth
@@ -706,6 +715,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let promptTokenIds = input.text.tokens.reshaped(-1).asArray(Int.self)
         let promptTokenElapsed = NativeMTPClock.now() - promptTokenStart
         self.promptTokenIds = promptTokenIds
+        let envVocabSubset = ProcessInfo.processInfo.environment["VMLX_DRAFT_VOCAB_SUBSET"] != "0"
+        let activeSplit = envVocabSubset ? (model as? any TokenEmbedderModel)?.draftActiveVocabSplit : nil
+        self.draftActiveVocabSplit = activeSplit
+        if let activeSplit {
+            self.draftActiveVocabInRange = promptTokenIds.allSatisfy {
+                $0 < activeSplit.prefixCount || $0 >= activeSplit.suffixStart
+            }
+        } else {
+            self.draftActiveVocabInRange = false
+        }
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.restoredPrefixStart = input.cachePrefixTokenCounts.contains { $0 > 0 }
         self.originalInput = input
@@ -1095,7 +1114,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         self.seedMainForwardCount += 1
 
         nextMain = secondToken
-        pendingTokens.append(recordMaterializeSync { secondToken.item(Int.self) })
+        let secondID = recordMaterializeSync { secondToken.item(Int.self) }
+        pendingTokens.append(secondID)
+        if let split = self.draftActiveVocabSplit, self.draftActiveVocabInRange {
+            if (firstID >= split.prefixCount && firstID < split.suffixStart)
+                || (secondID >= split.prefixCount && secondID < split.suffixStart)
+            {
+                self.draftActiveVocabInRange = false
+            }
+        }
         let draftStart = NativeMTPClock.now()
         prefillProgressHandler?(
             PrefillProgress(
@@ -1111,7 +1138,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: self.currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -1196,6 +1224,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         pendingIndex += 1
         tokenCount += 1
         lastReturnedTokenId = token
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange,
+            token >= split.prefixCount, token < split.suffixStart
+        {
+            draftActiveVocabInRange = false
+        }
         lastTokenReturnedAt = NativeMTPClock.now()
         return token
     }
@@ -2592,6 +2625,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let room = (maxTokens ?? Int.max / 2) - tokenCount - queued - 1
             copyWindow = copyProposer?.propose(room: room) ?? []
         }
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
+            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
+                draftActiveVocabInRange = false
+                break
+            }
+        }
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
@@ -2602,7 +2641,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: copyWindow.isEmpty ? currentDepth : 1,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         if copyWindow.isEmpty {
             drafts = draftBatch.tokens
             draftProbabilities = draftBatch.probabilities
@@ -3115,7 +3155,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -3772,6 +3813,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             draftProbabilities.removeAll(keepingCapacity: true)
             return
         }
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
+            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
+                draftActiveVocabInRange = false
+                break
+            }
+        }
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
@@ -3782,7 +3829,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -4064,7 +4112,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         depth: Int,
         sampler: LogitSampler,
         speculativeSampler: SpeculativeSamplingController,
-        processor: LogitProcessor?
+        processor: LogitProcessor?,
+        activeVocabSplit: (prefixCount: Int, suffixStart: Int)? = nil
     ) -> DraftBatch {
         // Block drafters (LiLiCorr) propose the whole path in one call. The
         // path is deterministic, so the verifier gets point masses: greedy
@@ -4102,29 +4151,53 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         var token = nextToken
         var draftProcessor = processor
         for _ in 0 ..< depth {
-            let out = model.nativeMTPForward(
-                hiddenStates: hidden,
-                nextTokenIds: Self.tokenInput(token),
-                cache: mtpCache)
+            let out: NativeMTPForwardResult
+            let usedSubsetSplit: (prefixCount: Int, suffixStart: Int)?
+            if let split = activeVocabSplit, speculativeSampler.isGreedy, draftProcessor == nil {
+                let scope = NativeMTPDraftVocabScope.Scope(
+                    prefixCount: split.prefixCount, suffixStart: split.suffixStart)
+                out = NativeMTPDraftVocabScope.with(scope) {
+                    model.nativeMTPForward(
+                        hiddenStates: hidden,
+                        nextTokenIds: Self.tokenInput(token),
+                        cache: mtpCache)
+                }
+                usedSubsetSplit = scope.usedSubset ? split : nil
+            } else {
+                out = model.nativeMTPForward(
+                    hiddenStates: hidden,
+                    nextTokenIds: Self.tokenInput(token),
+                    cache: mtpCache)
+                usedSubsetSplit = nil
+            }
             forwardCount += 1
             let draft = Self.sampleLast(
                 logits: out.logits,
                 sampler: sampler,
                 speculativeSampler: speculativeSampler,
                 processor: &draftProcessor)
+            let draftToken: MLXArray
+            if let split = usedSubsetSplit {
+                let prefix = Int32(split.prefixCount)
+                let gap = Int32(split.suffixStart - split.prefixCount)
+                let t32 = draft.token.asType(.int32)
+                draftToken = MLX.where(t32 .>= prefix, t32 + gap, t32).asType(draft.token.dtype)
+            } else {
+                draftToken = draft.token
+            }
             // Dispatch, do not drain: the verify forward consumes these
             // on-graph and the NEXT cycle reads every draft id in one
             // batched readback. A per-level MLX.eval here stalled the whole
             // pipeline once per draft for a value nobody reads yet.
             let syncStart = NativeMTPClock.now()
-            asyncEval(draft.token, out.hiddenStates)
+            asyncEval(draftToken, out.hiddenStates)
             materializeSyncTime += NativeMTPClock.now() - syncStart
-            tokens.append(draft.token)
+            tokens.append(draftToken)
             if !speculativeSampler.isGreedy {
                 probabilities.append(draft.probabilities)
             }
             hidden = Self.lastHidden(out.hiddenStates)
-            token = draft.token
+            token = draftToken
         }
 
         return DraftBatch(

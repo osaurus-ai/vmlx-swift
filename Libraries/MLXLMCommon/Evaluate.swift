@@ -2714,11 +2714,19 @@ public struct TokenIterator: TokenIteratorProtocol {
             if needsCacheQuantization { return "KV quantization is active" }
             if state != nil || input.image != nil || input.video != nil { return "media inputs" }
             if let why = target.dsparkCacheUnsupportedReason(cache) { return why }
+            // Untiled NAX BM=16 LaneQMM only beats MLX QMV once verify width reaches >= 12;
+            // narrower DSpark targets (e.g. blockSize=7 on MiniMax-M3.1) keep QMV to avoid 16-row
+            // tile padding overhead while still benefiting from DSparkPromptLookup.
+            if blockSize >= 12 {
+                LaneQMM.installForSpeculativeOrBatchedTarget(model)
+            }
+            let promptIds = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
             dspark = DSparkDecoder(
                 session: session, blockSize: blockSize, stopTokenIDs: stopTokenIDs,
                 sampling: DSparkSampling(parameters: parameters),
                 ladderTop: target.dsparkLadderTop, pinnedWidth: target.dsparkPinnedWidth,
-                widthCostPerRow: target.dsparkWidthCostPerRow)
+                widthCostPerRow: target.dsparkWidthCostPerRow,
+                initialPromptTokens: promptIds)
             dsparkStartOffset = cache.map(\.offset).max() ?? 0
             return nil
         }()
@@ -3808,6 +3816,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             previousY.tokens.item(Int.self)
         }
         lastForwardedTokenId = forwardedToken
+        dspark?.recordAutoregressiveToken(forwardedToken)
         return forwardedToken
     }
 

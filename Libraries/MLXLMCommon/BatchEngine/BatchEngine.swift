@@ -3430,6 +3430,11 @@ public actor BatchEngine {
             )
             return nil
         }
+        if liveIndices.count >= 8 {
+            // Install zero-weight-copy NAX `LaneQMM` (M5+) or zero-SBt `Metal3LaneQMM` (M1-M4)
+            // once batch width reaches B >= 8 (below 8, MLX QMV avoids 16-row tile padding).
+            LaneQMM.installForSpeculativeOrBatchedTarget(context.model)
+        }
         guard !liveIndices.isEmpty else { return }
         let slotIndices = liveIndices.map { $0.0 }
         let tokenArrays = liveIndices.map { $0.1 }

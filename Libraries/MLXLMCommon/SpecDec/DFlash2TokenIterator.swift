@@ -1326,7 +1326,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     cache: draftCache,
                     embedder: target,
                     temperature: isGreedy ? 0 : temperature,
-                    logitsStart: 1)
+                    logitsStart: 1,
+                    useActiveVocabSubset: draftActiveVocabInRange)
             }
         } catch {
             RuntimeDiagnostics.write(Data(
