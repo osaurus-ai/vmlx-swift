@@ -372,6 +372,51 @@ final class MiniMaxM3DSparkDrafter: Module {
         var tokens: [MLXArray] = []
         var confs: [MLXArray] = []
         let draftVocabulary = w2.weight.dim(0)
+        // Fused pure Metal 3 fast paths when confidences are not requested and w1/w2 are dense:
+        //   - Top-K candidates (K <= 64): 2-stage Top-K + 1-dispatch multi-position Markov chain.
+        //   - Full-vocab: 2-stage fused full-vocab Markov argmax per step (zero [V] DRAM traffic).
+        if !wantConfidences, !(w1 is QuantizedEmbedding), !(w2 is QuantizedLinear), w2.bias == nil {
+            if candidates > 0 && candidates < draftVocabulary, candidates <= 64,
+                let (unary3, cand3) = DFlash2Kernels.topK(
+                    logits: logits.expandedDimensions(axis: 0), topK: candidates),
+                let (path, _) = DFlash2Kernels.dsparkMarkovChain(
+                    unary: unary3[0],
+                    candidates: cand3[0],
+                    w1: w1.weight,
+                    w2: w2.weight,
+                    anchor: MLXArray([Int32(anchor)]),
+                    noise: noise,
+                    inverseTemperature: inverseTemperature)
+            {
+                return (path.asType(.uint32), nil)
+            } else if (candidates <= 0 || candidates >= draftVocabulary),
+                Device.defaultDevice().deviceType == .gpu
+            {
+                var prev = MLXArray([Int32(anchor)])
+                var fusedTokens: [MLXArray] = []
+                fusedTokens.reserveCapacity(count)
+                var allFused = true
+                for i in 0 ..< count {
+                    if let next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
+                        baseRow: logits[i],
+                        w1: w1.weight,
+                        w2: w2.weight,
+                        previousId: prev,
+                        noiseRow: noise.map { $0[i] },
+                        inverseTemperature: inverseTemperature)
+                    {
+                        prev = next
+                        fusedTokens.append(next.asType(.uint32))
+                    } else {
+                        allFused = false
+                        break
+                    }
+                }
+                if allFused {
+                    return (concatenated(fusedTokens), nil)
+                }
+            }
+        }
         if candidates > 0 && candidates < draftVocabulary {
             let k = candidates
             let cand = argPartition(-logits, kth: k - 1, axis: -1)[0..., ..<k]  // [count, K]

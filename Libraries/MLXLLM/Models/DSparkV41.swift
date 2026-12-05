@@ -459,10 +459,42 @@ final class DSparkV41Head: @unchecked Sendable {
         logits: MLXArray, markovEmbed: MLXArray, headT: MLXArray, seed: Int,
         noise: MLXArray? = nil, inverseTemperature: Float = 1
     ) -> MLXArray {
+        let count = logits.dim(0)
+        // Zero-copy view back to row-major `[vocab, rank]` for 2-stage fused full-vocab Metal 3 argmax
+        // (zero `[vocab]` intermediate DRAM traffic, exact full-vocab greedy/Gumbel-coupled parity).
+        let headRowMajor = headT.transposed()
+        if count > 0, Device.defaultDevice().deviceType == .gpu,
+            headRowMajor.dim(0) == logits.dim(1), headRowMajor.dim(1) == markovEmbed.dim(1),
+            (1 ... 512).contains(markovEmbed.dim(1))
+        {
+            var tok = MLXArray([Int32(seed)])
+            var toks: [MLXArray] = []
+            toks.reserveCapacity(count)
+            var allFused = true
+            for i in 0 ..< count {
+                if let next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
+                    baseRow: logits[i],
+                    w1: markovEmbed,
+                    w2: headRowMajor,
+                    previousId: tok,
+                    noiseRow: noise.map { $0[i] },
+                    inverseTemperature: inverseTemperature)
+                {
+                    tok = next
+                    toks.append(next)
+                } else {
+                    allFused = false
+                    break
+                }
+            }
+            if allFused {
+                return concatenated(toks, axis: 0)
+            }
+        }
         var tok = MLXArray([Int32(seed)])
         var toks: [MLXArray] = []
         let headDType = headT.dtype
-        for i in 0 ..< logits.dim(0) {
+        for i in 0 ..< count {
             let me = take(markovEmbed, tok, axis: 0).asType(headDType)  // [1, rank]
             let bias = matmul(me, headT).asType(.float32)[0]
             var score = logits[i] + bias

@@ -1352,13 +1352,73 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             logits = computeLogits(hidden, embedder: embedder)  // [1, draftCount, vocab]
         }
         var previous = inputs[0..., 0]  // [1] the anchor
+        let topK = Swift.min(DSparkMarkovHead.sampledCandidates, logits.dim(-1))
+        let splitPrefix = activeSplit.map { Int32($0.prefixCount) }
+        let splitGap = activeSplit.map { Int32($0.suffixStart - $0.prefixCount) }
+
+        // Fused pure Metal 3 DSpark Markov chain fast path:
+        //   - Sampled (temperature > 0): 2-stage top-K + single-TG multi-position Markov selector
+        //     (3 dispatches total vs 60-140 MLX dispatches across the draft block!).
+        //   - Greedy (temperature <= 0): full-vocab 2-stage fused Markov argmax per step (zero [V]
+        //     DRAM intermediate when `activeSplit == nil` and dense `w1`/`w2`).
+        if activeSplit == nil,
+            !(markovHead.w1 is QuantizedEmbedding),
+            !(markovHead.w2 is QuantizedLinear),
+            markovHead.w2.bias == nil
+        {
+            let w1W = markovHead.w1.weight
+            let w2W = markovHead.w2.weight
+            if temperature > 0,
+                let (unary3, cand3) = DFlash2Kernels.topK(logits: logits, topK: topK)
+            {
+                let uniforms = MLXRandom.uniform(low: 0, high: 1, [draftCount])
+                if let (path, probs) = DFlash2Kernels.dsparkMarkovChain(
+                    unary: unary3[0],
+                    candidates: cand3[0],
+                    w1: w1W,
+                    w2: w2W,
+                    anchor: previous,
+                    inverseTemperature: 1.0 / temperature,
+                    uniforms: uniforms),
+                    let probs
+                {
+                    return DFlash2Proposal(
+                        tokens: path.reshaped(1, draftCount),
+                        candidates: cand3,
+                        probabilities: probs.reshaped(1, draftCount, topK))
+                }
+            } else if temperature <= 0, logits.dim(0) == 1,
+                Device.defaultDevice().deviceType == .gpu
+            {
+                var fusedTokens: [MLXArray] = []
+                fusedTokens.reserveCapacity(draftCount)
+                var cur = previous
+                var allFused = true
+                for step in 0 ..< draftCount {
+                    if let next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
+                        baseRow: logits[0, step], w1: w1W, w2: w2W, previousId: cur)
+                    {
+                        cur = next
+                        fusedTokens.append(next)
+                    } else {
+                        allFused = false
+                        break
+                    }
+                }
+                if allFused {
+                    let toks = stacked(fusedTokens, axis: 1)  // [1, draftCount]
+                    return DFlash2Proposal(
+                        tokens: toks,
+                        candidates: toks.expandedDimensions(axis: -1),
+                        probabilities: nil)
+                }
+            }
+        }
+
         var tokens: [MLXArray] = []
         var candidateRows: [MLXArray] = []
         var probabilityRows: [MLXArray] = []
         tokens.reserveCapacity(draftCount)
-        let topK = Swift.min(DSparkMarkovHead.sampledCandidates, logits.dim(-1))
-        let splitPrefix = activeSplit.map { Int32($0.prefixCount) }
-        let splitGap = activeSplit.map { Int32($0.suffixStart - $0.prefixCount) }
         for step in 0 ..< draftCount {
             let bias = activeSplit.map {
                 markovHead.bias(previous: previous, prefixCount: $0.prefixCount, suffixStart: $0.suffixStart)
