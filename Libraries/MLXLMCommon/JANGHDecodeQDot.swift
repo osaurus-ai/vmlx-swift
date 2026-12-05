@@ -12,8 +12,24 @@ enum JANGHDecodeQDot {
         var lines = ["{", "uint qbase = ((\(columnBase)) * \(bits)u) >> 5u;", "auto qwords = \(packed) + \(rowBase) + qbase;"]
         let units = bits == 3 ? 2 : 16 * bits / 32
         for word in 0 ..< units { lines.append("uint qw\(word) = uint(qwords[\(word)]);") }
-        let useLUT = bits <= 4
-        if useLUT {
+        let useLUT = bits == 4
+        if bits == 2 {
+            let l0 = Float(0.5) * alpha.addingProduct(beta, 0.25)
+            let l1 = Float(1.5) * alpha.addingProduct(beta, 2.25)
+            lines.append(
+                "const float L0 = as_type<float>(0x\(String(l0.bitPattern, radix: 16))u);"
+                    + " const float L1 = as_type<float>(0x\(String(l1.bitPattern, radix: 16))u);")
+        } else if bits == 3 {
+            let l0 = Float(0.5) * alpha.addingProduct(beta, 0.25)
+            let l1 = Float(1.5) * alpha.addingProduct(beta, 2.25)
+            let l2 = Float(2.5) * alpha.addingProduct(beta, 6.25)
+            let l3 = Float(3.5) * alpha.addingProduct(beta, 12.25)
+            lines.append(
+                "const float L0 = as_type<float>(0x\(String(l0.bitPattern, radix: 16))u);"
+                    + " const float L1 = as_type<float>(0x\(String(l1.bitPattern, radix: 16))u);"
+                    + " const float L2 = as_type<float>(0x\(String(l2.bitPattern, radix: 16))u);"
+                    + " const float L3 = as_type<float>(0x\(String(l3.bitPattern, radix: 16))u);")
+        } else if useLUT {
             let count = 1 << bits
             let center = Float(count - 1) / 2
             let table = (0 ..< count).map { code -> String in
@@ -50,7 +66,17 @@ enum JANGHDecodeQDot {
                 code = unpacked
             }
             let mask = (1 << bits) - 1
-            if useLUT {
+            if bits == 2 {
+                lines.append(
+                    "{ uint c_ = (\(code)) & 3u; float lv_ = (((c_ ^ (c_ >> 1u)) & 1u) ? L0 : L1);"
+                        + " lv_ = (c_ & 2u) ? lv_ : -lv_; \(accumulator) = fma(\(values)[\(i)], lv_, \(accumulator)); }")
+            } else if bits == 3 {
+                lines.append(
+                    "{ uint c_ = (\(code)) & 7u; uint mi_ = (c_ & 4u) ? (c_ & 3u) : (3u - (c_ & 3u));"
+                        + " float m01_ = (mi_ & 1u) ? L1 : L0; float m23_ = (mi_ & 1u) ? L3 : L2;"
+                        + " float lv_ = (mi_ & 2u) ? m23_ : m01_; lv_ = (c_ & 4u) ? lv_ : -lv_;"
+                        + " \(accumulator) = fma(\(values)[\(i)], lv_, \(accumulator)); }")
+            } else if useLUT {
                 lines.append("\(accumulator) = fma(\(values)[\(i)], LV[\(code) & \(mask)u], \(accumulator));")
             } else {
                 lines.append("{ float u = float(\(code) & \(mask)u) - \(Float((1 << bits) - 1) / 2)f; float level = u * fma(\(beta)f, u * u, \(alpha)f); \(accumulator) = fma(\(values)[\(i)], level, \(accumulator)); }")

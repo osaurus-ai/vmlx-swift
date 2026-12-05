@@ -259,6 +259,141 @@ public enum DFlash2TreeSearch {
         }
         return (tokens, parents, scores)
     }
+
+    /// Merge a prompt-lookup continuation chain into a best-first draft tree within `maxNodes`.
+    /// Shared prefix nodes reuse existing draft nodes so zero verify rows are wasted on duplicates.
+    /// Newly added lookup nodes receive calibrated priority based on `matchLength` and displace only
+    /// the lowest-scoring draft leaves when the tree is at capacity. Preserves topological order
+    /// (`parents[i] < i`) and keeps tree verification 100% lossless for greedy and sampled decoding.
+    public static func mergeLookupChain(
+        tokens: [Int], parents: [Int], scores: [Double],
+        chain: [Int], matchLength: Int, maxNodes: Int
+    ) -> (tokens: [Int], parents: [Int]) {
+        guard !chain.isEmpty, maxNodes > 0 else { return (tokens, parents) }
+        struct Node {
+            let token: Int
+            let parent: Int  // -1 = anchor, else index in `nodes`
+            let score: Double
+            let isLookup: Bool
+        }
+        var nodes: [Node] = (0 ..< tokens.count).map {
+            Node(token: tokens[$0], parent: parents[$0], score: scores[$0], isLookup: false)
+        }
+        // Calibrate lookup priority by suffix match length:
+        // - `matchLength >= 8` (verbatim code/prose block): strong priority across the full budget.
+        // - `matchLength == 6..7` (multi-token phrase): medium priority up to 8 nodes.
+        // - `matchLength == 4..5` (short boilerplate n-gram such as `)\nprint(`): conservative
+        //   priority and 4-node cap so it fills low-confidence tail branches on prose/code
+        //   (+13-17 tok/s) without displacing high-confidence neural drafter chains on easy_code.
+        let stepPenalty: Double = matchLength >= 8 ? 0.05 : (matchLength >= 6 ? 0.15 : 0.40)
+        let baseBonus: Double = matchLength >= 8 ? -0.05 : (matchLength >= 6 ? -0.35 : -1.65)
+        let chainLimit: Int = matchLength >= 8 ? maxNodes : (matchLength >= 6 ? Swift.min(maxNodes, 8) : Swift.min(maxNodes, 4))
+        var curParent = -1
+        for (depth, tok) in chain.prefix(chainLimit).enumerated() {
+            let score = baseBonus - Double(depth) * stepPenalty
+            if let existing = nodes.firstIndex(where: { $0.parent == curParent && $0.token == tok }) {
+                if score > nodes[existing].score {
+                    nodes[existing] = Node(
+                        token: nodes[existing].token, parent: nodes[existing].parent,
+                        score: score, isLookup: true)
+                }
+                curParent = existing
+                continue
+            }
+            let idx = nodes.count
+            nodes.append(Node(token: tok, parent: curParent, score: score, isLookup: true))
+            curParent = idx
+        }
+        guard nodes.count > maxNodes else {
+            return (nodes.map(\.token), nodes.map(\.parent))
+        }
+        // Keep a connected rooted subtree of size `maxNodes` by best-first selection from the merged
+        // tree (every parent has higher score than its children so popped nodes are always connected
+        // and topologically ordered with `newParent < newIndex`).
+        var children = [[Int]](repeating: [], count: nodes.count)
+        var roots: [Int] = []
+        for (i, n) in nodes.enumerated() {
+            if n.parent < 0 { roots.append(i) } else { children[n.parent].append(i) }
+        }
+        var frontier = roots
+        var outTokens: [Int] = []
+        var outParents: [Int] = []
+        var remap = [Int](repeating: -1, count: nodes.count)
+        outTokens.reserveCapacity(maxNodes)
+        outParents.reserveCapacity(maxNodes)
+        while !frontier.isEmpty, outTokens.count < maxNodes {
+            var bestIdx = 0
+            for k in 1 ..< frontier.count {
+                if nodes[frontier[k]].score > nodes[frontier[bestIdx]].score { bestIdx = k }
+            }
+            let old = frontier.remove(at: bestIdx)
+            let newIdx = outTokens.count
+            remap[old] = newIdx
+            outTokens.append(nodes[old].token)
+            outParents.append(nodes[old].parent < 0 ? -1 : remap[nodes[old].parent])
+            for c in children[old] { frontier.append(c) }
+        }
+        return (outTokens, outParents)
+    }
+}
+
+/// Lightweight rolling 4-gram suffix-match proposer for DFlash2 trees. Finds the longest earlier
+/// occurrence of the current token suffix (across prompt + emitted tokens) and proposes its
+/// continuation as a candidate chain merged alongside the DFlash2 draft tree.
+public struct DFlash2PromptLookup {
+    public static let ngram = 4
+    private static let positionsKept = 4
+    private static let maxExtend = 128
+
+    public let minMatch: Int
+    private var tokens: [Int] = []
+    private var index: [[Int]: [Int]] = [:]
+
+    public init(minMatch: Int = 4, initialTokens: [Int] = []) {
+        self.minMatch = Swift.max(Self.ngram, minMatch)
+        tokens.reserveCapacity(initialTokens.count + 512)
+        append(initialTokens)
+    }
+
+    public mutating func append<S: Sequence>(_ newTokens: S) where S.Element == Int {
+        for t in newTokens {
+            tokens.append(t)
+            let i = tokens.count - 1
+            guard i >= Self.ngram - 1 else { continue }
+            let key = Array(tokens[(i - Self.ngram + 1) ... i])
+            if var slot = index[key] {
+                slot.append(i)
+                if slot.count > Self.positionsKept { slot.removeFirst() }
+                index[key] = slot
+            } else {
+                index[key] = [i]
+            }
+        }
+    }
+
+    /// Returns `(continuation, matchLength)` for the longest earlier occurrence of the current
+    /// suffix (`matchLength >= minMatch`), or `([], 0)` when no match qualifies.
+    public func propose(maxLength: Int) -> (tokens: [Int], matchLength: Int) {
+        let n = tokens.count
+        guard maxLength > 0, n >= minMatch + 1 else { return ([], 0) }
+        guard let candidates = index[Array(tokens[(n - Self.ngram)...])] else { return ([], 0) }
+        var bestPos = -1
+        var bestLen = 0
+        for p in candidates.reversed() where p < n - 1 {
+            var length = Self.ngram
+            let limit = Swift.min(Self.maxExtend, p + 1)
+            while length < limit, tokens[p - length] == tokens[n - 1 - length] { length += 1 }
+            if length > bestLen {
+                bestPos = p
+                bestLen = length
+            }
+        }
+        guard bestPos >= 0, bestLen >= minMatch else { return ([], 0) }
+        let start = bestPos + 1
+        let end = Swift.min(n, start + maxLength)
+        guard start < end else { return ([], 0) }
+        return (Array(tokens[start ..< end]), bestLen)
+    }
 }
 
 public enum DFlash2TreeAcceptance {

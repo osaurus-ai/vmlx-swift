@@ -408,7 +408,10 @@ final class JANGTKernelTests: XCTestCase {
         XCTAssertEqual(isNaN(b[80...]).all().item(Bool.self), true, "expert tiles: invalid ids -> NaN")
         XCTAssertEqual(bits(a[..<80]), bits(b[..<80]))
         XCTAssertEqual(plan.starts.asArray(Int32.self), [0, 10, 10, 80, 83, 83, 83, 83])  // padded to 8 (device ptr)
-        XCTAssertEqual(plan.tiles.asArray(Int32.self), [0, 1, 1, 3, 4, 4, 4, 4])
+        let expectedTiles: [Int32] = JANGTPrefillKernel.usesNAX
+            ? [0, 1, 1, 3, 4, 4, 4, 4]
+            : [0, 1, 1, 6, 7, 7, 7, 7]
+        XCTAssertEqual(plan.tiles.asArray(Int32.self), expectedTiles)
     }
 
     func testPrefillTilesMatchCPUReferenceK2() throws { try runPrefill(k: 2) }

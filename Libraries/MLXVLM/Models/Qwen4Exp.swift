@@ -662,16 +662,17 @@ private enum Qwen4ExpCompiledMHC {
 ///   fusing `sigmoid(act @ up^T) * norm -> mean(axis: -2)` entirely in registers/TG memory so the
 ///   `[S, 8192]` projected weights tensor is NEVER written to DRAM!
 /// Covers all 81 BF16 mixers including the final readout mixer (`combines == false`).
-private enum Qwen4ExpHCMegakernel {
+internal enum Qwen4ExpHCMegakernel {
     static let enabled = RuntimeEnvironment.value("VMLX_QWEN4_HC_MEGA") != "0"
     static let splitKEnabled = RuntimeEnvironment.value("VMLX_QWEN4_HC_SPLITK") != "0"
 
     private struct Key: Hashable {
-        let kind: UInt8  // 0 = down_comb, 1 = down_only, 2 = up_contract, 3 = down_sk_comb, 4 = down_sk_only, 5 = up_sk_comb, 6 = up_sk_only
+        let kind: UInt8  // 0..6: NAX BF16; 10..13: NAX Q8; 20..27: Metal3 QMV; 30..37: Metal3 MMA
         let hc: Int
         let h: Int
         let r: Int
         let sk: Int
+        let extra: Int  // BM or scale dtype flag
     }
 
     private static let lock = NSLock()
@@ -690,10 +691,589 @@ private enum Qwen4ExpHCMegakernel {
         return a
     }
 
-    private static let mppHeader = """
-        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-        using namespace mpp::tensor_ops;
-        """
+    private static let mppHeader = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n"
+
+    private static let m3Header = "#include <metal_simdgroup_matrix>\n"
+
+    // MARK: Metal 4 NAX Q8 (g64, F16/BF16 scales, zero weight copy)
+
+    private static let downQ8SplitKBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort sg = simdgroup_index_in_threadgroup;
+          const short qid = lane >> 2;
+          const short fm = (qid & 4) | ((lane >> 1) & 3);
+          const short fn = ((qid & 2) | (lane & 1)) * 4;
+          const int M = mbuf[0];
+          constexpr int W = HC * H;
+          constexpr int KG = W / 64;
+          constexpr int R_TILES = R / 16;
+          const int tg = threadgroup_position_in_grid.x;
+          const int sp = threadgroup_position_in_grid.y;
+          const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+          const int n0 = is_inj ? 0 : (tg * 16);
+          const int curN = is_inj ? HC : R;
+          const int total_sg = SK_GRID * SK_SG;
+          const int g_sg = sp * SK_SG + sg;
+          const int g_begin = (g_sg * KG) / total_sg;
+          const int g_end = ((g_sg + 1) * KG) / total_sg;
+
+          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+          matmul2d<desc, execution_simdgroup> op;
+          tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X, dextents<int32_t, 2>(W, M));
+          const device uint8_t* wptr = is_inj ? (const device uint8_t*)Winj : (const device uint8_t*)Wdown;
+          tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> tB((device uint8_t*)wptr, dextents<int32_t, 2>(W, curN));
+          auto Scur = is_inj ? Sinj : Sdown;
+          auto Bcur = is_inj ? Binj : Bdown;
+
+          threadgroup float xs_sg[SK_SG][16];
+          float C[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          for (int g = g_begin; g < g_end; g++) {
+            for (int m = 0; m < M; ++m) {
+              const int off = m * W + g * 64 + int(lane) * 2;
+              const float ssum = simd_sum(float(X[off]) + float(X[off + 1]));
+              if (lane == 0u) xs_sg[sg][m] = ssum;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sc[4], bi[4];
+            for (int j = 0; j < 4; ++j) {
+              const int col = n0 + fn + j;
+              if (col < curN) {
+                const int64_t so = (int64_t)col * KG + g;
+                sc[j] = float(Scur[so]);
+                bi[j] = float(Bcur[so]);
+              } else {
+                sc[j] = 0.0f;
+                bi[j] = 0.0f;
+              }
+            }
+            auto a = tA.slice(g * 64, 0);
+            auto b = tB.slice(g * 64, n0);
+            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+            op.run(a, b, P);
+            const float xs0 = (fm < M) ? xs_sg[sg][fm] : 0.0f;
+            const float xs1 = (fm + 8 < M) ? xs_sg[sg][fm + 8] : 0.0f;
+            for (int r = 0; r < 2; ++r) {
+              const float xsv = r ? xs1 : xs0;
+              for (int j = 0; j < 4; ++j) {
+                const int idx = r * 4 + j;
+                C[idx] = fma(sc[j], P[idx], fma(bi[j], xsv, C[idx]));
+              }
+            }
+          }
+          threadgroup float part[(SK_SG > 1 ? SK_SG - 1 : 1) * 8 * 32];
+          if (SK_SG > 1) {
+            if (sg > 0) for (int i = 0; i < 8; i++) part[((sg - 1) * 8 + i) * 32 + lane] = C[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0)
+              for (int s2 = 1; s2 < SK_SG; s2++) for (int i = 0; i < 8; i++) C[i] += part[((s2 - 1) * 8 + i) * 32 + lane];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          if (sg == 0) {
+            for (int r = 0; r < 2; r++) {
+              const int m = fm + 8 * r;
+              const int col0 = n0 + fn;
+              if (m < M) {
+                for (int j = 0; j < 4; j++) {
+                  const int col = col0 + j;
+                  if (col < curN) {
+                    if (is_inj) {
+                      InjPart[(sp * M + m) * HC + col] = C[r * 4 + j];
+                    } else {
+                      ActPart[(sp * M + m) * R + col] = C[r * 4 + j];
+                    }
+                  }
+                }
+              }
+            }
+          }
+        """#
+
+    private static let upContractQ8SplitKBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int M = mbuf[0];
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / 16;
+          constexpr int R_KG = R / 64;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            const int total_inj = M * HC;
+            for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+              const float v = sum * inv_hc;
+              Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          const short qid = lane >> 2;
+          const short fm = (qid & 4) | ((lane >> 1) & 3);
+          const short fn = ((qid & 2) | (lane & 1)) * 4;
+          const int col0 = tg * 16;
+
+          threadgroup bfloat act_sh[16 * R];
+          const int total_act = M * R;
+          for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
+            const float v = sum * inv_hc;
+            act_sh[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          threadgroup float act_xs[16 * R_KG];
+          for (int idx = int(tid); idx < M * R_KG; idx += HC * 32) {
+            const int m = idx / R_KG;
+            const int g = idx % R_KG;
+            float ssum = 0.0f;
+            for (int i = 0; i < 64; ++i) ssum += float(act_sh[m * R + g * 64 + i]);
+            act_xs[idx] = ssum;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+          matmul2d<desc, execution_simdgroup> op;
+          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(act_sh, dextents<int32_t, 2>(R, M));
+          tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> tB(
+              (device uint8_t*)Wup + (int64_t)(s * H + col0) * R, dextents<int32_t, 2>(R, 16));
+
+          float C[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          for (int g = 0; g < R_KG; ++g) {
+            float sc[4], bi[4];
+            for (int j = 0; j < 4; ++j) {
+              const int64_t so = (int64_t)(s * H + col0 + fn + j) * R_KG + g;
+              sc[j] = float(Sup[so]);
+              bi[j] = float(Bup[so]);
+            }
+            auto a = tA.slice(g * 64, 0);
+            auto b = tB.slice(g * 64, 0);
+            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+            op.run(a, b, P);
+            const float xs0 = (fm < M) ? act_xs[fm * R_KG + g] : 0.0f;
+            const float xs1 = (fm + 8 < M) ? act_xs[(fm + 8) * R_KG + g] : 0.0f;
+            for (int r = 0; r < 2; ++r) {
+              const float xsv = r ? xs1 : xs0;
+              for (int j = 0; j < 4; ++j) {
+                const int idx = r * 4 + j;
+                C[idx] = fma(sc[j], P[idx], fma(bi[j], xsv, C[idx]));
+              }
+            }
+          }
+          threadgroup float sh[HC * 16 * 16];
+          for (int r = 0; r < 2; r++) {
+            const int m = fm + 8 * r;
+            for (int j = 0; j < 4; j++) {
+              const int c = fn + j;
+              float v = 0.0f;
+              if (m < M) {
+                const float sig = 1.0f / (1.0f + metal::exp(-C[r * 4 + j]));
+                const float nv = float(Norm[(size_t)m * (HC * H) + (size_t)s * H + col0 + c]);
+                v = sig * nv;
+              }
+              sh[(s * 16 + m) * 16 + c] = v;
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0) {
+            for (int r = 0; r < 2; r++) {
+              const int m = fm + 8 * r;
+              if (m < M) {
+                for (int j = 0; j < 4; j++) {
+                  const int c = fn + j;
+                  float sum = 0.0f;
+                  for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 16 + c];
+                  Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
+                }
+              }
+            }
+          }
+        """#
+
+    // MARK: Metal 3 (M1-M4 non-NAX) BF16 & Q8 QMV (M == 1) and simdgroup_half8x8 MMA (M == 2..16)
+
+    private static let m3DownBF16QMVBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort sg = simdgroup_index_in_threadgroup;
+          constexpr int W = HC * H;
+          constexpr int R_TILES = R / 4;
+          const int tg = threadgroup_position_in_grid.x;
+          const int sp = threadgroup_position_in_grid.y;
+          const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+          const int col = is_inj ? int(sg) : (tg * 4 + int(sg));
+          const int curN = is_inj ? HC : R;
+          if (col >= curN) return;
+          const int k_begin = (sp * W) / SK_GRID;
+          const int k_end = ((sp + 1) * W) / SK_GRID;
+          const device bfloat* wrow = (const device bfloat*)(is_inj ? Winj : Wdown) + (size_t)col * W;
+          float acc = 0.0f;
+          for (int k = k_begin + int(lane) * 2; k < k_end; k += 64) {
+            acc = fma(float(X[k]), float(wrow[k]), acc);
+            acc = fma(float(X[k + 1]), float(wrow[k + 1]), acc);
+          }
+          acc = simd_sum(acc);
+          if (lane == 0u) {
+            if (is_inj) {
+              InjPart[sp * HC + col] = acc;
+            } else {
+              ActPart[sp * R + col] = acc;
+            }
+          }
+        """#
+
+    private static let m3UpBF16QMVBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / 4;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            if (int(tid) < HC) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * HC + int(tid)];
+              const float v = sum * inv_hc;
+              Inj[int(tid)] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          threadgroup float act_f32[R];
+          for (int idx = int(tid); idx < R; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * R + idx];
+            const float v = sum * inv_hc;
+            act_f32[idx] = float(static_cast<bfloat>(v / (1.0f + metal::exp(-v))));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          const int col0 = tg * 4;
+          const size_t base_row = (size_t)s * H + col0;
+          float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int k = int(lane) * 2; k < R; k += 64) {
+            const float a0 = act_f32[k];
+            const float a1 = act_f32[k + 1];
+            for (int r = 0; r < 4; ++r) {
+              const size_t wo = (base_row + r) * R + k;
+              acc[r] = fma(a0, float(Wup[wo]), acc[r]);
+              acc[r] = fma(a1, float(Wup[wo + 1]), acc[r]);
+            }
+          }
+          threadgroup float sh[HC][4];
+          for (int r = 0; r < 4; ++r) {
+            const float dot = simd_sum(acc[r]);
+            if (lane == 0u) {
+              const float sig = 1.0f / (1.0f + metal::exp(-dot));
+              sh[s][r] = sig * float(Norm[base_row + r]);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0u && lane < 4u) {
+            float sum = 0.0f;
+            for (int st = 0; st < HC; ++st) sum += sh[st][lane];
+            Out[col0 + int(lane)] = static_cast<bfloat>(sum * inv_hc);
+          }
+        """#
+
+    private static let m3DownQ8QMVBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort sg = simdgroup_index_in_threadgroup;
+          constexpr int W = HC * H;
+          constexpr int KG = W / 64;
+          constexpr int R_TILES = R / 4;
+          const int tg = threadgroup_position_in_grid.x;
+          const int sp = threadgroup_position_in_grid.y;
+          const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+          const int col = is_inj ? int(sg) : (tg * 4 + int(sg));
+          const int curN = is_inj ? HC : R;
+          if (col >= curN) return;
+          const int g_begin = (sp * KG) / SK_GRID;
+          const int g_end = ((sp + 1) * KG) / SK_GRID;
+          const device uchar2* w2 = (const device uchar2*)((is_inj ? (const device uint8_t*)Winj : (const device uint8_t*)Wdown) + (size_t)col * W);
+          auto Scur = is_inj ? Sinj : Sdown;
+          auto Bcur = is_inj ? Binj : Bdown;
+          float acc = 0.0f;
+          for (int g = g_begin; g < g_end; ++g) {
+            const size_t so = (size_t)col * KG + g;
+            const float sc = float(Scur[so]);
+            const float bi = float(Bcur[so]);
+            const int k = g * 64 + int(lane) * 2;
+            const uchar2 qw = w2[g * 32 + int(lane)];
+            acc = fma(float(X[k]), fma(sc, float(qw.x), bi), acc);
+            acc = fma(float(X[k + 1]), fma(sc, float(qw.y), bi), acc);
+          }
+          acc = simd_sum(acc);
+          if (lane == 0u) {
+            if (is_inj) {
+              InjPart[sp * HC + col] = acc;
+            } else {
+              ActPart[sp * R + col] = acc;
+            }
+          }
+        """#
+
+    private static let m3UpQ8QMVBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / 4;
+          constexpr int R_KG = R / 64;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            if (int(tid) < HC) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * HC + int(tid)];
+              const float v = sum * inv_hc;
+              Inj[int(tid)] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          threadgroup float act_f32[R];
+          for (int idx = int(tid); idx < R; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * R + idx];
+            const float v = sum * inv_hc;
+            act_f32[idx] = float(static_cast<bfloat>(v / (1.0f + metal::exp(-v))));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          const int col0 = tg * 4;
+          const size_t base_row = (size_t)s * H + col0;
+          const device uint8_t* wbase = (const device uint8_t*)Wup + base_row * R;
+          float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int g = 0; g < R_KG; ++g) {
+            const int k = g * 64 + int(lane) * 2;
+            const float a0 = act_f32[k];
+            const float a1 = act_f32[k + 1];
+            for (int r = 0; r < 4; ++r) {
+              const size_t so = (base_row + r) * R_KG + g;
+              const float sc = float(Sup[so]);
+              const float bi = float(Bup[so]);
+              const uchar2 qw = ((const device uchar2*)(wbase + (size_t)r * R))[g * 32 + int(lane)];
+              acc[r] = fma(a0, fma(sc, float(qw.x), bi), acc[r]);
+              acc[r] = fma(a1, fma(sc, float(qw.y), bi), acc[r]);
+            }
+          }
+          threadgroup float sh[HC][4];
+          for (int r = 0; r < 4; ++r) {
+            const float dot = simd_sum(acc[r]);
+            if (lane == 0u) {
+              const float sig = 1.0f / (1.0f + metal::exp(-dot));
+              sh[s][r] = sig * float(Norm[base_row + r]);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0u && lane < 4u) {
+            float sum = 0.0f;
+            for (int st = 0; st < HC; ++st) sum += sh[st][lane];
+            Out[col0 + int(lane)] = static_cast<bfloat>(sum * inv_hc);
+          }
+        """#
+
+    private static func m3DownMMABody(isQ8: Bool) -> String {
+        let weightExpr = isQ8
+            ? """
+              const device uint8_t* wptr = is_inj ? (const device uint8_t*)Winj : (const device uint8_t*)Wdown;
+              auto Scur = is_inj ? Sinj : Sdown;
+              auto Bcur = is_inj ? Binj : Bdown;
+              const size_t so = (size_t)col * KG + g;
+              wv = half(fma(float(Scur[so]), float(wptr[(size_t)col * W + k0 + int(lane)]), float(Bcur[so])));
+              """
+            : """
+              const device bfloat* wptr = (const device bfloat*)(is_inj ? Winj : Wdown);
+              wv = half(wptr[(size_t)col * W + k0 + int(lane)]);
+              """
+        return """
+              const ushort lane = thread_index_in_simdgroup;
+              const ushort sg = simdgroup_index_in_threadgroup;
+              const int M = mbuf[0];
+              constexpr int W = HC * H;
+              constexpr int KG = W / 64;
+              constexpr int R_TILES = R / 16;
+              constexpr int MR = BM / 8;
+              constexpr int A_LD = 40;
+              constexpr int B_LD = 40;
+              const int tg = threadgroup_position_in_grid.x;
+              const int sp = threadgroup_position_in_grid.y;
+              const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+              const int n0 = is_inj ? 0 : (tg * 16);
+              const int curN = is_inj ? HC : R;
+              const int total_sg = SK_GRID * SK_SG;
+              const int g_sg = sp * SK_SG + sg;
+              const int g_begin = (g_sg * KG) / total_sg;
+              const int g_end = ((g_sg + 1) * KG) / total_sg;
+
+              threadgroup half A_sh[SK_SG][BM * A_LD];
+              threadgroup half B_sh[SK_SG][16 * B_LD];
+              simdgroup_float8x8 C[MR][2];
+              for (int r = 0; r < MR; ++r) for (int c = 0; c < 2; ++c) C[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+              for (int g = g_begin; g < g_end; ++g) {
+                for (int sub = 0; sub < 2; ++sub) {
+                  const int k0 = g * 64 + sub * 32;
+                  for (int m = 0; m < BM; ++m) {
+                    A_sh[sg][m * A_LD + int(lane)] = (m < M) ? half(X[(size_t)m * W + k0 + int(lane)]) : half(0.0h);
+                  }
+                  for (int nr = 0; nr < 16; ++nr) {
+                    const int col = n0 + nr;
+                    half wv = half(0.0h);
+                    if (col < curN) {
+                      \(weightExpr)
+                    }
+                    B_sh[sg][nr * B_LD + int(lane)] = wv;
+                  }
+                  simdgroup_barrier(mem_flags::mem_threadgroup);
+                  for (int kk = 0; kk < 32; kk += 8) {
+                    simdgroup_half8x8 b0, b1;
+                    simdgroup_load(b0, &B_sh[sg][0 * B_LD + kk], B_LD, ulong2(0, 0), true);
+                    simdgroup_load(b1, &B_sh[sg][8 * B_LD + kk], B_LD, ulong2(0, 0), true);
+                    for (int r = 0; r < MR; ++r) {
+                      simdgroup_half8x8 aF;
+                      simdgroup_load(aF, &A_sh[sg][r * 8 * A_LD + kk], A_LD);
+                      simdgroup_multiply_accumulate(C[r][0], aF, b0, C[r][0]);
+                      simdgroup_multiply_accumulate(C[r][1], aF, b1, C[r][1]);
+                    }
+                  }
+                  simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+              }
+              threadgroup float C_sh[SK_SG][BM * 16];
+              for (int r = 0; r < MR; ++r) {
+                for (int c = 0; c < 2; ++c) {
+                  simdgroup_store(C[r][c], &C_sh[sg][r * 8 * 16 + c * 8], 16);
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0u) {
+                for (int idx = int(lane); idx < BM * 16; idx += 32) {
+                  const int m = idx >> 4;
+                  const int c = idx & 15;
+                  const int col = n0 + c;
+                  if (m < M && col < curN) {
+                    float sum = C_sh[0][idx];
+                    for (int s2 = 1; s2 < SK_SG; ++s2) sum += C_sh[s2][idx];
+                    if (is_inj) {
+                      InjPart[(sp * M + m) * HC + col] = sum;
+                    } else {
+                      ActPart[(sp * M + m) * R + col] = sum;
+                    }
+                  }
+                }
+              }
+            """
+    }
+
+    private static func m3UpMMABody(isQ8: Bool) -> String {
+        let weightExpr = isQ8
+            ? """
+              const size_t so = row * R_KG + g;
+              const half wv = half(fma(float(Sup[so]), float(((const device uint8_t*)Wup)[row * R + k0 + int(lane)]), float(Bup[so])));
+              """
+            : """
+              const half wv = half(Wup[row * R + k0 + int(lane)]);
+              """
+        return """
+              const ushort lane = thread_index_in_simdgroup;
+              const ushort s = simdgroup_index_in_threadgroup;
+              const ushort tid = s * 32u + lane;
+              const int M = mbuf[0];
+              const int tg = threadgroup_position_in_grid.x;
+              constexpr int H_TILES = H / 16;
+              constexpr int R_KG = R / 64;
+              constexpr int MR = BM / 8;
+              constexpr int B_LD = 40;
+              constexpr float inv_hc = 1.0f / float(HC);
+
+              if (COMBINES == 1 && tg >= H_TILES) {
+                const int total_inj = M * HC;
+                for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+                  float sum = 0.0f;
+                  for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+                  const float v = sum * inv_hc;
+                  Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+                }
+                return;
+              }
+
+              const int col0 = tg * 16;
+              threadgroup half act_h[BM * R];
+              const int total_act = BM * R;
+              for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+                const int m = idx / R;
+                if (m < M) {
+                  float sum = 0.0f;
+                  for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * M * R + idx];
+                  const float v = sum * inv_hc;
+                  act_h[idx] = half(static_cast<bfloat>(v / (1.0f + metal::exp(-v))));
+                } else {
+                  act_h[idx] = half(0.0h);
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+
+              // Shared per-SG scratch: 320 uint32 = 1280 B (fits both 16x40 half B_sh and 16x16 float C_sh).
+              threadgroup uint sg_scratch[HC][320];
+              threadgroup half* B_sh = reinterpret_cast<threadgroup half*>(sg_scratch[s]);
+              simdgroup_float8x8 C[MR][2];
+              for (int r = 0; r < MR; ++r) for (int c = 0; c < 2; ++c) C[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+              const size_t base_row = (size_t)s * H + col0;
+              for (int g = 0; g < R_KG; ++g) {
+                for (int sub = 0; sub < 2; ++sub) {
+                  const int k0 = g * 64 + sub * 32;
+                  for (int nr = 0; nr < 16; ++nr) {
+                    const size_t row = base_row + nr;
+                    \(weightExpr)
+                    B_sh[nr * B_LD + int(lane)] = wv;
+                  }
+                  simdgroup_barrier(mem_flags::mem_threadgroup);
+                  for (int kk = 0; kk < 32; kk += 8) {
+                    simdgroup_half8x8 b0, b1;
+                    simdgroup_load(b0, B_sh + 0 * B_LD + kk, B_LD, ulong2(0, 0), true);
+                    simdgroup_load(b1, B_sh + 8 * B_LD + kk, B_LD, ulong2(0, 0), true);
+                    for (int r = 0; r < MR; ++r) {
+                      simdgroup_half8x8 aF;
+                      simdgroup_load(aF, &act_h[r * 8 * R + k0 + kk], R);
+                      simdgroup_multiply_accumulate(C[r][0], aF, b0, C[r][0]);
+                      simdgroup_multiply_accumulate(C[r][1], aF, b1, C[r][1]);
+                    }
+                  }
+                  simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+              }
+
+              threadgroup float* C_sh = reinterpret_cast<threadgroup float*>(sg_scratch[s]);
+              for (int r = 0; r < MR; ++r) {
+                for (int c = 0; c < 2; ++c) {
+                  simdgroup_store(C[r][c], C_sh + r * 8 * 16 + c * 8, 16);
+                }
+              }
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+              for (int idx = int(lane); idx < M * 16; idx += 32) {
+                const int m = idx >> 4;
+                const int c = idx & 15;
+                const float sig = 1.0f / (1.0f + metal::exp(-C_sh[idx]));
+                const float nv = float(Norm[(size_t)m * (HC * H) + base_row + c]);
+                C_sh[idx] = sig * nv;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (s == 0u) {
+                for (int idx = int(lane); idx < M * 16; idx += 32) {
+                  const int m = idx >> 4;
+                  const int c = idx & 15;
+                  float sum = 0.0f;
+                  for (int st = 0; st < HC; ++st) sum += reinterpret_cast<threadgroup float*>(sg_scratch[st])[idx];
+                  Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
+                }
+              }
+            """
+    }
 
     private static let downBody = #"""
           const ushort lane = thread_index_in_simdgroup;
@@ -954,15 +1534,16 @@ private enum Qwen4ExpHCMegakernel {
 
     private static func kernel(
         key: Key, name: String, inputs: [String], outputs: [String],
-        constants: [(String, Int)], body: String
+        constants: [(String, Int)], body: String, header: String = mppHeader
     ) -> MLXFast.MLXFastKernel {
         lock.lock()
         if let k = cache[key] { lock.unlock(); return k }
         lock.unlock()
         let prefix = constants.map { "  constexpr int \($0.0) = \($0.1);\n" }.joined()
+        // METAL-ONLY: case 2. Qwen4Exp mHC megakernels require Metal (NAX or Metal 3 simdgroup_matrix); callers fall back when nil.
         let k = MLXFast.metalKernel(
             name: name, inputNames: inputs, outputNames: outputs,
-            source: prefix + body, header: mppHeader)
+            source: prefix + body, header: header)
         lock.lock()
         if let existing = cache[key] { lock.unlock(); return existing }
         cache[key] = k
@@ -979,7 +1560,6 @@ private enum Qwen4ExpHCMegakernel {
         hiddenSize: Int
     ) -> (MLXArray, MLXArray?)? {
         guard enabled, !CompiledDecodeTrace.isActive,
-            LaneQMM.available(),
             normalized.ndim == 3, normalized.dim(0) == 1,
             (1 ... 16).contains(normalized.dim(1)),
             normalized.dtype == .bfloat16,
@@ -991,13 +1571,90 @@ private enum Qwen4ExpHCMegakernel {
         let r = downWeight.dim(0)
         guard normalized.dim(2) == w,
             downWeight.shape == [r, w], upWeight.shape == [w, r],
-            w % 64 == 0, r % 32 == 0, hiddenSize % 16 == 0,
+            w % 64 == 0, r % 64 == 0, hiddenSize % 16 == 0,
             hcCount >= 1, hcCount <= 8
         else { return nil }
 
         let combines = injectWeight != nil
         let x2 = normalized.reshaped(m, w)
         let mb = mBuf(m)
+
+        if !LaneQMM.available() {
+            // Metal 3 (M1-M4) 2-launch BF16 megakernel: pure SIMD QMV at M=1, simdgroup_half8x8 MMA at M=2..16.
+            guard r <= 512, (w / 64) >= 16 else { return nil }
+            let skGrid = 4
+            if m == 1, hcCount <= 4 {
+                let totalTiles = combines ? (r / 4 + 1) : (r / 4)
+                let downK = kernel(
+                    key: Key(kind: combines ? 20 : 21, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: 0),
+                    name: "vmlx_qwen4_hc_m3qmv_d_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+                    inputs: ["X", "Wdown", "Winj"],
+                    outputs: ["ActPart", "InjPart"],
+                    constants: [
+                        ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                        ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                    ],
+                    body: m3DownBF16QMVBody, header: "")
+                let downOuts = downK(
+                    [x2, downWeight, injectWeight ?? downWeight],
+                    grid: (totalTiles * 128, skGrid, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[skGrid, r], [skGrid, hcCount]],
+                    outputDTypes: [.float32, .float32])
+                let upTGs = combines ? (hiddenSize / 4 + 1) : (hiddenSize / 4)
+                let upK = kernel(
+                    key: Key(kind: combines ? 22 : 23, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: 0),
+                    name: "vmlx_qwen4_hc_m3qmv_u_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+                    inputs: ["ActPart", "InjPart", "Wup", "Norm"],
+                    outputs: ["Out", "Inj"],
+                    constants: [
+                        ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                        ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                    ],
+                    body: m3UpBF16QMVBody, header: "")
+                let upOuts = upK(
+                    [downOuts[0], downOuts[1], upWeight, x2],
+                    grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                    outputShapes: [[1, hiddenSize], [1, hcCount]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                return (upOuts[0].reshaped(1, 1, hiddenSize), combines ? upOuts[1].reshaped(1, 1, hcCount) : nil)
+            }
+            let bm = m <= 8 ? 8 : 16
+            let skSG = 4
+            let totalTiles = combines ? (r / 16 + 1) : (r / 16)
+            let downK = kernel(
+                key: Key(kind: combines ? 30 : 31, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm),
+                name: "vmlx_qwen4_hc_m3mma_d_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["X", "Wdown", "Winj", "mbuf"],
+                outputs: ["ActPart", "InjPart"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                    ("SK_GRID", skGrid), ("SK_SG", skSG), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3DownMMABody(isQ8: false), header: m3Header)
+            let downOuts = downK(
+                [x2, downWeight, injectWeight ?? downWeight, mb],
+                grid: (totalTiles * 32 * skSG, skGrid, 1), threadGroup: (32 * skSG, 1, 1),
+                outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
+                outputDTypes: [.float32, .float32])
+            let upTGs = combines ? (hiddenSize / 16 + 1) : (hiddenSize / 16)
+            let upK = kernel(
+                key: Key(kind: combines ? 32 : 33, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm),
+                name: "vmlx_qwen4_hc_m3mma_u_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["ActPart", "InjPart", "Wup", "Norm", "mbuf"],
+                outputs: ["Out", "Inj"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3UpMMABody(isQ8: false), header: m3Header)
+            let upOuts = upK(
+                [downOuts[0], downOuts[1], upWeight, x2, mb],
+                grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                outputShapes: [[m, hiddenSize], [m, hcCount]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
+        }
+
         let rTiles = r / 16
         let totalTiles = combines ? (rTiles + 1) : rTiles
 
@@ -1008,7 +1665,7 @@ private enum Qwen4ExpHCMegakernel {
             let skGrid = 4
             let skSG = 4
             let downK = kernel(
-                key: Key(kind: combines ? 3 : 4, hc: hcCount, h: hiddenSize, r: r, sk: skGrid),
+                key: Key(kind: combines ? 3 : 4, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: 0),
                 name: "vmlx_qwen4_hc_dsk_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
                 inputs: ["X", "Wdown", "Winj", "mbuf"],
                 outputs: ["ActPart", "InjPart"],
@@ -1029,7 +1686,7 @@ private enum Qwen4ExpHCMegakernel {
             let hTiles = hiddenSize / 16
             let upTGs = combines ? (hTiles + 1) : hTiles
             let upK = kernel(
-                key: Key(kind: combines ? 5 : 6, hc: hcCount, h: hiddenSize, r: r, sk: skGrid),
+                key: Key(kind: combines ? 5 : 6, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: 0),
                 name: "vmlx_qwen4_hc_usk_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
                 inputs: ["ActPart", "InjPart", "Wup", "Norm", "mbuf"],
                 outputs: ["Out", "Inj"],
@@ -1050,7 +1707,7 @@ private enum Qwen4ExpHCMegakernel {
 
         let sk = 8
         let downK = kernel(
-            key: Key(kind: combines ? 0 : 1, hc: hcCount, h: hiddenSize, r: r, sk: sk),
+            key: Key(kind: combines ? 0 : 1, hc: hcCount, h: hiddenSize, r: r, sk: sk, extra: 0),
             name: "vmlx_qwen4_hc_down_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_sk\(sk)",
             inputs: ["X", "Wdown", "Winj", "mbuf"],
             outputs: ["Act", "Inj"],
@@ -1067,7 +1724,7 @@ private enum Qwen4ExpHCMegakernel {
         let inj: MLXArray? = combines ? downOuts[1].reshaped(1, m, hcCount) : nil
 
         let upK = kernel(
-            key: Key(kind: 2, hc: hcCount, h: hiddenSize, r: r, sk: 1),
+            key: Key(kind: 2, hc: hcCount, h: hiddenSize, r: r, sk: 1, extra: 0),
             name: "vmlx_qwen4_hc_up_hc\(hcCount)_h\(hiddenSize)_r\(r)",
             inputs: ["Act", "Wup", "Norm", "mbuf"],
             outputs: ["Out"],
@@ -1079,6 +1736,176 @@ private enum Qwen4ExpHCMegakernel {
             outputShapes: [[m, hiddenSize]], outputDTypes: [.bfloat16])[0]
             .reshaped(1, m, hiddenSize)
         return (mixed, inj)
+    }
+
+    /// 2-launch Q8 (`bits == 8`, `groupSize == 64`, `F16`/`BF16` scales, zero weight copy)
+    /// megakernel for all 81 mixers on `JANGHT2.3` (Metal 4 NAX on M5+, Metal 3 QMV/MMA on M1-M4).
+    static func callQuantized8(
+        normalized: MLXArray,
+        down: QuantizedLinear,
+        inject: QuantizedLinear?,
+        up: QuantizedLinear,
+        hcCount: Int,
+        hiddenSize: Int
+    ) -> (MLXArray, MLXArray?)? {
+        guard enabled, !CompiledDecodeTrace.isActive,
+            normalized.ndim == 3, normalized.dim(0) == 1,
+            (1 ... 16).contains(normalized.dim(1)),
+            normalized.dtype == .bfloat16,
+            (down as? LaneQuantizedLinear)?.laneTiled != true,
+            (up as? LaneQuantizedLinear)?.laneTiled != true,
+            down.mode == .affine, up.mode == .affine,
+            down.bits == 8, up.bits == 8,
+            down.groupSize == 64, up.groupSize == 64,
+            down.bias == nil, up.bias == nil,
+            down.weight.dtype == .uint32, up.weight.dtype == .uint32,
+            let downBiases = down.biases, let upBiases = up.biases,
+            (down.scales.dtype == .float16 || down.scales.dtype == .bfloat16),
+            downBiases.dtype == down.scales.dtype,
+            up.scales.dtype == down.scales.dtype,
+            upBiases.dtype == up.scales.dtype
+        else { return nil }
+
+        let m = normalized.dim(1)
+        let w = hcCount * hiddenSize
+        let r = down.weight.dim(0)
+        guard normalized.dim(2) == w,
+            down.weight.shape == [r, w / 4],
+            up.weight.shape == [w, r / 4],
+            w % 64 == 0, r % 64 == 0, r <= 512, (w / 64) >= 16,
+            hiddenSize % 16 == 0, hcCount >= 1, hcCount <= 8
+        else { return nil }
+
+        let combines = inject != nil
+        if let inj = inject {
+            guard (inj as? LaneQuantizedLinear)?.laneTiled != true,
+                inj.mode == .affine, inj.bits == 8, inj.groupSize == 64, inj.bias == nil,
+                inj.weight.dtype == .uint32, inj.weight.shape == [hcCount, w / 4],
+                inj.scales.dtype == down.scales.dtype,
+                inj.biases?.dtype == down.scales.dtype
+            else { return nil }
+        }
+
+        let x2 = normalized.reshaped(m, w)
+        let mb = mBuf(m)
+        let isF16 = down.scales.dtype == .float16
+        let sTag = isF16 ? "f16" : "bf16"
+        let sFlag = isF16 ? 1 : 0
+        let skGrid = 4
+        let injW = inject?.weight ?? down.weight
+        let injS = inject?.scales ?? down.scales
+        let injB = inject?.biases ?? downBiases
+
+        if m == 1, hcCount <= 4 {
+            let totalTiles = combines ? (r / 4 + 1) : (r / 4)
+            let downK = kernel(
+                key: Key(kind: combines ? 24 : 25, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
+                name: "vmlx_qwen4_hc_m3q8qmv_d_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+                inputs: ["X", "Wdown", "Sdown", "Bdown", "Winj", "Sinj", "Binj"],
+                outputs: ["ActPart", "InjPart"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3DownQ8QMVBody, header: "")
+            let downOuts = downK(
+                [x2, down.weight, down.scales, downBiases, injW, injS, injB],
+                grid: (totalTiles * 128, skGrid, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[skGrid, r], [skGrid, hcCount]],
+                outputDTypes: [.float32, .float32])
+            let upTGs = combines ? (hiddenSize / 4 + 1) : (hiddenSize / 4)
+            let upK = kernel(
+                key: Key(kind: combines ? 26 : 27, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
+                name: "vmlx_qwen4_hc_m3q8qmv_u_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+                inputs: ["ActPart", "InjPart", "Wup", "Sup", "Bup", "Norm"],
+                outputs: ["Out", "Inj"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3UpQ8QMVBody, header: "")
+            let upOuts = upK(
+                [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2],
+                grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                outputShapes: [[1, hiddenSize], [1, hcCount]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            return (upOuts[0].reshaped(1, 1, hiddenSize), combines ? upOuts[1].reshaped(1, 1, hcCount) : nil)
+        }
+        if !LaneQMM.available() {
+            let bm = m <= 8 ? 8 : 16
+            let skSG = 4
+            let totalTiles = combines ? (r / 16 + 1) : (r / 16)
+            let downK = kernel(
+                key: Key(kind: combines ? 34 : 35, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm * 2 + sFlag),
+                name: "vmlx_qwen4_hc_m3q8mma_d_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["X", "Wdown", "Sdown", "Bdown", "Winj", "Sinj", "Binj", "mbuf"],
+                outputs: ["ActPart", "InjPart"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                    ("SK_GRID", skGrid), ("SK_SG", skSG), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3DownMMABody(isQ8: true), header: m3Header)
+            let downOuts = downK(
+                [x2, down.weight, down.scales, downBiases, injW, injS, injB, mb],
+                grid: (totalTiles * 32 * skSG, skGrid, 1), threadGroup: (32 * skSG, 1, 1),
+                outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
+                outputDTypes: [.float32, .float32])
+            let upTGs = combines ? (hiddenSize / 16 + 1) : (hiddenSize / 16)
+            let upK = kernel(
+                key: Key(kind: combines ? 36 : 37, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm * 2 + sFlag),
+                name: "vmlx_qwen4_hc_m3q8mma_u_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["ActPart", "InjPart", "Wup", "Sup", "Bup", "Norm", "mbuf"],
+                outputs: ["Out", "Inj"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3UpMMABody(isQ8: true), header: m3Header)
+            let upOuts = upK(
+                [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2, mb],
+                grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                outputShapes: [[m, hiddenSize], [m, hcCount]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
+        }
+
+        // Metal 4 NAX 2-launch Q8 megakernel (M5+).
+        let skSG = 4
+        let totalTiles = combines ? (r / 16 + 1) : (r / 16)
+        let downK = kernel(
+            key: Key(kind: combines ? 10 : 11, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
+            name: "vmlx_qwen4_hc_q8dsk_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+            inputs: ["X", "Wdown", "Sdown", "Bdown", "Winj", "Sinj", "Binj", "mbuf"],
+            outputs: ["ActPart", "InjPart"],
+            constants: [
+                ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                ("SK_GRID", skGrid), ("SK_SG", skSG), ("COMBINES", combines ? 1 : 0),
+            ],
+            body: downQ8SplitKBody)
+        let downOuts = downK(
+            [x2, down.weight, down.scales, downBiases, injW, injS, injB, mb],
+            grid: (totalTiles * 32 * skSG, skGrid, 1), threadGroup: (32 * skSG, 1, 1),
+            outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
+            outputDTypes: [.float32, .float32])
+
+        let hTiles = hiddenSize / 16
+        let upTGs = combines ? (hTiles + 1) : hTiles
+        let upK = kernel(
+            key: Key(kind: combines ? 12 : 13, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
+            name: "vmlx_qwen4_hc_q8usk_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+            inputs: ["ActPart", "InjPart", "Wup", "Sup", "Bup", "Norm", "mbuf"],
+            outputs: ["Out", "Inj"],
+            constants: [
+                ("HC", hcCount), ("H", hiddenSize), ("R", r),
+                ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+            ],
+            body: upContractQ8SplitKBody)
+        let upOuts = upK(
+            [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2, mb],
+            grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+            outputShapes: [[m, hiddenSize], [m, hcCount]],
+            outputDTypes: [.bfloat16, .bfloat16])
+        return (upOuts[0].reshaped(1, m, hiddenSize), combines ? upOuts[1].reshaped(1, m, hcCount) : nil)
     }
 }
 
@@ -1130,29 +1957,48 @@ private final class Qwen4ExpGatedResidual: Module {
 
     func mix(_ hyper: MLXArray, normalizedInput: MLXArray? = nil) -> (MLXArray, MLXArray?) {
         let fullWidth = hcCount * hiddenSize
-        // Metal 4 NAX 2-kernel megakernel for all 81 BF16 mixers (including final readout `combines == false`),
-        // eliminating intermediate `[S, 8192]` DRAM writes and working with zero weight copy.
-        if !(mixDown is QuantizedLinear), !(mixUp is QuantizedLinear),
-            mixDown.bias == nil, mixUp.bias == nil,
-            (inject == nil || (!(inject! is QuantizedLinear) && inject!.bias == nil)),
-            hyper.ndim == 3, hyper.dim(0) == 1,
-            (hyper.dim(1) == 1
+        // 2-kernel megakernel (Metal 4 NAX on M5+, Metal 3 QMV/MMA on M1-M4) for all 81 BF16
+        // AND Q8 (g64) mixers (including final readout `combines == false`), eliminating
+        // intermediate `[S, 8192]` DRAM writes and working with zero weight copy.
+        let hcMegaScope =
+            hyper.ndim == 3 && hyper.dim(0) == 1
+            && (hyper.dim(1) == 1
                 || ((2 ... 16).contains(hyper.dim(1))
-                    && (DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope))),
-            RuntimeEnvironment.value("VMLX_MHC_CORRECTED_REPLAY") != "1",
-            !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcjoin"),
-            !CompiledDecodeTrace.isActive
-        {
-            let normalized = normalizedInput ?? norm(hyper)
-            if let mega = Qwen4ExpHCMegakernel.call(
-                normalized: normalized,
-                downWeight: mixDown.weight,
-                injectWeight: combines ? inject?.weight : nil,
-                upWeight: mixUp.weight,
-                hcCount: hcCount,
-                hiddenSize: hiddenSize)
+                    && (DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope)))
+            && RuntimeEnvironment.value("VMLX_MHC_CORRECTED_REPLAY") != "1"
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcjoin")
+            && !CompiledDecodeTrace.isActive
+        if hcMegaScope {
+            if !(mixDown is QuantizedLinear), !(mixUp is QuantizedLinear),
+                mixDown.bias == nil, mixUp.bias == nil,
+                (inject == nil || (!(inject! is QuantizedLinear) && inject!.bias == nil))
             {
-                return mega
+                let normalized = normalizedInput ?? norm(hyper)
+                if let mega = Qwen4ExpHCMegakernel.call(
+                    normalized: normalized,
+                    downWeight: mixDown.weight,
+                    injectWeight: combines ? inject?.weight : nil,
+                    upWeight: mixUp.weight,
+                    hcCount: hcCount,
+                    hiddenSize: hiddenSize)
+                {
+                    return mega
+                }
+            } else if let downQ = mixDown as? QuantizedLinear,
+                let upQ = mixUp as? QuantizedLinear,
+                (!combines || inject is QuantizedLinear)
+            {
+                let normalized = normalizedInput ?? norm(hyper)
+                if let mega = Qwen4ExpHCMegakernel.callQuantized8(
+                    normalized: normalized,
+                    down: downQ,
+                    inject: combines ? (inject as? QuantizedLinear) : nil,
+                    up: upQ,
+                    hcCount: hcCount,
+                    hiddenSize: hiddenSize)
+                {
+                    return mega
+                }
             }
         }
         let joinedVerifyProjection =
@@ -1334,7 +2180,9 @@ private final class Qwen4ExpGatedResidual: Module {
     private func injectWeightF32ForCompiledMix() -> MLXArray? {
         if !attemptedInjectWeightF32 {
             attemptedInjectWeightF32 = true
-            if let q = inject as? QuantizedLinear, type(of: q) == QuantizedLinear.self, q.mode == .affine,
+            if let q = inject as? QuantizedLinear,
+                (q as? LaneQuantizedLinear)?.laneTiled != true,
+                q.mode == .affine,
                 q.bias == nil, q.scales.dtype == .float16, let biases = q.biases, biases.dtype == .float16,
                 q.weight.dim(0) == hcCount
             {
@@ -3376,7 +4224,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             // cold or required-tool request cannot materialize a whole long
             // prompt's expert activations and vocabulary logits at once.
             let tokens = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
-            let step = windowSize ?? 512
+            let defaultStep = ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 ? 256 : 512
+            let step = windowSize ?? defaultStep
             let count = tokens.dim(1)
             let beganWithEmptyCache = CanonicalTextPrefillCheckpointReporter.isActive
                 && !cache.isEmpty
@@ -3499,7 +4348,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         setRopeDelta(prefixDelta + deltas.reshaped(-1)[0].item(Int.self), for: cache)
 
         let total = inputIds.dim(1)
-        let step = max(1, windowSize ?? 512)
+        let defaultStep = ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 ? 256 : 512
+        let step = max(1, windowSize ?? defaultStep)
         if total <= step {
             let headInput = textModel(
                 inputIds, embeddings: mergedEmbeddings, cache: cache,
@@ -3771,6 +4621,59 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         guard let lastLogits else { throw VLMError.processing("qwen4_exp empty media prompt") }
         return lastLogits
+    }
+
+    public var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? {
+        // Qwen4's 248,320 vocabulary stores all English, code, ASCII, math, and CJK tokens in
+        // `0 ..< 151,643` and all special/chat tokens in `248,044 ..< 248,077`. Slicing the
+        // drafter LM head to `[0 ..< 151,936) ∪ [248,000 ..< vocab)` (both 64-row aligned) skips
+        // 96,064 unused non-EN/ZH script rows (-38.7% draft head DRAM & topK cost) while the target
+        // still verifies the full 248,320 vocabulary losslessly.
+        guard vocabularySize >= 248_077,
+            let q = head as? QuantizedLinear,
+            q.mode == .affine, q.groupSize == 64, q.weight.dim(0) >= 248_064
+        else { return nil }
+        return (prefixCount: 151_936, suffixStart: 248_000)
+    }
+
+    public func projectToDraftSubsetLogits(
+        _ headInput: MLXArray, prefixCount: Int, suffixStart: Int
+    ) -> MLXArray? {
+        guard let q = head as? QuantizedLinear,
+            (head as? LaneQuantizedLinear)?.laneTiled != true
+        else { return nil }
+        let vocab = q.weight.dim(0)
+        guard prefixCount > 0, suffixStart > prefixCount, suffixStart < vocab else { return nil }
+        let prefix: MLXArray
+        let suffix: MLXArray
+        if let lane = head as? LaneQuantizedLinear, !lane.laneTiled {
+            let shared = LaneQMM.computeSharedXSum(headInput, group: lane.groupSize)
+            guard let p = lane.callRowSlice(headInput, range: 0 ..< prefixCount, sharedXSum: shared),
+                let s = lane.callRowSlice(headInput, range: suffixStart ..< vocab, sharedXSum: shared)
+            else { return nil }
+            prefix = p
+            suffix = s
+        } else if let m3 = head as? Metal3QuantizedLinear {
+            guard let p = m3.callRowSlice(headInput, range: 0 ..< prefixCount),
+                let s = m3.callRowSlice(headInput, range: suffixStart ..< vocab)
+            else { return nil }
+            prefix = p
+            suffix = s
+        } else {
+            prefix = quantizedMM(
+                headInput, q.weight[0 ..< prefixCount],
+                scales: q.scales[0 ..< prefixCount], biases: q.biases?[0 ..< prefixCount],
+                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: .affine)
+            suffix = quantizedMM(
+                headInput, q.weight[suffixStart ..< vocab],
+                scales: q.scales[suffixStart ..< vocab], biases: q.biases?[suffixStart ..< vocab],
+                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: .affine)
+        }
+        var logits = concatenated([prefix, suffix], axis: -1)
+        if let computeDType = config.declaredComputeDType, logits.dtype != computeDType {
+            logits = logits.asType(computeDType)
+        }
+        return logits
     }
 
     public func projectToLogits(_ headInput: MLXArray) -> MLXArray {
@@ -4348,25 +5251,31 @@ extension Qwen4Exp: DFlash2TreeVerifyModel {
     }
 }
 
-/// Qwen4-35B-A3B's DFlash2 drafter was trained at `block_size = 8`. Drafting OOD width `16`
-/// degrades bidirectional block attention on early positions (`accLen: 3.60 -> 2.77` measured on
-/// M5 Ultra). In tree mode, we cap the drafter lattice to `8` (100% in-distribution!) while
-/// verifying a 16-node branching tree on JANGHT (only +0.7 ms over w=8 on M5 Ultra, strictly
-/// dominating w=8/w=12 and eliminating probe churn) or `[8, 12]` on 4-bit/6-bit resident affine
-/// routed bundles where 16 rows stream 2× more expert bytes. With trees disabled
-/// (`VMLX_DFLASH2_TREE=0`), the linear-chain ladder stays `[5, 8]`.
+/// Qwen4-35B-A3B's DFlash2 drafter was trained at `block_size = 8`. In linear-chain mode, drafting
+/// OOD width `16` degrades early positions (`accLen: 3.60 -> 2.77` on M5 Ultra). In tree mode with
+/// best-first lattice search, capping the lattice at `12` preserves early-position top-K candidates
+/// while unlocking depths 8..11 (+20.3 tok/s on JANGHT3.0 easy_code and +24.0 tok/s on JANG_4M
+/// easy_code on M5 Ultra; +4.7-5.4 tok/s on prose). On M5+ NAX, 4-bit resident affine bundles use
+/// `[16]` because `Qwen4ExpGroupedAffineMoE` makes 16-row verify beat 12-row on every probe across
+/// both M5 Max and M5 Ultra; 6-bit uses `[8, 12]`. Non-NAX (M1-M4) keeps an adaptive ladder.
 extension Qwen4Exp: DFlash2WidthLadderPolicy {
-    public var dflash2TreeLatticeMaxBlockSize: Int? { 8 }
+    public var dflash2TreeLatticeMaxBlockSize: Int? { 12 }
     public var dflash2WidthLadder: [Int] {
         if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" {
             return [5, 8]
         }
-        guard usesResidentNativeAffineRoutedExperts else { return [16] }
+        let hasNAX = LaneQMM.available()
+        guard usesResidentNativeAffineRoutedExperts else {
+            return hasNAX ? [16] : [4, 8, 12, 16]
+        }
         let bits = (textModel.layers.first?.mlp.switchMLP as? Module)?
             .leafModules().flattened()
             .compactMap { $0.1 as? QuantizedSwitchLinear }
             .first?.bits ?? 4
-        return bits <= 4 ? [12] : [8]
+        if !hasNAX {
+            return bits <= 4 ? [4, 8, 12] : [4, 8]
+        }
+        return bits <= 4 ? [16] : [8, 12]
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }

@@ -79,6 +79,10 @@ public enum DFlash2Loader {
         } catch {
             throw DFlash2LoadError.weightUpdateFailed(error)
         }
+        // Drop the raw safetensors dictionary BEFORE in-place 4-bit quantization so the
+        // BF16 weights (~754 MiB on Qwen4-35B-A3B DFlash2) are released as soon as each
+        // module replaces its weight tensor, avoiding a +754 MiB peak `phys_footprint` spike.
+        weights.removeAll(keepingCapacity: false)
 
         // The bf16 release runs quantized in the reference runtime: the
         // reference runtime recipe's "Draft quantization enabled" is `nn.quantize(draft,
@@ -106,6 +110,9 @@ public enum DFlash2Loader {
         }
 
         MLX.eval(model)
+        if !alreadyQuantized && !quantOptOut {
+            Memory.clearCache()
+        }
         return model
     }
 

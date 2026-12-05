@@ -124,7 +124,12 @@ extension LaneQMM {
     nonisolated(unsafe) private static var availability: Bool?
 
     /// Metal 4 tensor ops compile here and give the right answer (checked once per process).
+    /// Set `VMLX_EMULATE_NO_NAX=1` to force the Metal 3 (`M1`–`M4`) non-NAX path on M5+ hardware
+    /// for emulation testing and regression verification.
     public static func available() -> Bool {
+        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
+            return false
+        }
         lock.lock()
         if let a = availability {
             lock.unlock()
@@ -366,19 +371,24 @@ extension LaneQMM {
         return SharedXSum(x2: x2, xs: xs, mdims: mdims, lead: lead, m: m, mp: mp, group: group)
     }
 
-    /// Fused `silu(gate(x)) * up(x)` in 1 `xsum` + 1 Metal 4 NAX launch with ZERO weight copy
-    /// and ZERO intermediate gate/up DRAM writes. Returns `nil` if ineligible.
+    /// Fused `silu(gate(x)) * up(x)` in 1 `xsum` + 1 Metal 4 NAX launch (4/6/8-bit) or 1 Metal 3
+    /// `simdgroup_half8x8` launch on M1-M4 with ZERO weight copy and ZERO intermediate gate/up DRAM writes.
     public static func fusedGateUpSwiGLU(
         _ x: MLXArray, gate: Linear, up: Linear
     ) -> MLXArray? {
+        if !available() {
+            return Metal3LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up)
+        }
         guard x.dtype == .bfloat16,
             let g = gate as? LaneQuantizedLinear,
             let u = up as? LaneQuantizedLinear,
             !g.laneTiled, !u.laneTiled,
             g.bias == nil, u.bias == nil,
-            g.bits == u.bits, (g.bits == 8 || g.bits == 4),
+            g.bits == u.bits, (g.bits == 8 || g.bits == 6 || g.bits == 4),
             g.laneGroup == u.laneGroup,
-            (g.bits == 4 || (g.bits == 8 && direct8Enabled && (g.laneGroup == 64 || g.laneGroup == 128))),
+            (g.bits == 4
+                || (g.bits == 6 && g.laneGroup == 64)
+                || (g.bits == 8 && direct8Enabled && (g.laneGroup == 64 || g.laneGroup == 128))),
             let gSBT = g.laneSBT, let uSBT = u.laneSBT,
             gSBT.dtype == uSBT.dtype
         else { return nil }
@@ -398,12 +408,14 @@ extension LaneQMM {
         let isF16 = gSBT.dtype == .float16
         guard let shared = computeSharedXSum(x, group: g.laneGroup) else { return nil }
 
+        let variantId: UInt8 = g.bits == 8 ? 7 : (g.bits == 6 ? 10 : 6)
+        let variantStr = g.bits == 8 ? "guswiglu8" : (g.bits == 6 ? "guswiglu6" : "guswiglu4")
         let key = KernelKey(
-            variant: g.bits == 8 ? 7 : 6, scaleMode: isF16 ? 1 : 0, tmr: tmr, n: n, k: k, sk: sk,
+            variant: variantId, scaleMode: isF16 ? 1 : 0, tmr: tmr, n: n, k: k, sk: sk,
             gs: g.laneGroup, edge: edge, bits: g.bits, tiled: false, skg: 0, srep: 0)
         let kExec = cachedKernel(
             key: key,
-            variantName: (g.bits == 8 ? "guswiglu8" : "guswiglu4") + (isF16 ? "_f16" : ""),
+            variantName: variantStr + (isF16 ? "_f16" : ""),
             inputs: ["X", "XS", "Wg", "SBg", "Wu", "SBu", "mdims"],
             outputs: ["Y"],
             constants: {
@@ -413,7 +425,7 @@ extension LaneQMM {
                 ]
             },
             body: {
-                let raw = g.bits == 8 ? gateUpSwiGLU8Source : gateUpSwiGLU4Source
+                let raw = g.bits == 8 ? gateUpSwiGLU8Source : (g.bits == 6 ? gateUpSwiGLU6Source : gateUpSwiGLU4Source)
                 return isF16 ? halfPackedScales(raw) : raw
             })
         let y = kExec(
@@ -424,18 +436,23 @@ extension LaneQMM {
     }
 
     /// Dual sibling projections `(first(x), second(x))` sharing 1 `xsum` and 1 Metal 4 NAX launch
-    /// with ZERO weight copy. Returns `nil` if ineligible.
+    /// (4/6/8-bit) or 1 Metal 3 `simdgroup_half8x8` launch on M1-M4 with ZERO weight copy.
     public static func fusedDual(
         _ x: MLXArray, first: Linear, second: Linear
     ) -> (MLXArray, MLXArray)? {
+        if !available() {
+            return Metal3LaneQMM.fusedDual(x, first: first, second: second)
+        }
         guard x.dtype == .bfloat16,
             let a = first as? LaneQuantizedLinear,
             let b = second as? LaneQuantizedLinear,
             !a.laneTiled, !b.laneTiled,
             a.bias == nil, b.bias == nil,
-            a.bits == b.bits, (a.bits == 8 || a.bits == 4),
+            a.bits == b.bits, (a.bits == 8 || a.bits == 6 || a.bits == 4),
             a.laneGroup == b.laneGroup,
-            (a.bits == 4 || (a.bits == 8 && direct8Enabled && (a.laneGroup == 64 || a.laneGroup == 128))),
+            (a.bits == 4
+                || (a.bits == 6 && a.laneGroup == 64)
+                || (a.bits == 8 && direct8Enabled && (a.laneGroup == 64 || a.laneGroup == 128))),
             let aSBT = a.laneSBT, let bSBT = b.laneSBT,
             aSBT.dtype == bSBT.dtype
         else { return nil }
@@ -458,12 +475,14 @@ extension LaneQMM {
         let isF16 = aSBT.dtype == .float16
         guard let shared = computeSharedXSum(x, group: a.laneGroup) else { return nil }
 
+        let variantId: UInt8 = a.bits == 8 ? 9 : (a.bits == 6 ? 11 : 8)
+        let variantStr = a.bits == 8 ? "dual8" : (a.bits == 6 ? "dual6" : "dual4")
         let key = KernelKey(
-            variant: a.bits == 8 ? 9 : 8, scaleMode: isF16 ? 1 : 0, tmr: tmr, n: n0, k: k, sk: sk,
+            variant: variantId, scaleMode: isF16 ? 1 : 0, tmr: tmr, n: n0, k: k, sk: sk,
             gs: a.laneGroup, edge: edge, bits: a.bits, tiled: false, skg: n1, srep: 0)
         let kExec = cachedKernel(
             key: key,
-            variantName: (a.bits == 8 ? "dual8" : "dual4") + (isF16 ? "_f16" : ""),
+            variantName: variantStr + (isF16 ? "_f16" : ""),
             inputs: ["X", "XS", "W0", "SB0", "W1", "SB1", "mdims"],
             outputs: ["Y0", "Y1"],
             constants: {
@@ -473,7 +492,7 @@ extension LaneQMM {
                 ]
             },
             body: {
-                let raw = a.bits == 8 ? dual8Source : dual4Source
+                let raw = a.bits == 8 ? dual8Source : (a.bits == 6 ? dual6Source : dual4Source)
                 return isF16 ? halfPackedScales(raw) : raw
             })
         let outs = kExec(
@@ -561,6 +580,12 @@ extension LaneQMM {
         if fresh { installedDrafters[id] = InstalledModule(module) }
         lock.unlock()
         guard fresh else { return }
+        if !available() {
+            let count = Metal3LaneQMM.install(model: module)
+            RuntimeDiagnostics.write(Data(
+                "[Metal3LaneQMM] drafter wrapped=\(count) (0 MiB SBt)\n".utf8))
+            return
+        }
         let report = install(model: module, tile: true, untiledMinRows: minRows)
         RuntimeDiagnostics.write(Data(
             "[LaneQMM] drafter lane=\(report.lane) tiled=\(report.tiled) skipped=\(report.skipped)\n".utf8))
@@ -593,6 +618,14 @@ extension LaneQMM {
         if fresh { installedTargets[id] = InstalledModule(module) }
         lock.unlock()
         guard fresh else { return }
+        if !available() {
+            let count = Metal3LaneQMM.install(model: module)
+            if ProcessInfo.processInfo.environment["VMLX_LANE_QMM_LOG"] == "1" {
+                RuntimeDiagnostics.write(Data(
+                    "[Metal3LaneQMM] DFlash2 target: \(count) projections (0 MiB SBt)\n".utf8))
+            }
+            return
+        }
         let start = Date()
         // Tiling policy. Several Swift S=1 paths read projection weights directly into their own fused
         // kernels (Qwen35 GDN: the fused in_proj_qkv/z/b/a decode projection and the compiled out_proj tail),
@@ -858,6 +891,62 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             threadGroup: (32 * sk, 1, 1), outputShapes: [[shared.m, n]], outputDTypes: [.bfloat16])[0]
             .reshaped(shared.lead + [n])
         if let bias { y = y + bias }
+        return y
+    }
+
+    /// Execute on a row slice `range` (`lo ..< hi`, both multiples of `LaneQMM.nt == 32`) of the
+    /// output projection without copying weights. Used for lossless active-vocabulary drafter LM
+    /// head subsetting.
+    public func callRowSlice(
+        _ x: MLXArray, range: Range<Int>, sharedXSum: LaneQMM.SharedXSum? = nil
+    ) -> MLXArray? {
+        let lo = range.lowerBound
+        let hi = range.upperBound
+        let sliceN = hi - lo
+        guard sliceN > 0, lo >= 0, hi <= weight.dim(0),
+            lo % LaneQMM.nt == 0, hi % LaneQMM.nt == 0,
+            !laneTiled, x.dtype == .bfloat16
+        else { return nil }
+        let wSlice = weight[lo ..< hi]
+        var y: MLXArray
+        if let shared = sharedXSum, shared.group == laneGroup,
+            shared.m <= LaneQMM.maxRows, shared.m >= laneUntiledMinRows
+        {
+            let block = shared.mp <= LaneQMM.rowBlock ? shared.mp : LaneQMM.rowBlock
+            let edge = shared.mp % block != 0 ? 1 : 0
+            let k = shared.x2.dim(-1)
+            let resolved = LaneQMM.resolveKernels(
+                n: sliceN, k: k, bits: bits, group: laneGroup, tiled: false,
+                useDirectScales: laneSBT == nil,
+                isFloat16Scales: (laneSBT?.dtype ?? scales.dtype) == .float16,
+                scaleGroup: groupSize, block: block, edge: edge)
+            let args: [MLXArray]
+            if let laneSBT {
+                args = [shared.x2, shared.xs, wSlice, laneSBT[0..., lo ..< hi, 0...], shared.mdims]
+            } else {
+                args = [
+                    shared.x2, shared.xs, wSlice, scales[lo ..< hi], biases![lo ..< hi],
+                    shared.mdims,
+                ]
+            }
+            y = resolved.main(
+                args,
+                grid: (
+                    ((sliceN + LaneQMM.nt - 1) / LaneQMM.nt) * 32 * resolved.sk,
+                    (shared.mp + block - 1) / block, 1
+                ),
+                threadGroup: (32 * resolved.sk, 1, 1),
+                outputShapes: [[shared.m, sliceN]], outputDTypes: [.bfloat16])[0]
+                .reshaped(shared.lead + [sliceN])
+        } else {
+            y = quantizedMM(
+                x, wSlice, scales: scales[lo ..< hi], biases: biases?[lo ..< hi],
+                transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        }
+        if let bias { y = y + bias[lo ..< hi] }
+        if !Self.propagatePromotedOutput, y.dtype != x.dtype {
+            y = y.asType(x.dtype)
+        }
         return y
     }
 

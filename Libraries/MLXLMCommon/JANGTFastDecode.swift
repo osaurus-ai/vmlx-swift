@@ -646,6 +646,298 @@ public enum JANGTFastDecode {
             outputShapes: [[rows * slots, n]], outputDTypes: [.float32])[0]
     }
 
+    /// Wave 4 zero-pack inline-H128 trellis gate/up + sequential register-lean dot + H32 output
+    /// rotation directly to FP16/FP32 (`kin == 2048`, `R <= 4`). Eliminates the 1-TG `packRows1`
+    /// launch + serial barrier + 3 pack DRAM buffers on all 40 layers, halves live accumulators by
+    /// running gate then up sequentially against TG SRAM `xq_sh`, and halves hidden DRAM when
+    /// `outputDType == .float16`.
+    static func gateUpH32InlineSource(
+        kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, limit: Float,
+        activation: JANGTActivation, halfOutput: Bool
+    ) -> String {
+        let o = 4
+        let (mu0, mu1, isd0, isd1) = stats(k)
+        let pl = JANGTCode.laneBits(k)
+        let nb = kin / 512
+        let nw = nwin(k, l)
+        func seqLoop(ptr: String, acc: String) -> String {
+            let decl = (0 ..< o).map { "uint w\($0)[\(nw)];" }.joined(separator: " ")
+            let loads = (0 ..< o).map {
+                chunkLoads(k, l, ptr: ptr, dst: "w\($0)", r: $0, w: words, off: "0")
+            }.joined(separator: " ")
+            var rows: [String] = []
+            for r in 0 ..< o {
+                let wWords = (0 ..< nw).map { "w\(r)[\($0)]" }
+                rows.append(
+                    "{ half2 a_ = half2(0.0h); { \(realign(k, l, wWords)) \(tdot(k, l, acc: "a_", xh: "xh")) } "
+                        + "\(acc)[\(r)] = fma(float(a_.x), x0, \(acc)[\(r)]); "
+                        + "\(acc)[\(r)] = fma(float(a_.y), x1, \(acc)[\(r)]); }")
+            }
+            return """
+                {
+                  \(decl)
+                  const threadgroup uint4* xq4 = reinterpret_cast<const threadgroup uint4*>(xq_sh) + lane * 2u;
+                  const threadgroup float* xinv_p = xinv_sh + lane;
+                  const device uint32_t* p = \(ptr);
+                  for (uint b = 0; b < \(nb)u; ++b) {
+                    \(loads.replacingOccurrences(of: ptr, with: "p"))
+                    const uint4 q0 = xq4[0], q1 = xq4[1];
+                    half2 xh[8] = {as_type<half2>(q0.x), as_type<half2>(q0.y), as_type<half2>(q0.z), as_type<half2>(q0.w),
+                                   as_type<half2>(q1.x), as_type<half2>(q1.y), as_type<half2>(q1.z), as_type<half2>(q1.w)};
+                    const float xi = xinv_p[0]; const float x0 = xi * ISD0, x1 = xi * ISD1;
+                    \(rows.joined(separator: "\n        "))
+                    xq4 += 64u; xinv_p += 32u; p += \(pl)u;
+                  }
+                }
+                """
+        }
+        let gLoop = seqLoop(ptr: "wp", acc: "a")
+        let uLoop = seqLoop(ptr: "up", acc: "a")
+        let gOutl = outliers == 0 ? "" : "\n    if (lane < \(outliers)u) { int c = ocol[(size_t)e * \(outliers)u + lane];"
+            + "\n      if (c >= 0) { float xo = float(x[(size_t)t * \(kin)u + uint(c)]);"
+            + "\n        \(unroll) for (uint r = 0; r < \(o)u; r++)"
+            + "\n          a[r] += xo * float(woutg[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / sg[(size_t)e * \(n)u + row0 + r]; } }"
+        let uOutl = outliers == 0 ? "" : "\n    if (lane < \(outliers)u) { int c = ocol[(size_t)e * \(outliers)u + lane];"
+            + "\n      if (c >= 0) { float xo = float(x[(size_t)t * \(kin)u + uint(c)]);"
+            + "\n        \(unroll) for (uint r = 0; r < \(o)u; r++)"
+            + "\n          a[r] += xo * float(woutu[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / su_[(size_t)e * \(n)u + row0 + r]; } }"
+        let value = activation.metalValue(g: "gg", u: "uu")
+        let storeExpr = halfOutput
+            ? "half(metal::clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f))"
+            : "(v * 0.17677669529663687f)"
+        let blocksPerSG = (kin / 128) / 8  // 16 H128 blocks / 8 SGs = 2 blocks per SG for kin=2048
+        return "\n" + [
+            "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
+            "    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
+            "    uint block = threadgroup_position_in_grid.z;",
+            "    uint row0 = block * 32u + sgi * \(o)u; uint ts = threadgroup_position_in_grid.y;",
+            "    uint t = ts / KS; uint e = idx[ts];",
+            "    // Cooperative inline H128 pack across all 8 simdgroups (zero packRows1 launch!).",
+            "    threadgroup float tv_sh[\(kin)];",
+            "    threadgroup uint xq_sh[\(kin / 2)];",
+            "    threadgroup float xinv_sh[\(kin / 16)];",
+            "    threadgroup float red_sh[\(nb * 2)];",
+            "    \(unroll) for (uint hb = 0; hb < \(blocksPerSG)u; ++hb) {",
+            "      const uint base = (sgi * \(blocksPerSG)u + hb) * 128u + lane * 4u;",
+            "      float w4[4];",
+            "      \(unroll) for (uint i = 0; i < 4u; ++i) w4[i] = float(x[(size_t)t * \(kin)u + base + i]) * signs[base + i];",
+            "      { float a0 = w4[0], b0 = w4[1]; w4[0] = a0 + b0; w4[1] = a0 - b0; a0 = w4[2]; b0 = w4[3]; w4[2] = a0 + b0; w4[3] = a0 - b0; }",
+            "      { float a0 = w4[0], b0 = w4[2]; w4[0] = a0 + b0; w4[2] = a0 - b0; a0 = w4[1]; b0 = w4[3]; w4[1] = a0 + b0; w4[3] = a0 - b0; }",
+            "      for (uint d = 1; d < 32u; d <<= 1) {",
+            "        bool upper = (lane & d) != 0u;",
+            "        \(unroll) for (uint i = 0; i < 4u; ++i) { float o_ = simd_shuffle_xor(w4[i], d); w4[i] = upper ? (o_ - w4[i]) : (w4[i] + o_); }",
+            "      }",
+            "      \(unroll) for (uint i = 0; i < 4u; ++i) tv_sh[base + i] = w4[i] * 0.08838834764831845f;",
+            "    }",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    if (sgi < \(nb)u) {",
+            "      float xt[16];",
+            "      \(unroll) for (uint i = 0; i < 16u; ++i) xt[i] = tv_sh[sgi * 512u + lane * 16u + i];",
+            "      float xm = 0.0f;",
+            "      \(unroll) for (uint i = 0; i < 16u; ++i) xm = metal::max(xm, metal::abs(xt[i]));",
+            "      float xs = xm > 1024.0f ? metal::exp2(-metal::ceil(metal::log2(xm * (1.0f / 1024.0f)))) : 1.0f;",
+            "      float se = 0.0f, so = 0.0f;",
+            "      const uint c = sgi * 32u + lane;",
+            "      \(unroll) for (uint i = 0; i < 8u; ++i) {",
+            "        half2 h_ = half2(half(xt[2u * i] * xs), half(xt[2u * i + 1u] * xs));",
+            "        xq_sh[c * 8u + i] = as_type<uint>(h_); se += xt[2u * i]; so += xt[2u * i + 1u];",
+            "      }",
+            "      xinv_sh[c] = 1.0f / xs;",
+            "      se = simd_sum(se); so = simd_sum(so);",
+            "      if (lane == 0u) { red_sh[sgi * 2u] = se; red_sh[sgi * 2u + 1u] = so; }",
+            "    }",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    float SE = 0.0f, SO = 0.0f;",
+            "    \(unroll) for (uint b = 0; b < \(nb)u; ++b) { SE += red_sh[b * 2u]; SO += red_sh[b * 2u + 1u]; }",
+            "    const float cst = \(lit(mu0)) * ISD0 * SE + \(lit(mu1)) * ISD1 * SO;",
+            "    const uint lb = lane * \(pl)u; const uint sh = lb & 31u; (void)sh;",
+            "    const device uint32_t* wp = wg + ((size_t)e * \(n)u + row0) * \(words)u + (lb >> 5);",
+            "    const device uint32_t* up = wu + ((size_t)e * \(n)u + row0) * \(words)u + (lb >> 5);",
+            "    float a[\(o)];",
+            "    \(unroll) for (uint r = 0; r < \(o)u; ++r) a[r] = 0.0f;",
+            "    \(gLoop)",
+            "    \(gOutl)",
+            "    float G[\(o)];",
+            "    \(unroll) for (uint r = 0; r < \(o)u; ++r) G[r] = simd_sum(a[r]);",
+            "    \(unroll) for (uint r = 0; r < \(o)u; ++r) a[r] = 0.0f;",
+            "    \(uLoop)",
+            "    \(uOutl)",
+            "    float U[\(o)];",
+            "    \(unroll) for (uint r = 0; r < \(o)u; ++r) U[r] = simd_sum(a[r]);",
+            "    threadgroup float h32[32];",
+            "    if (lane == 0u) {",
+            "      \(unroll) for (uint r = 0; r < \(o)u; ++r) {",
+            "        float gg = (G[r] - cst) * sg[(size_t)e * \(n)u + row0 + r];",
+            "        float uu = (U[r] - cst) * su_[(size_t)e * \(n)u + row0 + r];",
+            "        \(clamp(limit))",
+            "        h32[sgi * \(o)u + r] = \(value);",
+            "      }",
+            "    }",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    if (sgi == 0u) {",
+            "      float v = h32[lane];",
+            "      for (ushort stage = 1; stage < 32; stage <<= 1) {",
+            "        float other = simd_shuffle_xor(v, stage);",
+            "        v = (lane & stage) ? (other - v) : (v + other);",
+            "      }",
+            "      out[(size_t)ts * \(n)u + block * 32u + lane] = \(storeExpr);",
+            "    }",
+            "    ",
+        ].joined(separator: "\n")
+    }
+
+    public static func gateUpH32InlineGroup(
+        _ x2: MLXArray, ids: MLXArray, gate: JANGTProjection, up: JANGTProjection, signs: MLXArray,
+        limit: Float, activation: JANGTActivation, outputDType: DType = .float16
+    ) -> MLXArray {
+        let rows = x2.dim(0), kin = x2.dim(1), slots = ids.dim(1)
+        let n = gate.outputs, words = gate.words, outliers = gate.outlierColumns
+        let xdt = JANGTKernels.metalType(x2.dtype)
+        let halfOut = outputDType == .float16
+        let odtTag = halfOut ? "f16" : "f32"
+        var inputs: [MLXArray] = [
+            x2, signs, ids.flattened().asType(.uint32), gate.packed, gate.scale, up.packed, up.scale,
+        ]
+        if outliers > 0 { inputs += [gate.outlierColumnIndices, gate.outlierWeights, up.outlierWeights] }
+        let name = "jtf4_guh32_inl_k\(kin)_n\(n)_K\(kname(gate.k))_o\(outliers)_w\(words)_\(xdt)_\(odtTag)"
+            + "\(actTag(activation, limit: limit))_O4_G8"
+        let kernel = compile(
+            Kernel(
+                name: name,
+                inputs: ["x", "signs", "idx", "wg", "sg", "wu", "su_"]
+                    + (outliers > 0 ? ["ocol", "woutg", "woutu"] : []),
+                outputs: ["out"],
+                source: gateUpH32InlineSource(
+                    kin: kin, n: n, k: gate.k, l: JANGTCode.stateBits, outliers: outliers, words: words,
+                    limit: limit, activation: activation, halfOutput: halfOut)),
+            name: name)
+        return kernel(
+            inputs, template: [("KS", slots)], grid: (256, rows * slots, n / 32), threadGroup: (256, 1, 1),
+            outputShapes: [[rows * slots, n]], outputDTypes: [halfOut ? .float16 : .float32])[0]
+    }
+
+    /// Wave 4 zero-pack inline-H128 trellis down (`kin == 512`, `slots == 8`, `tpg = 128`, direct
+    /// output dtype). Eliminates `packRows1(h, rowExperts:)`, cuts `tpg` from `512` to `128`, and
+    /// writes `bfloat16`/`float16` directly without a trailing cast launch.
+    static func downCombinedInlineSource(
+        kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, slots: Int, odt: String
+    ) -> String {
+        let o = 4
+        let psg = 4
+        let perSG = slots / psg
+        let (mu0, mu1, isd0, isd1) = stats(k)
+        let pl = JANGTCode.laneBits(k)
+        let nw = nwin(k, l)
+        let decl = (0 ..< o).map { "uint wd\($0)[\(nw)];" }.joined(separator: " ")
+        let loads = (0 ..< o).map {
+            chunkLoads(k, l, ptr: "wp", dst: "wd\($0)", r: $0, w: words, off: "0")
+        }.joined(separator: " ")
+        var rows: [String] = []
+        for r in 0 ..< o {
+            let wWords = (0 ..< nw).map { "wd\(r)[\($0)]" }
+            rows.append(
+                "{ half2 a_ = half2(0.0h); { \(realign(k, l, wWords)) \(tdot(k, l, acc: "a_", xh: "xh")) } "
+                    + "d[\(r)] = fma(float(a_.x), x0, d[\(r)]); d[\(r)] = fma(float(a_.y), x1, d[\(r)]); }")
+        }
+        let outl = outliers == 0 ? "" : "\n      if (lane < \(outliers)u) { int c_ = ocol[(size_t)e * \(outliers)u + lane];"
+            + "\n        if (c_ >= 0) { float ho = float(h[(size_t)ts * \(kin)u + uint(c_)]);"
+            + "\n          \(unroll) for (uint r = 0; r < \(o)u; ++r) d[r] += ho * float(wout[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / sd[(size_t)e * \(n)u + row0 + r]; } }"
+        return "\n" + [
+            "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
+            "    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
+            "    uint row0 = threadgroup_position_in_grid.z * \(o)u; uint t = threadgroup_position_in_grid.y;",
+            "    const uint lb = lane * \(pl)u; const uint sh = lb & 31u; (void)sh;",
+            "    threadgroup float tv_sg[\(psg)][512];",
+            "    threadgroup uint xq_sg[\(psg)][256];",
+            "    threadgroup float xinv_sg[\(psg)][32];",
+            "    threadgroup float sg_buf[\(psg)][\(o)];",
+            "    float total[\(o)] = {0.0f, 0.0f, 0.0f, 0.0f};",
+            "    for (uint j = 0; j < \(perSG)u; ++j) {",
+            "      uint sl = sg * \(perSG)u + j;",
+            "      uint ts = t * \(slots)u + sl;",
+            "      uint e = idx[ts];",
+            "      const device float* sv = signs + (size_t)e * 512u;",
+            "      \(unroll) for (uint hb = 0; hb < 4u; ++hb) {",
+            "        const uint base = hb * 128u + lane * 4u;",
+            "        float w4[4];",
+            "        \(unroll) for (uint i = 0; i < 4u; ++i) w4[i] = float(h[(size_t)ts * 512u + base + i]) * sv[base + i];",
+            "        { float a0 = w4[0], b0 = w4[1]; w4[0] = a0 + b0; w4[1] = a0 - b0; a0 = w4[2]; b0 = w4[3]; w4[2] = a0 + b0; w4[3] = a0 - b0; }",
+            "        { float a0 = w4[0], b0 = w4[2]; w4[0] = a0 + b0; w4[2] = a0 - b0; a0 = w4[1]; b0 = w4[3]; w4[1] = a0 + b0; w4[3] = a0 - b0; }",
+            "        for (uint dd = 1; dd < 32u; dd <<= 1) {",
+            "          bool upper = (lane & dd) != 0u;",
+            "          \(unroll) for (uint i = 0; i < 4u; ++i) { float o_ = simd_shuffle_xor(w4[i], dd); w4[i] = upper ? (o_ - w4[i]) : (w4[i] + o_); }",
+            "        }",
+            "        \(unroll) for (uint i = 0; i < 4u; ++i) tv_sg[sg][base + i] = w4[i] * 0.08838834764831845f;",
+            "      }",
+            "      simdgroup_barrier(mem_flags::mem_threadgroup);",
+            "      float xt[16];",
+            "      \(unroll) for (uint i = 0; i < 16u; ++i) xt[i] = tv_sg[sg][lane * 16u + i];",
+            "      float xm = 0.0f;",
+            "      \(unroll) for (uint i = 0; i < 16u; ++i) xm = metal::max(xm, metal::abs(xt[i]));",
+            "      float xs = xm > 1024.0f ? metal::exp2(-metal::ceil(metal::log2(xm * (1.0f / 1024.0f)))) : 1.0f;",
+            "      float se = 0.0f, so = 0.0f;",
+            "      \(unroll) for (uint i = 0; i < 8u; ++i) {",
+            "        half2 h_ = half2(half(xt[2u * i] * xs), half(xt[2u * i + 1u] * xs));",
+            "        xq_sg[sg][lane * 8u + i] = as_type<uint>(h_); se += xt[2u * i]; so += xt[2u * i + 1u];",
+            "      }",
+            "      xinv_sg[sg][lane] = 1.0f / xs;",
+            "      se = simd_sum(se); so = simd_sum(so);",
+            "      const float cst = \(lit(mu0)) * ISD0 * se + \(lit(mu1)) * ISD1 * so;",
+            "      const device uint32_t* wp = wd + ((size_t)e * \(n)u + row0) * \(words)u + (lb >> 5);",
+            "      \(decl)",
+            "      \(loads)",
+            "      const threadgroup uint4* xq4 = reinterpret_cast<const threadgroup uint4*>(xq_sg[sg]) + lane * 2u;",
+            "      const uint4 q0 = xq4[0], q1 = xq4[1];",
+            "      half2 xh[8] = {as_type<half2>(q0.x), as_type<half2>(q0.y), as_type<half2>(q0.z), as_type<half2>(q0.w),",
+            "                     as_type<half2>(q1.x), as_type<half2>(q1.y), as_type<half2>(q1.z), as_type<half2>(q1.w)};",
+            "      const float xi = xinv_sg[sg][lane]; const float x0 = xi * ISD0, x1 = xi * ISD1;",
+            "      float d[\(o)] = {0.0f, 0.0f, 0.0f, 0.0f};",
+            "      \(rows.joined(separator: "\n      "))",
+            "      \(outl)",
+            "      const float rwt = float(rw[ts]);",
+            "      \(unroll) for (uint r = 0; r < \(o)u; ++r) {",
+            "        float Dv = simd_sum(d[r]);",
+            "        if (lane == 0u) total[r] = fma(rwt, (Dv - cst) * sd[(size_t)e * \(n)u + row0 + r], total[r]);",
+            "      }",
+            "    }",
+            "    if (lane == 0u) { \(unroll) for (uint r = 0; r < \(o)u; ++r) sg_buf[sg][r] = total[r]; }",
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+            "    if (sg == 0u && lane < \(o)u) {",
+            "      float acc = sg_buf[0][lane];",
+            "      \(unroll) for (uint s = 1; s < \(psg)u; ++s) acc += sg_buf[s][lane];",
+            "      out[(size_t)t * \(n)u + row0 + lane] = \(odt)(acc);",
+            "    }",
+            "    ",
+        ].joined(separator: "\n")
+    }
+
+    public static func downCombinedInlineGroup(
+        _ h: MLXArray, ids: MLXArray, weights: MLXArray, projection d: JANGTProjection, signs: MLXArray,
+        outputDType: DType
+    ) -> MLXArray {
+        let rows = ids.dim(0), slots = ids.dim(1), kin = h.dim(1)
+        let n = d.outputs, words = d.words, outliers = d.outlierColumns
+        let hdt = JANGTKernels.metalType(h.dtype)
+        let odt = JANGTKernels.metalType(outputDType)
+        let idx = ids.flattened().asType(.uint32)
+        let rw = weights.flattened().asType(.float32)
+        var inputs: [MLXArray] = [h, signs, idx, rw, d.packed, d.scale]
+        if outliers > 0 { inputs += [d.outlierColumnIndices, d.outlierWeights] }
+        let name = "jtf4c_dn_inl_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)_\(odt)_s\(slots)"
+        let kernel = compile(
+            Kernel(
+                name: name,
+                inputs: ["h", "signs", "idx", "rw", "wd", "sd"] + (outliers > 0 ? ["ocol", "wout"] : []),
+                outputs: ["out"],
+                source: downCombinedInlineSource(
+                    kin: kin, n: n, k: d.k, l: JANGTCode.stateBits, outliers: outliers, words: words,
+                    slots: slots, odt: odt)),
+            name: name)
+        return kernel(
+            inputs, grid: (128, rows, n / 4), threadGroup: (128, 1, 1),
+            outputShapes: [[rows, n]], outputDTypes: [outputDType])[0]
+    }
+
     /// Per-group fast trellis down supporting mixed trellis/codebook layers and optional per-slot BF16 rounding.
     public static func downGroup(
         _ h: MLXArray, ids: MLXArray, weights: MLXArray, projection d: JANGTProjection, signs: MLXArray,

@@ -196,6 +196,24 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private var pendingIndex = 0
     private var lastToken: Int
     private var stats = DFlash2GenerationStats()
+    private var promptLookup: DFlash2PromptLookup?
+    private var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)?
+    private var draftActiveVocabInRange = false
+
+    private static let promptLookupEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_PROMPT_LOOKUP"] != "0"
+    private static let activeVocabSubsetEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_ACTIVE_VOCAB"] != "0"
+
+    private mutating func recordStreamTokens(_ tokens: [Int]) {
+        promptLookup?.append(tokens)
+        if draftActiveVocabInRange, let split = draftActiveVocabSplit {
+            for t in tokens where t >= split.prefixCount && t < split.suffixStart {
+                draftActiveVocabInRange = false
+                break
+            }
+        }
+    }
 
     // MARK: verify prefetch
     //
@@ -957,6 +975,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         let firstToken = first.reshaped(-1)[0].item(Int.self)
         self.recordPenaltyTokens([firstToken])
+        if Self.promptLookupEnabled {
+            self.promptLookup = DFlash2PromptLookup(
+                minMatch: 4, initialTokens: self.promptTokenIds + [firstToken])
+        }
+        if Self.activeVocabSubsetEnabled, let split = target.draftActiveVocabSplit {
+            self.draftActiveVocabSplit = split
+            let allInRange =
+                self.promptTokenIds.allSatisfy { $0 < split.prefixCount || $0 >= split.suffixStart }
+                && (firstToken < split.prefixCount || firstToken >= split.suffixStart)
+            self.draftActiveVocabInRange = allInRange
+        }
         self.lastToken = firstToken
         self.pendingTokens = [firstToken]
         if recordsGeneratedContext { committedTokenLog.append(firstToken) }
@@ -1711,6 +1740,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         guard let last = emitted.last else { return false }
         recordPenaltyTokens(emitted)
+        recordStreamTokens(emitted)
         lastToken = last
         pendingTokens = emitted
         stats.emittedTokens += emitted.count
@@ -1764,7 +1794,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             arrays = try withError {
                 drafter.proposeLattice(
                     inputs: block, targetHidden: contextHidden, cache: draftCache,
-                    embedder: target)
+                    embedder: target, useActiveVocabSubset: draftActiveVocabInRange)
             }
         } catch {
             return nil
@@ -1825,10 +1855,25 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let tree = DFlash2TreeSearch.bestFirst(
             lattice: lattice, maxNodes: rows - 1, temperature: isGreedy ? 0 : temperature)
         guard !tree.tokens.isEmpty else { return nil }
+        let finalTree: (tokens: [Int], parents: [Int])
+        if let lookup = promptLookup {
+            let proposal = lookup.propose(maxLength: rows - 1)
+            if !proposal.tokens.isEmpty {
+                finalTree = DFlash2TreeSearch.mergeLookupChain(
+                    tokens: tree.tokens, parents: tree.parents, scores: tree.scores,
+                    chain: proposal.tokens, matchLength: proposal.matchLength,
+                    maxNodes: rows - 1)
+            } else {
+                finalTree = (tree.tokens, tree.parents)
+            }
+        } else {
+            finalTree = (tree.tokens, tree.parents)
+        }
         let plan = DFlash2TreePlan(
-            tokens: [lastToken] + tree.tokens, parents: [-1] + tree.parents.map { $0 + 1 })
+            tokens: [lastToken] + finalTree.tokens,
+            parents: [-1] + finalTree.parents.map { $0 + 1 })
         stats.draftSeconds += Date.timeIntervalSinceReferenceDate - draftStart
-        stats.draftedTokens += tree.tokens.count
+        stats.draftedTokens += finalTree.tokens.count
 
         // MARK: verify — every row along its own root path
         let verifyStart = Date.timeIntervalSinceReferenceDate
@@ -1914,6 +1959,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if emitted.count > budget { emitted = Array(emitted.prefix(budget)) }
         guard let last = emitted.last else { return false }
         recordPenaltyTokens(emitted)
+        recordStreamTokens(emitted)
         lastToken = last
         pendingTokens = emitted
         stats.emittedTokens += emitted.count
@@ -2255,6 +2301,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         MLX.eval(sampled, hidden)
         let token = sampled.reshaped(-1)[0].item(Int.self)
         recordPenaltyTokens([token])
+        recordStreamTokens([token])
         // Rows the drafter has not read yet accumulate across consecutive AR steps.
         arContextRows.append(hidden)
         if recordsGeneratedContext { generatedContextRows.append(hidden); committedTokenLog.append(token) }

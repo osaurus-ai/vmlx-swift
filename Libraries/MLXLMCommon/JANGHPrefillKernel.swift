@@ -63,6 +63,9 @@ final class JANGHPrefillKernel {
     private let smallTileAdmission = JANGHDenseFastAdmission(enabled: true)
 
     static var nativeBackend: Backend {
+        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
+            return .steel
+        }
         #if os(macOS)
             guard #available(macOS 26.2, *) else { return .steel }
             return backend(forMetalArchitecture: GPU.deviceInfo().architecture)
