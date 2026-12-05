@@ -4824,6 +4824,12 @@ extension NativeMTPTokenIterator {
         let resumes: Int
     }
 
+    /// The head cache's rows, how many of them are the current drafts' speculative rows, and how many sampled
+    /// tokens `next()` has not returned yet.
+    var testingHeadRows: (rows: Int, speculative: Int, queuedTokens: Int) {
+        (mtpCache.first?.offset ?? 0, headChainPairs, pendingTokens.count - pendingIndex)
+    }
+
     var testingGovernorSnapshot: GovernorTestSnapshot {
         .init(depth: currentDepth, paused: arSafetyPaused, pendingTokens: pendingTokens,
               pendingLossEnd: arSafetyMeanLoss.pendingEndCycle,
