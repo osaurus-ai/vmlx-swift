@@ -473,6 +473,7 @@ enum SafetensorsByteWriter {
     struct ReadResult {
         let arrays: [String: MLXArray]
         let nonFinite: [String]
+        let metadata: [String: String]
     }
 
     private struct TensorEntry: Sendable {
@@ -628,10 +629,20 @@ enum SafetensorsByteWriter {
             throw ReadError.malformedHeader("header root is not a JSON object")
         }
 
+        var metadata: [String: String] = [:]
         var entries: [TensorEntry] = []
         entries.reserveCapacity(root.count)
         for (name, value) in root {
-            if name == "__metadata__" { continue }
+            if name == "__metadata__" {
+                if let metaDict = value as? [String: Any] {
+                    for (mk, mv) in metaDict {
+                        if let s = mv as? String {
+                            metadata[mk] = s
+                        }
+                    }
+                }
+                continue
+            }
             guard let desc = value as? [String: Any],
                   let dtypeStr = desc["dtype"] as? String,
                   let shapeRaw = desc["shape"] as? [Any],
@@ -777,7 +788,7 @@ enum SafetensorsByteWriter {
                             if nonFiniteNames.count >= nonFiniteLimit { break }
                         }
                         // Fail fast before allocating MLXArrays for a corrupt file.
-                        return ReadResult(arrays: [:], nonFinite: nonFiniteNames)
+                        return ReadResult(arrays: [:], nonFinite: nonFiniteNames, metadata: metadata)
                     }
                 }
             }
@@ -794,6 +805,6 @@ enum SafetensorsByteWriter {
             }
         }
 
-        return ReadResult(arrays: arrays, nonFinite: nonFiniteNames)
+        return ReadResult(arrays: arrays, nonFinite: nonFiniteNames, metadata: metadata)
     }
 }
