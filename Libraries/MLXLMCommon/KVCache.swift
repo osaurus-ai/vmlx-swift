@@ -1361,6 +1361,44 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return trimmed
     }
 
+    /// Zero-copy view of a ``RotatingKVCache``'s underlying circular buffer that
+    /// preserves the exact logical sequence `[0 ..< contextLength)` returned by
+    /// ``temporallyOrderedKV()`` without copying or concatenating the ring.
+    internal struct RawRingView {
+        let keys: MLXArray
+        let values: MLXArray
+        let keepCount: Int
+        let ringStart: Int
+        let ringCapacity: Int
+        let contextLength: Int
+    }
+
+    /// Return a zero-copy circular-ring descriptor matching ``temporallyOrderedKV()``
+    /// logical ordering `[0 ..< contextLength)`, or `nil` if empty or irregular.
+    internal func rawRingView() -> RawRingView? {
+        guard let keys = self.keys, let values = self.values else { return nil }
+        let bufLen = keys.dim(2)
+        guard values.dim(2) == bufLen, bufLen > 0, keep >= 0, keep <= bufLen else { return nil }
+        if idx == bufLen {
+            let ctxLen = Swift.min(offset, bufLen)
+            return RawRingView(
+                keys: keys, values: values, keepCount: 0, ringStart: 0,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        } else if idx < offset {
+            guard keep <= idx, idx < bufLen else { return nil }
+            let ctxLen = Swift.min(offset, bufLen)
+            return RawRingView(
+                keys: keys, values: values, keepCount: keep, ringStart: idx,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        } else {
+            guard idx >= 0, idx <= bufLen else { return nil }
+            let ctxLen = Swift.min(offset, idx)
+            return RawRingView(
+                keys: keys, values: values, keepCount: 0, ringStart: 0,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        }
+    }
+
     /// Read the cached keys/values in temporal order without mutating
     /// rotation state (`offset`/`idx` are untouched).
     ///

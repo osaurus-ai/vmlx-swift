@@ -383,7 +383,7 @@ public enum JANGTFastDecode {
 
     /// Python `gen_dn4c(..., O=4, NOG=2, KS=slots, wload="scalar")`: down + router-weighted slot combine, one launch.
     static func downCombinedSource(kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, slots: Int,
-                                   roundSlotToBFloat16: Bool = false) -> String {
+                                   roundSlotToBFloat16: Bool = false, odt: String = "float") -> String {
         let (o, nog) = (4, 2)
         let (mu0, mu1, isd0, isd1) = stats(k)
         let pl = JANGTCode.laneBits(k)
@@ -393,6 +393,7 @@ public enum JANGTFastDecode {
         let slotVal = roundSlotToBFloat16
             ? "float(bfloat16_t((Dv - cst) * sd[(size_t)e * \(n)u + row0 + r]))"
             : "(Dv - cst) * sd[(size_t)e * \(n)u + row0 + r]"
+        let outStore = odt == "float" ? "acc" : "\(odt)(acc)"
         return "\n" + [
             "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
             "    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
@@ -418,20 +419,21 @@ public enum JANGTFastDecode {
             "    if (sl == 0u && lane < \(o)u) {",
             "      float acc = 0.0f;",
             "      for (uint q = 0; q < \(slots)u; q++) acc = fma(float(rw[t * \(slots)u + q]), ysl[(q * \(nog)u + og) * \(o)u + lane], acc);",
-            "      out[(size_t)t * \(n)u + row0 + lane] = acc;",
+            "      out[(size_t)t * \(n)u + row0 + lane] = \(outStore);",
             "    }",
             "    ",
         ].joined(separator: "\n")
     }
 
     /// Python `_combine4(N, kslots)`: the slot-ordered router-weighted sum of per-slot rows.
-    static func combineSource(n: Int, slots: Int) -> String {
-        "\n" + [
+    static func combineSource(n: Int, slots: Int, odt: String = "float") -> String {
+        let outStore = odt == "float" ? "acc" : "\(odt)(acc)"
+        return "\n" + [
             "    uint n = thread_position_in_grid.x, t = thread_position_in_grid.y;",
             "    if (n >= \(n)u) return;",
             "    float acc = 0.0f;",
             "    for (uint sl = 0; sl < \(slots)u; sl++) { uint ts = t * \(slots)u + sl; acc = fma(float(rw[ts]), ysl[(size_t)ts * \(n)u + n], acc); }",
-            "    out[(size_t)t * \(n)u + n] = acc;",
+            "    out[(size_t)t * \(n)u + n] = \(outStore);",
             "    ",
         ].joined(separator: "\n")
     }
@@ -477,23 +479,25 @@ public enum JANGTFastDecode {
     }
 
     static func downCombinedKernel(kin: Int, n: Int, k: Double, outliers: Int, words: Int, hdt: String, slots: Int,
-                                   roundSlotToBFloat16: Bool = false)
+                                   roundSlotToBFloat16: Bool = false, odt: String = "float")
         -> Kernel
     {
         let tag = roundSlotToBFloat16 ? "_rbf16" : ""
+        let odtTag = odt == "float" ? "" : "_\(odt)"
         return Kernel(
-            name: "jtf4c_dn_k\(kin)_n\(n)_K\(kname(k))_o\(outliers)_w\(words)_\(hdt)\(tag)_O4_G2_s\(slots)_scalar",
+            name: "jtf4c_dn_k\(kin)_n\(n)_K\(kname(k))_o\(outliers)_w\(words)_\(hdt)\(tag)\(odtTag)_O4_G2_s\(slots)_scalar",
             inputs: ["xq", "xinv", "st", "h", "idx", "rw", "wd", "sd"] + (outliers > 0 ? ["ocol", "wout"] : []),
             outputs: ["out"],
             source: downCombinedSource(
                 kin: kin, n: n, k: k, l: JANGTCode.stateBits, outliers: outliers, words: words, slots: slots,
-                roundSlotToBFloat16: roundSlotToBFloat16))
+                roundSlotToBFloat16: roundSlotToBFloat16, odt: odt))
     }
 
-    static func combineKernel(n: Int, slots: Int) -> Kernel {
-        Kernel(
-            name: "jtf4_comb_n\(n)_s\(slots)", inputs: ["ysl", "rw"], outputs: ["out"],
-            source: combineSource(n: n, slots: slots))
+    static func combineKernel(n: Int, slots: Int, odt: String = "float") -> Kernel {
+        let odtTag = odt == "float" ? "" : "_\(odt)"
+        return Kernel(
+            name: "jtf4_comb_n\(n)_s\(slots)\(odtTag)", inputs: ["ysl", "rw"], outputs: ["out"],
+            source: combineSource(n: n, slots: slots, odt: odt))
     }
 
     private static let lock = NSLock()
@@ -568,7 +572,7 @@ public enum JANGTFastDecode {
     /// writing float32 directly — eliminating the separate `JANGHRowRotation` launch & DRAM pass.
     static func gateUpH32Source(
         kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, limit: Float,
-        activation: JANGTActivation
+        activation: JANGTActivation, halfOutput: Bool = false
     ) -> String {
         let o = 4
         let (mu0, mu1, isd0, isd1) = stats(k)
@@ -581,6 +585,9 @@ public enum JANGTFastDecode {
             + "\n          g[r] += xo * float(woutg[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / sg[(size_t)e * \(n)u + row0 + r];"
             + "\n          u[r] += xo * float(woutu[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / su_[(size_t)e * \(n)u + row0 + r]; } } }"
         let value = activation.metalValue(g: "gg", u: "uu")
+        let storeExpr = halfOutput
+            ? "half(metal::clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f))"
+            : "(v * 0.17677669529663687f)"
         return "\n" + [
             "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
             "    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
@@ -617,7 +624,7 @@ public enum JANGTFastDecode {
             "        float other = simd_shuffle_xor(v, stage);",
             "        v = (lane & stage) ? (other - v) : (v + other);",
             "      }",
-            "      out[(size_t)ts * \(n)u + block * 32u + lane] = v * 0.17677669529663687f;",
+            "      out[(size_t)ts * \(n)u + block * 32u + lane] = \(storeExpr);",
             "    }",
             "    ",
         ].joined(separator: "\n")
@@ -625,41 +632,44 @@ public enum JANGTFastDecode {
 
     static func gateUpH32Kernel(
         kin: Int, n: Int, k: Double, outliers: Int, words: Int, xdt: String,
-        limit: Float, activation: JANGTActivation
+        limit: Float, activation: JANGTActivation, halfOutput: Bool = false
     ) -> Kernel {
-        Kernel(
-            name: "jtf4_guh32_k\(kin)_n\(n)_K\(kname(k))_o\(outliers)_w\(words)_\(xdt)"
+        let odtTag = halfOutput ? "_f16" : ""
+        return Kernel(
+            name: "jtf4_guh32_k\(kin)_n\(n)_K\(kname(k))_o\(outliers)_w\(words)_\(xdt)\(odtTag)"
                 + "\(actTag(activation, limit: limit))_O4_G8_S1",
             inputs: ["xq", "xinv", "st", "x", "idx", "wg", "sg", "wu", "su_"]
                 + (outliers > 0 ? ["ocol", "woutg", "woutu"] : []),
             outputs: ["out"],
             source: gateUpH32Source(
                 kin: kin, n: n, k: k, l: JANGTCode.stateBits, outliers: outliers, words: words,
-                limit: limit, activation: activation))
+                limit: limit, activation: activation, halfOutput: halfOutput))
     }
 
     /// Fused fast trellis gate/up + H32 output rotation for mixed trellis/codebook layers.
     public static func gateUpH32Group(
         _ x2: MLXArray, ids: MLXArray, gate: JANGTProjection, up: JANGTProjection, signs: MLXArray,
-        limit: Float, activation: JANGTActivation
+        limit: Float, activation: JANGTActivation, outputDType: DType = .float32
     ) -> MLXArray {
         let (xq, xinv, st) = packRows1(x2, signs: signs)
         let rows = x2.dim(0), kin = x2.dim(1), slots = ids.dim(1)
         let n = gate.outputs, words = gate.words, outliers = gate.outlierColumns
         let xdt = JANGTKernels.metalType(x2.dtype)
+        let halfOut = outputDType == .float16
+        let odtTag = halfOut ? "_f16" : ""
         var inputs: [MLXArray] = [
             xq, xinv, st, x2, ids.flattened().asType(.uint32), gate.packed, gate.scale, up.packed, up.scale,
         ]
         if outliers > 0 { inputs += [gate.outlierColumnIndices, gate.outlierWeights, up.outlierWeights] }
-        let name = "jtf4_guh32_k\(kin)_n\(n)_K\(kname(gate.k))_o\(outliers)_w\(words)_\(xdt)"
+        let name = "jtf4_guh32_k\(kin)_n\(n)_K\(kname(gate.k))_o\(outliers)_w\(words)_\(xdt)\(odtTag)"
             + "\(actTag(activation, limit: limit))_O4_G8_S1"
         let kernel = compile(
             gateUpH32Kernel(
                 kin: kin, n: n, k: gate.k, outliers: outliers, words: words, xdt: xdt,
-                limit: limit, activation: activation), name: name)
+                limit: limit, activation: activation, halfOutput: halfOut), name: name)
         return kernel(
             inputs, template: [("KS", slots)], grid: (256, rows * slots, n / 32), threadGroup: (256, 1, 1),
-            outputShapes: [[rows * slots, n]], outputDTypes: [.float32])[0]
+            outputShapes: [[rows * slots, n]], outputDTypes: [halfOut ? .float16 : .float32])[0]
     }
 
     /// Wave 4 zero-pack inline-H128 trellis gate/up + sequential register-lean dot + H32 output
@@ -832,14 +842,22 @@ public enum JANGTFastDecode {
             outputShapes: [[rows * slots, n]], outputDTypes: [halfOut ? .float16 : .float32])[0]
     }
 
-    /// Wave 4 zero-pack inline-H128 trellis down (`kin == 512`, `slots == 8`, `tpg = 128`, direct
-    /// output dtype). Eliminates `packRows1(h, rowExperts:)`, cuts `tpg` from `512` to `128`, and
-    /// writes `bfloat16`/`float16` directly without a trailing cast launch.
+    /// Wave 4/9B zero-pack inline-H128 trellis down (`kin == 512`, generalized `slots`, direct
+    /// output dtype). Eliminates `packRows1(h, rowExperts:)`, uses `psg <= 4` simdgroups
+    /// (`tpg = 32 * psg`, `< 13 KB` TG SRAM), and writes `bfloat16`/`float16` directly without a
+    /// trailing cast launch.
+    static func downCombinedInlinePSG(slots: Int) -> Int {
+        if slots.isMultiple(of: 4) { return 4 }
+        if slots.isMultiple(of: 3) { return 3 }
+        if slots.isMultiple(of: 2) { return 2 }
+        return 1
+    }
+
     static func downCombinedInlineSource(
         kin: Int, n: Int, k: Double, l: Int, outliers: Int, words: Int, slots: Int, odt: String
     ) -> String {
         let o = 4
-        let psg = 4
+        let psg = downCombinedInlinePSG(slots: slots)
         let perSG = slots / psg
         let (mu0, mu1, isd0, isd1) = stats(k)
         let pl = JANGTCode.laneBits(k)
@@ -858,6 +876,9 @@ public enum JANGTFastDecode {
         let outl = outliers == 0 ? "" : "\n      if (lane < \(outliers)u) { int c_ = ocol[(size_t)e * \(outliers)u + lane];"
             + "\n        if (c_ >= 0) { float ho = float(h[(size_t)ts * \(kin)u + uint(c_)]);"
             + "\n          \(unroll) for (uint r = 0; r < \(o)u; ++r) d[r] += ho * float(wout[((size_t)e * \(n)u + row0 + r) * \(outliers)u + lane]) / sd[(size_t)e * \(n)u + row0 + r]; } }"
+        let reduceLine = psg > 1
+            ? "      \(unroll) for (uint s = 1; s < \(psg)u; ++s) acc += sg_buf[s][lane];"
+            : ""
         return "\n" + [
             "    const float ISD0 = \(lit(isd0)), ISD1 = \(lit(isd1));",
             "    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
@@ -920,7 +941,7 @@ public enum JANGTFastDecode {
             "    threadgroup_barrier(mem_flags::mem_threadgroup);",
             "    if (sg == 0u && lane < \(o)u) {",
             "      float acc = sg_buf[0][lane];",
-            "      \(unroll) for (uint s = 1; s < \(psg)u; ++s) acc += sg_buf[s][lane];",
+            reduceLine,
             "      out[(size_t)t * \(n)u + row0 + lane] = \(odt)(acc);",
             "    }",
             "    ",
@@ -933,13 +954,15 @@ public enum JANGTFastDecode {
     ) -> MLXArray {
         let rows = ids.dim(0), slots = ids.dim(1), kin = h.dim(1)
         let n = d.outputs, words = d.words, outliers = d.outlierColumns
+        let psg = downCombinedInlinePSG(slots: slots)
+        let tpg = 32 * psg
         let hdt = JANGTKernels.metalType(h.dtype)
         let odt = JANGTKernels.metalType(outputDType)
         let idx = ids.flattened().asType(.uint32)
         let rw = weights.flattened().asType(.float32)
         var inputs: [MLXArray] = [h, signs, idx, rw, d.packed, d.scale]
         if outliers > 0 { inputs += [d.outlierColumnIndices, d.outlierWeights] }
-        let name = "jtf4c_dn_inl_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)_\(odt)_s\(slots)"
+        let name = "jtf4c_dn_inl_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)_\(odt)_s\(slots)_p\(psg)"
         let kernel = compile(
             Kernel(
                 name: name,
@@ -950,34 +973,38 @@ public enum JANGTFastDecode {
                     slots: slots, odt: odt)),
             name: name)
         return kernel(
-            inputs, grid: (128, rows, n / 4), threadGroup: (128, 1, 1),
+            inputs, grid: (tpg, rows, n / 4), threadGroup: (tpg, 1, 1),
             outputShapes: [[rows, n]], outputDTypes: [outputDType])[0]
     }
 
     /// Per-group fast trellis down supporting mixed trellis/codebook layers and optional per-slot BF16 rounding.
     public static func downGroup(
         _ h: MLXArray, ids: MLXArray, weights: MLXArray, projection d: JANGTProjection, signs: MLXArray,
-        roundSlotToBFloat16: Bool = false, combinedMultiRow: Bool = false
+        roundSlotToBFloat16: Bool = false, combinedMultiRow: Bool = false, outputDType: DType = .float32
     ) -> MLXArray {
         let (xq, xinv, st) = packRows1(h, signs: signs, rowExperts: ids.flattened())
         let rows = ids.dim(0), slots = ids.dim(1), kin = h.dim(1)
         let n = d.outputs, words = d.words, outliers = d.outlierColumns
         let hdt = JANGTKernels.metalType(h.dtype)
+        let effectiveOutputDType: DType =
+            (outputDType == .bfloat16 || outputDType == .float16) ? outputDType : .float32
+        let odt = JANGTKernels.metalType(effectiveOutputDType)
+        let odtTag = odt == "float" ? "" : "_\(odt)"
         let idx = ids.flattened().asType(.uint32)
         let rw = weights.flattened().asType(.float32)
         let tag = roundSlotToBFloat16 ? "_rbf16" : ""
         if (rows == 1 || combinedMultiRow) && 2 * slots <= 32 {
-            let name = "jtf4c_dn_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)\(tag)_O4_G2_s\(slots)_scalar"
+            let name = "jtf4c_dn_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)\(tag)\(odtTag)_O4_G2_s\(slots)_scalar"
             let kernel = compile(
                 downCombinedKernel(kin: kin, n: n, k: d.k, outliers: outliers, words: words, hdt: hdt, slots: slots,
-                                   roundSlotToBFloat16: roundSlotToBFloat16),
+                                   roundSlotToBFloat16: roundSlotToBFloat16, odt: odt),
                 name: name)
             var inputs: [MLXArray] = [xq, xinv, st, h, idx, rw, d.packed, d.scale]
             if outliers > 0 { inputs += [d.outlierColumnIndices, d.outlierWeights] }
             let tpg = 32 * 2 * slots
             return kernel(
                 inputs, grid: (tpg, rows, n / 8), threadGroup: (tpg, 1, 1), outputShapes: [[rows, n]],
-                outputDTypes: [.float32])[0]
+                outputDTypes: [effectiveOutputDType])[0]
         }
         let name = "jtf4_dn_k\(kin)_n\(n)_K\(kname(d.k))_o\(outliers)_w\(words)_\(hdt)\(tag)_O4_G2_S1_scalar"
         let kernel = compile(
@@ -989,17 +1016,21 @@ public enum JANGTFastDecode {
             inputs, grid: (64, rows * slots, n / 8), threadGroup: (64, 1, 1), outputShapes: [[rows * slots, n]],
             outputDTypes: [.float32])[0]
         let tg = min(256, n)
-        let combine = compile(combineKernel(n: n, slots: slots), name: "jtf4_comb_n\(n)_s\(slots)")
+        let combine = compile(
+            combineKernel(n: n, slots: slots, odt: odt), name: "jtf4_comb_n\(n)_s\(slots)\(odtTag)")
         return combine(
             [ysl, rw], grid: ((n + tg - 1) / tg * tg, rows, 1), threadGroup: (tg, 1, 1), outputShapes: [[rows, n]],
-            outputDTypes: [.float32])[0]
+            outputDTypes: [effectiveOutputDType])[0]
     }
 
-    /// Python `routed_down`: (T, D) f32 router-weighted down projection of every row (one row: the in-kernel slot
-    /// combine; 2+ rows: per-slot kernel + combine kernel; a row's arithmetic is the same in both).
+    /// Python `routed_down`: (T, D) router-weighted down projection of every row (in-kernel slot combine for
+    /// all row counts when `2 * slots <= 32`, writing `outputDType` directly without a trailing cast launch).
     public static func down(_ h: MLXArray, ids: MLXArray, weights: MLXArray,
-                            _ t: JANGTRoutedExpertLayer.TrellisTensors) -> MLXArray {
-        downGroup(h, ids: ids, weights: weights, projection: t.down, signs: t.downSigns, roundSlotToBFloat16: false)
+                            _ t: JANGTRoutedExpertLayer.TrellisTensors,
+                            outputDType: DType = .float32) -> MLXArray {
+        downGroup(
+            h, ids: ids, weights: weights, projection: t.down, signs: t.downSigns,
+            roundSlotToBFloat16: false, combinedMultiRow: true, outputDType: outputDType)
     }
 
     /// Whether one trellis projection fits `packRows1` and `jtf4_*` geometry.
@@ -1007,9 +1038,10 @@ public enum JANGTFastDecode {
         p.inputs % 512 == 0 && p.inputs / 512 <= 32 && p.outputs % 8 == 0
     }
 
-    /// Python `routed_fast`: the routed block for decode / verify rows, (T, D) f32.
+    /// Python `routed_fast`: the routed block for decode / verify rows, (T, D).
     public static func routed(_ x2: MLXArray, ids: MLXArray, weights: MLXArray,
-                              _ t: JANGTRoutedExpertLayer.TrellisTensors) -> MLXArray {
-        down(gateUp(x2, ids: ids, t), ids: ids, weights: weights, t)
+                              _ t: JANGTRoutedExpertLayer.TrellisTensors,
+                              outputDType: DType = .float32) -> MLXArray {
+        down(gateUp(x2, ids: ids, t), ids: ids, weights: weights, t, outputDType: outputDType)
     }
 }

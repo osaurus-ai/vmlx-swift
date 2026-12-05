@@ -395,6 +395,60 @@ public actor BatchEngine {
     /// adding latency to single-stream B=1 engines.
     private let initialAdmissionCoalescingNanos: UInt64
 
+    /// Opt-out switch (`VMLX_BATCH_PERSISTENT_SSM=0`) for persistent zero-copy
+    /// `BatchArraysCache` / `BatchCacheList` reuse across consecutive `B > 1`
+    /// decode steps with unchanged batch membership.
+    private static let persistentBatchSSMEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_BATCH_PERSISTENT_SSM"] != "0"
+
+    /// Persistent merged SSM cache wrappers for a stable ordered set of active
+    /// decode slot IDs. Flushed via `splitBack()` only when membership changes,
+    /// a slot finishes/cancels/fails, or the engine shuts down.
+    private struct PersistentBatchSSMGroup {
+        let slotIDs: [BatchRequestID]
+        let batchArraysCaches: [Int: BatchArraysCache]
+        let batchCacheLists: [Int: BatchCacheList]
+    }
+    private var persistentBatchSSMGroups: [PersistentBatchSSMGroup] = []
+
+    private func flushPersistentBatchSSM(for slotID: BatchRequestID? = nil) {
+        guard !persistentBatchSSMGroups.isEmpty else { return }
+        if let slotID {
+            var remaining: [PersistentBatchSSMGroup] = []
+            remaining.reserveCapacity(persistentBatchSSMGroups.count)
+            for group in persistentBatchSSMGroups {
+                if group.slotIDs.contains(slotID) {
+                    for bc in group.batchArraysCaches.values { bc.splitBack() }
+                    for cl in group.batchCacheLists.values { cl.splitBack() }
+                } else {
+                    remaining.append(group)
+                }
+            }
+            persistentBatchSSMGroups = remaining
+        } else {
+            for group in persistentBatchSSMGroups {
+                for bc in group.batchArraysCaches.values { bc.splitBack() }
+                for cl in group.batchCacheLists.values { cl.splitBack() }
+            }
+            persistentBatchSSMGroups.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func flushPersistentBatchSSM(intersecting ids: Set<BatchRequestID>) {
+        guard !persistentBatchSSMGroups.isEmpty, !ids.isEmpty else { return }
+        var remaining: [PersistentBatchSSMGroup] = []
+        remaining.reserveCapacity(persistentBatchSSMGroups.count)
+        for group in persistentBatchSSMGroups {
+            if group.slotIDs.contains(where: { ids.contains($0) }) {
+                for bc in group.batchArraysCaches.values { bc.splitBack() }
+                for cl in group.batchCacheLists.values { cl.splitBack() }
+            } else {
+                remaining.append(group)
+            }
+        }
+        persistentBatchSSMGroups = remaining
+    }
+
     // MARK: - Initialization
 
     /// Create a new continuous batching engine.
@@ -1627,6 +1681,7 @@ public actor BatchEngine {
 
         // Check active slots
         if let idx = activeSlots.firstIndex(where: { $0.id == id }) {
+            flushPersistentBatchSSM(for: id)
             var slot = activeSlots[idx]
             slot.pendingOutputToken = nil
             finishSlot(&slot, reason: .cancelled)
@@ -1660,6 +1715,7 @@ public actor BatchEngine {
         }
 
         if let idx = activeSlots.firstIndex(where: { $0.id == id }) {
+            flushPersistentBatchSSM(for: id)
             var slot = activeSlots[idx]
             if slot.pendingOutputToken != nil {
                 slot.pendingOutputToken = nil
@@ -1716,6 +1772,9 @@ public actor BatchEngine {
             request.continuation.finish()
         }
         waitQueue.removeAll()
+
+        // Flush any persistent batched SSM states before finishing active slots
+        flushPersistentBatchSSM()
 
         // Finish all active slots
         for var slot in activeSlots {
@@ -2077,6 +2136,10 @@ public actor BatchEngine {
 
     /// Cancel only the slots sharing a failed operation. Never publish their caches.
     private func failSlotsAfterMLXError(_ indices: [Int], message: String) {
+        let failingIDs = Set(indices.compactMap { i in
+            i < activeSlots.count ? activeSlots[i].id : nil
+        })
+        flushPersistentBatchSSM(intersecting: failingIDs)
         for i in indices where !activeSlots[i].isFinished {
             var slot = activeSlots[i]
             let prefill = slot.phase == .prefill
@@ -3602,6 +3665,7 @@ public actor BatchEngine {
                 let maxTokens = slot.maxTokens,
                 slot.generatedTokenCount + 1 >= maxTokens
             {
+                flushPersistentBatchSSM(for: slot.id)
                 let tokenID = pending.item(Int.self)
                 try error.check()
                 slot.pendingOutputToken = nil
@@ -3650,15 +3714,40 @@ public actor BatchEngine {
         // is meaningful. Direct-pass at B == 1 recovers the overhead.
         let numLayers = activeSlots[slotIndices[0]].cache.count
         var layerCaches = [KVCache]()
-        var batchArraysCaches = [BatchArraysCache]()  // track for splitBack
-        var batchCacheLists = [BatchCacheList]()       // track for splitBack
+        var batchArraysCaches = [BatchArraysCache]()  // track for offset sync / splitBack
+        var batchCacheLists = [BatchCacheList]()       // track for offset sync / splitBack
+        var persistentGroupActive = false
         layerCaches.reserveCapacity(numLayers)
 
         if B == 1 {
+            // Flush if this slot just stepped down from a B > 1 persistent SSM group.
+            flushPersistentBatchSSM(for: activeSlots[slotIndices[0]].id)
             // Direct pass-through — no per-token wrapper allocation.
             layerCaches.append(contentsOf: activeSlots[slotIndices[0]].cache)
         } else {
+            let liveSlotIDs = slotIndices.map { activeSlots[$0].id }
+            let existingGroup = Self.persistentBatchSSMEnabled
+                ? persistentBatchSSMGroups.first(where: { $0.slotIDs == liveSlotIDs })
+                : nil
+            if Self.persistentBatchSSMEnabled, existingGroup == nil {
+                flushPersistentBatchSSM(intersecting: Set(liveSlotIDs))
+            }
+            var newBatchArraysByLayer = [Int: BatchArraysCache]()
+            var newBatchListsByLayer = [Int: BatchCacheList]()
+
             for layer in 0 ..< numLayers {
+                if let group = existingGroup {
+                    if let cachedAC = group.batchArraysCaches[layer] {
+                        layerCaches.append(cachedAC)
+                        batchArraysCaches.append(cachedAC)
+                        continue
+                    }
+                    if let cachedCL = group.batchCacheLists[layer] {
+                        layerCaches.append(cachedCL)
+                        batchCacheLists.append(cachedCL)
+                        continue
+                    }
+                }
                 let slotCachesForLayer = slotIndices.map { activeSlots[$0].cache[layer] }
                 let representative = slotCachesForLayer[0]
 
@@ -3667,11 +3756,13 @@ public actor BatchEngine {
                     let batchCL = BatchCacheList(slotCacheLists: cacheLists)
                     layerCaches.append(batchCL)
                     batchCacheLists.append(batchCL)
+                    if Self.persistentBatchSSMEnabled { newBatchListsByLayer[layer] = batchCL }
                 } else if let _ = representative as? ArraysCache {
                     let arraysCaches = slotCachesForLayer.map { $0 as! ArraysCache }
                     let batchAC = BatchArraysCache(slotCaches: arraysCaches)
                     layerCaches.append(batchAC)
                     batchArraysCaches.append(batchAC)
+                    if Self.persistentBatchSSMEnabled { newBatchArraysByLayer[layer] = batchAC }
                 } else if let _ = representative as? ZayaCCACache {
                     // ZAYA CCA-attention layers — gather/scatter conv_state +
                     // prev_hs alongside the standard KV split/pad/stack.
@@ -3679,6 +3770,18 @@ public actor BatchEngine {
                     layerCaches.append(BatchZayaCCACache(slotCaches: zayaCaches))
                 } else {
                     layerCaches.append(BatchKVCache(slotCaches: slotCachesForLayer))
+                }
+            }
+            if Self.persistentBatchSSMEnabled {
+                if existingGroup != nil {
+                    persistentGroupActive = true
+                } else if !newBatchArraysByLayer.isEmpty || !newBatchListsByLayer.isEmpty {
+                    persistentBatchSSMGroups.append(PersistentBatchSSMGroup(
+                        slotIDs: liveSlotIDs,
+                        batchArraysCaches: newBatchArraysByLayer,
+                        batchCacheLists: newBatchListsByLayer
+                    ))
+                    persistentGroupActive = true
                 }
             }
         }
@@ -3692,12 +3795,22 @@ public actor BatchEngine {
         try error.check()
         // result.logits shape: [B, 1, vocabSize]
 
-        // Split SSM states back to per-sequence caches before sampling/asyncEval.
-        for batchAC in batchArraysCaches {
-            batchAC.splitBack()
-        }
-        for batchCL in batchCacheLists {
-            batchCL.splitBack()
+        // Either keep merged SSM states resident in-place for the next step (zero copy!)
+        // or split back immediately when persistent SSM pooling is disabled.
+        if persistentGroupActive {
+            for batchAC in batchArraysCaches {
+                batchAC.syncStepOffsets()
+            }
+            for batchCL in batchCacheLists {
+                batchCL.syncStepOffsets()
+            }
+        } else {
+            for batchAC in batchArraysCaches {
+                batchAC.splitBack()
+            }
+            for batchCL in batchCacheLists {
+                batchCL.splitBack()
+            }
         }
 
         // Sample per sequence (lazy MLXArrays), then asyncEval the whole batch so step k
@@ -3711,8 +3824,16 @@ public actor BatchEngine {
             sampledTokens.append(token)
             activeSlots[slotIdx] = slot
         }
-        let validSampledTokens = sampledTokens.compactMap { $0 }
-        if !validSampledTokens.isEmpty { asyncEval(validSampledTokens) }
+        var asyncTargets = sampledTokens.compactMap { $0 }
+        if persistentGroupActive {
+            for batchAC in batchArraysCaches {
+                asyncTargets.append(contentsOf: batchAC.innerState())
+            }
+            for batchCL in batchCacheLists {
+                asyncTargets.append(contentsOf: batchCL.innerState())
+            }
+        }
+        if !asyncTargets.isEmpty { asyncEval(asyncTargets) }
         try error.check()
 
         // Retire previous step's pending token (while step k runs on GPU), then either queue
@@ -3725,6 +3846,11 @@ public actor BatchEngine {
             if let prevPending = prevPendingTokens[batchIdx] {
                 let prevID = prevPending.item(Int.self)
                 try error.check()
+                let willFinishPrev = stopTokenIDs.contains(prevID)
+                    || (slot.maxTokens != nil && slot.generatedTokenCount + 1 >= slot.maxTokens!)
+                if persistentGroupActive, willFinishPrev {
+                    flushPersistentBatchSSM(for: slot.id)
+                }
                 retireDecodedToken(prevID, slot: &slot, speculativelyForwardedOneExtra: true)
                 if slot.isFinished {
                     activeSlots[slotIdx] = slot
@@ -3743,6 +3869,11 @@ public actor BatchEngine {
             } else {
                 let tokenID = newToken.item(Int.self)
                 try error.check()
+                let willFinishNow = stopTokenIDs.contains(tokenID)
+                    || (slot.maxTokens != nil && slot.generatedTokenCount + 1 >= slot.maxTokens!)
+                if persistentGroupActive, willFinishNow {
+                    flushPersistentBatchSSM(for: slot.id)
+                }
                 slot.pendingOutputToken = nil
                 slot.nextToken = newToken
                 retireDecodedToken(tokenID, slot: &slot, speculativelyForwardedOneExtra: false)
