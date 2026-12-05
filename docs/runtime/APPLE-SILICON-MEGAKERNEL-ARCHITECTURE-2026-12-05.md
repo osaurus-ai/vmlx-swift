@@ -2,6 +2,7 @@
 
 **Date**: 2026-12-05  
 **Scope**: Cross-engine internal architecture reference for `vmlx-swift` (Osaurus runtime), `vmlx-py`, `mlx-studio`, and `trex` (Rust Metal engine).  
+**Companion Master Handbook (Waves 1–9E, All 5 SpecDec Engines, VL/Audio & Full 20+ Family Matrix)**: [WAVES-1-TO-9-CROSS-RUNTIME-ADAPTATION-HANDBOOK.md](./WAVES-1-TO-9-CROSS-RUNTIME-ADAPTATION-HANDBOOK.md).  
 **Hardware Verification Baseline**: Apple M5 Max (`Mac17,6`, `t6050`, `applegpu_g17s`, 40 GPU cores, 614.4 GB/s LPDDR5X, 128 GB unified RAM, macOS 27.0 Build `26A428`, Xcode 27.0 / `metalfe-32023.921.6`) and Apple M5 Ultra (80 GPU cores, 256 GB unified RAM).
 
 ---
