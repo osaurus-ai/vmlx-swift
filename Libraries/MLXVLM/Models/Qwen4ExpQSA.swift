@@ -119,6 +119,7 @@ enum Qwen4ExpQSA {
             const int past_len = limits[4];
             const int ratio = limits[5];
             const int tail_len = limits[6];
+            const int compact_only = limits[7];
 
             uint dense_mask = 0u;
             for (uint r = 0u; r < W; ++r) {
@@ -127,49 +128,106 @@ enum Qwen4ExpQSA {
                 }
             }
 
-            for (int b = int(tid); b < max_complete_blocks; b += 256) {
-                block_vis[b] = (b < committed_blocks) ? dense_mask : 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-
             const int total_sel = int(W) * block_top_k;
             device atomic_uint* atomic_vis = (device atomic_uint*)block_vis;
-            for (int idx = int(tid); idx < total_sel; idx += 256) {
-                const uint r = uint(idx / block_top_k);
-                if (((dense_mask >> r) & 1u) != 0u) continue;
-                const int b = selected[idx];
-                if (b >= 0 && b < max_complete_blocks) {
-                    atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-
             threadgroup uint sg_counts[8];
             threadgroup uint sg_offsets[8];
             int out_count = 0;
-            for (int base = 0; base < committed_blocks; base += 256) {
-                const int b = base + int(tid);
-                const uint v = (b < committed_blocks) ? block_vis[b] : 0u;
-                const uint nz = (v != 0u) ? 1u : 0u;
-                const uint in_sg = simd_prefix_exclusive_sum(nz);
-                const uint sg_tot = simd_sum(nz);
-                if (lane == 0u) sg_counts[sg] = sg_tot;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid == 0u) {
-                    uint acc = 0u;
-                    for (uint s = 0u; s < 8u; ++s) {
-                        sg_offsets[s] = acc;
-                        acc += sg_counts[s];
+
+            if (dense_mask == 0u && compact_only != 0) {
+                // O(W * K) fast path for long-context sparse verify (up to 1M+):
+                // touch ONLY selected blocks + trailing tail blocks instead of
+                // scanning all `committed_blocks` (250K blocks = 2,931 barriers at 1M).
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const int b = selected[idx];
+                    if (b >= 0 && b < max_complete_blocks) {
+                        block_vis[b] = 0u;
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (nz != 0u) {
-                    const int dst = out_count + int(sg_offsets[sg] + in_sg);
-                    active_blocks[dst] = b;
-                    active_vis[dst] = v;
+                for (int b = committed_blocks + int(tid); b < max_complete_blocks; b += 256) {
+                    block_vis[b] = 0u;
                 }
-                out_count += int(sg_offsets[7] + sg_counts[7]);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const uint r = uint(idx / block_top_k);
+                    const int b = selected[idx];
+                    if (b >= 0 && b < max_complete_blocks) {
+                        atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                // Deduplicate & compact directly over `selected[0 ..< total_sel]`.
+                // `block_vis[committed_blocks ..< max_complete_blocks]` is preserved
+                // untouched for the `tail_vis` loop below.
+                for (int base = 0; base < total_sel; base += 256) {
+                    const int idx = base + int(tid);
+                    const int b = (idx < total_sel) ? selected[idx] : -1;
+                    const uint v = (b >= 0 && b < committed_blocks)
+                        ? atomic_exchange_explicit(atomic_vis + b, 0u, memory_order_relaxed)
+                        : 0u;
+                    const uint nz = (v != 0u) ? 1u : 0u;
+                    const uint in_sg = simd_prefix_exclusive_sum(nz);
+                    const uint sg_tot = simd_sum(nz);
+                    if (lane == 0u) sg_counts[sg] = sg_tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint acc = 0u;
+                        for (uint s = 0u; s < 8u; ++s) {
+                            sg_offsets[s] = acc;
+                            acc += sg_counts[s];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (nz != 0u) {
+                        const int dst = out_count + int(sg_offsets[sg] + in_sg);
+                        active_blocks[dst] = b;
+                        active_vis[dst] = v;
+                    }
+                    out_count += int(sg_offsets[7] + sg_counts[7]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else {
+                for (int b = int(tid); b < max_complete_blocks; b += 256) {
+                    block_vis[b] = (b < committed_blocks) ? dense_mask : 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const uint r = uint(idx / block_top_k);
+                    if (((dense_mask >> r) & 1u) != 0u) continue;
+                    const int b = selected[idx];
+                    if (b >= 0 && b < max_complete_blocks) {
+                        atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int base = 0; base < committed_blocks; base += 256) {
+                    const int b = base + int(tid);
+                    const uint v = (b < committed_blocks) ? block_vis[b] : 0u;
+                    const uint nz = (v != 0u) ? 1u : 0u;
+                    const uint in_sg = simd_prefix_exclusive_sum(nz);
+                    const uint sg_tot = simd_sum(nz);
+                    if (lane == 0u) sg_counts[sg] = sg_tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint acc = 0u;
+                        for (uint s = 0u; s < 8u; ++s) {
+                            sg_offsets[s] = acc;
+                            acc += sg_counts[s];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (nz != 0u) {
+                        const int dst = out_count + int(sg_offsets[sg] + in_sg);
+                        active_blocks[dst] = b;
+                        active_vis[dst] = v;
+                    }
+                    out_count += int(sg_offsets[7] + sg_counts[7]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
             if (tid == 0u) {
                 active_count[0] = out_count;
@@ -228,9 +286,10 @@ enum Qwen4ExpQSA {
     }()
     #endif
 
-    /// Selects either compact sparse token indices (`S == 1, B == 1`) for O(1)
-    /// K/V gather + unmasked SDPA, or a boolean mask (`S > 1`). Returns `nil`
-    /// when `maxCompleteBlocks <= blockTopK` (plain causal/unmasked attention).
+    /// Selects compact sparse token indices (`S == 1, B == 1`) for O(1) K/V gather + unmasked
+    /// SDPA, GPU-compacted sparse blocks (`2 <= S <= 16, B == 1` when `allowSparseBlocks` is set)
+    /// for O(budget) `MultiRowDecodeAttention.attendSparseQSA`, or a boolean mask otherwise.
+    /// Returns `nil` when `maxCompleteBlocks <= blockTopK` (plain causal/unmasked attention).
     static func select(
         query: MLXArray,
         pooledKeys: MLXArray,
@@ -239,7 +298,8 @@ enum Qwen4ExpQSA {
         blockTopK: Int,
         keyLen: Int,
         useSparseGather: Bool? = nil,
-        useDecodeMask: Bool? = nil
+        useDecodeMask: Bool? = nil,
+        allowSparseBlocks: Bool = false
     ) -> Selection? {
         let seqLen = query.dim(2)
         let maxCompleteBlocks = keyLen / compressRatio
@@ -265,6 +325,65 @@ enum Qwen4ExpQSA {
             }
             return .indices(blockTokens)
         }
+
+        #if canImport(Metal)
+        if allowSparseBlocks,
+            query.dim(0) == 1, (2 ... 16).contains(seqLen),
+            pastLen + seqLen == keyLen,
+            Device.defaultDevice().deviceType == .gpu,
+            RuntimeEnvironment.value("VMLX_QSA_LINEAR_PACKED") != "0"
+        {
+            var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
+            scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
+            scores = scores / sqrt(Float(query.dim(3)))
+            let rowComplete = (0 ..< seqLen).map { Int32((pastLen + $0 + 1) / compressRatio) }
+            let completeCounts = MLXArray(rowComplete)
+            let blockIdx = MLXArray.arange(0, maxCompleteBlocks, dtype: .int32)
+            let validBlocks = MLX.less(
+                blockIdx.reshaped(1, 1, maxCompleteBlocks),
+                completeCounts.reshaped(1, seqLen, 1))
+            scores = MLX.where(validBlocks, scores, MLXArray(-Float.infinity))
+            let selected = argPartition(scores, kth: -blockTopK, axis: -1)[
+                .ellipsis, (-blockTopK)...]
+            let committedBlocks = pastLen / compressRatio
+            let tailStart = committedBlocks * compressRatio
+            let tailLen = keyLen - tailStart
+            let allRowsSparse = rowComplete.allSatisfy { Int($0) > blockTopK }
+            let activeCap = allRowsSparse
+                ? max(1, min(committedBlocks, seqLen * blockTopK))
+                : max(1, committedBlocks)
+            let packed = packActiveKernel(
+                [
+                    selected.reshaped(seqLen, blockTopK).asType(.int32),
+                    completeCounts,
+                    MultiRowDecodeAttention.causalWindowBits(seqLen),
+                    MLXArray((0 ..< seqLen).map(Int32.init)),
+                    MLXArray([
+                        Int32(committedBlocks), Int32(maxCompleteBlocks), Int32(seqLen),
+                        Int32(blockTopK), Int32(pastLen), Int32(compressRatio), Int32(tailLen),
+                        Int32(1),
+                    ]),
+                ],
+                grid: (256, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [
+                    [activeCap],
+                    [activeCap],
+                    [max(1, tailLen)],
+                    [1],
+                    [max(1, maxCompleteBlocks)],
+                ],
+                outputDTypes: [.int32, .uint32, .uint32, .int32, .uint32])
+            return .packedSparseBlocks(
+                activeBlocks: packed[0],
+                activeVis: packed[1],
+                tailVis: packed[2],
+                activeCount: packed[3],
+                tailStart: tailStart,
+                ratio: compressRatio,
+                tailLen: tailLen)
+        }
+        #endif
 
         return selectedTokenMask(
             query: query, pooledKeys: pooledKeys, pastLen: pastLen,
@@ -523,6 +642,10 @@ enum Qwen4ExpQSA {
 
         #if canImport(Metal)
         if W <= 32, Device.defaultDevice().deviceType == .gpu {
+            let allRowsSparse = rowComplete.allSatisfy { Int($0) > blockTopK }
+            let activeCap = (allowSparseBlocks && allRowsSparse)
+                ? max(1, min(committedBlocks, W * blockTopK))
+                : max(1, committedBlocks)
             let packed = packActiveKernel(
                 [
                     selected.reshaped(W, blockTopK).asType(.int32),
@@ -532,13 +655,14 @@ enum Qwen4ExpQSA {
                     MLXArray([
                         Int32(committedBlocks), Int32(maxCompleteBlocks), Int32(W),
                         Int32(blockTopK), Int32(pastLen), Int32(compressRatio), Int32(tailLen),
+                        Int32(allowSparseBlocks ? 1 : 0),
                     ]),
                 ],
                 grid: (256, 1, 1),
                 threadGroup: (256, 1, 1),
                 outputShapes: [
-                    [max(1, committedBlocks)],
-                    [max(1, committedBlocks)],
+                    [activeCap],
+                    [activeCap],
                     [max(1, tailLen)],
                     [1],
                     [max(1, maxCompleteBlocks)],

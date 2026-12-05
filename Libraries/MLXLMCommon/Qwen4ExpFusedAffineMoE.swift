@@ -447,7 +447,7 @@ public enum Qwen4ExpFusedAffineMoE {
                 return nil
             }
 
-            if isSpeculativeDFlash2, rows >= 2,
+            if (isSpeculativeDFlash2 || isBatchedDecode), rows >= 2,
                 !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
                 let grouped = Qwen4ExpGroupedAffineMoE.reduce(
                     input: input, indices: indices, scores: scores,
@@ -458,7 +458,8 @@ public enum Qwen4ExpFusedAffineMoE {
                     downWeight: downWeight, downScales: downScales, downBiases: downBiases,
                     downBits: downBits, downGroupSize: downGroupSize,
                     inputDim: shape.inputDimensions, expertDim: shape.expertDimensions,
-                    routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray)
+                    routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray,
+                    minNAXRows: isBatchedDecode ? 8 : 12)
             {
                 reportActivation(shape: shape, rows: rows)
                 return grouped

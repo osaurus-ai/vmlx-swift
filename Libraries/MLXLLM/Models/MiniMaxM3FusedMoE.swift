@@ -300,7 +300,9 @@ final class MiniMaxM3FusedMoE: @unchecked Sendable {
         let shared = R <= Self.sharedInKernelRows
         let sdo = shared ? nil : sharedRows(L, x2)
         let out: MLXArray
-        if JANGTFastDecode.isEnabled, JANGTFastDecode.supported(L.trellis) {
+        if JANGTFastDecode.isEnabledFor(hiddenSize: L.D, intermediateSize: L.I),
+            JANGTFastDecode.supported(L.trellis)
+        {
             // VMLX_JANGT_FAST=1 (vMLX `fused_moe_residual`): routing + shared expert in K6 / K7, the routed experts on
             // the fast JANGT kernels (what the JANGT routed layer runs with the lever), K8 adds shared + residual.
             let (sig, _) = router(L, x2, rot: false)
