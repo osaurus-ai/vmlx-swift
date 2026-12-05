@@ -709,8 +709,24 @@ struct Glm5NextConstructionTests {
     /// module is optional precisely so that this case declares nothing its checkpoint lacks. A model
     /// that always built the MTP layer would fail to load the non-MTP bundle with a missing-weight
     /// error, which is the failure this test exists to prevent.
+    ///
+    /// Since #414 the MTP head is built only when the host asks for it
+    /// (`NativeMTPActivation.isExplicitlyRequested`). Both halves therefore run with the request
+    /// set: the bundle without MTP must declare nothing even then, and the MTP bundle must declare
+    /// its head. A third check pins the gate: without the request, the MTP bundle builds no head.
     @Test("a bundle without MTP builds and declares no MTP parameters")
-    func nonMTPBundleBuilds() throws {
+    func nonMTPBundleBuilds() async throws {
+        try await NativeMTPActivation.withExplicitRequest(true) {
+            try Self.checkMTPDeclarations()
+        }
+        let unrequested = try await NativeMTPActivation.withExplicitRequest(false) {
+            try Glm5Next(Self.config(), requesting: [.text])
+        }
+        #expect(unrequested.languageModel.numMTPLayers == 0, "no MTP head unless the host asks")
+        #expect(unrequested.languageModel.multiTokenPredictionLayer == nil)
+    }
+
+    private static func checkMTPDeclarations() throws {
         let withoutMTP = Self.configJSON
             .replacingOccurrences(of: "\"num_nextn_predict_layers\":1,", with: "")
         let config = try Self.config(withoutMTP)
