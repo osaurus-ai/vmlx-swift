@@ -3903,9 +3903,10 @@ private final class Qwen4ExpTextModel: Module {
         let auditDTypes = Qwen4ExpDTypeTrace.claimTextAudit()
         let singleBatch = inputIds.ndim == 2 && inputIds.dim(0) == 1
         let seqLen = singleBatch ? inputIds.dim(1) : 0
-        let fuseHCCombineNorm = hcCombineNormEnabled && singleBatch && seqLen >= 1
+        let hasTokens = inputIds.ndim == 2 && inputIds.dim(0) >= 1 && inputIds.dim(1) >= 1
+        let fuseHCCombineNorm = hcCombineNormEnabled && hasTokens
             && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
-        let fuseGDNQKNorm = gdnQKNormEnabled && singleBatch && seqLen >= 1
+        let fuseGDNQKNorm = gdnQKNormEnabled && hasTokens
             && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
         let verifyEarlySubmit = singleBatch
             && (2...8).contains(seqLen)

@@ -155,9 +155,10 @@ final class Qwen4ExpHCCombineNorm {
             guard !CompiledDecodeTrace.isActive,
                 Device.defaultDevice().deviceType == .gpu,
                 hiddenSize >= 32, hiddenSize <= 4096,
-                residual.ndim == 3, residual.dim(0) == 1, residual.dim(1) >= 1,
-                block.shape == [1, residual.dim(1), hiddenSize],
-                injection.ndim == 3, injection.dim(0) == 1, injection.dim(1) == residual.dim(1),
+                residual.ndim == 3, residual.dim(0) >= 1, residual.dim(1) >= 1,
+                block.shape == [residual.dim(0), residual.dim(1), hiddenSize],
+                injection.ndim == 3, injection.dim(0) == residual.dim(0),
+                injection.dim(1) == residual.dim(1),
                 injection.dim(2) > 0,
                 residual.dim(2) == injection.dim(2) * hiddenSize,
                 weight.shape == [residual.dim(2)],
@@ -167,7 +168,7 @@ final class Qwen4ExpHCCombineNorm {
                 weight.dtype == residual.dtype,
                 let reciprocalMean = Self.reciprocalMean
             else { return nil }
-            let rows = residual.dim(1)
+            let rows = residual.dim(0) * residual.dim(1)
             let streams = injection.dim(2)
             if Self.traceAdmission, !didReportInputs {
                 didReportInputs = true

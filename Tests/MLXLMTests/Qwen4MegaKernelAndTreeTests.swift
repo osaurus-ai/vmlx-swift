@@ -1027,4 +1027,233 @@ struct Qwen4MegaKernelAndTreeTests {
             }
         }
     }
+
+    @Test("Wave 6 W6.1a: GDN fused tree conv+silu+Q/K-norm matches eager gather+conv1d+silu+rmsNorm")
+    func wave6TreeConvSiluQKNormParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let hk = 16, hv = 32, headDim = 128, kernelSize = 4
+            let nKeep = kernelSize - 1
+            let keyDim = hk * headDim
+            let convDim = 2 * keyDim + hv * headDim
+            let inv = pow(Float(headDim), -0.5)
+            let scales = MLXArray([pow(inv, 2), inv])
+            // Branching tree of 16 nodes
+            let parents = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4, 11, 3, 6, 8]
+            let plan = DFlash2TreePlan(tokens: Array(100 ..< (100 + parents.count)), parents: parents)
+            let scope = DFlash2TreeScope(plan: plan)
+            let windows = scope.convWindows(nKeep: nKeep)
+
+            for dtype in [DType.bfloat16, DType.float16] {
+                let convState = (MLXRandom.normal([1, nKeep, convDim]) * 0.5).asType(dtype)
+                let mixedQKV = (MLXRandom.normal([1, parents.count, convDim]) * 0.5).asType(dtype)
+                let conv = Conv1d(
+                    inputChannels: convDim, outputChannels: convDim, kernelSize: kernelSize,
+                    groups: convDim, bias: false)
+                conv.update(parameters: ModuleParameters.unflattened(["weight": (MLXRandom.normal([convDim, kernelSize, 1]) * 0.3).asType(dtype)]))
+
+                let fused = try #require(
+                    Qwen35Language.GatedDeltaNet.fusedTreeConvSiluQKNorm(
+                        convState: convState, mixedQKV: mixedQKV, convWeight: conv.weight,
+                        windows: windows, scales: scales,
+                        numKHeads: hk, numVHeads: hv, headDim: headDim, headVDim: headDim,
+                        convKernelSize: kernelSize))
+
+                let source = concatenated([convState, mixedQKV], axis: 1)[0]
+                let gathered = take(source, windows.reshaped(-1), axis: 0)
+                    .reshaped(parents.count, kernelSize, convDim)
+                let convOut = silu(conv(gathered)).reshaped(1, parents.count, convDim)
+                let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+                let refQ = MLXArray(pow(inv, 2), dtype: dtype)
+                    * MLXFast.rmsNorm(split[0].reshaped(1, parents.count, hk, headDim), weight: .mlxNone, eps: 1e-6)
+                let refK = MLXArray(inv, dtype: dtype)
+                    * MLXFast.rmsNorm(split[1].reshaped(1, parents.count, hk, headDim), weight: .mlxNone, eps: 1e-6)
+                let refV = split[2].reshaped(1, parents.count, hv, headDim)
+
+                MLX.eval(fused.q, fused.k, fused.v, refQ, refK, refV)
+                let tol: Float = dtype == .bfloat16 ? 0.02 : 0.005
+                #expect(fused.q.shape == refQ.shape)
+                #expect(fused.k.shape == refK.shape)
+                #expect(fused.v.shape == refV.shape)
+                #expect(abs(fused.q.asType(.float32) - refQ.asType(.float32)).max().item(Float.self) < tol)
+                #expect(abs(fused.k.asType(.float32) - refK.asType(.float32)).max().item(Float.self) < tol)
+                #expect(abs(fused.v.asType(.float32) - refV.asType(.float32)).max().item(Float.self) < tol)
+            }
+        }
+    }
+
+    @Test("Wave 6 W6.1b: GDN fused decode conv+state-shift+silu+Q/K-norm matches eager across B=1 and B=8")
+    func wave6DecodeConvSiluQKNormBatchedParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let hk = 16, hv = 32, headDim = 128, kernelSize = 4
+            let nKeep = kernelSize - 1
+            let keyDim = hk * headDim
+            let convDim = 2 * keyDim + hv * headDim
+            let inv = pow(Float(headDim), -0.5)
+            let scales = MLXArray([pow(inv, 2), inv])
+
+            for batch in [1, 8] {
+                for dtype in [DType.bfloat16, DType.float16] {
+                    let convState = (MLXRandom.normal([batch, nKeep, convDim]) * 0.5).asType(dtype)
+                    let mixedQKV = (MLXRandom.normal([batch, 1, convDim]) * 0.5).asType(dtype)
+                    let conv = Conv1d(
+                        inputChannels: convDim, outputChannels: convDim, kernelSize: kernelSize,
+                        groups: convDim, bias: false)
+                    conv.update(parameters: ModuleParameters.unflattened(["weight": (MLXRandom.normal([convDim, kernelSize, 1]) * 0.3).asType(dtype)]))
+
+                    let fused = try #require(
+                        Qwen35Language.GatedDeltaNet.fusedDecodeConvSiluQKNorm(
+                            convState: convState, mixedQKV: mixedQKV, convWeight: conv.weight,
+                            scales: scales, numKHeads: hk, numVHeads: hv,
+                            headDim: headDim, headVDim: headDim, convKernelSize: kernelSize))
+
+                    let convInput = concatenated([convState, mixedQKV], axis: 1)
+                    let refNextState = convInput[0..., 1 ..< kernelSize, 0...]
+                    let convOut = silu(conv(convInput))
+                    let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+                    let refQ = MLXArray(pow(inv, 2), dtype: dtype)
+                        * MLXFast.rmsNorm(split[0].reshaped(batch, 1, hk, headDim), weight: .mlxNone, eps: 1e-6)
+                    let refK = MLXArray(inv, dtype: dtype)
+                        * MLXFast.rmsNorm(split[1].reshaped(batch, 1, hk, headDim), weight: .mlxNone, eps: 1e-6)
+                    let refV = split[2].reshaped(batch, 1, hv, headDim)
+
+                    MLX.eval(fused.q, fused.k, fused.v, fused.nextConvState, refQ, refK, refV, refNextState)
+                    let tol: Float = dtype == .bfloat16 ? 0.02 : 0.005
+                    #expect(abs(fused.q.asType(.float32) - refQ.asType(.float32)).max().item(Float.self) < tol)
+                    #expect(abs(fused.k.asType(.float32) - refK.asType(.float32)).max().item(Float.self) < tol)
+                    #expect(abs(fused.v.asType(.float32) - refV.asType(.float32)).max().item(Float.self) < tol)
+                    #expect(abs(fused.nextConvState.asType(.float32) - refNextState.asType(.float32)).max().item(Float.self) == 0.0)
+                }
+            }
+        }
+    }
+
+    @Test("Wave 6 W6.2: GDN fused in_proj_b + in_proj_a + computeG matches eager across AR, tree, and batch")
+    func wave6GDNFusedBAGParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let d = 2048, hv = 32
+            for (batch, seq) in [(1, 1), (1, 16), (8, 1)] {
+                for dtype in [DType.bfloat16, DType.float16] {
+                    let x = (MLXRandom.normal([batch, seq, d]) * 0.2).asType(dtype)
+                    let wb = (MLXRandom.normal([hv, d]) * 0.05).asType(dtype)
+                    let wa = (MLXRandom.normal([hv, d]) * 0.05).asType(dtype)
+                    for dtIsF32 in [false, true] {
+                        let aLog = (MLXRandom.uniform(low: -2.0, high: 1.0, [hv])).asType(dtIsF32 ? .float32 : dtype)
+                        let dtBias = (MLXRandom.normal([hv]) * 0.5).asType(dtIsF32 ? .float32 : dtype)
+
+                        let fused = try #require(
+                            Qwen35Language.GatedDeltaNet.fusedBAG(
+                                inputs: x, wb: wb, wa: wa, aLog: aLog, dtBias: dtBias))
+                        let refB = matmul(x, wb.transposed())
+                        let refA = matmul(x, wa.transposed())
+                        let refG = exp(-exp(aLog.asType(.float32)) * softplus(refA + dtBias))
+
+                        MLX.eval(fused.b, fused.g, refB, refG)
+                        let bTol: Float = dtype == .bfloat16 ? 0.04 : 0.01
+                        let gTol: Float = dtype == .bfloat16 ? 0.02 : 0.005
+                        #expect(fused.b.dtype == dtype)
+                        #expect(fused.g.dtype == .float32)
+                        #expect(fused.b.shape == [batch, seq, hv])
+                        #expect(fused.g.shape == [batch, seq, hv])
+                        #expect(abs(fused.b.asType(.float32) - refB.asType(.float32)).max().item(Float.self) < bTol)
+                        #expect(abs(fused.g - refG).max().item(Float.self) < gTol)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Wave 6 W6.3: MoE fused shared_expert_gate + sigmoid + add matches eager across AR, tree, and batch")
+    func wave6MoEFusedSharedGateSigmoidAddParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let d = 2048
+            for (batch, seq) in [(1, 1), (1, 16), (8, 1)] {
+                for dtype in [DType.bfloat16, DType.float16] {
+                    let x = (MLXRandom.normal([batch, seq, d]) * 0.3).asType(dtype)
+                    let routed = (MLXRandom.normal([batch, seq, d]) * 0.5).asType(dtype)
+                    let shared = (MLXRandom.normal([batch, seq, d]) * 0.5).asType(dtype)
+                    let gateW = (MLXRandom.normal([1, d]) * 0.05).asType(dtype)
+
+                    let fused = try #require(
+                        Qwen35Language.SparseMoeBlock.fusedSharedGateSigmoidAdd(
+                            routed: routed, shared: shared, x: x, gateWeight: gateW))
+                    let gateLogit = matmul(x, gateW.transposed())
+                    let ref = routed + sigmoid(gateLogit) * shared
+
+                    MLX.eval(fused, ref)
+                    let tol: Float = dtype == .bfloat16 ? 0.03 : 0.005
+                    #expect(fused.shape == ref.shape)
+                    #expect(fused.dtype == dtype)
+                    #expect(abs(fused.asType(.float32) - ref.asType(.float32)).max().item(Float.self) < tol)
+                }
+            }
+        }
+    }
+
+    @Test("Wave 6 W6.4: Batched Qwen4ExpHCCombineNorm, HCCombine, and GDNQKNorm match solo B=1 slots")
+    func wave6BatchedHCAndQKNormParity() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            let batch = 8, streams = 4, hidden = 256
+            let residual = (MLXRandom.normal([batch, 1, streams * hidden]) * 0.5).asType(.bfloat16)
+            let block = (MLXRandom.normal([batch, 1, hidden]) * 0.5).asType(.bfloat16)
+            let inject = (MLXRandom.uniform(low: 0.2, high: 1.8, [batch, 1, streams])).asType(.bfloat16)
+            let weight = (MLXRandom.uniform(low: 0.5, high: 1.5, [streams * hidden])).asType(.bfloat16)
+
+            let combineNorm = Qwen4ExpHCCombineNorm(hiddenSize: hidden, eps: 1e-6)
+            let batchedCN = try #require(
+                combineNorm(residual: residual, block: block, injection: inject, weight: weight))
+            let soloCN = try #require(
+                combineNorm(
+                    residual: residual[0 ..< 1], block: block[0 ..< 1],
+                    injection: inject[0 ..< 1], weight: weight))
+            let batchedC = try #require(
+                Qwen4ExpHCCombine.call(residual: residual, block: block, injection: inject))
+            let soloC = try #require(
+                Qwen4ExpHCCombine.call(
+                    residual: residual[0 ..< 1], block: block[0 ..< 1], injection: inject[0 ..< 1]))
+
+            let qkNorm = Qwen4ExpGDNQKNorm(heads: 16, headDimension: 128)
+            let convOut = (MLXRandom.normal([batch, 1, 8192]) * 0.5).asType(.bfloat16)
+            let batchedQK = try #require(qkNorm(convOut))
+            let soloQK = try #require(qkNorm(convOut[0 ..< 1]))
+
+            MLX.eval(
+                batchedCN.residual, batchedCN.normalized, soloCN.residual, soloCN.normalized,
+                batchedC, soloC, batchedQK, soloQK)
+            #expect(abs(batchedCN.residual[0 ..< 1].asType(.float32) - soloCN.residual.asType(.float32)).max().item(Float.self) == 0.0)
+            #expect(abs(batchedCN.normalized[0 ..< 1].asType(.float32) - soloCN.normalized.asType(.float32)).max().item(Float.self) == 0.0)
+            #expect(abs(batchedC[0 ..< 1].asType(.float32) - soloC.asType(.float32)).max().item(Float.self) == 0.0)
+            #expect(abs(batchedQK[0 ..< 1].asType(.float32) - soloQK.asType(.float32)).max().item(Float.self) == 0.0)
+        }
+    }
+
+    @Test("Wave 6 W6.4b: SparseMoeBlock.requiresDecodeEquivalentRows admits [1, 2..4, H] verify but skips [B>=2, 1, H] BatchEngine")
+    func wave6BatchEngineSkipsDecodeEquivalentSerialMoE() async throws {
+        try await MLXMetalTestLock.withLock {
+            let json = """
+            {
+                "hidden_size": 128, "num_hidden_layers": 1, "intermediate_size": 256,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 256,
+                "num_experts": 4, "num_experts_per_tok": 2,
+                "moe_intermediate_size": 64, "shared_expert_intermediate_size": 64
+            }
+            """
+            let cfg = try JSONDecoder().decode(
+                Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
+            let moe = Qwen35Language.SparseMoeBlock(
+                cfg, layerIdx: 0, compileDecodeRegions: true, decodeEquivalentVerifierRows: true)
+            // Quantize switch_mlp to uniform q4/g64 so decode-equivalent row isolation is armed.
+            quantize(model: moe.switchMLP, groupSize: 64, bits: 4, mode: .affine)
+            let verifyX = MLXArray.zeros([1, 4, 128], dtype: .bfloat16)
+            let batchB4X = MLXArray.zeros([4, 1, 128], dtype: .bfloat16)
+            let batchB2X = MLXArray.zeros([2, 1, 128], dtype: .bfloat16)
+            #expect(moe.requiresDecodeEquivalentRows(verifyX) == true)
+            #expect(moe.requiresDecodeEquivalentRows(batchB4X) == false)
+            #expect(moe.requiresDecodeEquivalentRows(batchB2X) == false)
+        }
+    }
 }

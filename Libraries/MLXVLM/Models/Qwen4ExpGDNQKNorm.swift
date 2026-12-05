@@ -27,7 +27,7 @@ final class Qwen4ExpGDNQKNorm {
     }
 
     static func eligible(shape: [Int], dtype: DType, heads: Int, headDimension: Int) -> Bool {
-        shape.count == 3 && shape[0] == 1 && shape[1] >= 1
+        shape.count == 3 && shape[0] >= 1 && shape[1] >= 1
             && heads > 0 && headDimension >= 32 && headDimension <= 4096
             && headDimension.nonzeroBitCount == 1
             && shape[2] >= 2 * heads * headDimension
@@ -85,7 +85,9 @@ final class Qwen4ExpGDNQKNorm {
                             heads: heads, headDimension: headDimension),
             !CompiledDecodeTrace.isActive, Device.defaultDevice().deviceType == .gpu
         else { return nil }
+        let batchSize = convolved.dim(0)
         let seqLen = convolved.dim(1)
+        let totalRows = batchSize * seqLen
         let inStride = convolved.dim(2)
         let threads = ((headDimension + 127) / 128) * 32
         return Self.kernel(
@@ -94,8 +96,8 @@ final class Qwen4ExpGDNQKNorm {
                 ("T", convolved.dtype), ("HEADS", heads),
                 ("HEAD_DIM", headDimension), ("IN_STRIDE", inStride),
             ],
-            grid: (2 * heads * threads, seqLen, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[1, seqLen, 2 * heads, headDimension]],
+            grid: (2 * heads * threads, totalRows, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[batchSize, seqLen, 2 * heads, headDimension]],
             outputDTypes: [convolved.dtype])[0]
         #else
         return nil
