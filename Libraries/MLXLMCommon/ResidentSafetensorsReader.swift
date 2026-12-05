@@ -51,7 +51,7 @@ public enum ResidentSafetensorsReader {
         "C64": .complex64, "F8_E4M3": .uint8, "F8_E8M0": .uint8,
     ]
 
-    struct BatchRegionSpec {
+    struct BatchRegionSpec: Sendable {
         let offset: UInt64
         let length: Int
         let shape: [Int]

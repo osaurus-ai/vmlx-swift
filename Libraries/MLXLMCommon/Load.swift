@@ -669,16 +669,23 @@ public func loadWeights(
         if uncachedResidentRead, plannedShards.count > 1,
             ProcessInfo.processInfo.environment["VMLX_PARALLEL_SHARD_LOAD"] != "0"
         {
+            final class ParallelShardState: @unchecked Sendable {
+                let lock = NSLock()
+                var slots: [(weights: [String: MLXArray], meta: [String: String])?]
+                var firstError: Error?
+                init(count: Int) {
+                    self.slots = Array(repeating: nil, count: count)
+                }
+            }
             let concurrency = min(4, plannedShards.count)
             let sem = DispatchSemaphore(value: concurrency)
             let group = DispatchGroup()
             let queue = DispatchQueue(
                 label: "vmlx.resident.shard.load", qos: .userInitiated, attributes: .concurrent)
-            let stateLock = NSLock()
-            var slots = [(weights: [String: MLXArray], meta: [String: String])?](
-                repeating: nil, count: plannedShards.count)
-            var firstError: Error?
+            let state = ParallelShardState(count: plannedShards.count)
             for (idx, plan) in plannedShards.enumerated() {
+                let shardURL = plan.url
+                let shardExcluded = plan.excludedKeys
                 sem.wait()
                 group.enter()
                 queue.async {
@@ -686,26 +693,26 @@ public func loadWeights(
                         sem.signal()
                         group.leave()
                     }
-                    stateLock.lock()
-                    let aborted = firstError != nil
-                    stateLock.unlock()
+                    state.lock.lock()
+                    let aborted = state.firstError != nil
+                    state.lock.unlock()
                     if aborted { return }
                     do {
                         let pair = try ResidentSafetensorsReader.load(
-                            url: plan.url, excludingKeys: plan.excludedKeys)
-                        stateLock.lock()
-                        slots[idx] = pair
-                        stateLock.unlock()
+                            url: shardURL, excludingKeys: shardExcluded)
+                        state.lock.lock()
+                        state.slots[idx] = pair
+                        state.lock.unlock()
                     } catch {
-                        stateLock.lock()
-                        if firstError == nil { firstError = error }
-                        stateLock.unlock()
+                        state.lock.lock()
+                        if state.firstError == nil { state.firstError = error }
+                        state.lock.unlock()
                     }
                 }
             }
             group.wait()
-            if let firstError { throw firstError }
-            loadedShards = zip(plannedShards, slots).map { plan, slot in
+            if let firstError = state.firstError { throw firstError }
+            loadedShards = zip(plannedShards, state.slots).map { plan, slot in
                 (plan, slot!.weights, slot!.meta)
             }
         } else {

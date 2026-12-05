@@ -167,18 +167,38 @@ final class JANGHMappedBanks {
         }
 
         let shardNames = byShard.keys.sorted()
-        let resultLock = NSLock()
         var loadedByTensor: [String: MLXArray] = [:]
-        var firstError: Error?
         let concurrency = min(4, max(1, shardNames.count))
         if concurrency > 1,
             ProcessInfo.processInfo.environment["VMLX_PARALLEL_SHARD_LOAD"] != "0"
         {
+            final class ParallelBankLoadState: @unchecked Sendable {
+                let lock = NSLock()
+                var loadedByTensor: [String: MLXArray] = [:]
+                var firstError: Error?
+            }
+            struct ShardWorkItem: @unchecked Sendable {
+                let file: FileHandle
+                let specs: [ResidentSafetensorsReader.BatchRegionSpec]
+                let tensorNames: [String]
+            }
             let sem = DispatchSemaphore(value: concurrency)
             let group = DispatchGroup()
             let queue = DispatchQueue(
                 label: "vmlx.jangh.mapped.banks.load", qos: .userInitiated, attributes: .concurrent)
+            let state = ParallelBankLoadState()
             for shardName in shardNames {
+                let reads = byShard[shardName]!
+                let work = ShardWorkItem(
+                    file: files[shardName]!,
+                    specs: reads.map {
+                        ResidentSafetensorsReader.BatchRegionSpec(
+                            offset: UInt64($0.location.fileOffset),
+                            length: $0.location.byteCount,
+                            shape: $0.shape,
+                            dtype: $0.dtype)
+                    },
+                    tensorNames: reads.map(\.location.tensor))
                 sem.wait()
                 group.enter()
                 queue.async {
@@ -186,38 +206,31 @@ final class JANGHMappedBanks {
                         sem.signal()
                         group.leave()
                     }
-                    resultLock.lock()
-                    let aborted = firstError != nil
-                    resultLock.unlock()
+                    state.lock.lock()
+                    let aborted = state.firstError != nil
+                    state.lock.unlock()
                     if aborted { return }
                     do {
-                        let reads = byShard[shardName]!
-                        let file = files[shardName]!
-                        let specs = reads.map {
-                            ResidentSafetensorsReader.BatchRegionSpec(
-                                offset: UInt64($0.location.fileOffset),
-                                length: $0.location.byteCount,
-                                shape: $0.shape,
-                                dtype: $0.dtype)
+                        let arrays = try ResidentSafetensorsReader.loadRegionsBatch(
+                            file: work.file, specs: work.specs)
+                        for (tensorName, arr) in zip(work.tensorNames, arrays) {
+                            try JANGHBankLayout.requireReadyRowContiguous(arr, role: tensorName)
                         }
-                        let arrays = try ResidentSafetensorsReader.loadRegionsBatch(file: file, specs: specs)
-                        for (read, arr) in zip(reads, arrays) {
-                            try JANGHBankLayout.requireReadyRowContiguous(arr, role: read.location.tensor)
+                        state.lock.lock()
+                        for (tensorName, arr) in zip(work.tensorNames, arrays) {
+                            state.loadedByTensor[tensorName] = arr
                         }
-                        resultLock.lock()
-                        for (read, arr) in zip(reads, arrays) {
-                            loadedByTensor[read.location.tensor] = arr
-                        }
-                        resultLock.unlock()
+                        state.lock.unlock()
                     } catch {
-                        resultLock.lock()
-                        if firstError == nil { firstError = error }
-                        resultLock.unlock()
+                        state.lock.lock()
+                        if state.firstError == nil { state.firstError = error }
+                        state.lock.unlock()
                     }
                 }
             }
             group.wait()
-            if let firstError { throw firstError }
+            if let firstError = state.firstError { throw firstError }
+            loadedByTensor = state.loadedByTensor
         } else {
             for shardName in shardNames {
                 let reads = byShard[shardName]!
