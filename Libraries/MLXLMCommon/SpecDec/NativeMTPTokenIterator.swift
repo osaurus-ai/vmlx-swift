@@ -464,6 +464,88 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// Head-cache rows written by prompt priming (`NativeMTPPromptPrimer`).
     private(set) var promptPrimedRows = 0
 
+    // MARK: - Head history through AR stretches
+    //
+    // The AR-safety governor decodes some stretches autoregressively: the two seed steps of every request, and
+    // each paused stretch. Those steps write no head rows, and replacing the head cache at resume would throw
+    // away its history, the primed prompt included. A head that takes multi-row windows keeps it instead: each
+    // AR step's (hidden, next token) pair is recorded, and the pairs are committed in one call at resume, so
+    // the head again holds one row per confirmed position.
+
+    /// (hidden, next token) pairs of the AR steps since the head's last row, in order.
+    private var arPendingHidden: [MLXArray] = []
+    private var arPendingTokens: [MLXArray] = []
+#if DEBUG
+    /// Tests lower the limit so that a short stretch takes the overflow path.
+    @TaskLocal static var testingARPendingLimit: Int?
+#endif
+    /// Past this many pending pairs all but the newest are committed at once, so a long stretch holds at most
+    /// this many hidden rows.
+    private static var arPendingLimit: Int {
+#if DEBUG
+        if let testingARPendingLimit { return testingARPendingLimit }
+#endif
+        return 256
+    }
+
+    /// The head keeps its history through AR stretches when its cache can be aligned (trimmed to the confirmed
+    /// rows) and it accepts multi-row windows, as prompt priming requires.
+    private var keepsHeadHistoryThroughAR: Bool {
+        canAlignHeadCache && model is any NativeMTPPromptPrimingModel && !mtpCache.isEmpty
+    }
+
+    /// Records an AR step's pair (see `arPendingHidden`).
+    private mutating func recordARHeadPair(hidden: MLXArray, token: MLXArray) {
+        guard !Self.arSafetyDisabled, !forceAutoregressiveFallback, keepsHeadHistoryThroughAR else { return }
+        arPendingHidden.append(hidden)
+        arPendingTokens.append(token.reshaped(1, 1))
+        guard arPendingHidden.count > Self.arPendingLimit else { return }
+        let count = arPendingHidden.count - 1
+        model.nativeMTPPrime(
+            hiddenStates: concatenated(Array(arPendingHidden.prefix(count)), axis: 1),
+            nextTokenIds: concatenated(Array(arPendingTokens.prefix(count)), axis: 1),
+            cache: mtpCache)
+        arPendingHidden.removeFirst(count)
+        arPendingTokens.removeFirst(count)
+    }
+
+    /// A cycle the governor pauses drafts nothing, so nothing commits its confirmed pairs. Commit them here so
+    /// the history stays whole; without them (an unaligned or repaired cycle) the head starts afresh, and the
+    /// AR stretch's pairs follow on an empty cache.
+    private mutating func keepHeadThroughPause(hidden: MLXArray?, tokens: MLXArray?) {
+        arPendingHidden.removeAll(keepingCapacity: true)
+        arPendingTokens.removeAll(keepingCapacity: true)
+        guard !forceAutoregressiveFallback, keepsHeadHistoryThroughAR else { return }
+        if let hidden, let tokens, headChainPairs == 0 {
+            model.nativeMTPPrime(hiddenStates: hidden, nextTokenIds: tokens, cache: mtpCache)
+        } else {
+            mtpCache = model.makeNativeMTPCache()
+            mtpCacheRefreshCount += 1
+            headChainPairs = 0
+        }
+    }
+
+    /// At resume: drop the speculative rows of the last drafts, commit every pending pair but the newest, and
+    /// report whether the head kept its history. The newest pair is the one the resume draft starts from; that
+    /// draft writes its row.
+    private mutating func commitARHeadPairs() -> Bool {
+        defer {
+            arPendingHidden.removeAll(keepingCapacity: true)
+            arPendingTokens.removeAll(keepingCapacity: true)
+        }
+        guard keepsHeadHistoryThroughAR, !arPendingHidden.isEmpty else { return false }
+        Self.trimHeadChain(mtpCache, rows: headChainPairs)
+        headChainPairs = 0
+        let count = arPendingHidden.count - 1
+        if count > 0 {
+            model.nativeMTPPrime(
+                hiddenStates: concatenated(Array(arPendingHidden.prefix(count)), axis: 1),
+                nextTokenIds: concatenated(Array(arPendingTokens.prefix(count)), axis: 1),
+                cache: mtpCache)
+        }
+        return true
+    }
+
     // MARK: - Aligned head cache
     //
     // The MTP head drafts best when its KV holds exactly the pairs it was
@@ -2711,6 +2793,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeRows: headChainPairs,
                 requiresRepair: repairedHiddenForNextMTP != nil))
         if forceAutoregressiveFallback || arSafetyPaused {
+            keepHeadThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
@@ -3240,12 +3323,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private mutating func arSafetyStartSpeculating(
         hidden: MLXArray, nextToken: MLXArray, probe: Bool, resumeDepth: Int? = nil
     ) {
-        // Same re-prime the depth controller uses on every depth change: a
-        // fresh head cache, drafts from the current hidden. Drafts are only
-        // proposals — verification owns every emitted token — so a cold head
-        // cache can only cost acceptance, never correctness.
-        mtpCache = model.makeNativeMTPCache()
-        mtpCacheRefreshCount += 1
+        // A head that kept its history commits the AR stretch's pairs and
+        // drafts from the current hidden (see `arPendingHidden`). Any other
+        // head starts afresh. Drafts are only proposals — verification owns
+        // every emitted token — so a cold head cache can only cost acceptance,
+        // never correctness.
+        if !commitARHeadPairs() {
+            mtpCache = model.makeNativeMTPCache()
+            mtpCacheRefreshCount += 1
+        }
         // SPEED-CRITICAL: a resume probe runs at the configured START depth, never depth 1. A
         // depth-1 probe commits at most 2 tokens per verify, so it cannot show a high-acceptance
         // regime (code, tool JSON, repetitive text) beating AR and the regime stayed on AR for the
@@ -3728,10 +3814,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let stepEnd = NativeMTPClock.now()
         let stepSec = lastARStepWallEnd.map { stepEnd - $0 } ?? (stepEnd - verifyStart)
         lastARStepWallEnd = stepEnd
-        arSafetyAfterARStep(
-            stepSec: stepSec,
-            hidden: Self.lastHidden(output.hiddenStates),
-            nextToken: token)
+        let hidden = Self.lastHidden(output.hiddenStates)
+        recordARHeadPair(hidden: hidden, token: token)
+        arSafetyAfterARStep(stepSec: stepSec, hidden: hidden, nextToken: token)
     }
 
     private mutating func verifyCycleSequential(primary: MLXArray) throws {
@@ -3922,6 +4007,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeRows: headChainPairs,
                 requiresRepair: false))
         if forceAutoregressiveFallback || arSafetyPaused {
+            keepHeadThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)

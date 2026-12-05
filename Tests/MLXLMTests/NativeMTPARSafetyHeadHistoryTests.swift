@@ -121,6 +121,22 @@ final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
         }
     }
 
+    /// A stretch longer than `arPendingLimit` commits all its pairs but the newest early. With the limit at 1,
+    /// every two-step stretch (the seed's and each calibration's) takes that path.
+    func testLongStretchesCommitEarlyAndKeepEveryConfirmedPair() throws {
+        guard governorOn else { throw XCTSkip("Needs the AR-safety governor and the aligned head cache") }
+        try MLXMetalTestLock.withLock {
+            let prompt: [Int32] = [4, 9, 1, 16, 25, 36, 49, 64, 81, 100, 121]
+            let result = try NativeMTPTokenIterator.$testingARPendingLimit.withValue(1) {
+                try run(
+                    try model(seed: 7388), prompt: prompt, depth: 1, adaptive: false, primed: true, cycles: 24,
+                    calibrateEvery: 5)
+            }
+            XCTAssertGreaterThanOrEqual(result.calibrationPauses, 3, "the calibration must pause in real cycles")
+            XCTAssertEqual(result.failures, [], "an early commit must keep every confirmed pair")
+        }
+    }
+
     func testDeeperDraftsTrimTheirSpeculativeRowsAtResume() throws {
         guard governorOn else { throw XCTSkip("Needs the AR-safety governor and the aligned head cache") }
         try MLXMetalTestLock.withLock {
