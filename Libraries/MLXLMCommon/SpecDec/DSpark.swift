@@ -504,7 +504,7 @@ public struct DSparkDecoder {
         if !measuredWidth, let widthCostPerRow {
             pricedWidth = DSparkPricedWidth(ladderTop: self.ladderTop, costPerRow: widthCostPerRow)
         }
-        if Self.promptLookupEnabled, sampling == nil {
+        if Self.promptLookupEnabled, sampling == nil, !initialPromptTokens.isEmpty {
             self.promptLookup = DFlash2PromptLookup(minMatch: 6, initialTokens: initialPromptTokens)
         }
     }

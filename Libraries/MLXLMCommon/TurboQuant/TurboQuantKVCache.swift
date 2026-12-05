@@ -86,10 +86,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
     public private(set) var compressedKeys: EncodedKeys?
     public private(set) var compressedValues: EncodedValues?
 
-    // Decoded prefix (persistent float buffer for attention reads)
-    internal var decodedKeyBuffer: MLXArray?
-    internal var decodedValueBuffer: MLXArray?
-
     // Unified buffer: [decoded_prefix | window_slots]
     //
     // NOTE: Access levels raised from `private` to `internal` (2026-04-18) so
@@ -197,8 +193,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
 
         self.compressedKeys = encodedKeys
         self.compressedValues = encodedValues
-        self.decodedKeyBuffer = dKeys
-        self.decodedValueBuffer = dValues
         self.prefixTokenCount = dKeys.dim(2)
 
         let B = dKeys.dim(0), H = dKeys.dim(1)
@@ -303,8 +297,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
 
         self.compressedKeys = nil
         self.compressedValues = nil
-        self.decodedKeyBuffer = dKeys
-        self.decodedValueBuffer = dValues
         self.prefixTokenCount = dKeys.dim(2)
 
         let B = dKeys.dim(0), H = dKeys.dim(1)
@@ -402,8 +394,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         // Store compressed data
         self.compressedKeys = encodedKeys
         self.compressedValues = encodedValues
-        self.decodedKeyBuffer = dKeys
-        self.decodedValueBuffer = dValues
         self.prefixTokenCount = dKeys.dim(2)
 
         // Pre-allocate unified buffer: [decoded_prefix | windowStep slots]
@@ -642,8 +632,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         // This matches KVCacheSimple.copy() behavior.
         new.floatKeys = floatKeys.map { $0[.ellipsis] }
         new.floatValues = floatValues.map { $0[.ellipsis] }
-        new.decodedKeyBuffer = decodedKeyBuffer.map { $0[.ellipsis] }
-        new.decodedValueBuffer = decodedValueBuffer.map { $0[.ellipsis] }
         new.unifiedKeys = unifiedKeys.map { $0[.ellipsis] }
         new.unifiedValues = unifiedValues.map { $0[.ellipsis] }
 
@@ -658,8 +646,6 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         floatValues = nil
         compressedKeys = nil
         compressedValues = nil
-        decodedKeyBuffer = nil
-        decodedValueBuffer = nil
         unifiedKeys = nil
         unifiedValues = nil
         windowOffset = 0

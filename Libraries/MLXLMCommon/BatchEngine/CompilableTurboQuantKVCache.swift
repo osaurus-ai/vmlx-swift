@@ -121,8 +121,6 @@ public final class CompilableTurboQuantKVCache: TurboQuantKVCache, @unchecked Se
         // same-module subclass access works.
         self.floatKeys = tq.floatKeys
         self.floatValues = tq.floatValues
-        self.decodedKeyBuffer = tq.decodedKeyBuffer
-        self.decodedValueBuffer = tq.decodedValueBuffer
         self.unifiedKeys = tq.unifiedKeys
         self.unifiedValues = tq.unifiedValues
         self.prefixTokenCount = tq.prefixTokenCount

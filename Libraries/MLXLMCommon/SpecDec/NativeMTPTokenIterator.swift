@@ -751,6 +751,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         var effectiveParameters = parameters
+        effectiveParameters.applyRecommendedPrefillStepSize(for: model)
         if let coordinator = cacheCoordinator {
             let policy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
@@ -1091,6 +1092,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 fullInput: input,
                 restoredTokenCount: Swift.max(
                     0, input.text.tokens.size - inputForPrepare.text.tokens.size))
+        }
+        let reservedPromptRows =
+            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            + inputForPrepare.text.tokens.size
+        for layer in self.cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
         }
         let prepared = try NativeMTPPromptPrimer.$current.withValue(primer) {
             try prepareCapturingCacheBoundaries(

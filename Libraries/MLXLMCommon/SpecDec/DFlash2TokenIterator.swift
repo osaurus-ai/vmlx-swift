@@ -112,8 +112,27 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private let draftContextWindow: Int?
     /// Committed target context rows produced after the prompt (verify commits and AR steps), in position order.
     /// Recorded only when a completed answer can be stored as a post-answer boundary (all-trimmable target, no
-    /// stripped hybrid boundary), so the next turn's drafter is conditioned on the answer too.
+    /// stripped hybrid boundary), so the next turn's drafter is conditioned on the answer too. Capped to a
+    /// bounded trailing ring whenever `drafterContextLimit` is finite so long reasoning traces do not retain
+    /// gigabytes of evicted rows.
     private var generatedContextRows: [MLXArray] = []
+    private var generatedContextRowsCount = 0
+    private var generatedContextDroppedRows = 0
+
+    private mutating func appendGeneratedContextRow(_ hidden: MLXArray) {
+        generatedContextRows.append(hidden)
+        generatedContextRowsCount += hidden.dim(1)
+        if let limit = drafterContextLimit {
+            let budget = limit + 256
+            while generatedContextRowsCount > budget, let first = generatedContextRows.first {
+                let len = first.dim(1)
+                if generatedContextRowsCount - len < budget { break }
+                generatedContextRows.removeFirst()
+                generatedContextRowsCount -= len
+                generatedContextDroppedRows += len
+            }
+        }
+    }
     private var recordsGeneratedContext = false
     /// Every committed token in order, before any max-token clipping: the tokens forwarded into the cache are its
     /// prefix (the newest one is forwarded by the next cycle). Keys the post-answer boundary.
@@ -466,15 +485,22 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
 
         let config = drafter.config
+        let allSlidingDrafter = !config.layerTypes.isEmpty
+            && config.layerTypes.allSatisfy { $0 == "sliding_attention" }
         let draftContextWindow: Int? = {
             if let raw = ProcessInfo.processInfo.environment["VMLX_DFLASH2_DRAFT_WINDOW"], let n = Int(raw) {
                 return n > 0 ? n : nil
             }
-            return (target as? DFlash2DraftContextWindowPolicy)?.dflash2DraftContextWindow
+            if let policyWindow = (target as? DFlash2DraftContextWindowPolicy)?.dflash2DraftContextWindow {
+                return policyWindow
+            }
+            // Full-attention drafters (e.g. Ripple-65B, MiniCPM-V-4.7) otherwise accumulate
+            // unbounded KVCacheSimple + quadratic prefill hidden copies (50+ GB at 1M context).
+            return allSlidingDrafter ? nil : 4096
         }()
         self.draftContextWindow = draftContextWindow
         let hiddenLimit =
-            config.layerTypes.allSatisfy { $0 == "sliding_attention" }
+            allSlidingDrafter
             ? config.slidingWindow.map { $0 - 1 } : draftContextWindow.map { $0 - 1 }
         var restoredConditioningContext: DFlash2PrefixContext?
         // The bundle's trained block width is the only output-neutral
@@ -489,6 +515,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
 
         var effectiveParameters = parameters
+        effectiveParameters.applyRecommendedPrefillStepSize(for: target)
         if let coordinator = cacheCoordinator {
             let policy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
@@ -1084,6 +1111,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         var boundarySnapshot: [KVCache]?
         var boundaryContext: DFlash2PrefixContext?
         let initialOffset = cache.first?.offset ?? 0
+        let totalReservedRows = initialOffset + tokens.count
+        for layer in cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: totalReservedRows)
+        }
         var start = 0
         while start < tokens.count {
             try Task.checkCancellation()
@@ -1735,7 +1766,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         stats.commitSeconds += Date.timeIntervalSinceReferenceDate - commitStart
 
         contextHidden = newHidden[0..., ..<committedInputs, 0...]
-        if recordsGeneratedContext { generatedContextRows.append(contextHidden) }
+        if recordsGeneratedContext { appendGeneratedContextRow(contextHidden) }
 
         var emitted = draftIDs.prefix(accepted).map { $0 }
         emitted.append(bonus)
@@ -1955,7 +1986,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         stats.commitSeconds += Date.timeIntervalSinceReferenceDate - commitStart
         contextHidden = take(newHidden, MLXArray(keptRows.map(Int32.init)), axis: 1)
-        if recordsGeneratedContext { generatedContextRows.append(contextHidden) }
+        if recordsGeneratedContext { appendGeneratedContextRow(contextHidden) }
 
         let budget = maxTokens.map { $0 - tokenCount } ?? Int.max
         var emitted = keptRows.dropFirst().map { plan.tokens[$0] }
@@ -2276,7 +2307,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let token = sampled.reshaped(-1)[0].item(Int.self)
             // Rows the drafter has not read yet accumulate across consecutive AR steps.
             arContextRows.append(hidden)
-            if recordsGeneratedContext { generatedContextRows.append(hidden); committedTokenLog.append(token) }
+            if recordsGeneratedContext { appendGeneratedContextRow(hidden); committedTokenLog.append(token) }
             pendingTokens.append(token)
             lastToken = token
         }
@@ -2309,7 +2340,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         recordStreamTokens([token])
         // Rows the drafter has not read yet accumulate across consecutive AR steps.
         arContextRows.append(hidden)
-        if recordsGeneratedContext { generatedContextRows.append(hidden); committedTokenLog.append(token) }
+        if recordsGeneratedContext { appendGeneratedContextRow(hidden); committedTokenLog.append(token) }
         lastToken = token
         pendingTokens = [token]
         pendingIndex = 0
@@ -2513,7 +2544,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         generatedTokenIds: [Int], includeGeneratedBoundary: Bool, endedOnToolCall: Bool,
         coordinator: CacheCoordinator
     ) -> Bool {
-        defer { generatedContextRows.removeAll() }
+        defer {
+            generatedContextRows.removeAll()
+            generatedContextRowsCount = 0
+            generatedContextDroppedRows = 0
+        }
         if Self.traceEnabled {
             RuntimeDiagnostics.write(Data(
                 ("[DFlash2] post-answer gate records=\(recordsGeneratedContext) include=\(includeGeneratedBoundary) "
@@ -2529,7 +2564,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             committedTokenLog.prefix(generatedTokenIds.count).elementsEqual(generatedTokenIds)
         else { return false }
         let rows = generatedContextRows.reduce(0) { $0 + $1.dim(1) }
-        guard rows == offset - promptTokenIds.count,
+        guard rows + generatedContextDroppedRows == offset - promptTokenIds.count,
             generatedContextRows.allSatisfy({ $0.dim(-1) == promptContext.hidden.dim(-1) })
         else {
             if Self.traceEnabled {
