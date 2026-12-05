@@ -73,8 +73,8 @@ func storeCapturedHybridBoundary(
 ) -> Bool {
     guard ProcessInfo.processInfo.environment["VMLX_STRIP_BOUNDARY_EARLY_SPILL"] != "0",
           !Task.isCancelled,
-          coordinator.diskCache != nil,
-          coordinator.pagedCache == nil,
+          coordinator.diskCache != nil || coordinator.usesExactBoundaryResidentRAMTier,
+          !coordinator.usesPagedTier,
           coordinator.isHybrid,
           !tokens.isEmpty,
           !snapshot.isEmpty,

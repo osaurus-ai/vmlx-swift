@@ -787,9 +787,53 @@ public final class DiskCache: @unchecked Sendable {
         return (resident.count, residentBytes, residentHits)
     }
 
-    /// Fraction of MLX's memory limit above which a payload is not kept resident (advisory only:
-    /// the payload is then dropped once written, as before, and served from the SSD next time).
+    /// Fraction of MLX's memory limit above which a payload is not kept resident when the host's
+    /// kernel physical footprint is unavailable (non-Darwin fallback).
     static let residentMemoryLimitFraction = 0.92
+
+    /// Fraction of host physical memory (`TASK_VM_INFO.phys_footprint` vs `physicalMemory`) above
+    /// which older resident entries are trimmed before admitting a new payload. Uses real physical
+    /// footprint rather than MLX allocator bookkeeping (`Memory.activeMemory` vs `Memory.memoryLimit`)
+    /// so constrained 16–32 GB M1–M4 Macs running mmap/JANG models keep active tool-call checkpoints
+    /// in RAM instead of prematurely wiping the resident set to zero.
+    static let residentPhysicalMemoryFraction = 0.90
+
+    /// Compute the post-insertion resident byte target for `candidateBytes`, or `nil` when even
+    /// evicting every older resident entry cannot keep the process inside physical headroom.
+    static func residentRetentionTargetBytes(
+        residentBytes: Int,
+        candidateBytes: Int,
+        residentBudget: Int,
+        physicalFootprintBytes: UInt64?,
+        physicalMemoryBytes: UInt64,
+        mlxActiveBytes: Int,
+        mlxLimitBytes: Int
+    ) -> Int? {
+        guard residentBudget > 0, candidateBytes > 0, candidateBytes <= residentBudget else {
+            return nil
+        }
+        if let physicalFootprintBytes, physicalMemoryBytes > 0 {
+            let ceiling = Int(Double(physicalMemoryBytes) * residentPhysicalMemoryFraction)
+            let footprint = Int(clamping: physicalFootprintBytes)
+            if footprint <= ceiling {
+                return residentBudget
+            }
+            // Under real physical pressure, shed older LRU entries first so the brand-new
+            // post-tool-call tip still stays resident whenever shedding old turns recovers
+            // enough headroom. Only refuse when even freeing all older entries cannot fit.
+            let excess = footprint - ceiling
+            guard residentBytes >= excess else { return nil }
+            let remainingOld = residentBytes - excess
+            let (totalAllowed, overflow) = remainingOld.addingReportingOverflow(candidateBytes)
+            return min(residentBudget, overflow ? residentBudget : totalAllowed)
+        }
+        if mlxLimitBytes > 0,
+            Double(mlxActiveBytes) > Self.residentMemoryLimitFraction * Double(mlxLimitBytes)
+        {
+            return nil
+        }
+        return residentBudget
+    }
 
     /// Keep `arrays` resident for `hash`. Caller holds `lock`.
     private func _retainResidentLocked(
@@ -802,9 +846,16 @@ public final class DiskCache: @unchecked Sendable {
         }
         if let existing = resident.removeValue(forKey: hash) { residentBytes -= existing.bytes }
         guard bytes <= _residentByteBudget else { return }
-        let limit = Memory.memoryLimit
-        if limit > 0, Double(Memory.activeMemory) > Self.residentMemoryLimitFraction * Double(limit) {
-            // Under memory pressure the RAM copy would be the first thing to cost the next prefill.
+        guard let retentionTarget = Self.residentRetentionTargetBytes(
+            residentBytes: residentBytes,
+            candidateBytes: bytes,
+            residentBudget: _residentByteBudget,
+            physicalFootprintBytes: CacheStoreBudget.currentProcessPhysicalFootprintBytes(),
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            mlxActiveBytes: max(0, Memory.activeMemory),
+            mlxLimitBytes: max(0, Memory.memoryLimit)
+        ) else {
+            // Under real memory pressure the RAM copy would be the first thing to cost the next prefill.
             _trimResidentLocked(protecting: nil, toBytes: 0)
             return
         }
@@ -812,7 +863,7 @@ public final class DiskCache: @unchecked Sendable {
         resident[hash] = ResidentEntry(
             arrays: arrays, tokenCount: tokenCount, bytes: bytes, file: file, lastUse: residentClock)
         residentBytes += bytes
-        _trimResidentLocked(protecting: hash)
+        _trimResidentLocked(protecting: hash, toBytes: retentionTarget)
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/resident] keep count=\(tokenCount) hash=\(hash.prefix(12)) bytes=\(bytes) "
@@ -1542,6 +1593,10 @@ public final class DiskCache: @unchecked Sendable {
             stores += 1
             storeSkips += 1
             _touchEntryLocked(hash: hash)
+            if let residentEntry = resident[hash], residentEntry.file == current {
+                residentClock &+= 1
+                residentEntry.lastUse = residentClock
+            }
             _claimOwnershipLocked(
                 hash: hash, chainId: chainId,
                 kind: rowKind)

@@ -2629,7 +2629,7 @@ public actor BatchEngine {
     private func canDeferAppendOnlyCheckpoint(_ slot: BatchSlot) -> Bool {
         slot.parameters.kvBits == nil && slot.parameters.kvMode == .none
             && (!slot.parameters.enableCompiledBatchDecode || compiledDecodeDeniedForModel)
-            && cacheCoordinator?.pagedCache == nil
+            && cacheCoordinator?.usesPagedTier != true
             && cacheCoordinator?.isHybrid == false
     }
 
