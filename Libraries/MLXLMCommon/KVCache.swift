@@ -1628,6 +1628,22 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         return (trimmedKeys, trimmedValues)
     }
 
+    /// `QuantizedKVCache.updateQuantized` always returns keys/values trimmed to exact length
+    /// `prevOffset + n`. Bottom-right-aligned symbolic `.causal` (`k <= (N - L) + q`) is exact
+    /// for all `offset >= 0`, avoids multi-GB `[chunk, N]` Bool mask allocation on long prefill,
+    /// and unlocks `QuantizedFlashDecodeAttention` on `L = 2..16` SpecDec/MTP verify steps.
+    public override func makeMask(
+        n: Int, windowSize: Int?, returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        if n == 1 {
+            return .none
+        }
+        if returnArray || (windowSize != nil && (offset + n) > windowSize!) {
+            return .array(createCausalMask(n: n, offset: offset, windowSize: windowSize))
+        }
+        return .causal
+    }
+
     /// This method is required by the KVCache protocol, but it is not intended to be used with QuantizedKVCache.
     /// Use `updateQuantized` instead.
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {

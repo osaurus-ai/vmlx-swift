@@ -2065,15 +2065,21 @@ private final class Qwen4ExpGatedResidual: Module {
         // intermediate `[S, 8192]` DRAM writes and working with zero weight copy.
         let m = hyper.ndim == 3 ? hyper.dim(0) * hyper.dim(1) : 0
         let isBatchedDecode = hyper.ndim == 3 && hyper.dim(0) >= 2 && hyper.dim(1) == 1
+        let isFlashVerify = FlashVerificationScope.usesRowExactVerification(
+            inputShape: hyper.shape, site: "hcjoin")
+        let allowMTPHCMega = isFlashVerify
+            && RuntimeEnvironment.value("VMLX_QWEN4_MTP_HC_MEGA") == "1"
         let hcMegaScope =
             hyper.ndim == 3 && hyper.dim(0) >= 1 && hyper.dim(1) >= 1
             && (m == 1
                 || isBatchedDecode
                 || ((2 ... 16).contains(m)
-                    && (DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope)))
+                    && (DFlash2TreeScope.current != nil
+                        || MultiRowDecodeAttention.speculativeScope
+                        || allowMTPHCMega)))
             && (1 ... 16).contains(m)
             && RuntimeEnvironment.value("VMLX_MHC_CORRECTED_REPLAY") != "1"
-            && !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcjoin")
+            && (!isFlashVerify || allowMTPHCMega)
             && !CompiledDecodeTrace.isActive
         if hcMegaScope {
             if !(mixDown is QuantizedLinear), !(mixUp is QuantizedLinear),
@@ -2485,15 +2491,20 @@ private final class Qwen4ExpPLE: Module {
         source: """
             uint col = thread_position_in_grid.x;
             uint t = thread_position_in_grid.y;
+            uint b = thread_position_in_grid.z;
             if (col >= WIDTH) return;
+            uint full_len = uint(full_shape[1]);
+            uint seq_len = uint(gated_shape[1]);
+            uint full_base = b * full_len;
+            uint out_idx = (b * seq_len + t) * WIDTH + col;
             float acc = 0.0f;
             for (uint tap = 0; tap < KERNEL_SIZE; ++tap) {
-                float x = float(full[(t + tap * DILATION) * WIDTH + col]);
+                float x = float(full[(full_base + t + tap * DILATION) * WIDTH + col]);
                 float w = float(weight[col * KERNEL_SIZE + tap]);
                 acc = float(T(acc + float(T(x * w))));
             }
             float silu_val = acc / (1.0f + metal::exp(-acc));
-            output[t * WIDTH + col] = T(float(gated[t * WIDTH + col]) + float(T(silu_val)));
+            output[out_idx] = T(float(gated[out_idx]) + float(T(silu_val)));
             """)
 
     private static let dilatedConvTreeKernel = MLXFast.metalKernel(
@@ -2835,7 +2846,7 @@ private final class Qwen4ExpPLE: Module {
             }
         }
         #if canImport(Metal)
-        if batch == 1, !CompiledDecodeTrace.isActive,
+        if batch >= 1, !CompiledDecodeTrace.isActive,
             Device.defaultDevice().deviceType == .gpu,
             (gated.dtype == .bfloat16 || gated.dtype == .float16),
             full.dtype == gated.dtype,
@@ -2851,7 +2862,7 @@ private final class Qwen4ExpPLE: Module {
                     ("KERNEL_SIZE", extras.pleConvKernelSize),
                     ("DILATION", extras.ngramSize),
                 ],
-                grid: (width, length, 1), threadGroup: (256, 1, 1),
+                grid: (width, length, batch), threadGroup: (256, 1, 1),
                 outputShapes: [gated.shape], outputDTypes: [gated.dtype])[0]
             return fused.asType(hidden.dtype)
         }
@@ -3196,9 +3207,11 @@ private final class Qwen4ExpQSAIndexer: Module {
         let (qCos, qSin) = queryFactors
         query = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: query, k: query, cos: qCos, sin: qSin).0
+        let allowMTPSparseQSA = RuntimeEnvironment.value("VMLX_QWEN4_MTP_SPARSE_QSA") != "0"
         let linearSparseBlocks = allowSparseBlocks
             && !CompiledDecodeTrace.isActive
-            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
+            && (allowMTPSparseQSA
+                || !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"))
         return Qwen4ExpQSA.select(
             query: query, pooledKeys: expandedDimensions(pooled, axis: 1),
             pastLen: past, compressRatio: extras.indexerCompressRatio,
@@ -3466,19 +3479,25 @@ private final class Qwen4ExpAttention: Module {
             let allValues = rawValue.reshaped(B, 1, text.kvHeads, headDim).transposed(0, 2, 1, 3)
 
             let rotDim = Int(Float(headDim) * text.partialRotaryFactor)
+            let ropeOffsetsHost: [Int32] = (0 ..< B).map { b in
+                let slotCache = qsaSlots[b]
+                let slotDelta = (perSlotPositionOffsets != nil && b < perSlotPositionOffsets!.count)
+                    ? perSlotPositionOffsets![b] : (slotCache.mediaPositionOffset ?? 0)
+                return Int32(slotCache.offset + slotDelta)
+            }
+            let ropeOffsetArray = MLXArray(ropeOffsetsHost)
+            let rotatedQueries = MLXFast.RoPE(
+                allQueries, dimensions: rotDim, traditional: false,
+                base: text.ropeTheta, scale: 1.0, offset: ropeOffsetArray)
+            let rotatedKeys = MLXFast.RoPE(
+                allKeys, dimensions: rotDim, traditional: false,
+                base: text.ropeTheta, scale: 1.0, offset: ropeOffsetArray)
             var slotAttended = [MLXArray]()
             slotAttended.reserveCapacity(B)
             for b in 0 ..< B {
                 let slotCache = qsaSlots[b]
-                let slotDelta = (perSlotPositionOffsets != nil && b < perSlotPositionOffsets!.count)
-                    ? perSlotPositionOffsets![b] : (slotCache.mediaPositionOffset ?? 0)
-                let ropeOffset = slotCache.offset + slotDelta
-                let qb = MLXFast.RoPE(
-                    allQueries[b ..< (b + 1)], dimensions: rotDim, traditional: false,
-                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
-                let kb = MLXFast.RoPE(
-                    allKeys[b ..< (b + 1)], dimensions: rotDim, traditional: false,
-                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+                let qb = rotatedQueries[b ..< (b + 1)]
+                let kb = rotatedKeys[b ..< (b + 1)]
                 let vb = allValues[b ..< (b + 1)]
                 let (cachedK, cachedV) = slotCache.update(keys: kb, values: vb)
                 if let selectedIndices = slotSelections[b] {
@@ -4195,10 +4214,12 @@ private final class Qwen4ExpTextModel: Module {
         let singleBatch = inputIds.ndim == 2 && inputIds.dim(0) == 1
         let seqLen = singleBatch ? inputIds.dim(1) : 0
         let hasTokens = inputIds.ndim == 2 && inputIds.dim(0) >= 1 && inputIds.dim(1) >= 1
+        let allowMTPFusedNorms = !recordPrefixCommitStates
+            || RuntimeEnvironment.value("VMLX_QWEN4_MTP_FUSE_NORMS") != "0"
         let fuseHCCombineNorm = hcCombineNormEnabled && hasTokens
-            && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
+            && allowMTPFusedNorms && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
         let fuseGDNQKNorm = gdnQKNormEnabled && hasTokens
-            && !recordPrefixCommitStates && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
+            && allowMTPFusedNorms && pleEmbeddings == nil && !CompiledDecodeTrace.isActive
         let verifyEarlySubmit = singleBatch
             && (2...8).contains(seqLen)
             && FlashVerificationScope.usesRowExactVerification(
@@ -4230,7 +4251,9 @@ private final class Qwen4ExpTextModel: Module {
         // (`VMLX_DEFER_PLE_PREFETCH_MTP=0` restores pre-Layer-0 prefetch for native MTP A/B).
         let deferPLEPrefetchMTP = !recordPrefixCommitStates
             || RuntimeEnvironment.value("VMLX_DEFER_PLE_PREFETCH_MTP") != "0"
-        let deferPLEPrefetch = singleBatch && (2...16).contains(seqLen)
+        let deferPLEPrefetchDecode = inputIds.ndim == 2 && inputIds.dim(0) >= 1 && inputIds.dim(1) == 1
+            && RuntimeEnvironment.value("VMLX_DEFER_PLE_PREFETCH_DECODE") != "0"
+        let deferPLEPrefetch = ((singleBatch && (2...16).contains(seqLen)) || deferPLEPrefetchDecode)
             && DFlash2TreeScope.current == nil
             && deferPLEPrefetchMTP && pleEmbeddings == nil
             && !CompiledDecodeTrace.isActive && layers.first?.ple == nil

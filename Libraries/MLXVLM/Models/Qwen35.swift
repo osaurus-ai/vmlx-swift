@@ -616,11 +616,12 @@ enum Qwen4ExpCompiledMoE {
         _ x: MLXArray, gate: QuantizedLinear, up: QuantizedLinear, down: QuantizedLinear,
         gateBiases: MLXArray, upBiases: MLXArray, downBiases: MLXArray, sharedGateWeight: MLXArray
     ) -> MLXArray? {
-        let rows = x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0
-        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 8).contains(rows), x.dtype == .bfloat16 else {
+        let isBatchedDecode = x.ndim == 3 && x.dim(0) >= 2 && x.dim(1) == 1 && (2 ... 16).contains(x.dim(0))
+        let rows = isBatchedDecode ? x.dim(0) : (x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0)
+        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 16).contains(rows), x.dtype == .bfloat16 else {
             return nil
         }
-        if rows > 1, !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe") {
+        if !isBatchedDecode, rows > 1, !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe") {
             return nil
         }
         for q in [gate, up, down] {
@@ -633,7 +634,9 @@ enum Qwen4ExpCompiledMoE {
             sharedGateWeight.dtype == .bfloat16 || sharedGateWeight.dtype == .float32
         else { return nil }
         let groupSize = gate.groupSize, bits = gate.bits
-        let key = "sharedF16|rows\(rows)|\(x.dim(-1))|\(gate.weight.dim(0))|\(groupSize)|\(bits)|\(sharedGateWeight.dtype)"
+        let key = "sharedF16|rows\(rows)|b\(isBatchedDecode ? 1 : 0)|\(x.dim(-1))|\(gate.weight.dim(0))|\(groupSize)|\(bits)|\(sharedGateWeight.dtype)"
+        let outB = isBatchedDecode ? rows : 1
+        let outS = isBatchedDecode ? 1 : rows
         lock.lock()
         var region = sharedRegions[key]
         if region == nil {
@@ -646,14 +649,14 @@ enum Qwen4ExpCompiledMoE {
                         : quantizedMM(v.reshaped(rows, 1, k), args[w][.newAxis], scales: args[w + 1][.newAxis],
                                       biases: args[w + 2][.newAxis], transpose: true, groupSize: groupSize,
                                       bits: bits, mode: .affine)
-                    return product.reshaped(1, rows, -1).asType(.bfloat16)
+                    return product.reshaped(outB, outS, -1).asType(.bfloat16)
                 }
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
                 let gateOutput = (rows == 1
                     ? matmul(args[0].reshaped(1, k), args[10].transposed())
-                    : matmul(args[0].reshaped(rows, 1, k), args[10].transposed())).reshaped(1, rows, -1)
+                    : matmul(args[0].reshaped(rows, 1, k), args[10].transposed())).reshaped(outB, outS, -1)
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
@@ -678,9 +681,11 @@ enum Qwen4ExpCompiledMoE {
         // taking the 1-row step's arithmetic — M = 1 products per row ([rows, 1, K] batches) inside the
         // same compiled region, so the fused silu*up and sigmoid*shared epilogues round exactly like AR.
         // Outside the scope a multi-row call keeps its previous (uncompiled) route.
-        let rows = x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0
-        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 8).contains(rows),
+        let isBatchedDecode = x.ndim == 3 && x.dim(0) >= 2 && x.dim(1) == 1 && (2 ... 16).contains(x.dim(0))
+        let rows = isBatchedDecode ? x.dim(0) : (x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0)
+        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 16).contains(rows),
             rows == 1
+                || isBatchedDecode
                 || FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe"),
             x.dtype == .bfloat16,
             [
@@ -690,7 +695,9 @@ enum Qwen4ExpCompiledMoE {
             .allSatisfy({ $0.dtype == .bfloat16 })
                 && sharedGateWeight.dtype == .bfloat16
         else { return nil }
-        let key = "shared|rows\(rows)|\(x.dim(-1))|\(gateWeight.dim(0))|\(groupSize)|\(bits)|\(mode)"
+        let key = "shared|rows\(rows)|b\(isBatchedDecode ? 1 : 0)|\(x.dim(-1))|\(gateWeight.dim(0))|\(groupSize)|\(bits)|\(mode)"
+        let outB = isBatchedDecode ? rows : 1
+        let outS = isBatchedDecode ? 1 : rows
         lock.lock()
         var region = sharedRegions[key]
         if region == nil {
@@ -715,13 +722,13 @@ enum Qwen4ExpCompiledMoE {
                         v.reshaped(rows, 1, k), args[w][.newAxis], scales: args[w + 1][.newAxis],
                         biases: args[w + 2][.newAxis], transpose: true, groupSize: groupSize,
                         bits: bits, mode: mode
-                    ).reshaped(1, rows, -1)
+                    ).reshaped(outB, outS, -1)
                 }
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
                 let gateOutput = matmul(args[0].reshaped(rows, 1, k), args[10].transposed())
-                    .reshaped(1, rows, -1)
+                    .reshaped(outB, outS, -1)
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
