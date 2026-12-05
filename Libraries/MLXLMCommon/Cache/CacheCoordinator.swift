@@ -253,7 +253,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         self.importRetryInterval = importRetryInterval
         self.now = now
 
-        if config.usePagedCache {
+        if config.usePagedCache && config.defaultKVMode == .none {
             self.pagedCache = PagedCacheManager(
                 blockSize: config.pagedBlockSize,
                 maxBlocks: config.maxCacheBlocks,
@@ -323,7 +323,7 @@ public final class CacheCoordinator: @unchecked Sendable {
     public var usesExactBoundaryResidentRAMTier: Bool {
         guard initialConfig.residentEntryBytes > 0 else { return false }
         guard diskCache != nil || memoryBoundaryStore != nil else { return false }
-        if !initialConfig.usePagedCache { return true }
+        if !initialConfig.usePagedCache || initialConfig.defaultKVMode != .none { return true }
         return lock.withLock {
             _isPagedIncompatible || _isHybrid || _requiresPagedBoundaryCompanion
         }

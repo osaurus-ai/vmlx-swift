@@ -86,6 +86,11 @@ public enum KVQuantizationMode: Sendable, Equatable {
     /// Affine quantization (existing QuantizedKVCache path)
     case affine(bits: Int, groupSize: Int = 64)
 
+    /// OCP Microscaling FP8 KV compression (`QuantizedKVCache(groupSize: 32, bits: 8, mode: .mxfp8)`):
+    /// E4M3 payloads + E8M0 per-32 microscales (~1.03125 B/elem vs 2 B/elem FP16, ~2x smaller
+    /// per-turn prefix RAM growth, works across all models with `D % 32 == 0` and zero ±448 clipping).
+    case fp8
+
     /// TurboQuant compression: randomized Hadamard rotation + Lloyd-Max optimal
     /// codebook quantization + QJL residual correction for keys.
     /// Achieves 4.7-5.0x compression with zero generation speed overhead.
@@ -2055,12 +2060,13 @@ public struct TokenIterator: TokenIteratorProtocol {
         // preserve. TurboQuant is different: its decoded attention prefix has
         // a dedicated paged restore path and may be paired with native SSM
         // companion snapshots, so do not disable paged cache for TQ here.
-        let requestsAffineKV: Bool = {
+        let requestsPagedIncompatibleKV: Bool = {
             if effectiveParameters.kvBits != nil { return true }
             if case .affine = effectiveParameters.kvMode { return true }
+            if case .fp8 = effectiveParameters.kvMode { return true }
             return false
         }()
-        if let coordinator = cacheCoordinator, requestsAffineKV {
+        if let coordinator = cacheCoordinator, requestsPagedIncompatibleKV {
             coordinator.setPagedIncompatible(true)
         }
 
@@ -3667,7 +3673,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             promoted = cache.map { layer in
                 CompilableTurboQuantKVCache(from: layer as! TurboQuantKVCache) as KVCache
             }
-        case .affine:
+        case .affine, .fp8:
             return
         case .none where kvBits != nil:
             return
@@ -3878,7 +3884,9 @@ public struct TokenIterator: TokenIteratorProtocol {
                 coordinator: coordinator,
                 mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
                 chainId: cacheInitParameters?.cacheChainId,
-                kvMode: selectivePromptBoundaryDiskKVMode(cache: snapshot, requested: kvMode),
+                kvMode: selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot, requested: kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
                 kvGroupSize: kvGroupSize,
                 quantizedKVStart: quantizedKVStart)
         else { return }
@@ -4106,7 +4114,9 @@ public struct TokenIterator: TokenIteratorProtocol {
                 guard let views = prefixViews(of: cache, rows: boundary.rows) else { continue }
                 store(
                     tokens: tokens, cache: views, kvBits: nil,
-                    kvMode: selectivePromptBoundaryDiskKVMode(cache: views, requested: kvMode),
+                    kvMode: selectivePromptBoundaryDiskKVMode(
+                        cache: views, requested: kvMode,
+                        compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
                     isStableBoundary: boundary.stable, isResumeBoundary: !boundary.stable, ownsSnapshot: true)
             }
             RuntimeReceipts.emit(
@@ -4148,7 +4158,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             // attention KV. Sub-four-bit ZAYA prompt boundaries stay raw.
             let promptDiskKVMode = selectivePromptBoundaryDiskKVMode(
                 cache: promptCacheSnapshot,
-                requested: kvMode)
+                requested: kvMode,
+                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
             if shorterPlainPrompt == nil, !usesCanonicalHybridBoundary, shouldPersistExactWarmupPrompt {
                 store(
                     tokens: promptTokenIds,
@@ -4198,7 +4209,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                             kvBits: nil,
                             kvMode: selectivePromptBoundaryDiskKVMode(
                                 cache: seedSnapshot,
-                                requested: kvMode), ownsSnapshot: true)
+                                requested: kvMode,
+                                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier), ownsSnapshot: true)
                     }
                 }
                 // Cross-turn reuse boundary for hybrid-SSM models (qwen3.5 /
@@ -4244,7 +4256,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                             kvBits: nil,
                             kvMode: selectivePromptBoundaryDiskKVMode(
                                 cache: strippedSnapshot,
-                                requested: kvMode),
+                                requested: kvMode,
+                                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
                             isResumeBoundary: true, ownsSnapshot: true)
                     } else {
                         Self.logger.debug(
@@ -4356,7 +4369,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                             kvBits: nil,
                             kvMode: selectivePromptBoundaryDiskKVMode(
                                 cache: boundarySnapshot,
-                                requested: kvMode),
+                                requested: kvMode,
+                                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
                             isStableBoundary: isStableBoundary,
                             // A message boundary that is not the shared root
                             // is what the next prompt of this chat (or an
@@ -4380,7 +4394,12 @@ public struct TokenIterator: TokenIteratorProtocol {
         guard !isReusablePrefixWarmup,
             includeGeneratedBoundary, !generatedTokenIds.isEmpty
         else { return }
-        guard !needsCacheQuantization else { return }
+        let skipsPostAnswerForLegacyAffine: Bool = {
+            if kvBits != nil { return true }
+            if case .affine = kvMode { return true }
+            return false
+        }()
+        guard !skipsPostAnswerForLegacyAffine else { return }
         guard !containsUnprovenZayaTurboQuantDiskState(cache) else { return }
         // Aligned prefill (MiniMax-M3): a restore never reuses rows past the producing request's store boundary
         // (`AlignedPrefill.alignRestoredPrefix`: decoded rows and the final piece are not what a cold prefill makes), so

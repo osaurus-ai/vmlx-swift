@@ -996,6 +996,8 @@ public enum TQDiskSerializer {
         result["__qkv_\(i)_offset__"] = metaInt32(Int32(qkv.offset))
         result["__qkv_\(i)_group_size__"] = metaInt32(Int32(qkv.groupSize))
         result["__qkv_\(i)_bits__"] = metaInt32(Int32(qkv.bits))
+        let modeCode: Int32 = (qkv.mode == .mxfp8) ? 1 : 0
+        result["__qkv_\(i)_mode__"] = metaInt32(modeCode)
         result[kindKey(for: i)] = kindArray(.qkv)
     }
 
@@ -1074,6 +1076,21 @@ public enum TQDiskSerializer {
         public let offset: Int
         public let groupSize: Int
         public let bits: Int
+        public let mode: QuantizationMode
+
+        public init(
+            stateArrays: [MLXArray],
+            offset: Int,
+            groupSize: Int,
+            bits: Int,
+            mode: QuantizationMode = .affine
+        ) {
+            self.stateArrays = stateArrays
+            self.offset = offset
+            self.groupSize = groupSize
+            self.bits = bits
+            self.mode = mode
+        }
     }
 
     /// 2026-05-04 (DSV4 SWA/CSA/HSA correctness pass):
@@ -1594,11 +1611,14 @@ public enum TQDiskSerializer {
             let gsValue = readMetaInt32(gsArr),
             let bitsValue = readMetaInt32(bitsArr)
         else { return nil }
+        let modeValue = arrays["__qkv_\(i)_mode__"].flatMap(readMetaInt32) ?? 0
+        let mode: QuantizationMode = (modeValue == 1) ? .mxfp8 : .affine
         return QKVLayerComponents(
             stateArrays: stateArrays,
             offset: Int(offValue),
             groupSize: Int(gsValue),
-            bits: Int(bitsValue)
+            bits: Int(bitsValue),
+            mode: mode
         )
     }
 

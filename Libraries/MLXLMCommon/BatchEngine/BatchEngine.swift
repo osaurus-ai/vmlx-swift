@@ -3930,6 +3930,8 @@ public actor BatchEngine {
             kvModeKey = "kv:none"
         case .affine(let bits, let groupSize):
             kvModeKey = "kv:affine:\(bits):\(groupSize)"
+        case .fp8:
+            kvModeKey = "kv:fp8"
         case .turboQuant(let keyBits, let valueBits):
             kvModeKey = "kv:tq:\(keyBits):\(valueBits)"
         }

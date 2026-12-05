@@ -840,12 +840,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             hybridSafetyWarmupComplete = true
         }
 
-        let requestsAffineKV: Bool = {
+        let requestsPagedIncompatibleKV: Bool = {
             if effectiveParameters.kvBits != nil { return true }
             if case .affine = effectiveParameters.kvMode { return true }
+            if case .fp8 = effectiveParameters.kvMode { return true }
             return false
         }()
-        if let coordinator = cacheCoordinator, requestsAffineKV {
+        if let coordinator = cacheCoordinator, requestsPagedIncompatibleKV {
             coordinator.setPagedIncompatible(true)
         }
 
