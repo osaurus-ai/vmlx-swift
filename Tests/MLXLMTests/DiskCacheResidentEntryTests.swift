@@ -242,4 +242,195 @@ struct DiskCacheResidentEntryTests {
         #expect(servingBytes() == 0)
         #expect(CacheCoordinatorConfig().residentEntryBytes == 0)
     }
+
+    @Test func constrainedMacPhysicalFootprintKeepsActiveToolTipAndTrimsOldLRUFirst() {
+        let gib = 1_073_741_824
+        let host16GB = UInt64(16 * gib)
+        let budget = 2 * gib
+        let candidate = 400 * 1_048_576
+        // 16 GB M1/M2/M3 Mac with Safe Auto 70% memoryLimit (11.2 GB) and a 10.6 GB model:
+        // MLX activeMemory exceeds 0.92 * memoryLimit, but real phys_footprint (11.5 GB) is well
+        // below 90% of physical RAM (14.4 GB). The active tool-call checkpoint must stay resident.
+        let keptOnTightM1 = DiskCache.residentRetentionTargetBytes(
+            residentBytes: 800 * 1_048_576,
+            candidateBytes: candidate,
+            residentBudget: budget,
+            physicalFootprintBytes: UInt64(11.5 * Double(gib)),
+            physicalMemoryBytes: host16GB,
+            mlxActiveBytes: Int(10.6 * Double(gib)),
+            mlxLimitBytes: Int(11.2 * Double(gib)))
+        #expect(keptOnTightM1 == budget)
+
+        // When real phys_footprint crosses 90% (14.8 GB vs 14.4 GB ceiling, excess = 0.4 GB),
+        // shedding old resident turns (1.2 GB held) recovers headroom so the newest tool tip stays.
+        let trimmedOld = DiskCache.residentRetentionTargetBytes(
+            residentBytes: Int(1.2 * Double(gib)),
+            candidateBytes: candidate,
+            residentBudget: budget,
+            physicalFootprintBytes: UInt64(14.8 * Double(gib)),
+            physicalMemoryBytes: host16GB,
+            mlxActiveBytes: Int(14.0 * Double(gib)),
+            mlxLimitBytes: Int(11.2 * Double(gib)))
+        #expect(trimmedOld != nil)
+        #expect((trimmedOld ?? 0) >= candidate)
+        #expect((trimmedOld ?? 0) < Int(1.2 * Double(gib)) + candidate)
+
+        // When even freeing every older resident entry leaves phys_footprint above 90%, refuse.
+        let refusedOverCeiling = DiskCache.residentRetentionTargetBytes(
+            residentBytes: 200 * 1_048_576,
+            candidateBytes: candidate,
+            residentBudget: budget,
+            physicalFootprintBytes: UInt64(15.0 * Double(gib)),
+            physicalMemoryBytes: host16GB,
+            mlxActiveBytes: Int(14.5 * Double(gib)),
+            mlxLimitBytes: Int(11.2 * Double(gib)))
+        #expect(refusedOverCeiling == nil)
+    }
+
+    @Test func keepCacheInRAMWorksWithoutSSDDiskCacheForHybridAndPagedIncompatibleTopologies() throws {
+        try MLXMetalTestLock.withLock {
+            var config = CacheCoordinatorConfig(
+                usePagedCache: true,
+                enableDiskCache: false,
+                pagedBlockSize: 16,
+                maxCacheBlocks: 64,
+                ssmMaxEntries: 8,
+                modelKey: "ram-only-hybrid")
+            config.residentEntryBytes = 32 * 1024 * 1024
+            let coordinator = CacheCoordinator(config: config)
+            #expect(coordinator.diskCache == nil)
+            #expect(coordinator.usesPagedTier)
+            #expect(!coordinator.usesExactBoundaryResidentRAMTier)
+
+            coordinator.setHybrid(
+                true,
+                requiresRecurrentSSMCompanion: true,
+                requiresSeparateRecurrentPayload: false)
+            #expect(coordinator.usesExactBoundaryResidentRAMTier)
+            #expect(!coordinator.usesPagedTier)
+            #expect(coordinator.canPersistBoundaries)
+
+            // Non-block-aligned post-tool-call boundary (23 tokens, not a multiple of 16).
+            let toolCallTokens = Self.chain(23, seed: 11)
+            let kv = KVCacheSimple()
+            _ = kv.update(
+                keys: MLXArray.ones([1, 2, 23, 4], dtype: .float16),
+                values: MLXArray.ones([1, 2, 23, 4], dtype: .float16))
+            let mamba = MambaCache()
+            mamba[0] = MLXArray.ones([1, 4, 8], dtype: .float16)
+            mamba[1] = MLXArray.ones([1, 2, 4, 4], dtype: .float16)
+            mamba.offset = 23
+            MLX.eval(kv.state + mamba.state)
+
+            // Early hybrid spill must also succeed when Keep Cache in RAM is active (no SSD).
+            let spilled = storeCapturedHybridBoundary(
+                [kv, mamba],
+                tokens: toolCallTokens,
+                coordinator: coordinator,
+                mediaSalt: nil,
+                chainId: nil,
+                kvMode: .none,
+                kvGroupSize: 64,
+                quantizedKVStart: 0)
+            #expect(spilled)
+            #expect(coordinator.exactBoundaryResidentStats.entries == 1)
+
+            // Next turn appends tool result tokens -> hits exact 23-token boundary straight from RAM.
+            let nextTurn = try #require(Self.hit(coordinator.fetch(tokens: toolCallTokens + [9001, 9002, 9003])))
+            #expect(nextTurn.matched == 23 && nextTurn.detail == .memory)
+            #expect(coordinator.exactBoundaryResidentStats.hits == 1)
+
+            // Unload / pressure clears RAM cleanly.
+            coordinator.releaseVolatile()
+            #expect(coordinator.exactBoundaryResidentStats.entries == 0)
+            guard case .miss = coordinator.fetch(tokens: toolCallTokens + [9001]) else {
+                Issue.record("expected miss after releaseVolatile in RAM-only mode")
+                return
+            }
+        }
+    }
+
+    @Test func earlyHybridSpillStaysEnabledWhenKeepCacheInRAMIsActiveWithDiskCache() throws {
+        try MLXMetalTestLock.withLock {
+            let root = Self.makeRoot("early-spill-ram")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let coordinator = Self.coordinator(root: root, residentBytes: 32 * 1024 * 1024, writeBehind: true, paged: true)
+            coordinator.setHybrid(
+                true,
+                requiresRecurrentSSMCompanion: true,
+                requiresSeparateRecurrentPayload: false)
+            #expect(coordinator.usesExactBoundaryResidentRAMTier)
+            #expect(!coordinator.usesPagedTier)
+
+            let tokens = Self.chain(19, seed: 17)
+            let kv = KVCacheSimple()
+            _ = kv.update(
+                keys: MLXArray.ones([1, 2, 19, 4], dtype: .float16),
+                values: MLXArray.ones([1, 2, 19, 4], dtype: .float16))
+            let mamba = MambaCache()
+            mamba[0] = MLXArray.ones([1, 4, 8], dtype: .float16)
+            mamba[1] = MLXArray.ones([1, 2, 4, 4], dtype: .float16)
+            mamba.offset = 19
+            MLX.eval(kv.state + mamba.state)
+
+            let spilled = storeCapturedHybridBoundary(
+                [kv, mamba],
+                tokens: tokens,
+                coordinator: coordinator,
+                mediaSalt: nil,
+                chainId: nil,
+                kvMode: .none,
+                kvGroupSize: 64,
+                quantizedKVStart: 0)
+            #expect(spilled)
+            #expect(coordinator.waitForPendingDiskWrites())
+            let hit = try #require(Self.hit(coordinator.fetch(tokens: tokens + [777])))
+            #expect(hit.matched == 19 && hit.detail == .memory)
+        }
+    }
+
+    @Test func pagedOnlyToolCallStorePopulatesRAMBlocksWithoutSpeculativeSSDWrite() throws {
+        try MLXMetalTestLock.withLock {
+            let root = Self.makeRoot("paged-only-tool")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var config = CacheCoordinatorConfig(
+                usePagedCache: true,
+                enableDiskCache: true,
+                pagedBlockSize: 8,
+                maxCacheBlocks: 64,
+                diskCacheDir: root,
+                modelKey: "paged-only-tool-test")
+            config.residentEntryBytes = 16 * 1024 * 1024
+            let coordinator = CacheCoordinator(config: config)
+            #expect(coordinator.usesPagedTier)
+
+            let tokens = Self.chain(24, seed: 23)
+            let kv = KVCacheSimple()
+            _ = kv.update(
+                keys: MLXArray.ones([1, 2, 24, 4], dtype: .float16),
+                values: MLXArray.ones([1, 2, 24, 4], dtype: .float16))
+            MLX.eval(kv.state)
+
+            coordinator.storeAfterGeneration(
+                promptTokens: tokens,
+                perLayerData: extractLayerData(from: [kv]),
+                ssmStates: nil,
+                cache: [kv],
+                isPostAnswer: true,
+                pagedOnly: true)
+
+            // Zero speculative SSD writes, yet next turn hits all 24 tool-call tokens from paged RAM.
+            #expect(coordinator.diskCache?.snapshotStats().stores == 0)
+            let fetched = coordinator.fetch(tokens: tokens + [5001, 5002])
+            switch fetched {
+            case .hit(let matched, let remaining, let detail, let blocks, _, _):
+                #expect(matched == 24)
+                #expect(remaining == [5001, 5002])
+                #expect(detail == .paged)
+                coordinator.release(blocks: blocks)
+            case .miss:
+                Issue.record("expected paged RAM hit for pagedOnly post-tool-call store")
+            }
+        }
+    }
 }

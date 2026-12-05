@@ -114,7 +114,7 @@ public enum CacheStoreBudget {
     public static func canStore(_ cache: [KVCache]) -> Bool {
         let liveBytes = cacheBytes(cache)
         guard liveBytes > 0 else { return true }
-        let physicalFootprint = currentProcessPhysicalFootprintBytes()
+        let physicalFootprint = Self.currentProcessPhysicalFootprintBytes()
         let activeBytes = activeBytesForStoreBudget(
             physicalFootprintBytes: physicalFootprint,
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
@@ -175,7 +175,7 @@ public enum CacheStoreBudget {
     static func canStore(
         cacheBytes liveBytes: Int,
         activeBytes: Int = activeBytesForStoreBudget(
-            physicalFootprintBytes: currentProcessPhysicalFootprintBytes(),
+            physicalFootprintBytes: Self.currentProcessPhysicalFootprintBytes(),
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
         ),
         budgetBytes: Int? = Int(exactly: ProcessInfo.processInfo.physicalMemory),
@@ -196,29 +196,27 @@ public enum CacheStoreBudget {
         guard materializationFactor > 0 else { return true }
         return liveBytes <= allowance / materializationFactor
     }
-}
-
-#if canImport(Darwin)
-    private func currentProcessPhysicalFootprintBytes() -> UInt64? {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
-        )
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(
-                    mach_task_self_,
-                    task_flavor_t(TASK_VM_INFO),
-                    $0,
-                    &count
-                )
+    /// Current process physical footprint (`TASK_VM_INFO.phys_footprint`), matching Activity Monitor.
+    static func currentProcessPhysicalFootprintBytes() -> UInt64? {
+        #if canImport(Darwin)
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+            )
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(
+                        mach_task_self_,
+                        task_flavor_t(TASK_VM_INFO),
+                        $0,
+                        &count
+                    )
+                }
             }
-        }
-        guard result == KERN_SUCCESS else { return nil }
-        return UInt64(info.phys_footprint)
+            guard result == KERN_SUCCESS else { return nil }
+            return UInt64(info.phys_footprint)
+        #else
+            return nil
+        #endif
     }
-#else
-    private func currentProcessPhysicalFootprintBytes() -> UInt64? {
-        nil
-    }
-#endif
+}

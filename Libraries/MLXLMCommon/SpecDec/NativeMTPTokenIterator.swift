@@ -257,8 +257,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     var tokenCount = 0
     var promptPrefillTime: TimeInterval = 0
+    private let ownsCache: Bool
     private var endedOnToolCall = false
     var storesToolCallTurnBoundary: Bool { model is ToolCallTurnBoundaryModel }
+    var storesPagedToolCallTurnBoundary: Bool {
+        cacheCoordinator?.usesPagedTier == true && canTrimPromptCache(cache)
+    }
     mutating func noteEndedOnToolCall() { endedOnToolCall = true }
     // Returning nil ends the sequence, but must not erase a verifier error
     // or let a direct caller resume a partially committed speculative cycle.
@@ -678,6 +682,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
         self.model = model
         self.nanTrace = NaNLogitsTrace(model: String(describing: type(of: model)))
+        self.ownsCache = cache == nil
         self.cache = cache ?? model.newCache(parameters: effectiveParameters)
         self.mtpCache = model.makeNativeMTPCache()
         self.cacheCoordinator = cacheCoordinator
@@ -1342,7 +1347,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             ))
 
             func store(
-                tokens: [Int], snapshot: [KVCache], label: String, isStableRoot: Bool = false
+                tokens: [Int], snapshot: [KVCache], label: String, isStableRoot: Bool = false,
+                pagedOnly: Bool = false
             ) {
                 guard !tokens.isEmpty else { return }
                 // Post-generation tail breakdown (VMLX_CACHE_FETCH_TRACE=1): live
@@ -1431,7 +1437,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     chainId: cacheInitParameters.cacheChainId,
                     isStableRoot: isStableRoot,
                     isResumeBoundary: label == "history-boundary" || label == "gen-suffix-stripped",
-                    isPostAnswer: label == "post-answer")
+                    isPostAnswer: label == "post-answer",
+                    pagedOnly: pagedOnly)
             }
 
             if shouldPersistExactWarmupPrompt, !usesCanonicalHybridBoundary {
@@ -1535,7 +1542,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 !cache.isEmpty
             {
                 let postAnswerTokens = promptTokenIds + generatedTokenIds
-                let postAnswerSnapshot = cache.map { $0.copy() }
+                let postAnswerSnapshot = ownsCache ? cache : cache.map { $0.copy() }
+                let pagedOnlyToolCallBoundary =
+                    endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
                 let offsets = postAnswerSnapshot.map(\.offset)
                 let leafOffsets = Set(cacheBoundaryLeafOffsets(postAnswerSnapshot))
                 // A verify that accepted the stop token as a draft committed its row, so every
@@ -1580,12 +1589,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     store(
                         tokens: postAnswerTokens + [stopRowToken],
                         snapshot: postAnswerSnapshot,
-                        label: "post-answer")
+                        label: "post-answer",
+                        pagedOnly: pagedOnlyToolCallBoundary)
                 } else if let forwardedStopTail {
                     store(
                         tokens: postAnswerTokens + forwardedStopTail,
                         snapshot: postAnswerSnapshot,
-                        label: "post-answer")
+                        label: "post-answer",
+                        pagedOnly: pagedOnlyToolCallBoundary)
                 } else if let offset = offsets.first,
                    offsets.allSatisfy({ $0 == offset })
                 {
@@ -1593,7 +1604,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                         store(
                             tokens: postAnswerTokens,
                             snapshot: postAnswerSnapshot,
-                            label: "post-answer")
+                            label: "post-answer",
+                            pagedOnly: pagedOnlyToolCallBoundary)
                     } else if offset > postAnswerTokens.count {
                         let trimCount = offset - postAnswerTokens.count
                         if canTrimPromptCache(postAnswerSnapshot),
@@ -1603,7 +1615,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                             store(
                                 tokens: postAnswerTokens,
                                 snapshot: postAnswerSnapshot,
-                                label: "post-answer")
+                                label: "post-answer",
+                                pagedOnly: pagedOnlyToolCallBoundary)
                         }
                     }
                 }

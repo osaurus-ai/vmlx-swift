@@ -225,7 +225,7 @@ public class Qwen3MoEModelInner: Module {
     }
 }
 
-public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, ToolCallTurnBoundaryModel {
     public let vocabularySize: Int
     public let kvHeads: [Int]
 

@@ -162,6 +162,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private var deferredPromptSnapshotRows: Int?
     private var endedOnToolCall = false
     var storesToolCallTurnBoundary: Bool { target is ToolCallTurnBoundaryModel }
+    var storesPagedToolCallTurnBoundary: Bool {
+        cacheCoordinator?.usesPagedTier == true
+            && cache.allSatisfy { $0.isTrimmable && !($0 is MambaCache) }
+    }
     mutating func noteEndedOnToolCall() { endedOnToolCall = true }
     /// Prompt tokens restored from the prefix cache; everything past them was prefilled by this request.
     private var restoredPromptTokenCount = 0
@@ -2409,7 +2413,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             if let snapshot = hybridStripSnapshot,
                 snapshot.allSatisfy({ $0.offset == stripAt })
             {
-                let needsPaged = coordinator.config.usePagedCache
+                let needsPaged = coordinator.usesPagedTier
                 coordinator.storeAfterGeneration(
                     promptTokens: Array(promptTokenIds.prefix(stripAt)),
                     perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
@@ -2454,7 +2458,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if let snapshot = promptSnapshot,
             snapshot.allSatisfy({ $0.offset == promptTokenIds.count })
         {
-            let needsPaged = coordinator.config.usePagedCache
+            let needsPaged = coordinator.usesPagedTier
             coordinator.storeAfterGeneration(
                 promptTokens: promptTokenIds,
                 perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
@@ -2593,7 +2597,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         toConcat.reverse()
         let hidden = toConcat.count == 1 ? toConcat[0] : concatenated(toConcat, axis: 1)
         let context = DFlash2PrefixContext(hidden: hidden, end: keep, layerIDs: orderedLayerIDs)
-        let needsPaged = coordinator.config.usePagedCache
+        let needsPaged = coordinator.usesPagedTier
+        let pagedOnlyToolCallBoundary =
+            endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
         coordinator.storeAfterGeneration(
             promptTokens: tokens,
             perLayerData: needsPaged ? extractLayerData(from: cache) : [],
@@ -2602,7 +2608,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             mediaSalt: cacheSaltPlan.salt(forBoundary: keep),
             chainId: cacheInitParameters.cacheChainId,
             isPostAnswer: true,
-            dflash2Context: context)
+            dflash2Context: context,
+            pagedOnly: pagedOnlyToolCallBoundary)
         if Self.traceEnabled {
             RuntimeDiagnostics.write(Data(
                 "[DFlash2] post-answer boundary stored tokens=\(keep) contextRows=\(hidden.dim(1))\n".utf8))

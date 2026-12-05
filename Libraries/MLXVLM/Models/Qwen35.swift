@@ -4052,7 +4052,18 @@ enum Qwen35Language {
             let captureLayer = Qwen4ExpRowExactCapture.currentLayer
             Qwen4ExpRowExactCapture.part(captureLayer, "moe.router_input", x)
             Qwen4ExpRowExactCapture.part(captureLayer, "moe.router_weight", gate.weight)
-            if let compiled = compiledRouter(x) { return compiled }
+            // Wave 7 W7.1: At S=1 (AR and BatchEngine B>=1), `Qwen35RouterTail` reproduces
+            // `softmax + argPartition + takeAlong + sum/div` bit-for-bit in 1 Metal kernel
+            // instead of `denseRouter`'s 5-dispatch GPU merge sort (-160 dispatches/step).
+            let preferRouterTailS1 =
+                x.ndim == 3 && x.dim(1) == 1
+                && !CompiledDecodeTrace.isActive
+                && Qwen35RouterTail.enabled
+                && RuntimeEnvironment.value("VMLX_MOE_ROUTER_TAIL_S1") != "0"
+                && type(of: gate) == Linear.self && gate.bias == nil
+                && (x.dtype == .bfloat16 || x.dtype == .float16)
+                && gate.weight.dtype == x.dtype
+            if !preferRouterTailS1, let compiled = compiledRouter(x) { return compiled }
             var gates: MLXArray
             if x.ndim == 3, x.dim(0) == 1, (2...8).contains(x.dim(1)),
                 FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "router"),

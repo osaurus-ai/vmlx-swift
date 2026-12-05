@@ -193,7 +193,9 @@ public class Qwen3ModelInner: Module {
     }
 }
 
-public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, HiddenStateCaptureModel, TokenEmbedderModel {
+public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, HiddenStateCaptureModel,
+    TokenEmbedderModel, ToolCallTurnBoundaryModel
+{
     public let vocabularySize: Int
     public let kvHeads: [Int]
 

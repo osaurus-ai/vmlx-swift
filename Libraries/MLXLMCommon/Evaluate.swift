@@ -1457,6 +1457,9 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element 
     /// True when this request's model re-renders a tool-call turn to the tokens it generated
     /// (``ToolCallTurnBoundaryModel``), so the turn may store a post-answer boundary too.
     var storesToolCallTurnBoundary: Bool { get }
+    /// True when an all-trimmable model with paged in-RAM caching active may store its
+    /// incremental post-tool-call blocks into RAM without speculative SSD writes.
+    var storesPagedToolCallTurnBoundary: Bool { get }
     /// The turn ended on a dispatched tool call: the consumer stopped reading at the call's end, so committed rows
     /// past the last returned token are not history and must not be in the boundary.
     mutating func noteEndedOnToolCall()
@@ -1473,6 +1476,7 @@ extension TokenIteratorProtocol {
 
     public mutating func finalizeGenerationStats(generatedTokenIds: [Int]) {}
     public var storesToolCallTurnBoundary: Bool { false }
+    public var storesPagedToolCallTurnBoundary: Bool { false }
     public mutating func noteEndedOnToolCall() {}
 
     public mutating func storeCacheAfterGeneration(
@@ -1699,6 +1703,9 @@ public struct TokenIterator: TokenIteratorProtocol {
     var deferredPromptSnapshotRows: Int?
     private var endedOnToolCall = false
     public var storesToolCallTurnBoundary: Bool { model is ToolCallTurnBoundaryModel }
+    public var storesPagedToolCallTurnBoundary: Bool {
+        cacheCoordinator?.usesPagedTier == true && canTrimPromptCache(cache)
+    }
     public mutating func noteEndedOnToolCall() { endedOnToolCall = true }
     /// `VMLX_PROMPT_SNAPSHOT_VIEWS=0`: the retained copy as before (A/B only; tests: the task-local override).
     static let promptSnapshotViewsEnvironment =
@@ -1749,6 +1756,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         return rows.keys.sorted().map { AlignedStoreBoundary(rows: $0, stable: rows[$0]!) }
     }
     var cache: [KVCache]
+    /// True when this iterator allocated `cache` itself, so end-of-turn post-answer
+    /// storage can hand off the finished cache directly without a full-KV GPU copy.
+    private let ownsCache: Bool
     public private(set) var generationFailure: GenerationFailure? = nil
     public var structuredOutputComplete: Bool? {
         (processor as? any ConstraintFailureReporting)?.constraintIsComplete
@@ -1936,6 +1946,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         self.model = model
         self.y = .init(tokens: prompt)
+        self.ownsCache = cache == nil
         self.cache = cache ?? model.newCache(parameters: parameters)
 
         self.processor = parameters.processor()
@@ -2021,6 +2032,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             effectiveParameters.kvMode = resolvedPolicy.kvMode
             effectiveParameters.maxKVSize = resolvedPolicy.maxKVSize
         }
+        self.ownsCache = cache == nil
         self.cache = cache ?? model.newCache(parameters: effectiveParameters)
         // Legacy affine KV stores quantized tuples that paged blocks do not
         // preserve. TurboQuant is different: its decoded attention prefix has
@@ -2958,6 +2970,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     ) throws {
         self.model = model
         self.y = input.text
+        self.ownsCache = cache == nil
         self.cache = cache ?? model.newCache(parameters: nil)
 
         self.processor = processor
@@ -3928,7 +3941,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             isStableBoundary: Bool = false,
             isResumeBoundary: Bool = false,
             isPostAnswer: Bool = false,
-            ownsSnapshot: Bool = false
+            ownsSnapshot: Bool = false,
+            pagedOnly: Bool = false
         ) {
             var trace = CacheFinalizationTrace("solo-entry", tokens: tokens.count)
             defer { trace.mark("return") }
@@ -4024,7 +4038,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                 chainId: cacheInitParameters?.cacheChainId,
                 isStableRoot: isStableBoundary,
                 isResumeBoundary: isResumeBoundary,
-                isPostAnswer: isPostAnswer
+                isPostAnswer: isPostAnswer,
+                pagedOnly: pagedOnly
             )
         }
 
@@ -4400,9 +4415,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
         // Whether the next prompt starts from this row depends on the
         // template; the cache learns that from the first hit on one.
+        let pagedOnlyToolCallBoundary =
+            endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
         store(
             tokens: generatedBoundaryTokens, cache: cache, kvBits: kvBits, kvMode: kvMode,
-            isPostAnswer: true)
+            isPostAnswer: true, ownsSnapshot: ownsCache, pagedOnly: pagedOnlyToolCallBoundary)
     }
 
     /// Select only a real template rail backed by a matching, trim-safe plain
@@ -6214,7 +6231,9 @@ private func generateLoopTask<Handler: TokenLoopHandler>(
                 includeGeneratedBoundary: stopReason == .stop
                     && info.generationFailure == nil
                     && !handler.stopSequenceHit
-                    && (!handler.emittedToolCall || iterator.storesToolCallTurnBoundary))
+                    && (!handler.emittedToolCall
+                        || iterator.storesToolCallTurnBoundary
+                        || iterator.storesPagedToolCallTurnBoundary))
             let tailT2 = Date()
             StreamOrDevice.default.stream.synchronize()
             let tailT3 = Date()
