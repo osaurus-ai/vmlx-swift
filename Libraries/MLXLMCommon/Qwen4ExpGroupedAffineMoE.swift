@@ -576,7 +576,7 @@ enum Qwen4ExpGroupedAffineMoE {
         upWeight: MLXArray, upScales: MLXArray, upBiases: MLXArray, upBits: Int, upGroupSize: Int,
         downWeight: MLXArray, downScales: MLXArray, downBiases: MLXArray, downBits: Int, downGroupSize: Int,
         inputDim: Int, expertDim: Int, routes: Int, swigluLimit: Float?, limitArray: MLXArray,
-        forceAll: Bool = false
+        minNAXRows: Int = 12, forceAll: Bool = false
     ) -> MLXArray? {
         guard isEnabled,
             gateBits == upBits, supportedBits.contains(gateBits), supportedBits.contains(downBits),
@@ -595,7 +595,7 @@ enum Qwen4ExpGroupedAffineMoE {
         // Below 12 rows or on non-NAX/2-3-5-6-bit paths where ungrouped SwitchGLU is faster, fall
         // back unless explicitly forced via `VMLX_QWEN4_GROUPED_AFFINE_MOE=1` (or unit tests).
         if !(forceAll || forceAllConfigs) {
-            guard pairUseNAX && downUseNAX && rows >= 12 else { return nil }
+            guard pairUseNAX && downUseNAX && rows >= minNAXRows else { return nil }
         }
         guard let plan = MoEExpertBucketizer.bucketize(indices.reshaped(rows, routes), experts: experts)
         else { return nil }

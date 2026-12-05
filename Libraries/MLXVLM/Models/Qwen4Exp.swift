@@ -3063,10 +3063,14 @@ private final class Qwen4ExpQSAIndexer: Module {
         var pooled: MLXArray
         if Qwen4ExpQSARuntime.poolCache, let cache {
             if cache.derivedPooledBlockCount > blocks { cache.dropDerivedPooledBlocks() }
-            let have = cache.derivedPooledBlockCount
-            if blocks > have {
-                let fresh = processBlocks(have ..< blocks)
+            var have = cache.derivedPooledBlockCount
+            let blockChunk = 16_384
+            while blocks > have {
+                let end = min(blocks, have + blockChunk)
+                let fresh = processBlocks(have ..< end)
                 cache.appendDerivedPooledBlocks(fresh, compressRatio: extras.indexerCompressRatio)
+                if end < blocks { MLX.eval(cache.derivedPooledBlocks!) }
+                have = end
             }
             pooled = cache.derivedPooledBlocks![0..., ..<blocks, 0...]
         } else {
@@ -3084,11 +3088,15 @@ private final class Qwen4ExpQSAIndexer: Module {
         let (qCos, qSin) = queryFactors
         query = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: query, k: query, cos: qCos, sin: qSin).0
+        let linearSparseBlocks = allowSparseBlocks
+            && !CompiledDecodeTrace.isActive
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
         return Qwen4ExpQSA.select(
             query: query, pooledKeys: expandedDimensions(pooled, axis: 1),
             pastLen: past, compressRatio: extras.indexerCompressRatio,
             blockTopK: extras.indexerBudget / extras.indexerCompressRatio,
-            keyLen: total)
+            keyLen: total,
+            allowSparseBlocks: linearSparseBlocks)
     }
 
     /// Project only `range` (`[512 ..< 640]`, key rows) of `index_qk_proj` via zero-copy row slice.
@@ -3245,7 +3253,12 @@ private final class Qwen4ExpAttention: Module {
             && (qProj is LaneQuantizedLinear)
         let sharedXSum = useSharedXSum ? LaneQMM.computeSharedXSum(x, group: 64) : nil
         let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
+        let cacheKVIsBF16 = cache.map {
+            (type(of: $0) == QSAKVCache.self || type(of: $0) == KVCacheSimple.self)
+                && ($0.state.first?.dtype ?? x.dtype) == .bfloat16
+        } ?? false
         let allowMultiRowTree = ProcessInfo.processInfo.environment["VMLX_MULTIROW_ATTENTION"] != "0"
+            && cacheKVIsBF16
             && B == 1 && S >= 2 && S <= 16 && x.dtype == .bfloat16
             && (headDim == 128 || headDim == 256)
             && text.kvHeads > 0 && text.attentionHeads % text.kvHeads == 0
@@ -3418,6 +3431,29 @@ private final class Qwen4ExpAttention: Module {
             attended = MLXFast.scaledDotProductAttention(
                 queries: query, keys: gatheredKeys, values: gatheredValues,
                 scale: scale, mask: .none)
+        } else if B == 1, (2 ... 16).contains(S),
+            case .packedSparseBlocks(
+                let activeBlocks, let activeVis, let tailVis, let activeCount,
+                let tailStart, let ratio, let tailLen)? = sparseSelection,
+            let cache
+        {
+            // Long-context non-tree sparse QSA verify (Native MTP / linear DFlash2, ctx > 2048):
+            // streams only GPU-compacted active blocks + tail in O(budget) constant time up to 1M
+            // with zero [1, 1, S, keyLen] bool mask allocation (works on both NAX and M1-M4 Metal 3).
+            let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
+            if MultiRowDecodeAttention.eligible(
+                queries: query, keys: cachedKeys, values: cachedValues)
+            {
+                attended = MultiRowDecodeAttention.attendSparseQSA(
+                    queries: query, keys: cachedKeys, values: cachedValues, scale: scale,
+                    activeBlocks: activeBlocks, activeVis: activeVis,
+                    tailVis: tailVis, activeCount: activeCount,
+                    tailStart: tailStart, compressRatio: ratio, tailLen: tailLen)
+            } else {
+                attended = MLXFast.scaledDotProductAttention(
+                    queries: query, keys: cachedKeys, values: cachedValues,
+                    scale: scale, mask: .causal)
+            }
         } else {
             let sparseMask: MLXArray? = {
                 if case .mask(let m)? = sparseSelection { return m }

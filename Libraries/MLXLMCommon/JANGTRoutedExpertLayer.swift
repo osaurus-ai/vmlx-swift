@@ -358,25 +358,20 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 preconditionFailure("JANGT routed prefill rejected admitted bank: \(error)")
             }
         }
-        if JANGTFastDecode.isEnabled, let t = trellisTensors, JANGTFastDecode.supported(t) {
-            // VMLX_JANGT_FAST=1: vMLX's fast decode kernels (packed rows, folded code statistics) for decode steps and
-            // verify rows alike: row-invariant, not bit-identical to the v3 kernels below (Python
-            // `JTMixedSwitchGLU.routed` with the lever).
+        let fastAllowed = JANGTFastDecode.isEnabledFor(hiddenSize: hiddenSize, intermediateSize: intermediateSize)
+        if fastAllowed, let t = trellisTensors, JANGTFastDecode.supported(t),
+            !(hiddenSize == 2048 && intermediateSize == 512)
+        {
+            // Packed-row fast JANGT decode kernels for pure-trellis production layers
+            // (MiniMax-M3.1 6144x3072, GLM-5.3 4096x1536, etc.; opt-out VMLX_JANGT_FAST=0).
             return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
         }
-        // Qwen4-35B-A3B fast trellis path (`D=2048, I=512`): pack inputs once per token instead of
-        // 8,192x redundant `xm/exp2/log2` conversions, and fuse H32 rotation directly into gateUp on
-        // mixed trellis/codebook layers (29/40 of JANGHT3.0, 40/40 of JANGHT2.3). Respects explicit
-        // `JANGTFastDecode.override == false` and `VMLX_JANGT_FAST=0`.
-        let qwen4FastAllowed: Bool = {
-            if let ov = JANGTFastDecode.override { return ov }
-            if let raw = getenv("VMLX_JANGT_FAST"),
-                ["0", "false", "off", "no"].contains(String(cString: raw).trimmingCharacters(in: .whitespaces).lowercased())
-            {
-                return false
-            }
-            return hiddenSize == 2048 && intermediateSize == 512
-        }()
+        if JANGTFastDecode.isEnabled, let t = trellisTensors, JANGTFastDecode.supported(t) {
+            return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
+        }
+        // Fast trellis path for Qwen4-35B / mixed trellis+codebook layers (`inline` H32/down kernels
+        // on 2048x512, generic `gateUpGroup`/`downGroup` on wider mixed layers).
+        let qwen4FastAllowed = fastAllowed
         // Wave 4 expert-grouped batched verify (`R = 2...16`): deduplicates experts across verify
         // rows via 1-TG GPU bucketizer and evaluates all rows routed to each active expert in one
         // NAX (`matmul2d(16, 16, 64)`) or Metal 3 (`simdgroup_half8x8`) pass.
