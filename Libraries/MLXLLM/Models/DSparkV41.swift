@@ -389,6 +389,12 @@ final class DSparkV41Head: @unchecked Sendable {
     let embed: (MLXArray) -> MLXArray
     let head: (MLXArray) -> MLXArray
 
+    /// Runtime switch for BF16 Markov head matmuls (halves Markov HBM traffic & RAM).
+    /// Default ON; set `VMLX_DSPARK_V41_BF16_MARKOV=0` to restore FP32 Markov head.
+    static let bf16MarkovEnabled: Bool = {
+        ProcessInfo.processInfo.environment["VMLX_DSPARK_V41_BF16_MARKOV"] != "0"
+    }()
+
     init(
         config: DSparkV41Config, drafter: DSparkV41Drafter, markovEmbed: MLXArray,
         markovHead: MLXArray,
@@ -397,7 +403,8 @@ final class DSparkV41Head: @unchecked Sendable {
         self.config = config
         self.drafter = drafter
         self.markovEmbed = markovEmbed
-        let t = markovHead.asType(.float32).transposed()
+        let targetDType: DType = Self.bf16MarkovEnabled ? .bfloat16 : .float32
+        let t = markovHead.asType(targetDType).transposed()
         eval(t)
         self.markovHeadT = t
         self.embed = embed
@@ -454,9 +461,11 @@ final class DSparkV41Head: @unchecked Sendable {
     ) -> MLXArray {
         var tok = MLXArray([Int32(seed)])
         var toks: [MLXArray] = []
+        let headDType = headT.dtype
         for i in 0 ..< logits.dim(0) {
-            let me = take(markovEmbed, tok, axis: 0).asType(.float32)  // [1, rank]
-            var score = logits[i] + matmul(me, headT)[0]
+            let me = take(markovEmbed, tok, axis: 0).asType(headDType)  // [1, rank]
+            let bias = matmul(me, headT).asType(.float32)[0]
+            var score = logits[i] + bias
             if let noise { score = score * inverseTemperature + noise[i] }
             tok = argMax(score, axis: -1, keepDims: true).asType(.int32)
             toks.append(tok)

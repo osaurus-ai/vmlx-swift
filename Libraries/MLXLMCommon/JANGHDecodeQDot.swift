@@ -12,7 +12,7 @@ enum JANGHDecodeQDot {
         var lines = ["{", "uint qbase = ((\(columnBase)) * \(bits)u) >> 5u;", "auto qwords = \(packed) + \(rowBase) + qbase;"]
         let units = bits == 3 ? 2 : 16 * bits / 32
         for word in 0 ..< units { lines.append("uint qw\(word) = uint(qwords[\(word)]);") }
-        let useLUT = bits == 4
+        let useLUT = false
         if bits == 2 {
             let l0 = Float(0.5) * alpha.addingProduct(beta, 0.25)
             let l1 = Float(1.5) * alpha.addingProduct(beta, 2.25)
@@ -29,6 +29,16 @@ enum JANGHDecodeQDot {
                     + " const float L1 = as_type<float>(0x\(String(l1.bitPattern, radix: 16))u);"
                     + " const float L2 = as_type<float>(0x\(String(l2.bitPattern, radix: 16))u);"
                     + " const float L3 = as_type<float>(0x\(String(l3.bitPattern, radix: 16))u);")
+        } else if bits == 4 {
+            // 8-register odd-symmetric select tree: replaces dynamically-indexed thread-local
+            // `LV[16]` (which spilled to stack memory on Apple Silicon GPUs) with 1-cycle
+            // register `csel` ops, bitwise identical to `u * fma(beta, u*u, alpha)` in IEEE-754.
+            let mags = (0 ..< 8).map { idx -> String in
+                let u = Float(idx) + 0.5
+                let level = u * alpha.addingProduct(beta, u * u)
+                return "const float L\(idx) = as_type<float>(0x\(String(level.bitPattern, radix: 16))u);"
+            }.joined(separator: " ")
+            lines.append(mags)
         } else if useLUT {
             let count = 1 << bits
             let center = Float(count - 1) / 2
@@ -75,6 +85,14 @@ enum JANGHDecodeQDot {
                     "{ uint c_ = (\(code)) & 7u; uint mi_ = (c_ & 4u) ? (c_ & 3u) : (3u - (c_ & 3u));"
                         + " float m01_ = (mi_ & 1u) ? L1 : L0; float m23_ = (mi_ & 1u) ? L3 : L2;"
                         + " float lv_ = (mi_ & 2u) ? m23_ : m01_; lv_ = (c_ & 4u) ? lv_ : -lv_;"
+                        + " \(accumulator) = fma(\(values)[\(i)], lv_, \(accumulator)); }")
+            } else if bits == 4 {
+                lines.append(
+                    "{ uint c_ = (\(code)) & 15u; uint mi_ = (c_ & 8u) ? (c_ & 7u) : (7u - (c_ & 7u));"
+                        + " float m01_ = (mi_ & 1u) ? L1 : L0; float m23_ = (mi_ & 1u) ? L3 : L2;"
+                        + " float m45_ = (mi_ & 1u) ? L5 : L4; float m67_ = (mi_ & 1u) ? L7 : L6;"
+                        + " float m03_ = (mi_ & 2u) ? m23_ : m01_; float m47_ = (mi_ & 2u) ? m67_ : m45_;"
+                        + " float lv_ = (mi_ & 4u) ? m47_ : m03_; lv_ = (c_ & 8u) ? lv_ : -lv_;"
                         + " \(accumulator) = fma(\(values)[\(i)], lv_, \(accumulator)); }")
             } else if useLUT {
                 lines.append("\(accumulator) = fma(\(values)[\(i)], LV[\(code) & \(mask)u], \(accumulator));")

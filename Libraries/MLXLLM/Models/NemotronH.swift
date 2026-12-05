@@ -192,10 +192,14 @@ private final class NemotronHLayerProfiler: @unchecked Sendable {
 
 // MARK: - Activations
 
-/// Squared ReLU activation: relu(x)^2
-internal func relu2(_ x: MLXArray) -> MLXArray {
+private nonisolated(unsafe) let compiledRelu2: (MLXArray) -> MLXArray = compile(shapeless: true) { x in
     let y = MLX.maximum(x, MLXArray(0, dtype: x.dtype))
     return y * y
+}
+
+/// Squared ReLU activation: relu(x)^2 (fused into a single Metal dispatch).
+internal func relu2(_ x: MLXArray) -> MLXArray {
+    compiledRelu2(x)
 }
 
 // MARK: - MambaRMSNormGated
@@ -1120,6 +1124,116 @@ internal func groupExpertSelect(
     return (inds, finalScores)
 }
 
+/// Pure Metal 3 BF16/FP16-read, FP32-accumulate MoE router GEMV (`VMLX_NEMOTRON_BF16_ROUTER != "0"`).
+///
+/// Keeps router weights compact in BF16/FP16 (halving RAM and router HBM bandwidth — e.g.
+/// 184 -> 92 MB/tok on Nemotron-120B's 23 × [512, 4096] MoE layers) while promoting every
+/// element to exact FP32 in registers and accumulating in FP32, preserving exact FP32 routing
+/// order and row-exact parity between M=1 AR and M=2..16 speculative verify across M1–M5+.
+internal enum NemotronHBF16RouterKernel {
+    static let enabled: Bool = ProcessInfo.processInfo.environment["VMLX_NEMOTRON_BF16_ROUTER"] != "0"
+
+    #if canImport(Metal)
+        private static let kernel = MLXFast.metalKernel(
+            name: "vmlx_nemotron_bf16_router_f32_v2",
+            inputNames: ["x", "w"],
+            outputNames: ["out"],
+            source: """
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint row0 = threadgroup_position_in_grid.x * 4u + sg * 2u;
+                const uint m = threadgroup_position_in_grid.y;
+                if (row0 >= uint(E)) return;
+                const bool has_r1 = (row0 + 1u) < uint(E);
+
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                const device TX* xrow = x + (size_t)m * uint(K);
+                const device ushort* w0_base = ((const device ushort*)w) + (size_t)row0 * uint(K);
+                const device ushort* w1_base = has_r1 ? (w0_base + uint(K)) : w0_base;
+
+                // 32 lanes * 8 elems = 256 elems/iter with 128-bit (uint4) coalesced weight loads.
+                for (uint block = 0u; block < uint(K); block += 256u) {
+                    const uint c = block + lane * 8u;
+                    const float x0 = float(xrow[c + 0u]);
+                    const float x1 = float(xrow[c + 1u]);
+                    const float x2 = float(xrow[c + 2u]);
+                    const float x3 = float(xrow[c + 3u]);
+                    const float x4 = float(xrow[c + 4u]);
+                    const float x5 = float(xrow[c + 5u]);
+                    const float x6 = float(xrow[c + 6u]);
+                    const float x7 = float(xrow[c + 7u]);
+
+                    const uint4 q0 = *((const device uint4*)(w0_base + c));
+                    const ushort2 a0 = as_type<ushort2>(q0.x);
+                    const ushort2 a1 = as_type<ushort2>(q0.y);
+                    const ushort2 a2 = as_type<ushort2>(q0.z);
+                    const ushort2 a3 = as_type<ushort2>(q0.w);
+                    acc0 = fma(x0, float(as_type<TW>(a0.x)), acc0);
+                    acc0 = fma(x1, float(as_type<TW>(a0.y)), acc0);
+                    acc0 = fma(x2, float(as_type<TW>(a1.x)), acc0);
+                    acc0 = fma(x3, float(as_type<TW>(a1.y)), acc0);
+                    acc0 = fma(x4, float(as_type<TW>(a2.x)), acc0);
+                    acc0 = fma(x5, float(as_type<TW>(a2.y)), acc0);
+                    acc0 = fma(x6, float(as_type<TW>(a3.x)), acc0);
+                    acc0 = fma(x7, float(as_type<TW>(a3.y)), acc0);
+
+                    if (has_r1) {
+                        const uint4 q1 = *((const device uint4*)(w1_base + c));
+                        const ushort2 b0 = as_type<ushort2>(q1.x);
+                        const ushort2 b1 = as_type<ushort2>(q1.y);
+                        const ushort2 b2 = as_type<ushort2>(q1.z);
+                        const ushort2 b3 = as_type<ushort2>(q1.w);
+                        acc1 = fma(x0, float(as_type<TW>(b0.x)), acc1);
+                        acc1 = fma(x1, float(as_type<TW>(b0.y)), acc1);
+                        acc1 = fma(x2, float(as_type<TW>(b1.x)), acc1);
+                        acc1 = fma(x3, float(as_type<TW>(b1.y)), acc1);
+                        acc1 = fma(x4, float(as_type<TW>(b2.x)), acc1);
+                        acc1 = fma(x5, float(as_type<TW>(b2.y)), acc1);
+                        acc1 = fma(x6, float(as_type<TW>(b3.x)), acc1);
+                        acc1 = fma(x7, float(as_type<TW>(b3.y)), acc1);
+                    }
+                }
+                const float tot0 = simd_sum(acc0);
+                const float tot1 = simd_sum(acc1);
+                if (lane == 0u) {
+                    out[(size_t)m * uint(E) + row0] = tot0;
+                    if (has_r1) {
+                        out[(size_t)m * uint(E) + row0 + 1u] = tot1;
+                    }
+                }
+            """,
+            ensureRowContiguous: true)
+    #endif
+
+    static func project(_ x: MLXArray, weight: MLXArray) -> MLXArray? {
+        #if canImport(Metal)
+            guard enabled, Device.defaultDevice().deviceType == .gpu,
+                x.ndim == 3, weight.ndim == 2,
+                weight.dtype == .bfloat16 || weight.dtype == .float16,
+                x.dtype == .bfloat16 || x.dtype == .float16 || x.dtype == .float32
+            else { return nil }
+            let B = x.dim(0), S = x.dim(1), K = x.dim(2)
+            let E = weight.dim(0)
+            let M = B * S
+            guard M >= 1, M <= 16, K == weight.dim(1), K > 0, K.isMultiple(of: 256), E > 0 else {
+                return nil
+            }
+            let xFlat = x.reshaped(M, K)
+            let out = kernel(
+                [xFlat, weight],
+                template: [("TX", x.dtype), ("TW", weight.dtype), ("E", E), ("K", K)],
+                grid: (((E + 3) / 4) * 64, M, 1),
+                threadGroup: (64, 1, 1),
+                outputShapes: [[M, E]],
+                outputDTypes: [.float32])[0]
+            return out.reshaped(B, S, E)
+        #else
+            return nil
+        #endif
+    }
+}
+
 internal class NemotronHMoEGate: Module {
     let topK: Int
     let nGroup: Int
@@ -1144,32 +1258,32 @@ internal class NemotronHMoEGate: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        // Router logits in fp32 (HF `NemotronHTopkRouter`: `F.linear(x.float(),
-        // weight.float())`). A bf16 matmul rounds the logits before the sigmoid
-        // and reorders near-tied experts; with 512 experts / top-22 (Nemotron
-        // 3.5 Super) that changes the routed set on real tokens. Casting only
-        // the sigmoid input (groupExpertSelect) is too late.
-        // SPEED: the upcast is exact, so the first forward REPLACES the bf16
-        // parameter with its fp32 copy (no second resident copy) instead of
-        // re-converting the whole [E, hidden] matrix on every token — that
-        // per-call cast moved ~10 B/param/token (Bolt: ~0.6 GB/token).
-        if weight.dtype != .float32 {
-            let upcast = weight.asType(.float32)
-            MLX.eval(upcast)
-            weight._updateInternal(upcast)
-        }
-        // Row-exact verify: the AR step's fp32 product is a GEMV; a multi-row GEMM reduces in a
-        // different order, so each verify row gets its own product. (A multi-row transcription of
-        // MLX's GEMVKernel streaming the weight once measured NO gain on Super-VL, 2026-10-17: the
-        // 8 MB [512, 4096] fp32 router stays cache-resident across the consecutive per-row GEMVs.)
+        // Router logits in exact fp32 (HF `NemotronHTopkRouter`: `F.linear(x.float(),
+        // weight.float())`). On decode/verify (M <= 16), `NemotronHBF16RouterKernel`
+        // keeps `weight` compact in BF16/FP16 and promotes to FP32 in registers, halving
+        // router RAM & HBM traffic without losing FP32 precision or row-exact verify parity.
         let gates: MLXArray
-        if NemotronHRowExact.active(x, site: "router") {
-            let w = weight.transposed()
-            gates = concatenated(
-                (0 ..< x.dim(1)).map { MLX.matmul(x[0..., $0 ..< ($0 + 1)].asType(.float32), w) },
-                axis: 1)
+        if let fusedGates = NemotronHBF16RouterKernel.project(x, weight: weight) {
+            gates = fusedGates
+        } else if NemotronHBF16RouterKernel.enabled,
+            weight.dtype == .bfloat16 || weight.dtype == .float16
+        {
+            // Prefill (M > 16): cast transiently for GEMM without permanently doubling weight RAM.
+            gates = MLX.matmul(x.asType(.float32), weight.asType(.float32).transposed())
         } else {
-            gates = MLX.matmul(x.asType(.float32), weight.transposed())
+            if weight.dtype != .float32 {
+                let upcast = weight.asType(.float32)
+                MLX.eval(upcast)
+                weight._updateInternal(upcast)
+            }
+            if NemotronHRowExact.active(x, site: "router") {
+                let w = weight.transposed()
+                gates = concatenated(
+                    (0 ..< x.dim(1)).map { MLX.matmul(x[0..., $0 ..< ($0 + 1)].asType(.float32), w) },
+                    axis: 1)
+            } else {
+                gates = MLX.matmul(x.asType(.float32), weight.transposed())
+            }
         }
         return groupExpertSelect(
             gates: gates,

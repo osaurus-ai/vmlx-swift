@@ -197,9 +197,11 @@ final class JANGHDenseFastQMV {
         }
         let table = levels.map { "as_type<float>(0x\(String($0, radix: 16))u)" }.joined(
             separator: ", ")
+        let sig = levels.map { String($0, radix: 16) }.joined()
+        let lv = "LV_DENSE_\(bits)_\(sig)"
+        let header = "constant float \(lv)[\(1 << bits)] = {\(table)};\n"
         let laneWords = 16 * bits / 32
         let source = """
-            const float LV[\(1 << bits)] = {\(table)};
             uint lane = thread_index_in_simdgroup;
             uint row0 = threadgroup_position_in_grid.y * 8u + simdgroup_index_in_threadgroup * 4u;
             uint t = threadgroup_position_in_grid.z;
@@ -216,7 +218,7 @@ final class JANGHDenseFastQMV {
                     for (uint i = 0; i < 16u; ++i) {
                         uint bit = i * BITS;
                         uint code = (wv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
-                        partial = fma(values[i], LV[code], partial);
+                        partial = fma(values[i], \(lv)[code], partial);
                     }
                     accum[r] += partial;
                 }
@@ -227,9 +229,9 @@ final class JANGHDenseFastQMV {
             }
             """
         kernel = MLXFast.metalKernel(
-            name: "jangh_dense_fast_qmv_b\(bits)_" + levels.map { String($0, radix: 16) }.joined(),
+            name: "jangh_dense_fast_qmv_b\(bits)_const_" + sig,
             inputNames: ["x", "packed", "scales"], outputNames: ["out"], source: source,
-            ensureRowContiguous: true)
+            header: header, ensureRowContiguous: true)
     }
 
     func project(_ x: MLXArray, packed: MLXArray, scales: MLXArray) -> MLXArray {

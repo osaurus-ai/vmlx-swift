@@ -63,7 +63,9 @@ enum JANGHRoutedFastDecode {
     }
 
     static func eligible(k: Int, n: Int, bits: Int) -> Bool {
-        enabled && [2, 3, 4].contains(bits) && k > 0 && k.isMultiple(of: 512) && n > 0
+        // K%32 guarantees every lane's 16-value chunk is wholly valid or wholly absent
+        // (unlocks non-512-multiple MoE hidden widths such as Qwen3.8-Flash-Next H=640).
+        enabled && [2, 3, 4].contains(bits) && k > 0 && k.isMultiple(of: 32) && n > 0
             && n.isMultiple(of: 2 * rows)
     }
 }
@@ -99,8 +101,9 @@ final class JANGHRoutedFastQMV {
                 return;
             }
             for (uint block = 0; block < K; block += 512u) {
-                float values[16];
                 uint cbase = block + lane * 16u;
+                if (cbase >= K) continue;
+                float values[16];
                 for (uint i = 0; i < 16; ++i)
                     values[i] = float(x[size_t(dispatch / XDIV) * K + cbase + i]);
                 uint qbase = (cbase * BITS) >> 5u;
@@ -171,8 +174,9 @@ final class JANGHRoutedFastWeightedDown {
                 float accum[RPS];
                 for (uint r = 0; r < RPS; ++r) accum[r] = 0.0f;
                 for (uint block = 0; block < H; block += 512u) {
-                    float values[16];
                     uint cbase = block + lane * 16u;
+                    if (cbase >= H) continue;
+                    float values[16];
                     for (uint i = 0; i < 16; ++i) values[i] = hidden[dispatch * H + cbase + i];
                     uint qbase = (cbase * BITS) >> 5u;
                     for (uint r = 0; r < RPS; ++r) {

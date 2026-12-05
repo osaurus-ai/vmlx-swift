@@ -30,10 +30,12 @@ public enum DSV41IndexedAttentionNAX {
     /// computes exactly what it computes with the switch off.
     public static let minRows = 8
 
-    /// `VMLX_DSV41_ATTN_NAX=1` (default OFF). Read per call (getenv) for in-process A/B.
+    /// `VMLX_DSV41_ATTN_NAX=0` disables (default ON when NAX matrix units are available).
+    /// Read per call (getenv) for in-process A/B.
     public static var enabled: Bool {
-        guard let raw = getenv("VMLX_DSV41_ATTN_NAX") else { return false }
-        return String(cString: raw) == "1"
+        guard available else { return false }
+        guard let raw = getenv("VMLX_DSV41_ATTN_NAX") else { return true }
+        return String(cString: raw) != "0"
     }
 
     static let source = """

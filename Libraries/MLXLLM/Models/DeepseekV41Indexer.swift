@@ -344,6 +344,22 @@ final class DeepseekV41Indexer: Module {
                 }
             }
             var tiles: [MLXArray] = []
+            if fusedScores == nil, L == 1, rows >= 128,
+                RuntimeEnvironment.value("VMLX_DSV41_INDEX_MPP_DECODE") != "0",
+                DeepseekV41MPPIndexScores.enabled, DeepseekV41MPPIndexScores.available()
+            {
+                var keyTiles: [MLXArray] = []
+                indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
+                    guard start < rows else { return }
+                    keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+                }
+                let keys = keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1)
+                fusedScores = DeepseekV41MPPIndexScores.decodeIndexScores(
+                    q: qi.asType(.bfloat16).expandedDimensions(axis: 0),
+                    poolKeys: keys.asType(.bfloat16),
+                    headW: wi.asType(.bfloat16).expandedDimensions(axis: 0),
+                    scale: 1.0)?[0]
+            }
             if fusedScores == nil {
                 indexK.forEachDequantizedTile(maxRows: tileRows) { start, tile in
                     guard start < rows else { return }
