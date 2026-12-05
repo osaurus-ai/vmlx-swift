@@ -284,6 +284,19 @@ public final class BatchKVCache: BaseKVCache {
                         bits: qSlot.bits,
                         mode: qSlot.mode
                     ))
+            } else if let tqSlot = slot as? TurboQuantKVCache,
+                !(slot is CompilableTurboQuantKVCache),
+                windowSize == nil,
+                tqSlot.canAttendDirectly(queries: qi, keys: ki, values: vi, mask: .none)
+            {
+                outputs.append(
+                    tqSlot.attendDirectly(
+                        queries: qi,
+                        keys: ki,
+                        values: vi,
+                        scale: scale,
+                        mask: .none
+                    ))
             } else {
                 var (ck, cv) = slot.update(keys: ki, values: vi)
                 let seqLen = ck.dim(2)
