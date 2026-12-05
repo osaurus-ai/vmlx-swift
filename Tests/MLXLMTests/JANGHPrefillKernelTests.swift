@@ -195,10 +195,10 @@ final class JANGHPrefillKernelTests: XCTestCase {
         }
     }
 
-    /// Dense verify split-K (rows 1...16, one bank): agrees with the independent reference, including a K-step
-    /// count that does not divide by the split (17 steps -> slices 9 + 8) and a ragged row count.
+    /// Dense verify split-K (rows 1...16, one bank): agrees with the independent reference on both NAX and
+    /// Metal 3 Steel, including a K-step count that does not divide by the split (17 steps -> slices 9 + 8)
+    /// and a ragged row count.
     func testDenseSplitKMatchesReference() throws {
-        guard JANGHPrefillKernel.nativeBackend == .nax else { throw XCTSkip("split-K is NAX-only") }
         try MLXMetalTestLock.withLock {
             for (bits, k) in [(2, 1088), (4, 2048), (8, 1088)] {
                 let gate = bank(bits: bits, experts: 1, n: 192, k: k, seed: 7)
@@ -265,6 +265,53 @@ final class JANGHPrefillKernelTests: XCTestCase {
                           dtype: .float32, backend: backend, experts: 1)
                 try check(tokens: 7, bits: 3, upBits: 2, n: 32, k: 64,
                           dtype: .float16, backend: backend, invalid: true)
+            }
+        }
+    }
+
+    func testSteelFP16ExpertAlignedAndMixedBitsParity() throws {
+        try MLXMetalTestLock.withLock {
+            let tokens = 37
+            let experts = 5
+            let k = 128
+            let n = 96
+            for (bits, upBits, dtype, rotate) in [
+                (2, 4, DType.bfloat16, true),
+                (3, 2, DType.float16, true),
+                (4, 6, DType.bfloat16, false),
+            ] {
+                let gate = bank(bits: bits, experts: experts, n: n, k: k, seed: 11)
+                let up = bank(bits: upBits, experts: experts, n: n, k: k, seed: 29)
+                let kernel = try JANGHPrefillKernel(
+                    contract: contract(bits, upBits), module: module + ".gate_proj",
+                    upModule: module + ".up_proj")
+                let values = rounded((0 ..< tokens * k).map { Float(($0 * 13 + $0 / k) % 31 - 15) / 32 }, dtype)
+                let ids: [UInt32] = (0 ..< tokens).map { UInt32(($0 * experts) / tokens) }
+                let idArr = MLXArray(ids)
+                let plan = JANGTPrefillKernel.expertTilePlan(
+                    sortedIndices: idArr, experts: experts, tileRows: 16)
+                let rowTiled = try kernel.projectSorted(
+                    MLXArray(values, [tokens, k]).asType(dtype), packed: gate.packed,
+                    scales: gate.scaleArray, indices: idArr,
+                    upPacked: up.packed, upScales: up.scaleArray,
+                    limit: 0.7, rotateOutput: rotate, backend: .steel, plan: nil)
+                let expertAligned = try kernel.projectSorted(
+                    MLXArray(values, [tokens, k]).asType(dtype), packed: gate.packed,
+                    scales: gate.scaleArray, indices: idArr,
+                    upPacked: up.packed, upScales: up.scaleArray,
+                    limit: 0.7, rotateOutput: rotate, backend: .steel, plan: plan)
+                let expected = reference(
+                    input: values, ids: ids, gate: gate, up: up,
+                    dtype: dtype, backend: .nax, rotate: rotate, limit: 0.7)
+                let gotTiled = rowTiled.asType(.float32).asArray(Float.self)
+                let gotAligned = expertAligned.asType(.float32).asArray(Float.self)
+                XCTAssertEqual(gotTiled, gotAligned, "steel FP16 expert-aligned must match row-tiled bit-for-bit")
+                let tol: Float = dtype == .bfloat16 ? 0.012 : 0.004
+                for i in gotAligned.indices {
+                    XCTAssertEqual(
+                        gotAligned[i], expected[i], accuracy: tol * max(1, abs(expected[i])),
+                        "steelFP16 bits=\(bits)/\(upBits) \(dtype) rot=\(rotate) idx=\(i)")
+                }
             }
         }
     }

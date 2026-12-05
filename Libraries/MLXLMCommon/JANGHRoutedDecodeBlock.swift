@@ -57,19 +57,28 @@ final class JANGHRoutedDecodeBlock {
                 .reshaped(input.shape)
         }
         let order = argSort(ids.flattened())
-        let inverse = argSort(order)
-        let sortedIDs = take(ids.flattened(), order)
+        let inverse = JANGTRoutedExpertLayer.invertPermutation(order)
+        let sortedIDs = take(ids.flattened(), order).asType(.uint32)
         var prepared = flat
         if inputRotation == .hadamard32 {
             prepared = try rowRotation(flat)
         }
-        let sortedInput = take(prepared, order.floorDivide(routes), axis: 0)
+        let sortedInput = take(prepared, JANGTRoutedExpertLayer.sourceRows(order, routes: routes), axis: 0)
+        let resolvedBackend = JANGHPrefillKernel.resolvedBackend(
+            dtype: sortedInput.dtype, requested: backend ?? JANGHPrefillKernel.nativeBackend)
+        let planTileRows = resolvedBackend == .nax ? 64 : 16
+        let plan: JANGTPrefillKernel.ExpertTilePlan? =
+            (JANGTPrefillKernel.expertTilesEnabled && gate.packed.dim(0) > 1)
+            ? JANGTPrefillKernel.expertTilePlan(
+                sortedIndices: sortedIDs, experts: gate.packed.dim(0), tileRows: planTileRows)
+            : nil
         let hidden = try prefillGateUp.projectSorted(
             sortedInput, packed: gate.packed, scales: gate.scales, indices: sortedIDs,
             upPacked: up.packed, upScales: up.scales, limit: limit,
-            rotateOutput: downKernel.inputRotation == .hadamard32, backend: backend)
+            rotateOutput: downKernel.inputRotation == .hadamard32, backend: backend, plan: plan)
         let sortedOutput = try prefillDown.projectSorted(
-            hidden, packed: down.packed, scales: down.scales, indices: sortedIDs, backend: backend)
+            hidden, packed: down.packed, scales: down.scales, indices: sortedIDs,
+            backend: backend, plan: plan)
         let restored = take(sortedOutput, inverse, axis: 0).reshaped(flat.dim(0), routes, width)
         // Match JANG's prefill contract: contributions are weighted and summed
         // in the projection dtype. Decode's F32 reduction is intentionally distinct.

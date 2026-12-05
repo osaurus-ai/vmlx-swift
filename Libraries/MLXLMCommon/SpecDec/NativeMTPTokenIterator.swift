@@ -34,14 +34,98 @@ enum NativeMTPRuntimeError: Error, CustomStringConvertible {
 }
 
 private struct NativeMTPCacheCheckpoint {
-    let cache: [KVCache]
+    /// `VMLX_MTP_LIGHT_CHECKPOINT=0` restores legacy per-cycle `cache.map { $0.copy() }`
+    /// snapshots for A/B testing. Default ON preserves MLX buffer donation on `KVCacheSimple`
+    /// and `QSAKVCache` (saving only scalar offsets and rewinding via O(1) `.trim(...)`) and
+    /// avoids copying immutable `MambaCache` recurrent tensors on `input_capture_staged` verify
+    /// forwards where committed recurrent slots are never modified until `commitVerifyStaged`.
+    static let lightCheckpointEnabled =
+        ProcessInfo.processInfo.environment["VMLX_MTP_LIGHT_CHECKPOINT"] != "0"
 
-    init(_ cache: [KVCache]) {
-        self.cache = cache.map { $0.copy() }
+    private enum Entry {
+        case simple(KVCacheSimple, offset: Int)
+        case qsa(QSAKVCache, offset: Int, mediaPositionOffset: Int?)
+        case stagedMamba(MambaCache, offset: Int)
+        case copied(KVCache)
+    }
+
+    private let entries: [Entry]
+
+    init(_ cache: [KVCache], stagedVerify: Bool = false) {
+        if !Self.lightCheckpointEnabled {
+            self.entries = cache.map { .copied($0.copy()) }
+            return
+        }
+        self.entries = cache.map { layer in
+            if type(of: layer) == QSAKVCache.self, let qsa = layer as? QSAKVCache {
+                return .qsa(qsa, offset: qsa.offset, mediaPositionOffset: qsa.mediaPositionOffset)
+            }
+            if type(of: layer) == KVCacheSimple.self, let simple = layer as? KVCacheSimple {
+                return .simple(simple, offset: simple.offset)
+            }
+            if stagedVerify, type(of: layer) == MambaCache.self, let mamba = layer as? MambaCache {
+                return .stagedMamba(mamba, offset: mamba.offset)
+            }
+            return .copied(layer.copy())
+        }
     }
 
     func restore(into target: inout [KVCache]) {
-        target = cache.map { $0.copy() }
+        if target.count != entries.count {
+            target = entries.map { entry in
+                switch entry {
+                case .simple(let layer, let savedOffset):
+                    if layer.offset > savedOffset {
+                        layer.trim(layer.offset - savedOffset)
+                    }
+                    return layer
+                case .qsa(let layer, let savedOffset, let savedMediaOffset):
+                    if layer.offset > savedOffset {
+                        layer.trim(layer.offset - savedOffset)
+                    }
+                    layer.mediaPositionOffset = savedMediaOffset
+                    return layer
+                case .stagedMamba(let layer, let savedOffset):
+                    layer.clearVerifyStaging()
+                    if layer.persistentSlotCount < layer.slotCount {
+                        for slot in layer.persistentSlotCount ..< layer.slotCount {
+                            layer[slot] = nil
+                        }
+                    }
+                    layer.offset = savedOffset
+                    return layer
+                case .copied(let snapshot):
+                    return snapshot.copy()
+                }
+            }
+            return
+        }
+        for i in entries.indices {
+            switch entries[i] {
+            case .simple(let layer, let savedOffset):
+                if layer.offset > savedOffset {
+                    layer.trim(layer.offset - savedOffset)
+                }
+                target[i] = layer
+            case .qsa(let layer, let savedOffset, let savedMediaOffset):
+                if layer.offset > savedOffset {
+                    layer.trim(layer.offset - savedOffset)
+                }
+                layer.mediaPositionOffset = savedMediaOffset
+                target[i] = layer
+            case .stagedMamba(let layer, let savedOffset):
+                layer.clearVerifyStaging()
+                if layer.persistentSlotCount < layer.slotCount {
+                    for slot in layer.persistentSlotCount ..< layer.slotCount {
+                        layer[slot] = nil
+                    }
+                }
+                layer.offset = savedOffset
+                target[i] = layer
+            case .copied(let snapshot):
+                target[i] = snapshot.copy()
+            }
+        }
     }
 }
 
@@ -332,6 +416,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     }
     private static let prefetchQueue = DispatchQueue(
         label: "vmlx.mtp.verify-prefetch", qos: .userInitiated)
+    /// Persistent cross-thread stream reused across prefetched verify cycles instead of
+    /// allocating a fresh MLX.Stream per cycle.
+    private var prefetchStream: MLX.Stream?
     private var pendingVerify: PendingVerify?
     /// The next paused-AR step, built and submitted before the current token was read back.
     private var arLookahead: (output: NativeMTPForwardResult, token: MLXArray)?
@@ -2243,7 +2330,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 (canCommitVerifierCache && !requiresSequentialRepair && !replayChunkCommit
                     && !lazyChunkRepair && !needsBatchedVerifierRecovery)
                 ? nil
-                : NativeMTPCacheCheckpoint(cache)
+                : NativeMTPCacheCheckpoint(cache, stagedVerify: stagedVerify)
             cacheSnapshotRestoreTime += NativeMTPClock.now() - checkpointStart
         }
         let forwardVerifierMode = stagedVerify
@@ -2720,7 +2807,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let requestedArray = stacked(requested.map { $0.reshaped(-1).asType(.int32) })
         let input = requestedArray.reshaped(1, requested.count)
         let checkpointStart = NativeMTPClock.now()
-        let checkpoint = NativeMTPCacheCheckpoint(cache)
+        let checkpoint = NativeMTPCacheCheckpoint(cache, stagedVerify: true)
         cacheSnapshotRestoreTime += NativeMTPClock.now() - checkpointStart
         let verifyStart = NativeMTPClock.now()
         // Native MLX operations may omit an explicit stream. Core 0.32's
@@ -2728,7 +2815,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // graph is scheduled on prefetchQueue below. Bind native operations
         // to Swift's cross-thread stream while constructing AND scheduling
         // the graph; otherwise hybrid verify can trap on the worker thread.
-        let stream = MLX.Stream()
+        let stream: MLX.Stream
+        if let existing = prefetchStream {
+            stream = existing
+        } else {
+            let created = MLX.Stream()
+            prefetchStream = created
+            stream = created
+        }
         let capturedModel = model
         let capturedCache = cache
         var preparedVerifier: NativeMTPForwardResult!

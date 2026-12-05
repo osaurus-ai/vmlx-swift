@@ -730,7 +730,7 @@ enum JANGTKernels {
             contiguous(weights.flattened().asType(.float32)), projection.packed, projection.scale,
         ]
         if outliers > 0 { inputs += [projection.outlierColumnIndices, projection.outlierWeights] }
-        if tokens <= 16 && slots >= 8 && n % 4 == 0 && (slots % 5 == 0 || slots % 4 == 0) {
+        if tokens <= 16 && slots >= 4 && n % 4 == 0 && (slots % 5 == 0 || slots % 4 == 0) {
             let pSG = slots % 5 == 0 ? 5 : 4
             let name = "jt4_dnp_k\(kin)_n\(n)_K\(kname(projection.k))_o\(outliers)_s\(slots)_p\(pSG)_w\(words)_\(metalType(h.dtype))\(rtag)\(yztag)"
             let k = kernel(name, inputs: inputNames, outputs: ["out"]) {
