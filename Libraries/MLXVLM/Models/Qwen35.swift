@@ -2466,6 +2466,18 @@ enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
+            if let gateDense = gateProj as? JANGHDenseLinear,
+                let upDense = upProj as? JANGHDenseLinear
+            {
+                if let downDense = downProj as? JANGHDenseLinear {
+                    return JANGHDenseLinear.fusedMLP(
+                        gate: gateDense, up: upDense, down: downDense,
+                        input: x, swiglu: _vlmCompiledSwiGLU)
+                }
+                let activated = JANGHDenseLinear.fusedGateUpSiLU(
+                    gate: gateDense, up: upDense, input: x, swiglu: _vlmCompiledSwiGLU)
+                return project(downProj, activated)
+            }
             // Fused silu(gate) * up via compiled swiglu (1 Metal dispatch vs 2).
             let gate: MLXArray
             let up: MLXArray

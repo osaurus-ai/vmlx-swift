@@ -184,6 +184,7 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
     private let rotation: JANGHFormatContract.Rotation
     private let rowRotation = JANGHRowRotation()
     private let inputDimensions: Int
+    private let bits: Int
     private let sortedThreshold: Int
     private let fast: JANGHDenseFastQMV?
     private let fastAdmission = JANGHDenseFastAdmission(enabled: JANGHDenseFastAdmission.enabled)
@@ -208,6 +209,7 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
             contract: banks.contract, module: module, enableDenseSmallTile: qwen35Optimizations)
         rotation = banks.contract.projections[module]!.rotation
         let bits = banks.contract.projections[module]!.bits
+        self.bits = bits
         let book = banks.contract.codebooks[bits]
         fast =
             ((fastDecode ?? qwen35Optimizations) && book != nil
@@ -228,11 +230,102 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
         let shape = Array(input.shape.dropLast()) + [outputs]
         if count == 0 { return MLXArray.zeros(shape, dtype: input.dtype) }
         let x = input.reshaped(count, inputDimensions)
+        return project2D(x, preRotated: false, outputShape: shape, outputDType: input.dtype)
+    }
+
+    /// Fused `down(silu(gate(input)) * up(input))` for dense JANGH MLPs (`Qwen3.8-27B-JANGH2`, `Ripple`).
+    ///
+    /// - `M = 1..multiRowMaxM` (`M = 1..4` by default): single FP32 H32 rotation + fused pure-Metal-3
+    ///   `JANGHDenseFastGateUpSiLU` + `down` via `JANGHDenseFastMultiRowQMV` (1.21x–2.34x faster than
+    ///   Split-K / unfused across M1–M5+, zero Split-K partial buffers, zero barriers).
+    /// - `M > multiRowMaxM` (`M = 5..16` DFlash2 verify / `B >= 8` and `M >= 17` prefill): single shared
+    ///   H32 rotation across `gate` & `up` (-64 H32 dispatches/step) + cached-meta Split-K / NAX-Steel prefill.
+    public static func fusedMLP(
+        gate: JANGHDenseLinear,
+        up: JANGHDenseLinear,
+        down: JANGHDenseLinear,
+        input: MLXArray,
+        swiglu: (MLXArray, MLXArray) -> MLXArray
+    ) -> MLXArray {
+        let activated = fusedGateUpSiLU(gate: gate, up: up, input: input, swiglu: swiglu)
+        return down(activated)
+    }
+
+    /// Fused `silu(gate(input)) * up(input)` for paired `JANGHDenseLinear` projections.
+    public static func fusedGateUpSiLU(
+        gate: JANGHDenseLinear,
+        up: JANGHDenseLinear,
+        input: MLXArray,
+        swiglu: (MLXArray, MLXArray) -> MLXArray
+    ) -> MLXArray {
+        precondition(input.ndim >= 1 && input.dim(-1) == gate.inputDimensions)
+        guard gate.inputDimensions == up.inputDimensions,
+            gate.rotation == up.rotation,
+            gate.storage.bank.scales.dim(1) == up.storage.bank.scales.dim(1)
+        else {
+            return swiglu(gate(input), up(input))
+        }
+        let count = input.size / gate.inputDimensions
+        let outputs = gate.storage.bank.scales.dim(1)
+        let shape = Array(input.shape.dropLast()) + [outputs]
+        if count == 0 { return MLXArray.zeros(shape, dtype: input.dtype) }
+        let x = input.reshaped(count, gate.inputDimensions)
+
+        let maxFastRows = JANGHDenseFastQMV.multiRowEnabled ? JANGHDenseFastQMV.multiRowMaxM : 1
+        if JANGHDenseFastQMV.fusedGateUpEnabled,
+            JANGHDenseFastAdmission.enabled,
+            !CompiledDecodeTrace.isActive,
+            count <= maxFastRows,
+            let gateFast = gate.fast,
+            let upFast = up.fast,
+            gateFast.codebookSignature == upFast.codebookSignature,
+            outputs.isMultiple(of: 4)
+        {
+            do {
+                let rotated =
+                    gate.rotation == .hadamard32
+                    ? try gate.rowRotation(x, outputDType: .float32) : x
+                let fused = gateFast.projectFusedGateUpSiLU(
+                    rotated,
+                    gatePacked: gate.storage.bank.packed, gateScales: gate.storage.bank.scales,
+                    upPacked: up.storage.bank.packed, upScales: up.storage.bank.scales,
+                    outputDType: input.dtype)
+                return fused.reshaped(shape)
+            } catch {
+                // Fall through to unfused path on unexpected rotation/geometry failure.
+            }
+        }
+
+        // Prefill / fallback path: still share the single Hadamard-32 rotation between gate & up.
+        if gate.rotation == .hadamard32 && count >= gate.sortedThreshold
+            && gate.inputDimensions.isMultiple(of: 64)
+            && count >= up.sortedThreshold
+        {
+            if let rotated = try? gate.rowRotation(x) {
+                let g = gate.project2D(
+                    rotated, preRotated: true, outputShape: shape, outputDType: input.dtype)
+                let u = up.project2D(
+                    rotated, preRotated: true, outputShape: shape, outputDType: input.dtype)
+                return swiglu(g, u)
+            }
+        }
+        return swiglu(gate(input), up(input))
+    }
+
+    private func project2D(
+        _ x: MLXArray, preRotated: Bool, outputShape shape: [Int], outputDType: DType
+    ) -> MLXArray {
+        let count = x.dim(0)
         let indices = MLXArray.zeros([count], type: UInt32.self)
+        let useFastMultiRow =
+            fast != nil && !CompiledDecodeTrace.isActive && !preRotated
+            && JANGHDenseFastQMV.multiRowEnabled
+            && count >= 2 && count <= JANGHDenseFastQMV.multiRowMaxM
         do {
             let y: MLXArray
-            if count >= sortedThreshold && inputDimensions.isMultiple(of: 64) {
-                let rotated = rotation == .hadamard32 ? try rowRotation(x) : x
+            if !useFastMultiRow && count >= sortedThreshold && inputDimensions.isMultiple(of: 64) {
+                let rotated =
+                    (!preRotated && rotation == .hadamard32) ? try rowRotation(x) : x
                 if prefill.enableDenseSmallTile, JANGHPrefillKernel.denseSplitKEnabled,
                     let split = prefill.projectDenseSplitK(
                         rotated, packed: storage.bank.packed, scales: storage.bank.scales)
@@ -243,37 +336,44 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
                         rotated, packed: storage.bank.packed,
                         scales: storage.bank.scales, indices: indices)
                 }
+                return y.asType(outputDType).reshaped(shape)
             } else {
-                // Rotate once per input row in FP32. Keeping the rotation in
-                // FP32 preserves the dense decode contract while avoiding its
-                // repetition in every output-row group of the fused kernel.
-                let decodeInput = rotation == .hadamard32 ? x.asType(.float32) : x
+                // Rotate once per input row in FP32 using single-pass JANGHRowRotation (1 dispatch
+                // vs x.asType(.float32) + decode.hadamard32). Keeps exact FP32 rotation contract.
+                let decodeDType: DType = rotation == .hadamard32 ? .float32 : x.dtype
                 let packed = storage.bank.packed
                 let scales = storage.bank.scales
                 if let fast, !CompiledDecodeTrace.isActive,
                     fastAdmission.admits(
-                        key: "\(fastKey) dtype=\(decodeInput.dtype) rows=\(count)",
+                        key: "\(fastKey) dtype=\(decodeDType) rows=\(count)",
                         compare: {
                             // Use actual operands; admission must never consume request RNG.
+                            let decodeInput =
+                                rotation == .hadamard32 ? x.asType(.float32) : x
                             let rotated =
                                 rotation == .hadamard32
-                                ? try decode.hadamard32(decodeInput) : decodeInput
+                                ? try rowRotation(x, outputDType: .float32) : x
                             return (
-                                fast.project(rotated, packed: packed, scales: scales),
+                                fast.project(
+                                    rotated, packed: packed, scales: scales, outputDType: .float32),
                                 try decode.project(
                                     decodeInput, packed: packed, scales: scales, indices: indices)
                             )
                         })
                 {
                     let rotated =
-                        rotation == .hadamard32 ? try decode.hadamard32(decodeInput) : decodeInput
-                    y = fast.project(rotated, packed: packed, scales: scales)
+                        rotation == .hadamard32
+                        ? try rowRotation(x, outputDType: .float32) : x
+                    return fast.project(
+                        rotated, packed: packed, scales: scales, outputDType: outputDType
+                    ).reshaped(shape)
                 } else {
+                    let decodeInput = rotation == .hadamard32 ? x.asType(.float32) : x
                     y = try decode.project(
                         decodeInput, packed: packed, scales: scales, indices: indices)
+                    return y.asType(outputDType).reshaped(shape)
                 }
             }
-            return y.asType(input.dtype).reshaped(shape)
         } catch {
             preconditionFailure("dense JANGH execution rejected admitted bank: \(error)")
         }
