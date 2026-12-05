@@ -608,6 +608,21 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
 
     // MARK: - Copy
 
+    /// `TurboQuantKVCache.update` always returns keys/values trimmed to exact length `prevOffset + n`.
+    /// Bottom-right-aligned symbolic `.causal` avoids materializing multi-GB `[chunk, N]` Bool masks
+    /// across long-context prefill chunks and speculative verify passes when no window cap applies.
+    public override func makeMask(
+        n: Int, windowSize: Int?, returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        if n == 1 {
+            return .none
+        }
+        if returnArray || (windowSize != nil && (offset + n) > windowSize!) {
+            return .array(createCausalMask(n: n, offset: offset, windowSize: windowSize))
+        }
+        return .causal
+    }
+
     public override func copy() -> any KVCache {
         let new = TurboQuantKVCache(
             keyBits: keyBits,

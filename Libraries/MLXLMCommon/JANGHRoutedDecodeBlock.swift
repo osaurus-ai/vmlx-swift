@@ -52,7 +52,11 @@ final class JANGHRoutedDecodeBlock {
         else { throw JANGHFormatContract.ValidationError.invalid("invalid JANGH routed shape") }
         let width = input.dim(-1), routes = indices.dim(-1)
         let flat = input.reshaped(-1, width), ids = indices.reshaped(-1, routes)
-        if indices.size < 64 || forceDecode {
+        let experts = max(1, gate.packed.dim(0))
+        let useDecode = forceDecode
+            || indices.size < 64
+            || (flat.dim(0) <= 16 && Double(indices.size) < Double(experts) * 1.5)
+        if useDecode {
             return try callAsFunction(flat, indices: ids, scores: scores.reshaped(ids.shape), outputDType: outputDType)
                 .reshaped(input.shape)
         }
