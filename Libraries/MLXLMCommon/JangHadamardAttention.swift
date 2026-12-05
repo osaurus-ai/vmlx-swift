@@ -64,6 +64,16 @@ public enum JangHadamardAttention {
                     keys: allKeys[0..., 0..., ..<end, 0...],
                     values: allValues[0..., 0..., ..<end, 0...], scale: scale, mask: .none)
             }, axis: 2)
+        } else if MultiRowDecodeAttention.active,
+            let simple = cache as? KVCacheSimple, type(of: simple) == KVCacheSimple.self,
+            (2 ... 16).contains(rows), q.dim(0) == 1,
+            MultiRowDecodeAttention.maskAllowed(
+                attentionMask, queryLength: rows, keyLength: simple.offset + rows),
+            MultiRowDecodeAttention.eligible(queries: q, keys: k, values: v)
+        {
+            let (allKeys, allValues) = simple.update(keys: k, values: v)
+            output = MultiRowDecodeAttention.attend(
+                queries: q, keys: allKeys, values: allValues, scale: scale)
         } else {
             output = attentionWithCacheUpdate(
                 queries: q, keys: k, values: v, cache: cache, scale: scale, mask: attentionMask)
@@ -88,11 +98,22 @@ public enum JangHadamardAttention {
         return output.asType(queries.dtype)
     }
 
+    /// Cache-only K/V update preserving the FP16 attention boundary for `nativeMTPPrime`.
+    public static func updateKVOnly(
+        keys: MLXArray, values: MLXArray, cache: KVCache, enabled: Bool
+    ) {
+        if enabled, useFloat16, prepareStorage(cache) {
+            _ = cache.update(keys: keys.asType(.float16), values: values.asType(.float16))
+        } else {
+            _ = cache.update(keys: keys, values: values)
+        }
+    }
+
     /// Conversion occurs only when an existing floating buffer is wider. The
     /// normal decode path does not slice/copy a whole cache or read a GPU offset.
     /// Keeping the buffers' capacity and ring/graph counters avoids changing
     /// restore, mask or compiled-decode semantics. Batch views recurse to owners.
-    static func prepareStorage(_ cache: KVCache?) -> Bool {
+    public static func prepareStorage(_ cache: KVCache?) -> Bool {
         func half(_ array: MLXArray?) -> MLXArray? {
             guard let array else { return nil }
             return array.dtype == .float16 ? array : array.asType(.float16)

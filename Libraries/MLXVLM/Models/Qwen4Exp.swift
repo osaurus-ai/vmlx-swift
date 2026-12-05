@@ -3621,6 +3621,96 @@ private final class Qwen4ExpQSAIndexer: Module {
             allowSparseBlocks: linearSparseBlocks)
     }
 
+    /// Cache-only indexer update for `nativeMTPPrime` final layer: writes `indexerKeys`
+    /// using the 1/5th-width key-only slice whenever possible and skips query/scoring.
+    func updateKeysOnly(_ x: MLXArray, cache: QSAKVCache) {
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        let keyEnd = keyStart + extras.indexerHeadDim
+        if Qwen4ExpQSARuntime.shortKeyOnly,
+            let rawKeys = projectKeyRowsOnly(x, range: keyStart ..< keyEnd, sharedXSum: nil)
+        {
+            _ = cache.updateIndexerKeys(rawKeys)
+            return
+        }
+        let qk = qwen4ExpProjection(projection, x)
+        let rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
+        _ = cache.updateIndexerKeys(rawKeys)
+    }
+
+    /// Update `indexerKeys` for all `S` rows, then compute sparse selection for ONLY the last
+    /// row (`S - 1`, at position `past + S - 1`). Bit-identical to full `callAsFunction` on the
+    /// last row while avoiding query projection/scoring on `S - 1` discarded rows.
+    func selectLastRow(
+        _ x: MLXArray, cache: QSAKVCache, rotaryContext: Qwen4ExpRotaryContext? = nil
+    ) -> Qwen4ExpQSA.Selection? {
+        let B = x.dim(0), S = x.dim(1)
+        let past = cache.offset
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        let keyEnd = keyStart + extras.indexerHeadDim
+        let totalAfter = past + S
+        if totalAfter <= extras.indexerBudget, Qwen4ExpQSARuntime.shortKeyOnly,
+            let rawKeys = projectKeyRowsOnly(x, range: keyStart ..< keyEnd, sharedXSum: nil)
+        {
+            _ = cache.updateIndexerKeys(rawKeys)
+            return nil
+        }
+        updateKeysOnly(x, cache: cache)
+        guard let allKeys = cache.indexerKeys else { return nil }
+        let total = allKeys.dim(1)
+        guard total > extras.indexerBudget else { return nil }
+        let ratio = extras.indexerCompressRatio
+        let blocks = total / ratio
+        guard blocks > 0 else { return nil }
+
+        func processBlocks(_ range: Range<Int>) -> MLXArray {
+            var chunk = allKeys[0..., (range.lowerBound * ratio) ..< (range.upperBound * ratio), 0...]
+                .reshaped(B, range.count, ratio, extras.indexerHeadDim)
+                .asType(.float32).mean(axis: 2).asType(allKeys.dtype)
+            chunk = kNorm(chunk)
+            let chunk4 = expandedDimensions(chunk, axis: 1)
+            let positions = MLXArray(stride(
+                from: range.lowerBound * ratio, to: range.upperBound * ratio,
+                by: ratio)).asType(.int32).reshaped(1, range.count)
+            let (kCos, kSin) = rotary(x: chunk4, positionIds: positions)
+            return Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: chunk4, k: chunk4, cos: kCos, sin: kSin).0[0..., 0, 0..., 0...]
+        }
+
+        let pooled: MLXArray
+        if Qwen4ExpQSARuntime.poolCache {
+            if cache.derivedPooledBlockCount > blocks { cache.dropDerivedPooledBlocks() }
+            var have = cache.derivedPooledBlockCount
+            let blockChunk = 16_384
+            while blocks > have {
+                let end = min(blocks, have + blockChunk)
+                let fresh = processBlocks(have ..< end)
+                cache.appendDerivedPooledBlocks(fresh, compressRatio: ratio)
+                if end < blocks { MLX.eval(cache.derivedPooledBlocks!) }
+                have = end
+            }
+            pooled = cache.derivedPooledBlocks![0..., ..<blocks, 0...]
+        } else {
+            pooled = processBlocks(0 ..< blocks)
+        }
+
+        let xLast = x[0..., (S - 1) ..< S, 0...]
+        let qkLast = qwen4ExpProjection(projection, xLast)
+        let rawQLast = qkLast[0..., 0..., ..<keyStart]
+        var query = qNorm(rawQLast.reshaped(B, 1, extras.indexerNHeads, extras.indexerHeadDim))
+            .transposed(0, 2, 1, 3)
+        let lastPos = past + S - 1
+        let qPos = MLXArray([Int32(lastPos)]).reshaped(1, 1)
+        let (qCos, qSin) = rotary(x: query, positionIds: qPos)
+        query = Qwen35Language.applyMultimodalRotaryPosEmb(
+            q: query, k: query, cos: qCos, sin: qSin).0
+        return Qwen4ExpQSA.select(
+            query: query, pooledKeys: expandedDimensions(pooled, axis: 1),
+            pastLen: lastPos, compressRatio: ratio,
+            blockTopK: extras.indexerBudget / ratio,
+            keyLen: total,
+            allowSparseBlocks: false)
+    }
+
     /// Batched `S == 1` QSA indexer selection across `B` independent `QSAKVCache` slots.
     ///
     /// Projects `index_qk_proj` once across `[B, 1, D]` (using the 1/5th key-only slice whenever
@@ -4252,6 +4342,126 @@ private final class Qwen4ExpAttention: Module {
         let result = Qwen4ExpVerifyTile.padded(gated) { qwen4ExpProjection(oProj, $0) }
         return result
     }
+
+    /// Cache-only K/V + indexer-key update for `nativeMTPPrime` final layer: skips `q_proj`,
+    /// SDPA, sigmoid gate, and `o_proj` completely with zero difference to `cache`.
+    func updateKVOnly(_ x: MLXArray, cache: QSAKVCache, positionOffset: Int = 0) {
+        let B = x.dim(0), S = x.dim(1)
+        let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
+        let past = cache.offset
+        indexer.updateKeysOnly(x, cache: cache)
+        let rawKey = qwen4ExpProjection(kProj, x)
+        var key = kNorm(rawKey.reshaped(B, S, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
+        let rawValue = qwen4ExpProjection(vProj, x)
+        let value = rawValue.reshaped(B, S, text.kvHeads, headDim).transposed(0, 2, 1, 3)
+        if !CompiledDecodeTrace.isActive,
+            RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
+        {
+            let ropeOffset = past + positionOffset
+            key = MLXFast.RoPE(
+                key, dimensions: rotaryDim, traditional: false,
+                base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+        } else {
+            let positions = MLXArray((past + positionOffset) ..< (past + positionOffset + S))
+                .asType(.int32).reshaped(1, S)
+            let (cos, sin) = rotary(x: value, positionIds: positions)
+            key = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: key, k: key, cos: cos, sin: sin).1
+        }
+        _ = cache.update(keys: key, values: value)
+    }
+
+    /// Update K/V + indexer cache for all `S` rows, then compute attention + `o_proj` ONLY
+    /// for the final row `S - 1` (`[1, 1, D]`). Used by `nativeMTPForward` on the final MTP layer.
+    func callLastRow(_ x: MLXArray, cache: QSAKVCache, positionOffset: Int = 0) -> MLXArray {
+        let B = x.dim(0), S = x.dim(1)
+        let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
+        let past = cache.offset
+        let sparseSelection = indexer.selectLastRow(x, cache: cache, rotaryContext: nil)
+
+        let rawKey = qwen4ExpProjection(kProj, x)
+        var key = kNorm(rawKey.reshaped(B, S, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
+        let rawValue = qwen4ExpProjection(vProj, x)
+        let value = rawValue.reshaped(B, S, text.kvHeads, headDim).transposed(0, 2, 1, 3)
+
+        let xLast = x[0..., (S - 1) ..< S, 0...]
+        let rawQueryGate = qwen4ExpProjection(qProj, xLast)
+        let qg = rawQueryGate.reshaped(B, 1, text.attentionHeads, headDim * 2)
+            .split(parts: 2, axis: -1)
+        var query = qNorm(qg[0]).transposed(0, 2, 1, 3)
+        let gate = qg[1].reshaped(B, 1, -1)
+
+        if !CompiledDecodeTrace.isActive,
+            RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
+        {
+            let ropeOffset = past + positionOffset
+            key = MLXFast.RoPE(
+                key, dimensions: rotaryDim, traditional: false,
+                base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+            query = MLXFast.RoPE(
+                query, dimensions: rotaryDim, traditional: false,
+                base: text.ropeTheta, scale: 1.0, offset: ropeOffset + S - 1)
+        } else {
+            let kPositions = MLXArray((past + positionOffset) ..< (past + positionOffset + S))
+                .asType(.int32).reshaped(1, S)
+            let (kCos, kSin) = rotary(x: value, positionIds: kPositions)
+            key = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: key, k: key, cos: kCos, sin: kSin).1
+            let qPositions = MLXArray([Int32(past + positionOffset + S - 1)]).reshaped(1, 1)
+            let (qCos, qSin) = rotary(x: value[0..., 0..., (S - 1) ..< S, 0...], positionIds: qPositions)
+            query = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: query, k: query, cos: qCos, sin: qSin).0
+        }
+
+        let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
+        let attended: MLXArray
+        if case .indices(let selectedIndices)? = sparseSelection {
+            let gatheredKeys = cachedKeys[0..., 0..., selectedIndices, 0...]
+            let gatheredValues = cachedValues[0..., 0..., selectedIndices, 0...]
+            attended = MLXFast.scaledDotProductAttention(
+                queries: query, keys: gatheredKeys, values: gatheredValues,
+                scale: scale, mask: .none)
+        } else if case .mask(let sparseMask)? = sparseSelection {
+            attended = MLXFast.scaledDotProductAttention(
+                queries: query, keys: cachedKeys, values: cachedValues,
+                scale: scale, mask: .array(sparseMask))
+        } else {
+            // Last row sits at `past + S - 1`, so every key in `cachedKeys` (`0 ..< past + S`) is visible.
+            attended = MLXFast.scaledDotProductAttention(
+                queries: query, keys: cachedKeys, values: cachedValues,
+                scale: scale, mask: .none)
+        }
+
+        let gated: MLXArray
+        #if canImport(Metal)
+        if B == 1, !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
+            Device.defaultDevice().deviceType == .gpu,
+            (attended.dtype == .bfloat16 || attended.dtype == .float16),
+            gate.dtype == attended.dtype,
+            RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+        {
+            let totalD = text.attentionHeads * headDim
+            gated = Self.transposeSigmoidGateKernel(
+                [attended, gate],
+                template: [
+                    ("T", attended.dtype),
+                    ("HEAD_D", headDim),
+                    ("TOTAL_D", totalD),
+                ],
+                grid: (totalD, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[1, 1, totalD]],
+                outputDTypes: [attended.dtype])[0]
+        } else {
+            let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
+            gated = output * sigmoid(gate)
+        }
+        #else
+        let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
+        gated = output * sigmoid(gate)
+        #endif
+        return qwen4ExpProjection(oProj, gated)
+    }
 }
 
 private final class Qwen4ExpDecoderLayer: Module {
@@ -4465,9 +4675,36 @@ private final class Qwen4ExpMTPDecoderLayer: Module {
         super.init()
     }
 
-    func callAsFunction(_ input: MLXArray, inputIds: MLXArray, cache: QSAKVCache?)
-        -> MLXArray
-    {
+    enum OutputMode {
+        case full
+        case lastRowOnly
+        case kvCacheOnly
+    }
+
+    func callAsFunction(
+        _ input: MLXArray, inputIds: MLXArray, cache: QSAKVCache?,
+        outputMode: OutputMode = .full
+    ) -> MLXArray {
+        let allowOpt = RuntimeEnvironment.value("VMLX_MTP_LAST_ROW_OPT") != "0"
+            && !CompiledDecodeTrace.isActive
+            && !Qwen4ExpRowExactCapture.enabled
+        if allowOpt, outputMode == .kvCacheOnly, let cache, input.dim(0) == 1 {
+            let (attentionInput, _) = attentionResidual.mix(input)
+            attention.updateKVOnly(attentionInput, cache: cache)
+            return input[0..., (-1)..., 0...]
+        }
+        if allowOpt, outputMode == .lastRowOnly, let cache, input.dim(0) == 1, input.dim(1) > 1 {
+            let S = input.dim(1)
+            let (attentionInput, injection) = attentionResidual.mix(input)
+            let attnOut = attention.callLastRow(attentionInput, cache: cache)
+            let lastHyper = input[0..., (S - 1) ..< S, 0...]
+            let lastInjection = injection![0..., (S - 1) ..< S, 0...]
+            let hyper = attentionResidual.combine(
+                lastHyper, block: attnOut, injection: lastInjection)
+            let (mlpInput, mlpInjection) = mlpResidual.mix(hyper)
+            return mlpResidual.combine(
+                hyper, block: mlp(mlpInput), injection: mlpInjection!)
+        }
         var hyper = input
         let (attentionInput, injection) = attentionResidual.mix(hyper)
         hyper = attentionResidual.combine(
@@ -4491,12 +4728,36 @@ private final class Qwen4ExpMTPZeroCenteredRMSNorm: Module {
     private let eps: Float
     /// Per-group normalization width (the four-stream hidden normalizes each stream separately).
     private let groupSize: Int?
+    private let scaleLock = NSLock()
+    private var cachedWeightId: ObjectIdentifier?
+    private var cachedScaleF32: MLXArray?
 
     init(dimensions: Int, eps: Float, groupSize: Int? = nil) {
         self._weight.wrappedValue = MLXArray.zeros([dimensions])
         self.eps = eps
         self.groupSize = groupSize
         super.init()
+    }
+
+    private func scaleF32() -> MLXArray {
+        let currentWeight = weight
+        if CompiledDecodeTrace.isActive {
+            return 1 + currentWeight.asType(.float32)
+        }
+        let weightId = ObjectIdentifier(currentWeight)
+        scaleLock.lock()
+        if cachedWeightId == weightId, let cached = cachedScaleF32 {
+            scaleLock.unlock()
+            return cached
+        }
+        scaleLock.unlock()
+        let computed = 1 + currentWeight.asType(.float32)
+        eval(computed)
+        scaleLock.lock()
+        cachedWeightId = weightId
+        cachedScaleF32 = computed
+        scaleLock.unlock()
+        return computed
     }
 
     func callAsFunction(_ input: MLXArray) -> MLXArray {
@@ -4509,7 +4770,7 @@ private final class Qwen4ExpMTPZeroCenteredRMSNorm: Module {
         }
         let normalized = MLXFast.rmsNorm(inputF32, weight: MLXArray.mlxNone, eps: eps)
             .reshaped(input.shape)
-        return (normalized * (1 + weight.asType(.float32))).asType(input.dtype)
+        return (normalized * scaleF32()).asType(input.dtype)
     }
 }
 
@@ -4553,7 +4814,8 @@ private final class Qwen4ExpMTPModule: Module {
 
     func preMixerHidden(
         hiddenStates: MLXArray, nextTokenIds: MLXArray,
-        embedding: Embedding, cache: [KVCache]?
+        embedding: Embedding, cache: [KVCache]?,
+        finalLayerMode: Qwen4ExpMTPDecoderLayer.OutputMode = .full
     ) -> MLXArray {
         let expected = hiddenSize * hcCount
         precondition(
@@ -4564,10 +4826,12 @@ private final class Qwen4ExpMTPModule: Module {
             Array(hiddenStates.shape.dropLast()) + [hcCount, hiddenSize])
         var hidden = fcHidden(normalized) + expandedDimensions(embedded, axis: -2)
         hidden = hidden.reshaped(hiddenStates.shape)
+        let lastIndex = layers.count - 1
         for (index, layer) in layers.enumerated() {
             hidden = layer(
                 hidden, inputIds: nextTokenIds,
-                cache: cache?[index] as? QSAKVCache)
+                cache: cache?[index] as? QSAKVCache,
+                outputMode: index == lastIndex ? finalLayerMode : .full)
         }
         return hidden
     }
@@ -5617,7 +5881,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         guard let mtp else { return }
         _ = mtp.preMixerHidden(
             hiddenStates: hiddenStates, nextTokenIds: nextTokenIds,
-            embedding: textModel.embedding, cache: cache)
+            embedding: textModel.embedding, cache: cache,
+            finalLayerMode: .kvCacheOnly)
     }
 
     public func nativeMTPForward(
@@ -5628,7 +5893,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let preMixer = mtp.preMixerHidden(
             hiddenStates: hiddenStates, nextTokenIds: nextTokenIds,
-            embedding: textModel.embedding, cache: cache)
+            embedding: textModel.embedding, cache: cache,
+            finalLayerMode: .lastRowOnly)
         // Callers (`makeDrafts`) only sample from the last row's logits; slicing before
         // `mtp.mixed` and `lm_head` avoids projecting `accepted` already-confirmed rows
         // through the 4-stream mixer and 248K vocabulary head.

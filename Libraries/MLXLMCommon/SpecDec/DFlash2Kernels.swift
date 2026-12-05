@@ -15,7 +15,7 @@ import Foundation
 import MLX
 import MLXFast
 
-enum DFlash2Kernels {
+public enum DFlash2Kernels {
     #if canImport(Metal)
     private static let metalHeader = """
         #include <metal_stdlib>
@@ -200,6 +200,415 @@ enum DFlash2Kernels {
                     vals[bc] = -INFINITY;
                     idxs[bc] = 0xFFFFFFFFu;
                 }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    private static let topKWideStage1Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_topk_wide_s1",
+        inputNames: ["logits"],
+        outputNames: ["blk_vals", "blk_idxs"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint blk  = threadgroup_position_in_grid.x;
+            const uint pos  = threadgroup_position_in_grid.y;
+
+            const uint V = uint(logits_shape[1]);
+            const uint n_blk = threadgroups_per_grid.x;
+            const uint chunk = (V + n_blk - 1u) / n_blk;
+            const uint base = blk * chunk;
+            const uint end  = min(base + chunk, V);
+
+            constexpr uint MAX_E = 16u;
+            float vals[MAX_E];
+            uint  idxs[MAX_E];
+            uint count = 0u;
+            const device float* row = logits + size_t(pos) * size_t(V);
+            for (uint j = base + tid; j < end && count < MAX_E; j += 256u) {
+                vals[count] = row[j];
+                idxs[count] = j;
+                count++;
+            }
+            for (uint c = count; c < MAX_E; ++c) {
+                vals[c] = -INFINITY;
+                idxs[c] = 0xFFFFFFFFu;
+            }
+
+            threadgroup float sg_v[8];
+            threadgroup uint  sg_i[8];
+            threadgroup uint  win_idx_sh;
+
+            const size_t out_off = (size_t(pos) * size_t(n_blk) + size_t(blk)) * uint(TOPK);
+            for (uint k = 0u; k < uint(TOPK); ++k) {
+                float bv = vals[0];
+                uint  bi = idxs[0];
+                uint  bc = 0u;
+                #pragma clang loop unroll(full)
+                for (uint c = 1u; c < MAX_E; ++c) {
+                    if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+                        bv = vals[c];
+                        bi = idxs[c];
+                        bc = c;
+                    }
+                }
+                float sm = simd_max(bv);
+                uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_v[sg] = sm;
+                    sg_i[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float gv = sg_v[0];
+                    uint  gi = sg_i[0];
+                    for (uint s = 1u; s < 8u; ++s) {
+                        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                            gv = sg_v[s];
+                            gi = sg_i[s];
+                        }
+                    }
+                    win_idx_sh = gi;
+                    blk_vals[out_off + k] = gv;
+                    blk_idxs[out_off + k] = gi;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+                    vals[bc] = -INFINITY;
+                    idxs[bc] = 0xFFFFFFFFu;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    private static let topKWideStage2Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_topk_wide_s2",
+        inputNames: ["blk_vals", "blk_idxs"],
+        outputNames: ["out_vals", "out_idxs"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint pos  = threadgroup_position_in_grid.y;
+
+            const uint M = uint(blk_vals_shape[1]);
+            const device float* rv = blk_vals + size_t(pos) * size_t(M);
+            const device uint*  ri = blk_idxs + size_t(pos) * size_t(M);
+
+            constexpr uint MAX_E = 16u;
+            float vals[MAX_E];
+            uint  idxs[MAX_E];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < MAX_E; ++c) {
+                uint j = tid + c * 256u;
+                if (j < M) {
+                    vals[c] = rv[j];
+                    idxs[c] = ri[j];
+                } else {
+                    vals[c] = -INFINITY;
+                    idxs[c] = 0xFFFFFFFFu;
+                }
+            }
+
+            threadgroup float sg_v[8];
+            threadgroup uint  sg_i[8];
+            threadgroup uint  win_idx_sh;
+
+            const size_t out_off = size_t(pos) * uint(TOPK);
+            for (uint k = 0u; k < uint(TOPK); ++k) {
+                float bv = vals[0];
+                uint  bi = idxs[0];
+                uint  bc = 0u;
+                #pragma clang loop unroll(full)
+                for (uint c = 1u; c < MAX_E; ++c) {
+                    if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+                        bv = vals[c];
+                        bi = idxs[c];
+                        bc = c;
+                    }
+                }
+                float sm = simd_max(bv);
+                uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_v[sg] = sm;
+                    sg_i[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float gv = sg_v[0];
+                    uint  gi = sg_i[0];
+                    for (uint s = 1u; s < 8u; ++s) {
+                        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                            gv = sg_v[s];
+                            gi = sg_i[s];
+                        }
+                    }
+                    win_idx_sh = gi;
+                    out_vals[out_off + k] = gv;
+                    out_idxs[out_off + k] = gi;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+                    vals[bc] = -INFINITY;
+                    idxs[bc] = 0xFFFFFFFFu;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Unified single-threadgroup multi-position DSpark Markov-chain kernel (top-K <= 64, R <= 512).
+    /// Runs ALL P positions in 1 dispatch for greedy, Gumbel-coupled, or softmax-sampled drafting,
+    /// with optional piecewise multiMax calibration (Ernie 5.5).
+    private static let dsparkMarkovChainKernel = MLXFast.metalKernel(
+        name: "vmlx_dspark_markov_chain_topk",
+        inputNames: [
+            "unary", "cands", "w1", "w2", "anchor", "noise", "uniforms", "params", "mm_ranges", "mm_ts",
+        ],
+        outputNames: ["path", "probs"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+
+            const uint P = uint(unary_shape[0]);
+            const uint K = uint(unary_shape[1]);
+            const uint R = uint(w1_shape[1]);
+            const uint V_NOISE = HAS_NOISE ? uint(noise_shape[1]) : 1u;
+            const float inv_temp = params[0];
+            const float r0 = HAS_MM ? mm_ranges[0] : 0.0f;
+            const float r1 = HAS_MM ? mm_ranges[1] : 0.0f;
+            const float r2 = HAS_MM ? mm_ranges[2] : 0.0f;
+            const float r3 = HAS_MM ? mm_ranges[3] : 0.0f;
+            const float t0 = HAS_MM ? mm_ts[0] : 0.0f;
+            const float t1 = HAS_MM ? mm_ts[1] : 0.0f;
+            const float t2 = HAS_MM ? mm_ts[2] : 0.0f;
+            const float t3 = HAS_MM ? mm_ts[3] : 0.0f;
+
+            threadgroup float lat_sh[512];
+            threadgroup float sc_sh[64];
+            threadgroup uint  cur_pred_sh;
+
+            if (tid == 0u) {
+                cur_pred_sh = uint(anchor[0]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint p = 0u; p < P; ++p) {
+                const uint pred_id = cur_pred_sh;
+                const device W1T* w1_row = w1 + size_t(pred_id) * size_t(R);
+                for (uint d = tid; d < R; d += 256u) {
+                    lat_sh[d] = float(w1_row[d]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const size_t row_off = size_t(p) * size_t(K);
+                for (uint k = sg; k < K; k += 8u) {
+                    const uint cid = uint(cands[row_off + k]);
+                    const device W2T* w2_row = w2 + size_t(cid) * size_t(R);
+                    float acc = 0.0f;
+                    for (uint d = lane; d < R; d += 32u) {
+                        acc += lat_sh[d] * float(w2_row[d]);
+                    }
+                    float edge = simd_sum(acc);
+                    if (lane == 0u) {
+                        float val = float(unary[row_off + k]) + edge;
+                        if (HAS_MM) {
+                            float a = metal::max(r0 - val, 0.0f);
+                            float b = metal::max(val - r1, 0.0f);
+                            float c = metal::max(r2 - val, 0.0f);
+                            float e = metal::max(val - r3, 0.0f);
+                            val = val + t0 * a + t1 * b + t2 * (c * c) + t3 * (e * e);
+                        }
+                        if (HAS_NOISE) {
+                            val = val * inv_temp + float(noise[size_t(p) * size_t(V_NOISE) + size_t(cid)]);
+                        } else if (SAMPLED) {
+                            val = val * inv_temp;
+                        }
+                        sc_sh[k] = val;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    if (SAMPLED) {
+                        float max_s = sc_sh[0];
+                        for (uint k = 1u; k < K; ++k) {
+                            if (sc_sh[k] > max_s) max_s = sc_sh[k];
+                        }
+                        float sum_e = 0.0f;
+                        float exps[64];
+                        for (uint k = 0u; k < K; ++k) {
+                            float e = metal::exp(sc_sh[k] - max_s);
+                            exps[k] = e;
+                            sum_e += e;
+                        }
+                        float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : (1.0f / float(K));
+                        float u = metal::clamp(float(uniforms[p]), 0.0f, 0.9999999f);
+                        float cdf = 0.0f;
+                        uint chosen_k = K - 1u;
+                        bool picked = false;
+                        for (uint k = 0u; k < K; ++k) {
+                            float pr = exps[k] * inv_sum;
+                            probs[row_off + k] = pr;
+                            cdf += pr;
+                            if (!picked && u < cdf) {
+                                chosen_k = k;
+                                picked = true;
+                            }
+                        }
+                        uint winner = uint(cands[row_off + chosen_k]);
+                        path[p] = int(winner);
+                        cur_pred_sh = winner;
+                    } else {
+                        float best_s = sc_sh[0];
+                        uint  best_k = 0u;
+                        for (uint k = 1u; k < K; ++k) {
+                            if (sc_sh[k] > best_s) {
+                                best_s = sc_sh[k];
+                                best_k = k;
+                            }
+                        }
+                        uint winner = uint(cands[row_off + best_k]);
+                        path[p] = int(winner);
+                        cur_pred_sh = winner;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// 2-stage fused full-vocab Markov argmax step (zero [V] DRAM intermediates):
+    /// Computes argmax_v(optional_multiMax(base[v] + dot(w1[prev], w2[v])) * inv_temp + optional_noise[v]).
+    private static let dsparkFullVocabStage1Kernel = MLXFast.metalKernel(
+        name: "vmlx_dspark_fullvocab_argmax_s1",
+        inputNames: ["base_row", "w1", "w2", "prev_id", "noise_row", "params", "mm_ranges", "mm_ts"],
+        outputNames: ["blk_val", "blk_idx"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint tg   = threadgroup_position_in_grid.x;
+            const uint n_tg = threadgroups_per_grid.x;
+
+            const uint V = uint(w2_shape[0]);
+            const uint R = uint(w2_shape[1]);
+            const float inv_temp = params[0];
+            const float r0 = HAS_MM ? mm_ranges[0] : 0.0f;
+            const float r1 = HAS_MM ? mm_ranges[1] : 0.0f;
+            const float r2 = HAS_MM ? mm_ranges[2] : 0.0f;
+            const float r3 = HAS_MM ? mm_ranges[3] : 0.0f;
+            const float t0 = HAS_MM ? mm_ts[0] : 0.0f;
+            const float t1 = HAS_MM ? mm_ts[1] : 0.0f;
+            const float t2 = HAS_MM ? mm_ts[2] : 0.0f;
+            const float t3 = HAS_MM ? mm_ts[3] : 0.0f;
+
+            threadgroup float lat_sh[512];
+            threadgroup float sg_val[8];
+            threadgroup uint  sg_idx[8];
+
+            const uint pred_id = uint(prev_id[0]);
+            const device W1T* w1_row = w1 + size_t(pred_id) * size_t(R);
+            for (uint d = tid; d < R; d += 256u) {
+                lat_sh[d] = float(w1_row[d]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float best_v = -INFINITY;
+            uint  best_i = 0u;
+            const uint global_sg = tg * 8u + sg;
+            const uint stride_sg = n_tg * 8u;
+
+            for (uint v = global_sg; v < V; v += stride_sg) {
+                const device W2T* w2_row = w2 + size_t(v) * size_t(R);
+                float acc = 0.0f;
+                for (uint d = lane; d < R; d += 32u) {
+                    acc += lat_sh[d] * float(w2_row[d]);
+                }
+                float dot_v = simd_sum(acc);
+                if (lane == 0u) {
+                    float val = float(base_row[v]) + dot_v;
+                    if (HAS_MM) {
+                        float a = metal::max(r0 - val, 0.0f);
+                        float b = metal::max(val - r1, 0.0f);
+                        float c = metal::max(r2 - val, 0.0f);
+                        float e = metal::max(val - r3, 0.0f);
+                        val = val + t0 * a + t1 * b + t2 * (c * c) + t3 * (e * e);
+                    }
+                    if (HAS_NOISE) {
+                        val = val * inv_temp + float(noise_row[v]);
+                    }
+                    if (val > best_v || (val == best_v && v < best_i)) {
+                        best_v = val;
+                        best_i = v;
+                    }
+                }
+            }
+            if (lane == 0u) {
+                sg_val[sg] = best_v;
+                sg_idx[sg] = best_i;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float bv = sg_val[0];
+                uint  bi = sg_idx[0];
+                for (uint s = 1u; s < 8u; ++s) {
+                    if (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] < bi)) {
+                        bv = sg_val[s];
+                        bi = sg_idx[s];
+                    }
+                }
+                blk_val[tg] = bv;
+                blk_idx[tg] = bi;
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    private static let dsparkFullVocabStage2Kernel = MLXFast.metalKernel(
+        name: "vmlx_dspark_fullvocab_argmax_s2",
+        inputNames: ["blk_val", "blk_idx"],
+        outputNames: ["winner"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint N = uint(blk_val_shape[0]);
+
+            float bv = -INFINITY;
+            uint  bi = 0xFFFFFFFFu;
+            for (uint i = tid; i < N; i += 256u) {
+                float v = blk_val[i];
+                uint  idx = blk_idx[i];
+                if (v > bv || (v == bv && idx < bi)) {
+                    bv = v;
+                    bi = idx;
+                }
+            }
+            float sm = simd_max(bv);
+            uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+            threadgroup float sg_v[8];
+            threadgroup uint  sg_i[8];
+            if (lane == 0u) {
+                sg_v[sg] = sm;
+                sg_i[sg] = si;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float gv = sg_v[0];
+                uint  gi = sg_i[0];
+                for (uint s = 1u; s < 8u; ++s) {
+                    if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                        gv = sg_v[s];
+                        gi = sg_i[s];
+                    }
+                }
+                winner[0] = int(gi);
             }
             """,
         header: metalHeader,
@@ -611,25 +1020,48 @@ enum DFlash2Kernels {
         #endif
     }
 
-    static func topK(logits: MLXArray, topK: Int) -> (unary: MLXArray, candidates: MLXArray)? {
+    public static func topK(logits: MLXArray, topK: Int) -> (unary: MLXArray, candidates: MLXArray)? {
         #if canImport(Metal)
         guard Device.defaultDevice().deviceType == .gpu,
             logits.ndim == 3, logits.dim(0) == 1,
-            (1 ... 24).contains(topK)
+            (1 ... 64).contains(topK)
         else { return nil }
         let p = logits.dim(1)
         let v = logits.dim(2)
-        let nBlocks = 256
-        guard p >= 1, v > topK, v <= nBlocks * 256 * 6 else { return nil }
+        guard p >= 1, v > topK else { return nil }
+        if topK <= 24 {
+            let nBlocks = 256
+            guard v <= nBlocks * 256 * 6 else { return nil }
+            let l2 = logits.reshaped(p, v).asType(.float32)
+            let s1 = topKStage1Kernel(
+                [l2],
+                template: [("TOPK", topK)],
+                grid: (nBlocks * 256, p, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[p, nBlocks * topK], [p, nBlocks * topK]],
+                outputDTypes: [.float32, .uint32])
+            let s2 = topKStage2Kernel(
+                [s1[0], s1[1]],
+                template: [("TOPK", topK)],
+                grid: (256, p, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[p, topK], [p, topK]],
+                outputDTypes: [.float32, .uint32])
+            return (s2[0].reshaped(1, p, topK), s2[1].reshaped(1, p, topK).asType(.int32))
+        }
+        // Wide Top-K (25 ... 64): 64 blocks * 256 threads * 16 elems/thread = 262,144 vocab max;
+        // Stage 2 has M = 64 * topK <= 4096 = 256 * 16 elems/thread.
+        let nBlocks = 64
+        guard v <= nBlocks * 256 * 16 else { return nil }
         let l2 = logits.reshaped(p, v).asType(.float32)
-        let s1 = topKStage1Kernel(
+        let s1 = topKWideStage1Kernel(
             [l2],
             template: [("TOPK", topK)],
             grid: (nBlocks * 256, p, 1),
             threadGroup: (256, 1, 1),
             outputShapes: [[p, nBlocks * topK], [p, nBlocks * topK]],
             outputDTypes: [.float32, .uint32])
-        let s2 = topKStage2Kernel(
+        let s2 = topKWideStage2Kernel(
             [s1[0], s1[1]],
             template: [("TOPK", topK)],
             grid: (256, p, 1),
@@ -637,6 +1069,126 @@ enum DFlash2Kernels {
             outputShapes: [[p, topK], [p, topK]],
             outputDTypes: [.float32, .uint32])
         return (s2[0].reshaped(1, p, topK), s2[1].reshaped(1, p, topK).asType(.int32))
+        #else
+        return nil
+        #endif
+    }
+
+    /// Single-dispatch pure Metal 3 DSpark Markov chain over top-K (`K <= 64`) candidates across
+    /// all `P` positions (`R <= 512`, BF16/F16/F32 dense `w1`/`w2`).
+    /// Supports greedy (`noise == nil, uniforms == nil`), Gumbel-coupled (`noise != nil`),
+    /// softmax-sampled top-K (`uniforms != nil, temperature > 0`), and optional Ernie 5.5 `multiMax`.
+    public static func dsparkMarkovChain(
+        unary: MLXArray,
+        candidates: MLXArray,
+        w1: MLXArray,
+        w2: MLXArray,
+        anchor: MLXArray,
+        noise: MLXArray? = nil,
+        inverseTemperature: Float = 1.0,
+        uniforms: MLXArray? = nil,
+        multiMaxRanges: MLXArray? = nil,
+        multiMaxSlopes: MLXArray? = nil
+    ) -> (path: MLXArray, probs: MLXArray?)? {
+        #if canImport(Metal)
+        guard RuntimeEnvironment.value("VMLX_DSPARK_FUSED_MARKOV") != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            unary.ndim == 2, candidates.shape == unary.shape,
+            w1.ndim == 2, w2.ndim == 2, w1.dim(1) == w2.dim(1),
+            (1 ... 512).contains(w1.dim(1)),
+            (1 ... 64).contains(unary.dim(1)), unary.dim(0) >= 1,
+            [.bfloat16, .float16, .float32].contains(w1.dtype),
+            [.bfloat16, .float16, .float32].contains(w2.dtype)
+        else { return nil }
+        let p = unary.dim(0)
+        let k = unary.dim(1)
+        let hasNoise = noise != nil
+        let sampled = uniforms != nil && !hasNoise
+        let hasMM = multiMaxRanges != nil && multiMaxSlopes != nil
+        let noiseBuf = noise?.asType(.float32) ?? MLXArray.zeros([1, 1], dtype: .float32)
+        let uniBuf = uniforms?.asType(.float32) ?? MLXArray.zeros([1], dtype: .float32)
+        let mmR = multiMaxRanges?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32)
+        let mmT = multiMaxSlopes?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32)
+        let out = dsparkMarkovChainKernel(
+            [
+                unary.asType(.float32),
+                candidates.asType(.int32),
+                w1,
+                w2,
+                anchor.reshaped(1).asType(.int32),
+                noiseBuf,
+                uniBuf,
+                MLXArray([inverseTemperature]),
+                mmR,
+                mmT,
+            ],
+            template: [
+                ("W1T", w1.dtype),
+                ("W2T", w2.dtype),
+                ("HAS_NOISE", hasNoise),
+                ("SAMPLED", sampled),
+                ("HAS_MM", hasMM),
+            ],
+            grid: (256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[p], [sampled ? p : 1, sampled ? k : 1]],
+            outputDTypes: [.int32, .float32])
+        return (out[0], sampled ? out[1] : nil)
+        #else
+        return nil
+        #endif
+    }
+
+    /// 2-stage fused full-vocab Markov argmax step (zero `[V]` intermediate DRAM traffic).
+    public static func dsparkFullVocabArgmaxStep(
+        baseRow: MLXArray,
+        w1: MLXArray,
+        w2: MLXArray,
+        previousId: MLXArray,
+        noiseRow: MLXArray? = nil,
+        inverseTemperature: Float = 1.0,
+        multiMaxRanges: MLXArray? = nil,
+        multiMaxSlopes: MLXArray? = nil
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard RuntimeEnvironment.value("VMLX_DSPARK_FUSED_MARKOV") != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            baseRow.ndim == 1, w1.ndim == 2, w2.ndim == 2,
+            w2.dim(0) == baseRow.dim(0), w1.dim(1) == w2.dim(1),
+            (1 ... 512).contains(w1.dim(1)),
+            [.bfloat16, .float16, .float32].contains(w1.dtype),
+            [.bfloat16, .float16, .float32].contains(w2.dtype)
+        else { return nil }
+        let hasNoise = noiseRow != nil
+        let hasMM = multiMaxRanges != nil && multiMaxSlopes != nil
+        let nTG = 256
+        let s1 = dsparkFullVocabStage1Kernel(
+            [
+                baseRow.asType(.float32),
+                w1,
+                w2,
+                previousId.reshaped(1).asType(.int32),
+                noiseRow?.asType(.float32) ?? MLXArray.zeros([1], dtype: .float32),
+                MLXArray([inverseTemperature]),
+                multiMaxRanges?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32),
+                multiMaxSlopes?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32),
+            ],
+            template: [
+                ("W1T", w1.dtype),
+                ("W2T", w2.dtype),
+                ("HAS_NOISE", hasNoise),
+                ("HAS_MM", hasMM),
+            ],
+            grid: (nTG * 256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[nTG], [nTG]],
+            outputDTypes: [.float32, .uint32])
+        return dsparkFullVocabStage2Kernel(
+            [s1[0], s1[1]],
+            grid: (256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[1]],
+            outputDTypes: [.int32])[0]
         #else
         return nil
         #endif

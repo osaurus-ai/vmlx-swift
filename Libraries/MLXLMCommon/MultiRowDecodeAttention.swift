@@ -75,7 +75,8 @@ public enum MultiRowDecodeAttention {
         guard queries.ndim == 4, keys.ndim == 4, values.ndim == 4, queries.dim(0) == 1,
             queries.dim(3) == 128 || queries.dim(3) == 256, keys.dim(3) == queries.dim(3),
             values.dim(3) == queries.dim(3),
-            queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16
+            (queries.dtype == .bfloat16 || queries.dtype == .float16),
+            keys.dtype == queries.dtype, values.dtype == queries.dtype
         else { return false }
         let qL = queries.dim(2), hq = queries.dim(1), hkv = keys.dim(1)
         guard qL >= 2, qL <= 16, hkv > 0, hq % hkv == 0, keys.dim(2) >= qL else { return false }
@@ -166,8 +167,8 @@ public enum MultiRowDecodeAttention {
                 _Pragma("clang loop unroll(full)") for (int kb = 0; kb < KB; kb++) {
                     simdgroup_matrix<float, 8, 8> kf;
                     const threadgroup ushort* kp = Kt + (c * 8 + fm) * KS + kb * 8 + fn;
-                    kf.thread_elements()[0] = float(as_type<bfloat>(kp[0]));
-                    kf.thread_elements()[1] = float(as_type<bfloat>(kp[1]));
+                    kf.thread_elements()[0] = float(as_type<KV_T>(kp[0]));
+                    kf.thread_elements()[1] = float(as_type<KV_T>(kp[1]));
                     simdgroup_multiply_accumulate(Sf[kb], Qf[c], kf, Sf[kb]);
                 }
             }
@@ -210,8 +211,8 @@ public enum MultiRowDecodeAttention {
                 _Pragma("clang loop unroll(full)") for (int dc = 0; dc < DC; dc++) {
                     simdgroup_matrix<float, 8, 8> vf;
                     const threadgroup ushort* vp = Vt + (kb * 8 + fm) * VS + dc * 8 + fn;
-                    vf.thread_elements()[0] = float(as_type<bfloat>(vp[0]));
-                    vf.thread_elements()[1] = float(as_type<bfloat>(vp[1]));
+                    vf.thread_elements()[0] = float(as_type<KV_T>(vp[0]));
+                    vf.thread_elements()[1] = float(as_type<KV_T>(vp[1]));
                     simdgroup_multiply_accumulate(Of[dc], pf, vf, Of[dc]);
                 }
             }
@@ -368,8 +369,8 @@ public enum MultiRowDecodeAttention {
                 _Pragma("clang loop unroll(full)") for (int kb = 0; kb < KB; kb++) {
                     simdgroup_matrix<float, 8, 8> kf;
                     const threadgroup ushort* kp = Kt + (c * 8 + fm) * KS + kb * 8 + fn;
-                    kf.thread_elements()[0] = float(as_type<bfloat>(kp[0]));
-                    kf.thread_elements()[1] = float(as_type<bfloat>(kp[1]));
+                    kf.thread_elements()[0] = float(as_type<KV_T>(kp[0]));
+                    kf.thread_elements()[1] = float(as_type<KV_T>(kp[1]));
                     simdgroup_multiply_accumulate(Sf[kb], Qf[c], kf, Sf[kb]);
                 }
             }
@@ -410,8 +411,8 @@ public enum MultiRowDecodeAttention {
                 _Pragma("clang loop unroll(full)") for (int dc = 0; dc < DC; dc++) {
                     simdgroup_matrix<float, 8, 8> vf;
                     const threadgroup ushort* vp = Vt + (kb * 8 + fm) * VS + dc * 8 + fn;
-                    vf.thread_elements()[0] = float(as_type<bfloat>(vp[0]));
-                    vf.thread_elements()[1] = float(as_type<bfloat>(vp[1]));
+                    vf.thread_elements()[0] = float(as_type<KV_T>(vp[0]));
+                    vf.thread_elements()[1] = float(as_type<KV_T>(vp[1]));
                     simdgroup_multiply_accumulate(Of[dc], pf, vf, Of[dc]);
                 }
             }
@@ -464,7 +465,7 @@ public enum MultiRowDecodeAttention {
                 ]),
                 MLXArray([scale]),
             ],
-            template: [("D", d), ("TK", tk)],
+            template: [("D", d), ("TK", tk), ("KV_T", q.dtype)],
             grid: (hkv * 256, nb, pairGroups), threadGroup: (256, 1, 1),
             outputShapes: [[hq * qL, nb], [hq * qL, nb], [hq * qL, nb, d]],
             outputDTypes: [.float32, .float32, .float32])
@@ -507,7 +508,7 @@ public enum MultiRowDecodeAttention {
         let p = pass1(
             [q, keys, values, MLXArray([Int32(n), Int32(qL), Int32(hq / hkv)]), MLXArray([scale]),
              windowBits ?? causalWindowBits(qL)],
-            template: [("D", d), ("TK", tk)],
+            template: [("D", d), ("TK", tk), ("KV_T", q.dtype)],
             grid: (hkv * 256, nb, pairGroups), threadGroup: (256, 1, 1),
             outputShapes: [[hq * qL, nb], [hq * qL, nb], [hq * qL, nb, d]],
             outputDTypes: [.float32, .float32, .float32])

@@ -863,6 +863,44 @@ final class Qwen35Attention: Module {
 
         return oProj(sigmoidMultiply(output, gate))
     }
+
+    func updateKVOnly(_ x: MLXArray, cache: KVCache) {
+        let B = x.dim(0), L = x.dim(1)
+        var keys = kNorm(kProj(x).reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        let values = vProj(x).reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+        keys = applyRotaryPosition(rope, to: keys, cache: cache)
+        let hadamard = JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+        JangHadamardAttention.updateKVOnly(
+            keys: keys, values: values, cache: cache, enabled: hadamard)
+    }
+
+    func callLastRow(_ x: MLXArray, cache: KVCache) -> MLXArray {
+        let B = x.dim(0), L = x.dim(1)
+        let offset = cache.offset
+        var keys = kNorm(kProj(x).reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        let values = vProj(x).reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+        let xLast = x[0..., (L - 1) ..< L, 0...]
+        let qSplit = qProj(xLast).reshaped(B, 1, attentionHeads, -1).split(parts: 2, axis: -1)
+        guard qSplit.count == 2 else { return xLast }
+        var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
+        let gate = qSplit[1].reshaped(B, 1, -1)
+
+        keys = rope(keys, offset: offset)
+        queries = rope(queries, offset: offset + L - 1)
+
+        let output = JangHadamardAttention.attention(
+            queries: queries,
+            keys: keys,
+            values: values,
+            cache: cache,
+            scale: scale,
+            mask: .none,
+            enabled: JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+        )
+        .transposed(0, 2, 1, 3)
+        .reshaped(B, 1, -1)
+        return oProj(sigmoidMultiply(output, gate))
+    }
 }
 
 // MARK: - SparseMoeBlock
@@ -1065,11 +1103,34 @@ final class Qwen35MTPDecoderLayer: Module {
         super.init()
     }
 
+    enum OutputMode {
+        case full
+        case lastRowOnly
+        case kvCacheOnly
+    }
+
     func callAsFunction(
         _ x: MLXArray,
         attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        outputMode: OutputMode = .full
     ) -> MLXArray {
+        let allowOpt = RuntimeEnvironment.value("VMLX_MTP_LAST_ROW_OPT") != "0"
+            && !CompiledDecodeTrace.isActive
+        if allowOpt, outputMode == .kvCacheOnly, let cache, x.dim(0) == 1,
+            !(cache is BatchKVCache)
+        {
+            selfAttn.updateKVOnly(inputLayerNorm(x), cache: cache)
+            return x[0..., (-1)..., 0...]
+        }
+        if allowOpt, outputMode == .lastRowOnly, let cache, x.dim(0) == 1, x.dim(1) > 1,
+            !(cache is BatchKVCache)
+        {
+            let L = x.dim(1)
+            let attnOut = selfAttn.callLastRow(inputLayerNorm(x), cache: cache)
+            let h = x[0..., (L - 1) ..< L, 0...] + attnOut
+            return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+        }
         let h = x + selfAttn(inputLayerNorm(x), mask: attentionMask, cache: cache)
         return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
     }
@@ -1098,7 +1159,8 @@ final class Qwen35MTPModule: Module {
         hiddenStates: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
-        cache: [KVCache]?
+        cache: [KVCache]?,
+        finalLayerMode: Qwen35MTPDecoderLayer.OutputMode = .full
     ) -> MLXArray {
         let embeds = embedTokens(nextTokenIds)
         let fusedInput = concatenated([
@@ -1112,8 +1174,11 @@ final class Qwen35MTPModule: Module {
             cacheArray = (0 ..< layers.count).map { _ in KVCacheSimple() as KVCache }
         }
         let mask = createAttentionMask(h: hiddenStates, cache: cacheArray?.first)
+        let lastIndex = layers.count - 1
         for (index, layer) in layers.enumerated() {
-            hiddenStates = layer(hiddenStates, attentionMask: mask, cache: cacheArray?[index])
+            hiddenStates = layer(
+                hiddenStates, attentionMask: mask, cache: cacheArray?[index],
+                outputMode: index == lastIndex ? finalLayerMode : .full)
         }
         return hiddenStates
     }
@@ -1414,7 +1479,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
             hiddenStates: hiddenStates,
             nextTokenIds: nextTokenIds,
             embedTokens: model.embedTokens,
-            cache: cache)
+            cache: cache,
+            finalLayerMode: .kvCacheOnly)
     }
 
     public func nativeMTPForward(
@@ -1431,7 +1497,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
                 hiddenStates: hiddenStates,
                 nextTokenIds: nextTokenIds,
                 embedTokens: model.embedTokens,
-                cache: cache)
+                cache: cache,
+                finalLayerMode: .lastRowOnly)
             MLX.eval(hidden)
             NativeMTPPhaseDiagnostics.record(
                 "llm_mtp_block",
@@ -1450,7 +1517,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
             hiddenStates: hiddenStates,
             nextTokenIds: nextTokenIds,
             embedTokens: model.embedTokens,
-            cache: cache)
+            cache: cache,
+            finalLayerMode: .lastRowOnly)
         let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
         return NativeMTPForwardResult(
             logits: projectToLogits(mtp.norm(lastHidden)),

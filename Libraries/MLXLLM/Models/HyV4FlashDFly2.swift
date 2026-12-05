@@ -200,6 +200,11 @@ final class HyV4DFly2MLP {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let gLin = gateProj as? Linear, let uLin = upProj as? Linear,
+            let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gLin, up: uLin)
+        {
+            return HyV4LinearHelper.apply(downProj, fused)
+        }
         let g = HyV4LinearHelper.apply(gateProj, x)
         let u = HyV4LinearHelper.apply(upProj, x)
         return HyV4LinearHelper.apply(downProj, silu(g) * u)

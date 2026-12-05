@@ -557,6 +557,22 @@ final class Ernie55DSparkHead: @unchecked Sendable {
             }
         } else if effectiveCandidates > 0 && effectiveCandidates < vocab {
             let k = effectiveCandidates
+            if k <= 64, let ranges = multiMaxRanges, let slopes = multiMaxSlopes,
+                let (unary3, cand3) = DFlash2Kernels.topK(
+                    logits: base.expandedDimensions(axis: 0), topK: k),
+                let (path, _) = DFlash2Kernels.dsparkMarkovChain(
+                    unary: unary3[0],
+                    candidates: cand3[0],
+                    w1: markovEmbed,
+                    w2: markovHead,
+                    anchor: MLXArray([Int32(anchor)]),
+                    noise: noise,
+                    inverseTemperature: inverseTemperature,
+                    multiMaxRanges: ranges,
+                    multiMaxSlopes: slopes)
+            {
+                return path
+            }
             let cand = argPartition(-base, kth: k - 1, axis: -1)[0..., ..<k]  // [count, K]
             let candBase = takeAlong(base, cand, axis: -1)  // [count, K]
             var previous = MLXArray(Int32(anchor))
@@ -574,6 +590,21 @@ final class Ernie55DSparkHead: @unchecked Sendable {
         } else {
             var previous = MLXArray(Int32(anchor))
             for i in 0 ..< count {
+                if let ranges = multiMaxRanges, let slopes = multiMaxSlopes,
+                    let fast = DFlash2Kernels.dsparkFullVocabArgmaxStep(
+                        baseRow: base[i],
+                        w1: markovEmbed,
+                        w2: markovHead,
+                        previousId: previous,
+                        noiseRow: noise.map { $0[i] },
+                        inverseTemperature: inverseTemperature,
+                        multiMaxRanges: ranges,
+                        multiMaxSlopes: slopes)
+                {
+                    tokens.append(fast)
+                    previous = fast
+                    continue
+                }
                 let transition = markovEmbed[previous]  // [rank] BF16
                 let bias = matmul(markovHead, transition).asType(.float32)  // [vocab]
                 var score = multiMax(base[i] + bias)

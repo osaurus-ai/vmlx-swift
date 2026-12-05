@@ -2323,25 +2323,31 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         let requested: [MLXArray]
-        let requestedInputIds: [Int32]
+        let requestedInputArray: MLXArray
         if let consumedPrefetch {
             requested = consumedPrefetch.requested
-            requestedInputIds = recordMaterializeSync {
-                consumedPrefetch.requestedInputArray.asArray(Int32.self)
-            }
+            requestedInputArray = consumedPrefetch.requestedInputArray
         } else {
             requested = [primary] + drafts
-            // ONE batched materialization for every id this cycle needs. The old
-            // per-element `.item()` map cost one full pipeline drain per token,
-            // and the replay/audit/pending paths below each re-materialized the
-            // same ids again — 6-9 drains per verify cycle, which the sustained-D1
-            // measurement showed dominating the whole cycle cost (5.4s of
-            // materialize sync against 3.1s of actual forwards over 154 cycles).
-            requestedInputIds = recordMaterializeSync {
-                stacked(requested.map { $0.reshaped(-1) }).asArray(Int32.self)
-            }
+            // Keep requested token ids on-graph so the verifier forward can be submitted
+            // immediately (`asyncEval`) without draining the pending draft GPU pipeline first.
+            // `VMLX_MTP_LAZY_VERIFY_SUBMIT=0` restores the pre-submit sync for A/B.
+            requestedInputArray = stacked(requested.map { $0.reshaped(-1) })
+                .asType(.int32)
+                .reshaped(requested.count)
         }
-        let input = MLXArray(requestedInputIds).reshaped(1, requested.count)
+        var cachedRequestedInputIds: [Int32]? = nil
+        let lazyVerifySubmit = RuntimeEnvironment.value("VMLX_MTP_LAZY_VERIFY_SUBMIT") != "0"
+        let input: MLXArray
+        if !lazyVerifySubmit {
+            let hostIds = recordMaterializeSync {
+                requestedInputArray.asArray(Int32.self)
+            }
+            cachedRequestedInputIds = hostIds
+            input = MLXArray(hostIds).reshaped(1, requested.count)
+        } else {
+            input = requestedInputArray.reshaped(1, requested.count)
+        }
         let replayChunkCommit = !stagedVerify
             && Self.requiresChunkTokenReplayRepair(
                 cache,
@@ -2422,17 +2428,34 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         chunkVerifierCount += 1
 
         let sampleStart = NativeMTPClock.now()
-        let fastSampled = sampledTopKDecision(logits: verifier.logits, draftTokenIds:
-            requestedInputIds.dropFirst().map(Int.init))
-        guard let verifyDecision = fastSampled ?? Self.verifyDrafts(
+        var resolvedRequestedInputIds: [Int32]? = cachedRequestedInputIds
+        let fastSampled = sampledTopKDecision(
             logits: verifier.logits,
-            drafts: drafts,
-            draftTokenIds: requestedInputIds.dropFirst().map(Int.init),
-            draftProbabilities: draftProbabilities,
-            sampler: sampler,
-            speculativeSampler: speculativeSampler,
-            processor: processor)
-        else {
+            requestedInputArray: requestedInputArray,
+            requestedInputIds: &resolvedRequestedInputIds)
+        let verifyDecisionOrNil: VerifyDecision?
+        if let fastSampled {
+            verifyDecisionOrNil = fastSampled
+        } else {
+            verifyDecisionOrNil = Self.verifyDrafts(
+                logits: verifier.logits,
+                drafts: drafts,
+                requestedInputArray: requestedInputArray,
+                requestedInputIds: &resolvedRequestedInputIds,
+                draftProbabilities: draftProbabilities,
+                sampler: sampler,
+                speculativeSampler: speculativeSampler,
+                processor: processor)
+        }
+        let requestedInputIds: [Int32]
+        if let existing = resolvedRequestedInputIds {
+            requestedInputIds = existing
+        } else {
+            requestedInputIds = recordMaterializeSync {
+                requestedInputArray.asArray(Int32.self)
+            }
+        }
+        guard let verifyDecision = verifyDecisionOrNil else {
             if let checkpoint {
                 let restoreStart = NativeMTPClock.now()
                 checkpoint.restore(into: &cache)
@@ -4087,9 +4110,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     /// Sampled acceptance for the whole verify slab from ONE readback (top-k requests only).
     /// Copy windows have no draft distribution: they are deterministic proposals, q = one-hot.
-    private mutating func sampledTopKDecision(logits: MLXArray, draftTokenIds: [Int])
-        -> VerifyDecision?
-    {
+    private mutating func sampledTopKDecision(
+        logits: MLXArray,
+        requestedInputArray: MLXArray,
+        requestedInputIds: inout [Int32]?
+    ) -> VerifyDecision? {
         guard !speculativeSampler.isGreedy, processor == nil, let filter = topKAcceptance,
             draftsAreCopy || draftProbabilities.count == drafts.count
         else { return nil }
@@ -4102,11 +4127,24 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let q = concatenated(
                 draftProbabilities.map { $0.reshaped(1, -1) }, axis: 0)  // [D, V]
             qKept = takeAlong(q, ids[0 ..< drafts.count, 0...], axis: -1)
-            let d = MLXArray(draftTokenIds.map(Int32.init)).reshaped(-1, 1)
+            let d: MLXArray
+            if let hostIds = requestedInputIds {
+                d = MLXArray(Array(hostIds.dropFirst())).reshaped(-1, 1)
+            } else {
+                d = requestedInputArray[1...].reshaped(-1, 1)
+            }
             qDraft = takeAlong(q, d, axis: -1)
         }
         let syncStart = NativeMTPClock.now()
-        MLX.eval([ids, logprobs] + [qKept, qDraft].compactMap { $0 })
+        var toEval: [MLXArray] = [ids, logprobs]
+        if let qKept { toEval.append(qKept) }
+        if let qDraft { toEval.append(qDraft) }
+        if requestedInputIds == nil { toEval.append(requestedInputArray) }
+        MLX.eval(toEval)
+        if requestedInputIds == nil {
+            requestedInputIds = requestedInputArray.asArray(Int32.self)
+        }
+        let draftTokenIds = (requestedInputIds ?? []).dropFirst().map(Int.init)
         let idRows = ids.asArray(Int32.self)
         let lpRows = logprobs.asArray(Float.self)
         let qKeptHost = qKept?.asType(.float32).asArray(Float.self)
@@ -4151,7 +4189,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private static func verifyDrafts(
         logits: MLXArray,
         drafts: [MLXArray],
-        draftTokenIds: [Int],
+        requestedInputArray: MLXArray,
+        requestedInputIds: inout [Int32]?,
         draftProbabilities: [MLXArray],
         sampler: LogitSampler,
         speculativeSampler: SpeculativeSamplingController,
@@ -4164,9 +4203,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             if processor == nil {
                 guard let batch = batchedGreedyTargetTokenIds(
                     logits: logits,
-                    count: drafts.count + 1)
+                    count: drafts.count + 1,
+                    requestedInputArray: requestedInputIds == nil ? requestedInputArray : nil)
                 else {
                     return nil
+                }
+                if let hostRequested = batch.requestedInputIds {
+                    requestedInputIds = hostRequested
                 }
                 sampled = batch.tokens
                 sampledIDs = batch.tokenIds
@@ -4184,13 +4227,28 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                         speculativeSampler: speculativeSampler,
                         processor: &verifyProcessor)
                     let syncStart = NativeMTPClock.now()
-                    MLX.eval(sample.token)
+                    if index == 0, requestedInputIds == nil {
+                        MLX.eval(sample.token, requestedInputArray)
+                        requestedInputIds = requestedInputArray.asArray(Int32.self)
+                    } else {
+                        MLX.eval(sample.token)
+                    }
                     tokenRows.append(sample.token)
                     tokenIDs.append(sample.token.item(Int.self))
                     materializeSyncTime += NativeMTPClock.now() - syncStart
                 }
                 sampled = tokenRows
                 sampledIDs = tokenIDs
+            }
+            let draftTokenIds: [Int]
+            if let hostIds = requestedInputIds {
+                draftTokenIds = hostIds.dropFirst().map(Int.init)
+            } else {
+                let syncStart = NativeMTPClock.now()
+                let hostIds = requestedInputArray.asArray(Int32.self)
+                requestedInputIds = hostIds
+                materializeSyncTime += NativeMTPClock.now() - syncStart
+                draftTokenIds = hostIds.dropFirst().map(Int.init)
             }
 
             var accepted = 0
@@ -4221,6 +4279,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         var materializeSyncTime: TimeInterval = 0
+        let draftTokenIds: [Int]
+        if let hostIds = requestedInputIds {
+            draftTokenIds = hostIds.dropFirst().map(Int.init)
+        } else {
+            let syncStart = NativeMTPClock.now()
+            let hostIds = requestedInputArray.asArray(Int32.self)
+            requestedInputIds = hostIds
+            materializeSyncTime += NativeMTPClock.now() - syncStart
+            draftTokenIds = hostIds.dropFirst().map(Int.init)
+        }
         var targetProbabilities: [MLXArray] = []
         targetProbabilities.reserveCapacity(drafts.count + 1)
         var verifyProcessor = processor
@@ -4580,8 +4648,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     private static func batchedGreedyTargetTokenIds(
         logits: MLXArray,
-        count: Int
-    ) -> (tokens: [MLXArray], tokenIds: [Int], materializeSyncTime: TimeInterval)? {
+        count: Int,
+        requestedInputArray: MLXArray? = nil
+    ) -> (tokens: [MLXArray], tokenIds: [Int], requestedInputIds: [Int32]?, materializeSyncTime: TimeInterval)? {
         guard count > 0,
               logits.ndim >= 3,
               logits.shape.count >= 2,
@@ -4593,11 +4662,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let candidateLogits = logits[0..., 0 ..< count, 0...]
         let tokenBatch = argMax(candidateLogits, axis: -1).asType(.int32)
         let syncStart = NativeMTPClock.now()
-        MLX.eval(tokenBatch)
+        if let requestedInputArray {
+            MLX.eval(tokenBatch, requestedInputArray)
+        } else {
+            MLX.eval(tokenBatch)
+        }
         guard tokenBatch.size == count else {
             return nil
         }
         let tokenIds = tokenBatch.reshaped(-1).asArray(Int32.self).map { Int($0) }
+        let hostRequestedIds = requestedInputArray?.asArray(Int32.self)
         guard tokenIds.count == count else {
             return nil
         }
@@ -4606,6 +4680,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         return (
             tokens: tokens,
             tokenIds: tokenIds,
+            requestedInputIds: hostRequestedIds,
             materializeSyncTime: materializeSyncTime)
     }
 

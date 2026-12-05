@@ -367,11 +367,13 @@ enum Qwen4ExpCompiledGDNInputs {
         output: MLXArray, gate: MLXArray, sigmoidGate: Bool, normWeight: MLXArray, eps: Float
     ) -> MLXArray? {
         guard enabled, !CompiledDecodeTrace.isActive, output.ndim == 4, output.dim(0) == 1,
-            gate.shape == output.shape, output.dtype == .bfloat16,
-            gate.dtype == .bfloat16 || gate.dtype == .float32, normWeight.dtype == .bfloat16
+            gate.shape == output.shape,
+            (output.dtype == .bfloat16 || output.dtype == .float16),
+            (gate.dtype == output.dtype || gate.dtype == .float32),
+            normWeight.dtype == output.dtype
         else { return nil }
         let key = ["tail-gated", String(output.dim(-1)), sigmoidGate ? "sigmoid" : "silu",
-                   String(describing: gate.dtype), String(eps)].joined(separator: "|")
+                   String(describing: output.dtype), String(describing: gate.dtype), String(eps)].joined(separator: "|")
         lock.lock()
         var region = regions[key]
         if region == nil {
@@ -2445,6 +2447,72 @@ enum Qwen35Language {
                 family: Qwen4ExpVerifyTile.Family.qwen35
             ) { qwen4ExpProjection(oProj, $0) }
         }
+
+        /// Cache-only K/V update for `nativeMTPPrime` final layer: skips `q_proj`, SDPA, sigmoid
+        /// gate, and `o_proj` while keeping the KV cache bit-identical.
+        func updateKVOnly(_ x: MLXArray, cache: KVCache, positionIds: MLXArray?) {
+            let B = x.dim(0), L = x.dim(1)
+            var keys = qwen4ExpProjection(kProj, x)
+            var values = qwen4ExpProjection(vProj, x)
+            keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+            values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+            let resolvedPos: MLXArray
+            if let positionIds {
+                resolvedPos = positionIds
+            } else {
+                let offset = cache.offset
+                var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
+                base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
+                resolvedPos = tiled(base[.newAxis, 0..., 0...], repetitions: [3, 1, 1])
+            }
+            let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: resolvedPos)
+            keys = applyMultimodalRotaryPosEmb(q: keys, k: keys, cos: cosValues, sin: sinValues).1
+            let hadamard = hadamardQKVGroup != nil
+                || JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+            JangHadamardAttention.updateKVOnly(
+                keys: keys, values: values, cache: cache, enabled: hadamard)
+        }
+
+        /// Update KV cache for all `L` rows, then compute attention + `o_proj` ONLY for the final
+        /// row `L - 1` (`[1, 1, D]`). Used by `nativeMTPForward` on the final MTP layer.
+        func callLastRow(_ x: MLXArray, cache: KVCache, positionIds: MLXArray?) -> MLXArray {
+            let B = x.dim(0), L = x.dim(1)
+            var keys = qwen4ExpProjection(kProj, x)
+            var values = qwen4ExpProjection(vProj, x)
+            keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+            values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+
+            let xLast = x[0..., (L - 1) ..< L, 0...]
+            let qSplit = qwen4ExpProjection(qProj, xLast)
+                .reshaped(B, 1, numAttentionHeads, -1).split(parts: 2, axis: -1)
+            var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
+            let gate = qSplit[1].reshaped(B, 1, -1)
+
+            let resolvedPos: MLXArray
+            if let positionIds {
+                resolvedPos = positionIds
+            } else {
+                let offset = cache.offset
+                var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
+                base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
+                resolvedPos = tiled(base[.newAxis, 0..., 0...], repetitions: [3, 1, 1])
+            }
+            let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: resolvedPos)
+            keys = applyMultimodalRotaryPosEmb(q: keys, k: keys, cos: cosValues, sin: sinValues).1
+            let lastCos = cosValues[0..., 0..., (L - 1) ..< L, 0...]
+            let lastSin = sinValues[0..., 0..., (L - 1) ..< L, 0...]
+            queries = applyMultimodalRotaryPosEmb(
+                q: queries, k: queries, cos: lastCos, sin: lastSin).0
+
+            let hadamard = hadamardQKVGroup != nil
+                || JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+            // Last row sits at the end of the causal prefix, so mask is `.none`.
+            let attended = JangHadamardAttention.attention(
+                queries: queries, keys: keys, values: values, cache: cache,
+                scale: scale, mask: .none, enabled: hadamard)
+            let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
+            return qwen4ExpProjection(oProj, compiledSigmoidMultiply(output, gate))
+        }
     }
 
     final class MLP: Module, UnaryLayer {
@@ -3280,7 +3348,7 @@ enum Qwen35Language {
                 && FlashVerificationScope.usesRowExactVerification(inputShape: inputs.shape, site: "gdn")
             if (exactRowVerifier || scopedRowExact), fuseDecodeInputProjections,
                 RuntimeEnvironment.value("VMLX_GDN_BATCHED_TAIL") != "0",
-                type(of: outProj) == QuantizedLinear.self,
+                (type(of: outProj) == QuantizedLinear.self || outProj is HadamardQuantizedLinear),
                 let gated = Qwen4ExpCompiledGDNInputs.callTailGated(
                     output: out, gate: z, sigmoidGate: norm.sigmoidGate, normWeight: norm.weight,
                     eps: norm.eps)
@@ -4851,12 +4919,38 @@ enum Qwen35Language {
             super.init()
         }
 
+        enum OutputMode {
+            case full
+            case lastRowOnly
+            case kvCacheOnly
+        }
+
         func callAsFunction(
             _ x: MLXArray,
             attentionMask: MLXArray?,
             cache: KVCache?,
-            positionIds: MLXArray?
+            positionIds: MLXArray?,
+            outputMode: OutputMode = .full
         ) -> MLXArray {
+            let allowOpt = RuntimeEnvironment.value("VMLX_MTP_LAST_ROW_OPT") != "0"
+                && !CompiledDecodeTrace.isActive
+                && !Qwen4ExpRowExactCapture.enabled
+            if allowOpt, outputMode == .kvCacheOnly, let cache, x.dim(0) == 1,
+                !(cache is BatchKVCache), graphOffsetArray(for: cache) == nil
+            {
+                selfAttn.updateKVOnly(
+                    inputLayerNorm(x), cache: cache, positionIds: positionIds)
+                return x[0..., (-1)..., 0...]
+            }
+            if allowOpt, outputMode == .lastRowOnly, let cache, x.dim(0) == 1, x.dim(1) > 1,
+                !(cache is BatchKVCache), graphOffsetArray(for: cache) == nil
+            {
+                let L = x.dim(1)
+                let attnOut = selfAttn.callLastRow(
+                    inputLayerNorm(x), cache: cache, positionIds: positionIds)
+                let h = x[0..., (L - 1) ..< L, 0...] + attnOut
+                return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+            }
             let h =
                 x
                 + selfAttn(
@@ -4892,7 +4986,8 @@ enum Qwen35Language {
             hiddenStates: MLXArray,
             nextTokenIds: MLXArray,
             embedTokens: Embedding,
-            cache: [KVCache]?
+            cache: [KVCache]?,
+            finalLayerMode: MTPDecoderLayer.OutputMode = .full
         ) -> MLXArray {
             let embeds = embedTokens(nextTokenIds)
             let fusedInput = concatenated(
@@ -4915,12 +5010,14 @@ enum Qwen35Language {
                 attentionMask = nil
             }
             let positionIds = textPositionIds(for: hiddenStates, cache: cacheArray?.first)
+            let lastIndex = layers.count - 1
             for (index, layer) in layers.enumerated() {
                 hiddenStates = layer(
                     hiddenStates,
                     attentionMask: attentionMask,
                     cache: cacheArray?[index],
-                    positionIds: positionIds)
+                    positionIds: positionIds,
+                    outputMode: index == lastIndex ? finalLayerMode : .full)
             }
             return hiddenStates
         }
@@ -5597,7 +5694,8 @@ enum Qwen35Language {
                 hiddenStates: hiddenStates,
                 nextTokenIds: nextTokenIds,
                 embedTokens: model.embedTokens,
-                cache: cache)
+                cache: cache,
+                finalLayerMode: .kvCacheOnly)
         }
 
         func nativeMTPForward(
@@ -5614,7 +5712,8 @@ enum Qwen35Language {
                     hiddenStates: hiddenStates,
                     nextTokenIds: nextTokenIds,
                     embedTokens: model.embedTokens,
-                    cache: cache)
+                    cache: cache,
+                    finalLayerMode: .lastRowOnly)
                 MLX.eval(hidden)
                 NativeMTPPhaseDiagnostics.record(
                     "vlm_mtp_block",
@@ -5636,7 +5735,8 @@ enum Qwen35Language {
                 hiddenStates: hiddenStates,
                 nextTokenIds: nextTokenIds,
                 embedTokens: model.embedTokens,
-                cache: cache)
+                cache: cache,
+                finalLayerMode: .lastRowOnly)
             let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
             let normed = mtp.norm(lastHidden)
             let logits = headLogits(normed)
@@ -6621,16 +6721,30 @@ extension Qwen35Language.Attention {
     func treeAttention(_ x: MLXArray, cache: KVCache, scope: DFlash2TreeScope) -> MLXArray {
         let L = x.dim(1)
         let start = cache.offset + scope.positionDelta
-        let qSplit = qwen4ExpProjection(qProj, x).reshaped(1, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
+        let qProjOutput: MLXArray
+        let rawKeys: MLXArray
+        let rawValues: MLXArray
+        if let group = hadamardQKVGroup {
+            let parts = group(x)
+            qProjOutput = parts[0]
+            rawKeys = parts[1]
+            rawValues = parts[2]
+        } else {
+            qProjOutput = qwen4ExpProjection(qProj, x)
+            rawKeys = qwen4ExpProjection(kProj, x)
+            rawValues = qwen4ExpProjection(vProj, x)
+        }
+        let qSplit = qProjOutput.reshaped(1, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
         let gate = qSplit[1].reshaped(1, L, -1)
         var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
-        var keys = kNorm(qwen4ExpProjection(kProj, x).reshaped(1, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
-        let values = qwen4ExpProjection(vProj, x).reshaped(1, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+        var keys = kNorm(rawKeys.reshaped(1, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+        let values = rawValues.reshaped(1, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
         let (cosValues, sinValues) = rotaryEmbedding(
             x: values, positionIds: scope.plan.positionIds(start: start))
         (queries, keys) = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: queries, k: keys, cos: cosValues, sin: sinValues)
-        let hadamard = JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+        let hadamard = hadamardQKVGroup != nil
+            || JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
         if !hadamard, type(of: cache) == KVCacheSimple.self,
             FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
         {
@@ -6663,21 +6777,29 @@ extension Qwen35Language.Attention {
             let output = concatenated(outputs, axis: 2).transposed(0, 2, 1, 3).reshaped(1, L, -1)
             return qwen4ExpProjection(oProj, compiledSigmoidMultiply(output, gate))
         }
-        if MultiRowDecodeAttention.enabled, !hadamard, type(of: cache) == KVCacheSimple.self, L <= 16 {
+        if MultiRowDecodeAttention.active, type(of: cache) == KVCacheSimple.self, L <= 16 {
             // Draft-tree verify through the multi-row kernel: prefix fully visible, window by root path.
+            // Works for both BF16 models and FP16 Hadamard/Bonsai 2.5 models!
+            let useHadamardFP16 = hadamard && JangHadamardAttention.useFloat16
+                && JangHadamardAttention.prepareStorage(cache)
+            let qIn = useHadamardFP16 ? queries.asType(.float16) : queries
+            let kIn = useHadamardFP16 ? keys.asType(.float16) : keys
+            let vIn = useHadamardFP16 ? values.asType(.float16) : values
             let prefix = cache.offset
-            let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
+            let (cachedKeys, cachedValues) = cache.update(keys: kIn, values: vIn)
             let attended: MLXArray
-            if MultiRowDecodeAttention.eligible(queries: queries, keys: cachedKeys, values: cachedValues) {
+            if MultiRowDecodeAttention.eligible(queries: qIn, keys: cachedKeys, values: cachedValues) {
                 attended = MultiRowDecodeAttention.attend(
-                    queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                    queries: qIn, keys: cachedKeys, values: cachedValues, scale: scale,
                     windowBits: scope.multiRowWindowBits)
             } else {
                 attended = MLXFast.scaledDotProductAttention(
-                    queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
-                    mask: .array(scope.attentionMask(prefix: prefix, dtype: queries.dtype)))
+                    queries: qIn, keys: cachedKeys, values: cachedValues, scale: scale,
+                    mask: .array(scope.attentionMask(prefix: prefix, dtype: qIn.dtype)))
             }
-            return qwen4ExpProjection(oProj, compiledSigmoidMultiply(attended.transposed(0, 2, 1, 3).reshaped(1, L, -1), gate))
+            let outTensor = (useHadamardFP16 ? attended.asType(queries.dtype) : attended)
+                .transposed(0, 2, 1, 3).reshaped(1, L, -1)
+            return qwen4ExpProjection(oProj, compiledSigmoidMultiply(outTensor, gate))
         }
         let mask = scope.attentionMask(prefix: cache.offset, dtype: queries.dtype)
         let output = JangHadamardAttention.attention(
