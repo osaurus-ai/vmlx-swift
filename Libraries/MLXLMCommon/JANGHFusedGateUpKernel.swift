@@ -56,6 +56,33 @@ final class JANGHFusedGateUpKernel {
                 """
         }
 
+        let loadValues: String
+        if inputRotation == .hadamard32 {
+            // `prepareInputForFusedDecode` emits F32 when `inputRotation == .hadamard32`, and `K % 32 == 0`
+            // guarantees each valid 16-element lane chunk is wholly in bounds for 128-bit `float4` loads.
+            loadValues = """
+                    float values[16];
+                    if (block + lane * 16u < K) {
+                        const device float4* xv4 = reinterpret_cast<const device float4*>(
+                            x + size_t(dispatch / XDIV) * K + block + lane * 16u);
+                        float4 v0 = xv4[0], v1 = xv4[1], v2 = xv4[2], v3 = xv4[3];
+                        values[0] = v0.x; values[1] = v0.y; values[2] = v0.z; values[3] = v0.w;
+                        values[4] = v1.x; values[5] = v1.y; values[6] = v1.z; values[7] = v1.w;
+                        values[8] = v2.x; values[9] = v2.y; values[10] = v2.z; values[11] = v2.w;
+                        values[12] = v3.x; values[13] = v3.y; values[14] = v3.z; values[15] = v3.w;
+                    }
+                """
+        } else {
+            loadValues = """
+                    float values[16];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint i = 0; i < 16; ++i) {
+                        uint column = block + lane * 16u + i;
+                        values[i] = column < K ? float(x[size_t(dispatch / XDIV) * K + column]) : 0.0f;
+                    }
+                """
+        }
+
         let source: String
         if outputRotation == .hadamard32 {
             source = """
@@ -73,12 +100,7 @@ final class JANGHFusedGateUpKernel {
                 float accum_g[4] = {0, 0, 0, 0};
                 float accum_u[4] = {0, 0, 0, 0};
                 for (uint block = 0; block < K; block += 512u) {
-                    float values[16];
-                    _Pragma("clang loop unroll(full)")
-                    for (uint i = 0; i < 16; ++i) {
-                        uint column = block + lane * 16u + i;
-                        values[i] = column < K ? float(x[size_t(dispatch / XDIV) * K + column]) : 0.0f;
-                    }
+                    \(loadValues)
                     _Pragma("clang loop unroll(full)")
                     for (uint r = 0; r < 4; ++r) {
                         if (row0 + r >= N) continue;
@@ -128,12 +150,7 @@ final class JANGHFusedGateUpKernel {
                 float accum[4] = {0, 0, 0, 0};
                 if (sg == 0u) {
                     for (uint block = 0; block < K; block += 512u) {
-                        float values[16];
-                        _Pragma("clang loop unroll(full)")
-                        for (uint i = 0; i < 16; ++i) {
-                            uint column = block + lane * 16u + i;
-                            values[i] = column < K ? float(x[size_t(dispatch / XDIV) * K + column]) : 0.0f;
-                        }
+                        \(loadValues)
                         _Pragma("clang loop unroll(full)")
                         for (uint r = 0; r < 4; ++r) {
                             if (row0 + r >= N) continue;
@@ -142,12 +159,7 @@ final class JANGHFusedGateUpKernel {
                     }
                 } else {
                     for (uint block = 0; block < K; block += 512u) {
-                        float values[16];
-                        _Pragma("clang loop unroll(full)")
-                        for (uint i = 0; i < 16; ++i) {
-                            uint column = block + lane * 16u + i;
-                            values[i] = column < K ? float(x[size_t(dispatch / XDIV) * K + column]) : 0.0f;
-                        }
+                        \(loadValues)
                         _Pragma("clang loop unroll(full)")
                         for (uint r = 0; r < 4; ++r) {
                             if (row0 + r >= N) continue;
@@ -270,9 +282,11 @@ final class JANGHFusedGateUpKernel {
         let yz = slotFastest && input.dim(0) > 1
         let kExec = yz ? fusedYZ : fused
         let grid = yz ? (threads, indices.size, tiles) : (threads, tiles, indices.size)
+        let preparedInput = (inputRotation == .hadamard32 && input.dtype != .float32)
+            ? input.asType(.float32) : input
         return kExec(
             [
-                contiguous(input), gatePacked, gateScales,
+                contiguous(preparedInput), gatePacked, gateScales,
                 upPacked, upScales, contiguous(indices.flattened()),
                 MLXArray([limit ?? 0]),
             ],

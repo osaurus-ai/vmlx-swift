@@ -27,56 +27,101 @@
 import Foundation
 
 final class NativeMTPDepthCostTable: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cost: [Int: Double] = [:]
-    private var warm: Set<Int> = []
+    private struct Key: Hashable {
+        let depth: Int
+        let bucket: Int
+    }
 
-    func observe(depth: Int, seconds: Double) {
+    private let lock = NSLock()
+    private var cost: [Key: Double] = [:]
+    private var warm: Set<Int> = []
+    private var scale = 1.0
+    static let scaleRate = 0.25
+    static let baseRate = 0.05
+
+    /// Maps KV cache offset into coarse context buckets so long-context attention cost changes
+    /// do not pollute short-context depth cost estimates.
+    static func contextBucket(offset: Int) -> Int {
+        if offset < 4096 { return 0 }
+        if offset < 16384 { return 1 }
+        if offset < 65536 { return 2 }
+        return 3
+    }
+
+    func observe(depth: Int, seconds: Double, bucket: Int = 0) {
         lock.lock()
         defer { lock.unlock() }
         if !warm.contains(depth) {
             warm.insert(depth)
             return
         }
-        if let c = cost[depth] {
-            cost[depth] = c + 0.25 * (seconds - c)
-        } else {
-            cost[depth] = seconds
+        let key = Key(depth: depth, bucket: bucket)
+        guard let base = cost[key] else {
+            cost[key] = seconds / scale
+            return
+        }
+        // Clock-tracking model (`cost = base[depth, bucket] * scale`): absorbs thermal/DVFS clock
+        // drift (up to 2x per outlier) into shared `scale` so depth ratios stay invariant.
+        let ratio = Swift.min(Swift.max(seconds / (base * scale), 0.5), 2.0)
+        scale *= 1.0 + Self.scaleRate * (ratio - 1.0)
+        cost[key] = base + Self.baseRate * (seconds / scale - base)
+    }
+
+    func cost(of depth: Int, bucket: Int = 0) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cost[Key(depth: depth, bucket: bucket)].map { $0 * scale }
+    }
+
+    func estimatedCost(of depth: Int, bucket: Int = 0) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let base = cost[Key(depth: depth, bucket: bucket)] { return base * scale }
+        let others = cost.keys
+            .filter { $0.depth == depth && $0.bucket != bucket }
+            .sorted { abs($0.bucket - bucket) < abs($1.bucket - bucket) }
+        if let near = others.first, let base = cost[near] {
+            return base * scale
+        }
+        return nil
+    }
+
+    private final class Entry {
+        weak var target: AnyObject?
+        let table: NativeMTPDepthCostTable
+        init(target: AnyObject, table: NativeMTPDepthCostTable) {
+            self.target = target
+            self.table = table
         }
     }
 
-    func cost(of depth: Int) -> Double? {
-        lock.lock()
-        defer { lock.unlock() }
-        return cost[depth]
-    }
-
-    nonisolated(unsafe) private static var tables: [ObjectIdentifier: NativeMTPDepthCostTable] = [:]
+    nonisolated(unsafe) private static var tables: [ObjectIdentifier: Entry] = [:]
     private static let tablesLock = NSLock()
 
     static func shared(for model: AnyObject) -> NativeMTPDepthCostTable {
         tablesLock.lock()
         defer { tablesLock.unlock() }
         let key = ObjectIdentifier(model)
-        if let t = tables[key] { return t }
+        if let entry = tables[key], entry.target === model { return entry.table }
         let t = NativeMTPDepthCostTable()
-        tables[key] = t
+        tables[key] = Entry(target: model, table: t)
         return t
     }
 }
 
 struct NativeMTPDepthChooser {
     static let decay =
-        Double(ProcessInfo.processInfo.environment["VMLX_MTP_DEPTH_CHOOSER_DECAY"] ?? "") ?? 0.95
+        Double(ProcessInfo.processInfo.environment["VMLX_MTP_DEPTH_CHOOSER_DECAY"] ?? "") ?? 0.90
     static let probeEvery = 64
     static let priorP = 0.7
-    /// OPT-IN (VMLX_MTP_DEPTH_CHOOSER=1). Measured 2026-10-06 on 4S, interleaved at matched GPU clock:
-    /// it did NOT beat the existing governor (code 58.3 vs 62.6, easy_prose 58.2 vs 68.2 @~1.1 GHz;
-    /// 64.8 vs 73.2 @1.3 GHz with decay 0.85). Kept as an experiment platform; see the Swift handoff.
+    static let switchHysteresis = 1.03
+    /// OPT-IN (VMLX_MTP_DEPTH_CHOOSER=1). Upgraded with clock-tracking (`cost = base * scale`),
+    /// context bucketing, monotonic wider-rung cost bounding, hysteresis, and sampled-mode support.
     static let enabled = ProcessInfo.processInfo.environment["VMLX_MTP_DEPTH_CHOOSER"] == "1"
 
     let maximumDepth: Int
     private(set) var depth: Int
+    private(set) var costBucket = 0
     private var trials: [Double]
     private var hits: [Double]
     private var cycles = 0
@@ -105,10 +150,33 @@ struct NativeMTPDepthChooser {
         return e
     }
 
+    /// Monotonic cost bound: more drafts through the same kernels cannot be cheaper than fewer,
+    /// so a wider rung's measured cost bounds every narrower rung against stale compile outliers.
+    func effectiveCost(of d: Int, ceiling: Int? = nil) -> Double? {
+        guard let own = costs.cost(of: d, bucket: costBucket)
+            ?? costs.estimatedCost(of: d, bucket: costBucket)
+        else { return nil }
+        let top = ceiling ?? maximumDepth
+        guard d < top else { return own }
+        var bounded = own
+        for wider in (d + 1) ... top {
+            if let wc = costs.cost(of: wider, bucket: costBucket) {
+                bounded = Swift.min(bounded, wc)
+            }
+        }
+        return bounded
+    }
+
     /// One committed cycle at `cycleDepth` drafts: `accepted` drafts accepted; `seconds` = measured period
     /// (nil when the previous cycle was not adjacent, e.g. across an AR pause or a skipped cycle).
     /// `ceiling` bounds the next depth (an AR-safety demotion holds it down for a window).
-    mutating func observe(cycleDepth: Int, accepted: Int, seconds: Double?, ceiling: Int) {
+    mutating func observe(
+        cycleDepth: Int, accepted: Int, seconds: Double?, ceiling: Int, contextOffset: Int = 0
+    ) {
+        let bucket = NativeMTPDepthCostTable.contextBucket(offset: contextOffset)
+        if bucket != costBucket {
+            costBucket = bucket
+        }
         for k in 1 ..< trials.count {
             trials[k] *= Self.decay
             hits[k] *= Self.decay
@@ -122,34 +190,45 @@ struct NativeMTPDepthChooser {
         }
         cycles += 1
         if let seconds, seconds > 0, cycleDepth >= 1, cycleDepth <= maximumDepth {
-            costs.observe(depth: cycleDepth, seconds: seconds)
+            costs.observe(depth: cycleDepth, seconds: seconds, bucket: costBucket)
             lastTimed[cycleDepth] = cycles
         }
         let top = Swift.max(1, Swift.min(maximumDepth, ceiling))
         let candidates = Array(1 ... top)
-        if let unseen = candidates.first(where: { costs.cost(of: $0) == nil }) {
+        if let unseen = candidates.first(where: { costs.cost(of: $0, bucket: costBucket) == nil }) {
             depth = unseen
             return
         }
-        let best =
-            candidates.max {
-                expectedTokens($0) / costs.cost(of: $0)! < expectedTokens($1) / costs.cost(of: $1)!
-            } ?? depth
+        let rates: [(Int, Double)] = candidates.compactMap { d in
+            guard let c = effectiveCost(of: d, ceiling: top), c > 0 else { return nil }
+            return (d, expectedTokens(d) / c)
+        }
+        guard let (best, bestRate) = rates.max(by: { $0.1 < $1.1 }) else { return }
+        let clampedCurrent = Swift.min(depth, top)
+        let chosen: Int
+        if best != clampedCurrent,
+            let curRate = rates.first(where: { $0.0 == clampedCurrent })?.1,
+            bestRate < curRate * Self.switchHysteresis
+        {
+            chosen = clampedCurrent
+        } else {
+            chosen = best
+        }
         if cycles % Self.probeEvery == 0 {
-            let neighbours = [best - 1, best + 1].filter { $0 >= 1 && $0 <= top }
+            let neighbours = [chosen - 1, chosen + 1].filter { $0 >= 1 && $0 <= top }
             if let stale = neighbours.min(by: { (lastTimed[$0] ?? -1) < (lastTimed[$1] ?? -1) }) {
                 depth = stale
                 return
             }
         }
-        depth = best
+        depth = chosen
     }
 
     var summary: String {
         (1 ... maximumDepth).map { d in
             String(
                 format: "d%d:E=%.2f,c=%@", d, expectedTokens(d),
-                costs.cost(of: d).map { String(format: "%.1fms", $0 * 1000) } ?? "-")
-        }.joined(separator: " ")
+                effectiveCost(of: d).map { String(format: "%.1fms", $0 * 1000) } ?? "-")
+        }.joined(separator: " ") + " bkt=\(costBucket)"
     }
 }

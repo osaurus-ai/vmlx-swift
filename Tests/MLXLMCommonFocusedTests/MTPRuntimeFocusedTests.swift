@@ -1945,7 +1945,9 @@ struct MTPRuntimeFocusedTests {
         #expect(source.contains(
             "try Task.checkCancellation()\n        let bridge = model.nativeBackboneForward"))
         #expect(source.contains(
-            "try Task.checkCancellation()\n        let draftBatch = Self.makeDrafts("))
+            "try Task.checkCancellation()\n            let draftBatch = Self.makeDrafts("))
+        #expect(source.contains(
+            "try Task.checkCancellation()\n            if canAlignHeadCache, !mtpCache.isEmpty {\n                model.nativeMTPPrime("))
     }
 
     @Test("already-cancelled native MTP initialization performs no model work")
