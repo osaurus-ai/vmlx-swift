@@ -83,9 +83,30 @@ enum Qwen4ExpRowExactProjection {
             ).reshaped(input.dim(0), -1)
         }
         let flat = x.reshaped(rows, x.dim(-1))
-        var y = RowExactAffineQMV.project(
-            flat, weight: q.weight, scales: q.scales, biases: q.biases,
-            groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(flat)
+        let maxChunk = RowExactAffineQMV.launchRows(bits: q.bits)
+        var y: MLXArray
+        if rows <= maxChunk {
+            y = RowExactAffineQMV.project(
+                flat, weight: q.weight, scales: q.scales, biases: q.biases,
+                groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(flat)
+        } else {
+            var chunks: [MLXArray] = []
+            chunks.reserveCapacity((rows + maxChunk - 1) / maxChunk)
+            for start in stride(from: 0, to: rows, by: maxChunk) {
+                let end = min(start + maxChunk, rows)
+                let slice = flat[start ..< end]
+                let chunkY: MLXArray
+                if end - start == 1 {
+                    chunkY = batched(slice)
+                } else {
+                    chunkY = RowExactAffineQMV.project(
+                        slice, weight: q.weight, scales: q.scales, biases: q.biases,
+                        groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(slice)
+                }
+                chunks.append(chunkY)
+            }
+            y = concatenated(chunks, axis: 0)
+        }
         if let bias = q.bias { y = y + bias }
         if y.dtype != x.dtype { y = y.asType(x.dtype) }
         return y.reshaped(1, rows, -1)
@@ -909,9 +930,22 @@ internal enum Qwen4ExpHCMegakernel {
           const int k_end = ((sp + 1) * W) / SK_GRID;
           const device bfloat* wrow = (const device bfloat*)(is_inj ? Winj : Wdown) + (size_t)col * W;
           float acc = 0.0f;
-          for (int k = k_begin + int(lane) * 2; k < k_end; k += 64) {
-            acc = fma(float(X[k]), float(wrow[k]), acc);
-            acc = fma(float(X[k + 1]), float(wrow[k + 1]), acc);
+          if ((W / SK_GRID) % 128 == 0) {
+            for (int k = k_begin + int(lane) * 4; k < k_end; k += 128) {
+              const bfloat4 wv = *(const device bfloat4*)(wrow + k);
+              const bfloat4 xv = *(const device bfloat4*)(X + k);
+              acc = fma(float(xv.x), float(wv.x), acc);
+              acc = fma(float(xv.y), float(wv.y), acc);
+              acc = fma(float(xv.z), float(wv.z), acc);
+              acc = fma(float(xv.w), float(wv.w), acc);
+            }
+          } else {
+            for (int k = k_begin + int(lane) * 2; k < k_end; k += 64) {
+              const bfloat2 wv = *(const device bfloat2*)(wrow + k);
+              const bfloat2 xv = *(const device bfloat2*)(X + k);
+              acc = fma(float(xv.x), float(wv.x), acc);
+              acc = fma(float(xv.y), float(wv.y), acc);
+            }
           }
           acc = simd_sum(acc);
           if (lane == 0u) {
@@ -957,9 +991,9 @@ internal enum Qwen4ExpHCMegakernel {
             const float a0 = act_f32[k];
             const float a1 = act_f32[k + 1];
             for (int r = 0; r < 4; ++r) {
-              const size_t wo = (base_row + r) * R + k;
-              acc[r] = fma(a0, float(Wup[wo]), acc[r]);
-              acc[r] = fma(a1, float(Wup[wo + 1]), acc[r]);
+              const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
+              acc[r] = fma(a0, float(wv.x), acc[r]);
+              acc[r] = fma(a1, float(wv.y), acc[r]);
             }
           }
           threadgroup float sh[HC][4];
@@ -1073,6 +1107,289 @@ internal enum Qwen4ExpHCMegakernel {
             float sum = 0.0f;
             for (int st = 0; st < HC; ++st) sum += sh[st][lane];
             Out[col0 + int(lane)] = static_cast<bfloat>(sum * inv_hc);
+          }
+        """#
+
+    // Row-exact multi-row Metal 3 QMV (M = 2..8, bucketed BM in {4, 8} via runtime `mbuf[0]`):
+    // streams each weight word once across all M rows with vectorized loads and zero mid-generation
+    // shader recompilation when adaptive depth shifts, preserving bitwise AR parity on M1-M4 & M5+.
+    private static let m3DownBF16QMVMultiBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort sg = simdgroup_index_in_threadgroup;
+          const int M = mbuf[0];
+          constexpr int W = HC * H;
+          constexpr int R_TILES = R / 4;
+          const int tg = threadgroup_position_in_grid.x;
+          const int sp = threadgroup_position_in_grid.y;
+          const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+          const int col = is_inj ? int(sg) : (tg * 4 + int(sg));
+          const int curN = is_inj ? HC : R;
+          if (col >= curN) return;
+          const int k_begin = (sp * W) / SK_GRID;
+          const int k_end = ((sp + 1) * W) / SK_GRID;
+          const device bfloat* wrow = (const device bfloat*)(is_inj ? Winj : Wdown) + (size_t)col * W;
+          float acc[BM];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+          if ((W / SK_GRID) % 128 == 0) {
+            for (int k = k_begin + int(lane) * 4; k < k_end; k += 128) {
+              const bfloat4 wv = *(const device bfloat4*)(wrow + k);
+              const float w0 = float(wv.x), w1 = float(wv.y), w2 = float(wv.z), w3 = float(wv.w);
+              _Pragma("clang loop unroll(full)")
+              for (int m = 0; m < BM; ++m) {
+                if (m < M) {
+                  const bfloat4 xv = *(const device bfloat4*)(X + (size_t)m * W + k);
+                  acc[m] = fma(float(xv.x), w0, acc[m]);
+                  acc[m] = fma(float(xv.y), w1, acc[m]);
+                  acc[m] = fma(float(xv.z), w2, acc[m]);
+                  acc[m] = fma(float(xv.w), w3, acc[m]);
+                }
+              }
+            }
+          } else {
+            for (int k = k_begin + int(lane) * 2; k < k_end; k += 64) {
+              const bfloat2 wv = *(const device bfloat2*)(wrow + k);
+              const float w0 = float(wv.x), w1 = float(wv.y);
+              _Pragma("clang loop unroll(full)")
+              for (int m = 0; m < BM; ++m) {
+                if (m < M) {
+                  const bfloat2 xv = *(const device bfloat2*)(X + (size_t)m * W + k);
+                  acc[m] = fma(float(xv.x), w0, acc[m]);
+                  acc[m] = fma(float(xv.y), w1, acc[m]);
+                }
+              }
+            }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+              const float s = simd_sum(acc[m]);
+              if (lane == 0u) {
+                if (is_inj) {
+                  InjPart[(sp * M + m) * HC + col] = s;
+                } else {
+                  ActPart[(sp * M + m) * R + col] = s;
+                }
+              }
+            }
+          }
+        """#
+
+    private static let m3UpBF16QMVMultiBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int M = mbuf[0];
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / RN;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            const int total_inj = M * HC;
+            for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+              const float v = sum * inv_hc;
+              Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          threadgroup bfloat act_bf16[BM * R];
+          const int total_act = M * R;
+          for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
+            const float v = sum * inv_hc;
+            act_bf16[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          const int col0 = tg * RN;
+          const size_t base_row = (size_t)s * H + col0;
+          float acc[BM][RN];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RN; ++r) acc[m][r] = 0.0f;
+          }
+          for (int k = int(lane) * 2; k < R; k += 64) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RN; ++r) {
+              const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
+              const float w0 = float(wv.x), w1 = float(wv.y);
+              _Pragma("clang loop unroll(full)")
+              for (int m = 0; m < BM; ++m) {
+                if (m < M) {
+                  acc[m][r] = fma(float(act_bf16[m * R + k]), w0, acc[m][r]);
+                  acc[m][r] = fma(float(act_bf16[m * R + k + 1]), w1, acc[m][r]);
+                }
+              }
+            }
+          }
+          threadgroup float sh[HC][BM][RN];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RN; ++r) {
+                const float dot = simd_sum(acc[m][r]);
+                if (lane == 0u) {
+                  const float sig = 1.0f / (1.0f + metal::exp(-dot));
+                  sh[s][m][r] = sig * float(Norm[(size_t)m * (HC * H) + base_row + r]);
+                }
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0u) {
+            const int total_out = M * RN;
+            for (int idx = int(lane); idx < total_out; idx += 32) {
+              const int m = idx / RN;
+              const int r = idx % RN;
+              float sum = 0.0f;
+              for (int st = 0; st < HC; ++st) sum += sh[st][m][r];
+              Out[(size_t)m * H + col0 + r] = static_cast<bfloat>(sum * inv_hc);
+            }
+          }
+        """#
+
+    private static let m3DownQ8QMVMultiBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort sg = simdgroup_index_in_threadgroup;
+          const int M = mbuf[0];
+          constexpr int W = HC * H;
+          constexpr int KG = W / 64;
+          constexpr int R_TILES = R / 4;
+          const int tg = threadgroup_position_in_grid.x;
+          const int sp = threadgroup_position_in_grid.y;
+          const bool is_inj = (COMBINES == 1) && (tg >= R_TILES);
+          const int col = is_inj ? int(sg) : (tg * 4 + int(sg));
+          const int curN = is_inj ? HC : R;
+          if (col >= curN) return;
+          const int g_begin = (sp * KG) / SK_GRID;
+          const int g_end = ((sp + 1) * KG) / SK_GRID;
+          const device uchar2* w2 = (const device uchar2*)((is_inj ? (const device uint8_t*)Winj : (const device uint8_t*)Wdown) + (size_t)col * W);
+          auto Scur = is_inj ? Sinj : Sdown;
+          auto Bcur = is_inj ? Binj : Bdown;
+          float acc[BM];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+          for (int g = g_begin; g < g_end; ++g) {
+            const size_t so = (size_t)col * KG + g;
+            const float sc = float(Scur[so]);
+            const float bi = float(Bcur[so]);
+            const int k = g * 64 + int(lane) * 2;
+            const uchar2 qw = w2[g * 32 + int(lane)];
+            const float w0 = fma(sc, float(qw.x), bi);
+            const float w1 = fma(sc, float(qw.y), bi);
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < BM; ++m) {
+              if (m < M) {
+                const bfloat2 xv = *(const device bfloat2*)(X + (size_t)m * W + k);
+                acc[m] = fma(float(xv.x), w0, acc[m]);
+                acc[m] = fma(float(xv.y), w1, acc[m]);
+              }
+            }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+              const float s = simd_sum(acc[m]);
+              if (lane == 0u) {
+                if (is_inj) {
+                  InjPart[(sp * M + m) * HC + col] = s;
+                } else {
+                  ActPart[(sp * M + m) * R + col] = s;
+                }
+              }
+            }
+          }
+        """#
+
+    private static let m3UpQ8QMVMultiBody = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int M = mbuf[0];
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / RN;
+          constexpr int R_KG = R / 64;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            const int total_inj = M * HC;
+            for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+              const float v = sum * inv_hc;
+              Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          threadgroup bfloat act_bf16[BM * R];
+          const int total_act = M * R;
+          for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
+            const float v = sum * inv_hc;
+            act_bf16[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          const int col0 = tg * RN;
+          const size_t base_row = (size_t)s * H + col0;
+          const device uint8_t* wbase = (const device uint8_t*)Wup + base_row * R;
+          float acc[BM][RN];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RN; ++r) acc[m][r] = 0.0f;
+          }
+          for (int g = 0; g < R_KG; ++g) {
+            const int k = g * 64 + int(lane) * 2;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RN; ++r) {
+              const size_t so = (base_row + r) * R_KG + g;
+              const float sc = float(Sup[so]);
+              const float bi = float(Bup[so]);
+              const uchar2 qw = ((const device uchar2*)(wbase + (size_t)r * R))[g * 32 + int(lane)];
+              const float w0 = fma(sc, float(qw.x), bi);
+              const float w1 = fma(sc, float(qw.y), bi);
+              _Pragma("clang loop unroll(full)")
+              for (int m = 0; m < BM; ++m) {
+                if (m < M) {
+                  acc[m][r] = fma(float(act_bf16[m * R + k]), w0, acc[m][r]);
+                  acc[m][r] = fma(float(act_bf16[m * R + k + 1]), w1, acc[m][r]);
+                }
+              }
+            }
+          }
+          threadgroup float sh[HC][BM][RN];
+          _Pragma("clang loop unroll(full)")
+          for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RN; ++r) {
+                const float dot = simd_sum(acc[m][r]);
+                if (lane == 0u) {
+                  const float sig = 1.0f / (1.0f + metal::exp(-dot));
+                  sh[s][m][r] = sig * float(Norm[(size_t)m * (HC * H) + base_row + r]);
+                }
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0u) {
+            const int total_out = M * RN;
+            for (int idx = int(lane); idx < total_out; idx += 32) {
+              const int m = idx / RN;
+              const int r = idx % RN;
+              float sum = 0.0f;
+              for (int st = 0; st < HC; ++st) sum += sh[st][m][r];
+              Out[(size_t)m * H + col0 + r] = static_cast<bfloat>(sum * inv_hc);
+            }
           }
         """#
 
@@ -1557,7 +1874,8 @@ internal enum Qwen4ExpHCMegakernel {
         injectWeight: MLXArray?,
         upWeight: MLXArray,
         hcCount: Int,
-        hiddenSize: Int
+        hiddenSize: Int,
+        rowExact: Bool = false
     ) -> (MLXArray, MLXArray?)? {
         guard enabled, !CompiledDecodeTrace.isActive,
             normalized.ndim == 3,
@@ -1620,6 +1938,45 @@ internal enum Qwen4ExpHCMegakernel {
                     outputDTypes: [.bfloat16, .bfloat16])
                 return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
             }
+            if rowExact, (2 ... 8).contains(m), hcCount <= 4 {
+                let bm = m <= 4 ? 4 : 8
+                guard bm * r <= 4096 else { return nil }
+                let rn = bm <= 4 ? 4 : 2
+                let totalTiles = combines ? (r / 4 + 1) : (r / 4)
+                let downK = kernel(
+                    key: Key(kind: combines ? 40 : 41, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm),
+                    name: "vmlx_qwen4_hc_m3qmv_mr_d_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                    inputs: ["X", "Wdown", "Winj", "mbuf"],
+                    outputs: ["ActPart", "InjPart"],
+                    constants: [
+                        ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                        ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                    ],
+                    body: m3DownBF16QMVMultiBody, header: "")
+                let downOuts = downK(
+                    [x2, downWeight, injectWeight ?? downWeight, mb],
+                    grid: (totalTiles * 128, skGrid, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
+                    outputDTypes: [.float32, .float32])
+                let upTGs = combines ? (hiddenSize / rn + 1) : (hiddenSize / rn)
+                let upK = kernel(
+                    key: Key(kind: combines ? 42 : 43, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm),
+                    name: "vmlx_qwen4_hc_m3qmv_mr_u_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                    inputs: ["ActPart", "InjPart", "Wup", "Norm", "mbuf"],
+                    outputs: ["Out", "Inj"],
+                    constants: [
+                        ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm), ("RN", rn),
+                        ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                    ],
+                    body: m3UpBF16QMVMultiBody, header: "")
+                let upOuts = upK(
+                    [downOuts[0], downOuts[1], upWeight, x2, mb],
+                    grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                    outputShapes: [[m, hiddenSize], [m, hcCount]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
+            }
+            if rowExact { return nil }
             let bm = m <= 8 ? 8 : 16
             let skSG = 4
             let totalTiles = combines ? (r / 16 + 1) : (r / 16)
@@ -1748,7 +2105,8 @@ internal enum Qwen4ExpHCMegakernel {
         inject: QuantizedLinear?,
         up: QuantizedLinear,
         hcCount: Int,
-        hiddenSize: Int
+        hiddenSize: Int,
+        rowExact: Bool = false
     ) -> (MLXArray, MLXArray?)? {
         guard enabled, !CompiledDecodeTrace.isActive,
             normalized.ndim == 3,
@@ -1832,6 +2190,45 @@ internal enum Qwen4ExpHCMegakernel {
                 [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2],
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
                 outputShapes: [[1, hiddenSize], [1, hcCount]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
+        }
+        if rowExact {
+            guard (2 ... 8).contains(m), hcCount <= 4 else { return nil }
+            let bm = m <= 4 ? 4 : 8
+            guard bm * r <= 4096 else { return nil }
+            let rn = bm <= 4 ? 4 : 2
+            let totalTiles = combines ? (r / 4 + 1) : (r / 4)
+            let downK = kernel(
+                key: Key(kind: combines ? 44 : 45, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm * 2 + sFlag),
+                name: "vmlx_qwen4_hc_m3q8qmv_mr_d_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["X", "Wdown", "Sdown", "Bdown", "Winj", "Sinj", "Binj", "mbuf"],
+                outputs: ["ActPart", "InjPart"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3DownQ8QMVMultiBody, header: "")
+            let downOuts = downK(
+                [x2, down.weight, down.scales, downBiases, injW, injS, injB, mb],
+                grid: (totalTiles * 128, skGrid, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
+                outputDTypes: [.float32, .float32])
+            let upTGs = combines ? (hiddenSize / rn + 1) : (hiddenSize / rn)
+            let upK = kernel(
+                key: Key(kind: combines ? 46 : 47, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: bm * 2 + sFlag),
+                name: "vmlx_qwen4_hc_m3q8qmv_mr_u_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)_bm\(bm)",
+                inputs: ["ActPart", "InjPart", "Wup", "Sup", "Bup", "Norm", "mbuf"],
+                outputs: ["Out", "Inj"],
+                constants: [
+                    ("HC", hcCount), ("H", hiddenSize), ("R", r), ("BM", bm), ("RN", rn),
+                    ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
+                ],
+                body: m3UpQ8QMVMultiBody, header: "")
+            let upOuts = upK(
+                [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2, mb],
+                grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
+                outputShapes: [[m, hiddenSize], [m, hcCount]],
                 outputDTypes: [.bfloat16, .bfloat16])
             return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
@@ -2068,7 +2465,7 @@ private final class Qwen4ExpGatedResidual: Module {
         let isFlashVerify = FlashVerificationScope.usesRowExactVerification(
             inputShape: hyper.shape, site: "hcjoin")
         let allowMTPHCMega = isFlashVerify
-            && RuntimeEnvironment.value("VMLX_QWEN4_MTP_HC_MEGA") == "1"
+            && RuntimeEnvironment.value("VMLX_QWEN4_MTP_HC_MEGA") != "0"
         let hcMegaScope =
             hyper.ndim == 3 && hyper.dim(0) >= 1 && hyper.dim(1) >= 1
             && (m == 1
@@ -2093,7 +2490,8 @@ private final class Qwen4ExpGatedResidual: Module {
                     injectWeight: combines ? inject?.weight : nil,
                     upWeight: mixUp.weight,
                     hcCount: hcCount,
-                    hiddenSize: hiddenSize)
+                    hiddenSize: hiddenSize,
+                    rowExact: isFlashVerify)
                 {
                     return mega
                 }
@@ -2108,7 +2506,8 @@ private final class Qwen4ExpGatedResidual: Module {
                     inject: combines ? (inject as? QuantizedLinear) : nil,
                     up: upQ,
                     hcCount: hcCount,
-                    hiddenSize: hiddenSize)
+                    hiddenSize: hiddenSize,
+                    rowExact: isFlashVerify)
                 {
                     return mega
                 }
@@ -3040,11 +3439,13 @@ private final class Qwen4ExpQSAIndexer: Module {
         // the 4 query heads (rows 0..<512, 80% of `index_qk_proj`) would be discarded immediately.
         // Project only the 128 key rows (`keyStart ..< keyEnd`) to keep `QSAKVCache.indexerKeys`
         // bit-exact for seamless growth past 2048 tokens at 1/5th the weight bandwidth.
-        if !needsQueries && Qwen4ExpQSARuntime.shortKeyOnly
-            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
-        {
+        let isRowExactQSA = FlashVerificationScope.usesRowExactVerification(
+            inputShape: x.shape, site: "qsa")
+        if !needsQueries && Qwen4ExpQSARuntime.shortKeyOnly {
             guard let cache else { return nil }
-            if let rawKeys = projectKeyRowsOnly(x, range: keyStart ..< keyEnd, sharedXSum: sharedXSum) {
+            if let rawKeys = projectKeyRowsOnly(
+                x, range: keyStart ..< keyEnd, sharedXSum: sharedXSum, rowExact: isRowExactQSA)
+            {
                 _ = cache.updateIndexerKeys(rawKeys)
                 return nil
             }
@@ -3311,9 +3712,53 @@ private final class Qwen4ExpQSAIndexer: Module {
 
     /// Project only `range` (`[512 ..< 640]`, key rows) of `index_qk_proj` via zero-copy row slice.
     private func projectKeyRowsOnly(
-        _ x: MLXArray, range: Range<Int>, sharedXSum: LaneQMM.SharedXSum?
+        _ x: MLXArray, range: Range<Int>, sharedXSum: LaneQMM.SharedXSum?, rowExact: Bool = false
     ) -> MLXArray? {
         guard projection.bias == nil else { return nil }
+        if rowExact {
+            guard !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
+                (2 ... 8).contains(x.dim(1)),
+                jangAllowsRawQuantizedProjection(projection),
+                type(of: projection) == QuantizedLinear.self,
+                let q = projection as? QuantizedLinear,
+                q.mode == .affine, q.weight.ndim == 2
+            else { return nil }
+            let rows = x.dim(1)
+            let wSlice = q.weight[range]
+            let sSlice = q.scales[range]
+            let bSlice = q.biases?[range]
+            func batched(_ input: MLXArray) -> MLXArray {
+                quantizedMM(
+                    input.reshaped(input.dim(0), 1, input.dim(-1)), wSlice[.newAxis],
+                    scales: sSlice[.newAxis], biases: bSlice.map { $0[.newAxis] },
+                    transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode
+                ).reshaped(input.dim(0), -1)
+            }
+            let flat = x.reshaped(rows, x.dim(-1))
+            let maxChunk = RowExactAffineQMV.launchRows(bits: q.bits)
+            let y: MLXArray
+            if rows <= maxChunk {
+                y = RowExactAffineQMV.project(
+                    flat, weight: wSlice, scales: sSlice, biases: bSlice,
+                    groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(flat)
+            } else {
+                var chunks: [MLXArray] = []
+                chunks.reserveCapacity((rows + maxChunk - 1) / maxChunk)
+                for start in stride(from: 0, to: rows, by: maxChunk) {
+                    let end = min(start + maxChunk, rows)
+                    let slice = flat[start ..< end]
+                    let chunkY = end - start == 1
+                        ? batched(slice)
+                        : (RowExactAffineQMV.project(
+                            slice, weight: wSlice, scales: sSlice, biases: bSlice,
+                            groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(slice))
+                    chunks.append(chunkY)
+                }
+                y = concatenated(chunks, axis: 0)
+            }
+            let typed = y.dtype == x.dtype ? y : y.asType(x.dtype)
+            return typed.reshaped(1, rows, -1)
+        }
         if let lane = projection as? LaneQuantizedLinear {
             guard !lane.laneTiled else { return nil }
             if let fast = lane.callRowSlice(x, range: range, sharedXSum: sharedXSum) {
@@ -3775,7 +4220,6 @@ private final class Qwen4ExpAttention: Module {
         let gated: MLXArray
         #if canImport(Metal)
         if B == 1, !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
-            !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
             Device.defaultDevice().deviceType == .gpu,
             (attended.dtype == .bfloat16 || attended.dtype == .float16),
             gate.dtype == attended.dtype,
@@ -4063,8 +4507,8 @@ private final class Qwen4ExpMTPZeroCenteredRMSNorm: Module {
         if let groupSize {
             inputF32 = inputF32.reshaped(Array(input.shape.dropLast()) + [-1, groupSize])
         }
-        let variance = (inputF32 * inputF32).mean(axis: -1, keepDims: true)
-        let normalized = (inputF32 * rsqrt(variance + eps)).reshaped(input.shape)
+        let normalized = MLXFast.rmsNorm(inputF32, weight: MLXArray.mlxNone, eps: eps)
+            .reshaped(input.shape)
         return (normalized * (1 + weight.asType(.float32))).asType(input.dtype)
     }
 }
@@ -5167,6 +5611,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
     }
 
+    public func nativeMTPPrime(
+        hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache]
+    ) {
+        guard let mtp else { return }
+        _ = mtp.preMixerHidden(
+            hiddenStates: hiddenStates, nextTokenIds: nextTokenIds,
+            embedding: textModel.embedding, cache: cache)
+    }
+
     public func nativeMTPForward(
         hiddenStates: MLXArray, nextTokenIds: MLXArray, cache: [KVCache]?
     ) -> NativeMTPForwardResult {
@@ -5176,17 +5629,22 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let preMixer = mtp.preMixerHidden(
             hiddenStates: hiddenStates, nextTokenIds: nextTokenIds,
             embedding: textModel.embedding, cache: cache)
+        // Callers (`makeDrafts`) only sample from the last row's logits; slicing before
+        // `mtp.mixed` and `lm_head` avoids projecting `accepted` already-confirmed rows
+        // through the 4-stream mixer and 248K vocabulary head.
+        let lastPreMixer = preMixer.dim(1) > 1 ? preMixer[0..., (-1)..., 0...] : preMixer
         // DRAFT projection: the proposal head (when installed) replaces the
         // full head HERE and nowhere else. Draft logits only choose which
         // tokens get proposed; the verify forwards above project with the
         // checkpoint head, so acceptance can shift but outputs cannot.
-        let mixed = mtp.mixed(preMixer)
+        let mixed = mtp.mixed(lastPreMixer)
         let logits: MLXArray
         if let proposalHead {
             let raw = proposalHead(mixed)
             logits =
                 config.declaredComputeDType.map { raw.dtype == $0 ? raw : raw.asType($0) } ?? raw
-        } else if mixed.dim(1) >= 4, let scope = NativeMTPDraftVocabScope.current,
+        } else if RuntimeEnvironment.value("VMLX_QWEN4_MTP_DRAFT_VOCAB_SUBSET") != "0",
+            let scope = NativeMTPDraftVocabScope.current,
             let subset = projectToDraftSubsetLogits(
                 mixed, prefixCount: scope.prefixCount, suffixStart: scope.suffixStart)
         {

@@ -1404,6 +1404,19 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
             hiddenStates: hidden)
     }
 
+    public func nativeMTPPrime(
+        hiddenStates: MLXArray,
+        nextTokenIds: MLXArray,
+        cache: [KVCache]
+    ) {
+        guard let mtp else { return }
+        _ = mtp.preNormHidden(
+            hiddenStates: hiddenStates,
+            nextTokenIds: nextTokenIds,
+            embedTokens: model.embedTokens,
+            cache: cache)
+    }
+
     public func nativeMTPForward(
         hiddenStates: MLXArray,
         nextTokenIds: MLXArray,
@@ -1425,7 +1438,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
                 seconds: Date.timeIntervalSinceReferenceDate - blockStart)
 
             let headStart = Date.timeIntervalSinceReferenceDate
-            let logits = projectToLogits(mtp.norm(hidden))
+            let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
+            let logits = projectToLogits(mtp.norm(lastHidden))
             MLX.eval(logits)
             NativeMTPPhaseDiagnostics.record(
                 "llm_mtp_lm_head",
@@ -1437,8 +1451,9 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
             nextTokenIds: nextTokenIds,
             embedTokens: model.embedTokens,
             cache: cache)
+        let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
         return NativeMTPForwardResult(
-            logits: projectToLogits(mtp.norm(hidden)),
+            logits: projectToLogits(mtp.norm(lastHidden)),
             hiddenStates: hidden)
     }
 
@@ -1658,6 +1673,17 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, HiddenStat
         cache: [KVCache]?
     ) -> NativeMTPForwardResult {
         languageModel.nativeBackboneMTPVerifyForward(inputs, cache: cache)
+    }
+
+    public func nativeMTPPrime(
+        hiddenStates: MLXArray,
+        nextTokenIds: MLXArray,
+        cache: [KVCache]
+    ) {
+        languageModel.nativeMTPPrime(
+            hiddenStates: hiddenStates,
+            nextTokenIds: nextTokenIds,
+            cache: cache)
     }
 
     public func nativeMTPForward(
