@@ -493,14 +493,44 @@ public struct LoadBundleFacts: Sendable, Equatable {
         return facts
     }
 
+    private struct CachedNGramKey: Hashable {
+        let path: String
+        let fingerprint: String
+    }
+    private static let ngramCacheLock = NSLock()
+    private nonisolated(unsafe) static var ngramBytesCache: [CachedNGramKey: UInt64] = [:]
+
     /// Inspect every shard through the shared catalog/runtime span contract. Any unreadable or
     /// inconsistent header makes the bundle's SSD discount unknown, retaining all bytes as weights.
     static func ngramTableBytes(bundleURL url: URL) -> UInt64 {
         guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles])
         else { return 0 }
+        let shards = entries
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !shards.isEmpty else { return 0 }
+
+        var fpParts: [String] = []
+        fpParts.reserveCapacity(shards.count)
+        for shard in shards {
+            let rv = try? shard.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = rv?.fileSize ?? -1
+            let mt = rv?.contentModificationDate?.timeIntervalSince1970 ?? -1
+            fpParts.append("\(shard.lastPathComponent):\(sz):\(mt)")
+        }
+        let cacheKey = CachedNGramKey(path: url.standardizedFileURL.path, fingerprint: fpParts.joined(separator: "|"))
+        ngramCacheLock.lock()
+        if let cached = ngramBytesCache[cacheKey] {
+            ngramCacheLock.unlock()
+            return cached
+        }
+        ngramCacheLock.unlock()
+
         var total: UInt64 = 0
-        for entry in entries where entry.pathExtension == "safetensors" {
+        for entry in shards {
             guard let handle = try? FileHandle(forReadingFrom: entry) else { return 0 }
             defer { try? handle.close() }
             guard let lengthData = try? handle.read(upToCount: 8), lengthData.count == 8 else { return 0 }
@@ -517,6 +547,10 @@ public struct LoadBundleFacts: Sendable, Equatable {
             guard !sum.overflow else { return 0 }
             total = sum.partialValue
         }
+        ngramCacheLock.lock()
+        if ngramBytesCache.count > 64 { ngramBytesCache.removeAll() }
+        ngramBytesCache[cacheKey] = total
+        ngramCacheLock.unlock()
         return total
     }
 

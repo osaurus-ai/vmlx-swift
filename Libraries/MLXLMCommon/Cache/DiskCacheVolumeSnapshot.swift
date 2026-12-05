@@ -110,15 +110,25 @@ public struct DiskCacheVolumeSnapshot: Equatable, Sendable {
         guard let kv = read("SELECT \(aggregate) FROM cache_entries"),
             let hasLegacy = read(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='legacy_companions'"
+            ),
+            let hasBlocks = read(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='kv_blocks'"
             )
         else { return nil }
-        guard hasLegacy > 0 else { return kv }
+        var total = kv
+        if hasBlocks > 0 {
+            guard let blockBytes = read("SELECT TOTAL(MAX(CAST(file_size AS INTEGER), 0)) FROM kv_blocks") else {
+                return nil
+            }
+            total = IndexedBytes.sum(total, blockBytes)
+        }
+        guard hasLegacy > 0 else { return total }
         guard
             let legacy = read("SELECT TOTAL(MAX(CAST(bytes AS INTEGER), 0)) FROM legacy_companions")
         else {
             return nil
         }
-        return IndexedBytes.sum(kv, legacy)
+        return IndexedBytes.sum(total, legacy)
     }
 }
 
