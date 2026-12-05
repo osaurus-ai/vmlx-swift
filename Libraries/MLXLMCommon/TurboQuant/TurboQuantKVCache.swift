@@ -506,6 +506,13 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         switch mask {
         case .none, .causal:
             break
+        case .array:
+            guard let treeScope = DFlash2TreeScope.current,
+                queries.ndim == 4,
+                queries.dim(0) == 1,
+                queries.dim(2) == treeScope.plan.rows,
+                queries.dim(2) <= 16
+            else { return false }
         default:
             return false
         }
@@ -535,6 +542,14 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
+        let windowBits: MLXArray? = {
+            if case .array = mask, let treeScope = DFlash2TreeScope.current,
+                queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
+            {
+                return treeScope.multiRowWindowBits
+            }
+            return nil
+        }()
         appendWindowTokens(keys: keys, values: values)
         return TurboQuantFlashAttention.attend(
             queries: queries,
@@ -546,7 +561,8 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
             windowValues: windowValues,
             windowLength: windowOffset,
             scale: scale,
-            mask: mask)
+            mask: mask,
+            windowBits: windowBits)
     }
 
     /// O(1) scatter-append into the compact float-only decode window (`windowKeys`/`windowValues`).

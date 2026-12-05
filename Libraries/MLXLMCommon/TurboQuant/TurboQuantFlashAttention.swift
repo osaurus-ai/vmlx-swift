@@ -70,6 +70,7 @@ public enum TurboQuantFlashAttention {
     #if canImport(Metal)
         private static let dummyLock = NSLock()
         private nonisolated(unsafe) static var dummyCache: [String: MLXArray] = [:]
+        private nonisolated(unsafe) static let dummyWinBits = MLXArray([UInt32(0)])
 
         /// Tiny [1, 1, 1, D] placeholder for absent optional float regions (`sink`, `tail`, `window`)
         /// whose runtime length in `meta` is 0 (never dereferenced by the kernel).
@@ -83,7 +84,7 @@ public enum TurboQuantFlashAttention {
             return arr
         }
 
-        // Unified `meta` layout (13 Int32 values, shared across all 3 kernels — 1 host buffer per layer):
+        // Unified `meta` layout (14 Int32 values, shared across all 3 kernels — 1 host buffer per layer):
         //  [0] B
         //  [1] H_q
         //  [2] H_kv
@@ -97,6 +98,7 @@ public enum TurboQuantFlashAttention {
         // [10] causal_base_win
         // [11] total_q
         // [12] scale_bits (as_type<float>(meta[12]))
+        // [13] has_win_bits (1 when `win_bits[l_idx]` bitmask governs window tokens >= causal_base_win)
 
         private static let sharedHeader = """
             template <int E>
@@ -553,6 +555,7 @@ public enum TurboQuantFlashAttention {
             const int is_causal = meta[9];
             const int causal_base_win = meta[10];
             const float scale = as_type<float>(meta[12]);
+            const int has_win_bits = meta[13];
 
             const int gqa = H_q / H_kv;
             const int P = gqa * L;
@@ -682,8 +685,12 @@ public enum TurboQuantFlashAttention {
                 }
             }
 
-            // Step 4c: Exact post-compression decode window [0, win_limit).
-            const int win_limit = (is_causal != 0) ? min(win_len, causal_base_win + l_idx + 1) : win_len;
+            // Step 4c: Exact post-compression decode window [0, win_limit), supporting both
+            // causal chains and DFlash2 speculative tree visibility bitmasks (`has_win_bits != 0`).
+            const int win_limit = (has_win_bits != 0)
+                ? win_len
+                : ((is_causal != 0) ? min(win_len, causal_base_win + l_idx + 1) : win_len);
+            const uint row_win_bits = (has_win_bits != 0) ? win_bits[l_idx] : 0u;
             if (win_limit > 0) {
                 const size_t wk_base = (size_t)b * wk_strides[0] + (size_t)hkv * wk_strides[1]
                     + (size_t)(lane * E) * wk_strides[3];
@@ -694,6 +701,12 @@ public enum TurboQuantFlashAttention {
                 const size_t wv_rstride = wv_strides[2];
                 const size_t wv_dstride = wv_strides[3];
                 for (int t = 0; t < win_limit; t++) {
+                    if (has_win_bits != 0 && t >= causal_base_win) {
+                        const uint bit_idx = uint(t - causal_base_win);
+                        if (bit_idx >= 32u || ((row_win_bits & (1u << bit_idx)) == 0u)) {
+                            continue;
+                        }
+                    }
                     const size_t ko = wk_base + (size_t)t * wk_rstride;
                     float dot = 0.0f;
                     _Pragma("clang loop unroll(full)")
@@ -749,11 +762,11 @@ public enum TurboQuantFlashAttention {
             ensureRowContiguous: false)
 
         private static let pass2AndExactMergeKernel = MLXFast.metalKernel(
-            name: "vmlx_tq_flash_pass2_merge_v4",
+            name: "vmlx_tq_flash_pass2_merge_v5",
             inputNames: [
                 "pm", "pl", "pacc", "v_signs", "q",
                 "sk", "sv", "tk", "tv", "wk", "wv",
-                "meta",
+                "win_bits", "meta",
             ],
             outputNames: ["out"],
             source: pass2AndExactMergeSource,
@@ -785,7 +798,8 @@ public enum TurboQuantFlashAttention {
         windowValues: MLXArray?,
         windowLength: Int,
         scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        windowBits: MLXArray? = nil
     ) -> MLXArray {
         #if canImport(Metal)
             servedCalls += 1
@@ -796,6 +810,7 @@ public enum TurboQuantFlashAttention {
             }()
 
             if LTotal > 16 {
+                precondition(windowBits == nil, "TurboQuantFlashAttention windowBits requires L <= 16")
                 var chunks: [MLXArray] = []
                 chunks.reserveCapacity((LTotal + 15) / 16)
                 var start = 0
@@ -815,7 +830,8 @@ public enum TurboQuantFlashAttention {
                             windowLength: windowLength,
                             causalBaseWin: causalBaseWin,
                             scale: scale,
-                            isCausal: isCausal))
+                            isCausal: isCausal,
+                            windowBits: nil))
                     start = end
                 }
                 return concatenated(chunks, axis: 2)
@@ -832,7 +848,8 @@ public enum TurboQuantFlashAttention {
                 windowLength: windowLength,
                 causalBaseWin: windowLength - LTotal,
                 scale: scale,
-                isCausal: isCausal)
+                isCausal: isCausal,
+                windowBits: windowBits)
         #else
             fatalError("TurboQuantFlashAttention.attend requires Metal")
         #endif
@@ -850,7 +867,8 @@ public enum TurboQuantFlashAttention {
             windowLength: Int,
             causalBaseWin: Int,
             scale: Float,
-            isCausal: Int32
+            isCausal: Int32,
+            windowBits: MLXArray?
         ) -> MLXArray {
             let B = queries.dim(0)
             let nQHeads = queries.dim(1)
@@ -873,10 +891,12 @@ public enum TurboQuantFlashAttention {
 
             let sinkLen = encodedKeys.sinkCount
             let tailLen = encodedKeys.tailCount
+            let hasWinBits: Int32 = windowBits != nil ? 1 : 0
             let meta = MLXArray([
                 Int32(B), Int32(nQHeads), Int32(nKVHeads), Int32(L), Int32(tMid),
                 Int32(nblk), Int32(sinkLen), Int32(tailLen), Int32(windowLength),
                 isCausal, Int32(causalBaseWin), Int32(totalQ), Int32(bitPattern: scale.bitPattern),
+                hasWinBits,
             ])
 
             // 1) Multi-SG L1-shared Hadamard rotation + FP16 QJL projection in ONE kernel.
@@ -943,11 +963,12 @@ public enum TurboQuantFlashAttention {
                 wv = dummy
             }
 
+            let winBitsBuf = windowBits ?? dummyWinBits
             let p2 = pass2AndExactMergeKernel(
                 [
                     p1[0], p1[1], p1[2], valueState.rotationSigns, queries,
                     sk, sv, tk, tv, wk, wv,
-                    meta,
+                    winBitsBuf, meta,
                 ],
                 template: [("T", qDType), ("D", D)],
                 grid: (B * nKVHeads * tgThreads, pairGroups, 1),
