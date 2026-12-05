@@ -138,6 +138,17 @@ public func attentionWithCacheUpdate(
             bits: quantizedKVCache.bits,
             mode: quantizedKVCache.mode
         )
+    } else if let tqCache = cache as? TurboQuantKVCache,
+        !(cache is CompilableTurboQuantKVCache),
+        tqCache.canAttendDirectly(queries: queries, keys: keys, values: values, mask: mask)
+    {
+        return tqCache.attendDirectly(
+            queries: queries,
+            keys: keys,
+            values: values,
+            scale: scale,
+            mask: mask
+        )
     } else {
         let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
 

@@ -56,6 +56,10 @@ import MLXNN
 /// from the parent — the subclass works in-place on the same storage.
 public final class CompilableTurboQuantKVCache: TurboQuantKVCache, @unchecked Sendable {
 
+    /// Compiled decode traces require a fixed-size unified float buffer; opt out of direct
+    /// compressed storage without unified buffers.
+    public override var prefersDirectCompressedStorage: Bool { false }
+
     /// Position of the next window write, as `MLXArray[1] int32`. Starts
     /// at 0 after promotion; advances by `newTokens` per `update` call.
     public var writePosArray: MLXArray
