@@ -191,6 +191,9 @@ enum DiskCacheIndexSchema {
                 db,
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='\(metaTableName)'")
             if meta == 0, !exec(db, metaTableStatement) { return lastError(db) }
+            for stmt in blockDedupStatements {
+                if !exec(db, stmt) { return lastError(db) }
+            }
             return nil
         }
     }
@@ -202,6 +205,27 @@ enum DiskCacheIndexSchema {
     static let metaTableName = "cache_meta"
     static let metaTableStatement =
         "CREATE TABLE IF NOT EXISTS \(metaTableName) (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+
+    /// Additive tables for 4K-token content-addressed KV block deduplication (`DiskCacheBlockStore`).
+    /// Older builds neither read nor mind these tables, keeping `user_version == 2` untouched.
+    static let blockDedupStatements: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS kv_blocks (
+            block_hash TEXT PRIMARY KEY,
+            file_size INTEGER NOT NULL,
+            created_at REAL DEFAULT (julianday('now'))
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS kv_block_refs (
+            entry_hash TEXT NOT NULL,
+            block_hash TEXT NOT NULL,
+            block_index INTEGER NOT NULL,
+            PRIMARY KEY (entry_hash, block_index)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_kv_block_refs_block ON kv_block_refs(block_hash)",
+    ]
 
     /// Optional v2 capability, not a new entry kind or schema version. Older
     /// readers may evict these ordinary rows and can still write their usual

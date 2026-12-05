@@ -189,6 +189,12 @@ public final class BatchKVCache: BaseKVCache {
     /// on Gemma-3/4 SWA, Mistral-4, MiMoV2Flash, BaichuanM1, and any
     /// other sliding-window family under the batch engine. See
     /// `GEMMA4-SLIDING-WINDOW-CRASH.md` in this directory.
+    /// Synchronize `offsetArray` and scalar `offset` after a caller updates `slotCaches` directly.
+    public func syncOffsetsFromSlots() {
+        self.offsetArray = MLXArray(slotCaches.map { Int32($0.offset) })
+        self.offset = slotCaches.map(\.offset).max() ?? 0
+    }
+
     /// Whether every wrapped slot supports zero-copy per-slot `L == 1` decode attention
     /// (bounded/trimmed storage without full-buffer masking).
     public var supportsZeroCopyDecode: Bool {

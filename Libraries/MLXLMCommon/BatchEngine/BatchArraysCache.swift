@@ -49,6 +49,10 @@ public final class BatchArraysCache: MambaCache {
     /// Number of state slots in the wrapped per-sequence cache.
     private let numSlots: Int
 
+    /// Number of persistent state slots merged/split across the batch (excluding request-local
+    /// staged verify scratch slots on hybrid PLE+GDN caches such as `Qwen4Exp`).
+    private let mergedSlotCount: Int
+
     /// Per-sequence position offsets as `[B]`.
     ///
     /// Ling/Bailing linear attention applies RoPE before recurrent state update.
@@ -66,18 +70,22 @@ public final class BatchArraysCache: MambaCache {
         precondition(
             slotCaches.allSatisfy { $0.slotCount == numSlots },
             "BatchArraysCache requires all slot caches to have the same slot count")
+        let persistentSlots = (slotCaches[0] as? MambaCache)?.persistentSlotCount ?? numSlots
         precondition(
-            numSlots <= 2,
-            "BatchArraysCache currently supports ArraysCache/MambaCache layouts with at most 2 slots")
+            slotCaches.allSatisfy {
+                (($0 as? MambaCache)?.persistentSlotCount ?? $0.slotCount) == persistentSlots
+            },
+            "BatchArraysCache requires all slot caches to have the same persistent slot count")
         self.slotCaches = slotCaches
         self.batchSize = slotCaches.count
         self.numSlots = numSlots
+        self.mergedSlotCount = persistentSlots
         self.offsets = slotCaches.map(\.offset)
         self.offsetArray = MLXArray(offsets.map { Int32($0) })
 
-        super.init()
+        super.init(slots: numSlots, persistentSlotCount: persistentSlots)
 
-        // Merge states: concatenate each slot along batch dim 0
+        // Merge states: concatenate each persistent slot along batch dim 0
         mergeStates()
 
         // Use max offset across sequences for scalar compatibility only.
@@ -86,7 +94,7 @@ public final class BatchArraysCache: MambaCache {
 
     /// Merge per-sequence states into batched states.
     private func mergeStates() {
-        for i in 0 ..< numSlots {
+        for i in 0 ..< mergedSlotCount {
             let states = slotCaches.compactMap { $0[i] }
             if !states.isEmpty && states.count == batchSize {
                 // All sequences have state for this slot — concatenate along batch dim
@@ -94,6 +102,22 @@ public final class BatchArraysCache: MambaCache {
             }
             // If some sequences have nil state (first step), leave as nil —
             // the model will initialize it from the input shape
+        }
+        // Preserve host-side PLE history mirrors when every slot carries one,
+        // avoiding synchronous GPU->CPU `asArray` readbacks during B>1 decode.
+        if mergedSlotCount > 2 {
+            let mambas = slotCaches.compactMap { $0 as? MambaCache }
+            if mambas.count == batchSize {
+                let hosts = mambas.compactMap(\.pleHostHistory)
+                if hosts.count == batchSize, let firstCount = hosts.first?.count,
+                    firstCount > 0, hosts.allSatisfy({ $0.count == firstCount })
+                {
+                    var mergedHost: [Int32] = []
+                    mergedHost.reserveCapacity(batchSize * firstCount)
+                    for h in hosts { mergedHost.append(contentsOf: h) }
+                    self.pleHostHistory = mergedHost
+                }
+            }
         }
     }
 
@@ -113,10 +137,22 @@ public final class BatchArraysCache: MambaCache {
             offsetArray = MLXArray(offsets.map { Int32($0) })
         }
 
-        for i in 0 ..< numSlots {
+        let mergedPLEHost = self.pleHostHistory
+        let pleStride =
+            (mergedPLEHost != nil && batchSize > 0 && mergedPLEHost!.count.isMultiple(of: batchSize))
+            ? (mergedPLEHost!.count / batchSize) : 0
+
+        for i in 0 ..< mergedSlotCount {
             guard let merged = self[i] else { continue }
             for (j, slotCache) in slotCaches.enumerated() {
-                slotCache[i] = merged[j ..< j + 1]
+                if i == 2, pleStride > 0, let host = mergedPLEHost, let mamba = slotCache as? MambaCache {
+                    let start = j * pleStride
+                    mamba.setPLEHistory(
+                        merged[j ..< j + 1],
+                        hostValues: Array(host[start ..< (start + pleStride)]))
+                } else {
+                    slotCache[i] = merged[j ..< j + 1]
+                }
                 slotCache.offset = offsets[j]
             }
         }

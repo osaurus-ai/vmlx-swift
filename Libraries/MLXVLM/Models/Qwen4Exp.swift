@@ -3207,6 +3207,95 @@ private final class Qwen4ExpQSAIndexer: Module {
             allowSparseBlocks: linearSparseBlocks)
     }
 
+    /// Batched `S == 1` QSA indexer selection across `B` independent `QSAKVCache` slots.
+    ///
+    /// Projects `index_qk_proj` once across `[B, 1, D]` (using the 1/5th key-only slice whenever
+    /// every slot stays within `indexerBudget`), updates each slot's `QSAKVCache.indexerKeys`
+    /// in place, and computes per-slot sparse `selectedIndices` (`nil` for slots within budget).
+    func selectBatchedDecode(_ x: MLXArray, slotCaches: [QSAKVCache]) -> [MLXArray?] {
+        let B = x.dim(0)
+        precondition(B == slotCaches.count && x.dim(1) == 1)
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        let keyEnd = keyStart + extras.indexerHeadDim
+        let anyNeedsQueries = slotCaches.contains { ($0.offset + 1) > extras.indexerBudget }
+
+        if !anyNeedsQueries && Qwen4ExpQSARuntime.shortKeyOnly,
+            let rawKeys = projectKeyRowsOnly(x, range: keyStart ..< keyEnd, sharedXSum: nil)
+        {
+            for b in 0 ..< B {
+                _ = slotCaches[b].updateIndexerKeys(rawKeys[b ..< (b + 1)])
+            }
+            return [MLXArray?](repeating: nil, count: B)
+        }
+
+        let qk = qwen4ExpProjection(projection, x)
+        let split = MLX.split(qk, indices: [keyStart], axis: -1)
+        let allRawQueries = split[0]
+        let allRawKeys = split[1]
+
+        let ratio = extras.indexerCompressRatio
+        let blockTopK = extras.indexerBudget / ratio
+        var selections = [MLXArray?](repeating: nil, count: B)
+
+        for b in 0 ..< B {
+            let slotCache = slotCaches[b]
+            let slotPast = slotCache.offset
+            let allKeys = slotCache.updateIndexerKeys(allRawKeys[b ..< (b + 1)])
+            let total = allKeys.dim(1)
+            guard total > extras.indexerBudget else { continue }
+            let blocks = total / ratio
+            guard blocks > 0 else { continue }
+
+            func processSlotBlocks(_ range: Range<Int>) -> MLXArray {
+                var chunk = allKeys[0..., (range.lowerBound * ratio) ..< (range.upperBound * ratio), 0...]
+                    .reshaped(1, range.count, ratio, extras.indexerHeadDim)
+                    .asType(.float32).mean(axis: 2).asType(allKeys.dtype)
+                chunk = kNorm(chunk)
+                let chunk4 = expandedDimensions(chunk, axis: 1)
+                let positions = MLXArray(stride(
+                    from: range.lowerBound * ratio, to: range.upperBound * ratio,
+                    by: ratio)).asType(.int32).reshaped(1, range.count)
+                let (kCos, kSin) = rotary(x: chunk4, positionIds: positions)
+                return Qwen35Language.applyMultimodalRotaryPosEmb(
+                    q: chunk4, k: chunk4, cos: kCos, sin: kSin).0[0..., 0, 0..., 0...]
+            }
+
+            let pooled: MLXArray
+            if Qwen4ExpQSARuntime.poolCache {
+                if slotCache.derivedPooledBlockCount > blocks { slotCache.dropDerivedPooledBlocks() }
+                var have = slotCache.derivedPooledBlockCount
+                let blockChunk = 16_384
+                while blocks > have {
+                    let end = min(blocks, have + blockChunk)
+                    let fresh = processSlotBlocks(have ..< end)
+                    slotCache.appendDerivedPooledBlocks(fresh, compressRatio: ratio)
+                    if end < blocks { MLX.eval(slotCache.derivedPooledBlocks!) }
+                    have = end
+                }
+                pooled = slotCache.derivedPooledBlocks![0..., ..<blocks, 0...]
+            } else {
+                pooled = processSlotBlocks(0 ..< blocks)
+            }
+
+            var slotQuery = qNorm(
+                allRawQueries[b ..< (b + 1)].reshaped(1, 1, extras.indexerNHeads, extras.indexerHeadDim)
+            ).transposed(0, 2, 1, 3)
+            let qPos = MLXArray([Int32(slotPast)]).reshaped(1, 1)
+            let (qCos, qSin) = rotary(x: slotQuery, positionIds: qPos)
+            slotQuery = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: slotQuery, k: slotQuery, cos: qCos, sin: qSin).0
+
+            if case .indices(let idx)? = Qwen4ExpQSA.select(
+                query: slotQuery, pooledKeys: expandedDimensions(pooled, axis: 1),
+                pastLen: slotPast, compressRatio: ratio, blockTopK: blockTopK,
+                keyLen: total, allowSparseBlocks: false)
+            {
+                selections[b] = idx
+            }
+        }
+        return selections
+    }
+
     /// Project only `range` (`[512 ..< 640]`, key rows) of `index_qk_proj` via zero-copy row slice.
     private func projectKeyRowsOnly(
         _ x: MLXArray, range: Range<Int>, sharedXSum: LaneQMM.SharedXSum?
@@ -3349,18 +3438,73 @@ private final class Qwen4ExpAttention: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, cache: QSAKVCache?,
+        _ x: MLXArray, cache: KVCache?,
         positionIds explicitPositions: MLXArray? = nil,
         positionOffset: Int = 0,
+        perSlotPositionOffsets: [Int]? = nil,
         rotaryContext: Qwen4ExpRotaryContext? = nil
     ) -> MLXArray {
         let B = x.dim(0), S = x.dim(1)
+        let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
+        // Batched S == 1 continuous-batching path: project Q/K/V and indexer weights once across B
+        // concurrent sequences, then apply exact per-slot RoPE (with per-slot media deltas), zero-copy
+        // QSAKVCache updates, and per-slot sparse/dense unmasked SDPA.
+        if B > 1, S == 1, let batchCache = cache as? BatchKVCache,
+            batchCache.batchSize == B,
+            batchCache.slotCaches.allSatisfy({ $0 is QSAKVCache })
+        {
+            let qsaSlots = batchCache.slotCaches.map { $0 as! QSAKVCache }
+            let slotSelections = indexer.selectBatchedDecode(x, slotCaches: qsaSlots)
+            let rawQueryGate = qwen4ExpProjection(qProj, x)
+            let qg = rawQueryGate.reshaped(B, 1, text.attentionHeads, headDim * 2)
+                .split(parts: 2, axis: -1)
+            let allQueries = qNorm(qg[0]).transposed(0, 2, 1, 3)
+            let gate = qg[1].reshaped(B, 1, -1)
+            let rawKey = qwen4ExpProjection(kProj, x)
+            let allKeys = kNorm(rawKey.reshaped(B, 1, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
+            let rawValue = qwen4ExpProjection(vProj, x)
+            let allValues = rawValue.reshaped(B, 1, text.kvHeads, headDim).transposed(0, 2, 1, 3)
+
+            let rotDim = Int(Float(headDim) * text.partialRotaryFactor)
+            var slotAttended = [MLXArray]()
+            slotAttended.reserveCapacity(B)
+            for b in 0 ..< B {
+                let slotCache = qsaSlots[b]
+                let slotDelta = (perSlotPositionOffsets != nil && b < perSlotPositionOffsets!.count)
+                    ? perSlotPositionOffsets![b] : (slotCache.mediaPositionOffset ?? 0)
+                let ropeOffset = slotCache.offset + slotDelta
+                let qb = MLXFast.RoPE(
+                    allQueries[b ..< (b + 1)], dimensions: rotDim, traditional: false,
+                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+                let kb = MLXFast.RoPE(
+                    allKeys[b ..< (b + 1)], dimensions: rotDim, traditional: false,
+                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+                let vb = allValues[b ..< (b + 1)]
+                let (cachedK, cachedV) = slotCache.update(keys: kb, values: vb)
+                if let selectedIndices = slotSelections[b] {
+                    let gatheredK = cachedK[0..., 0..., selectedIndices, 0...]
+                    let gatheredV = cachedV[0..., 0..., selectedIndices, 0...]
+                    slotAttended.append(MLXFast.scaledDotProductAttention(
+                        queries: qb, keys: gatheredK, values: gatheredV,
+                        scale: scale, mask: .none))
+                } else {
+                    slotAttended.append(MLXFast.scaledDotProductAttention(
+                        queries: qb, keys: cachedK, values: cachedV,
+                        scale: scale, mask: .none))
+                }
+            }
+            batchCache.syncOffsetsFromSlots()
+            let attended = concatenated(slotAttended, axis: 0)
+            let output = attended.transposed(0, 2, 1, 3).reshaped(B, 1, -1)
+            let gated = (output * sigmoid(gate)).asType(x.dtype)
+            return qwen4ExpProjection(oProj, gated)
+        }
+        let cache = cache as? QSAKVCache
         let past = cache?.offset ?? 0
         let useSharedXSum = !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
             && !CompiledDecodeTrace.isActive && x.dtype == .bfloat16 && S >= 4
             && (qProj is LaneQuantizedLinear)
         let sharedXSum = useSharedXSum ? LaneQMM.computeSharedXSum(x, group: 64) : nil
-        let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
         let cacheKVIsBF16 = cache.map {
             (type(of: $0) == QSAKVCache.self || type(of: $0) == KVCacheSimple.self)
                 && ($0.state.first?.dtype ?? x.dtype) == .bfloat16
@@ -3708,6 +3852,7 @@ private final class Qwen4ExpDecoderLayer: Module {
         recordPrefixCommitStates: Bool = false,
         positionIds: MLXArray? = nil,
         positionOffset: Int = 0,
+        perSlotPositionOffsets: [Int]? = nil,
         rotaryContext: Qwen4ExpRotaryContext? = nil,
         fuseGDNQKNorm: Bool = false,
         fuseHCCombineNorm: Bool = false,
@@ -3754,8 +3899,9 @@ private final class Qwen4ExpDecoderLayer: Module {
                         recordPrefixCommitStates: recordPrefixCommitStates,
                         fuseQKNormalization: fuseGDNQKNorm)
                     : attention!(
-                        attentionMix.0, cache: cache as? QSAKVCache,
+                        attentionMix.0, cache: cache,
                         positionIds: positionIds, positionOffset: positionOffset,
+                        perSlotPositionOffsets: perSlotPositionOffsets,
                         rotaryContext: rotaryContext)
                 return (result, [result])
             }
@@ -3809,8 +3955,9 @@ private final class Qwen4ExpDecoderLayer: Module {
                 recordPrefixCommitStates: recordPrefixCommitStates,
                 fuseQKNormalization: fuseGDNQKNorm)
             : attention!(
-                attentionInput, cache: cache as? QSAKVCache,
+                attentionInput, cache: cache,
                 positionIds: positionIds, positionOffset: positionOffset,
+                perSlotPositionOffsets: perSlotPositionOffsets,
                 rotaryContext: rotaryContext)
         let preparedMLP = fuseHCCombineNorm
             ? mlpResidual.combineAndNormalize(hyper, block: attentionOutput, injection: inject!)
@@ -4114,6 +4261,14 @@ private final class Qwen4ExpTextModel: Module {
         if !captureLayerIDs.isEmpty { captured.reserveCapacity(captureLayerIDs.count) }
         hidden = tiled(hidden, repetitions: [1, 1, config.extras.hcCount])
         var normalizedNext: MLXArray?
+        let perSlotPositionOffsets: [Int]? = {
+            guard inputIds.ndim == 2, inputIds.dim(0) > 1,
+                let firstBatchQSA = cache?.first(where: {
+                    ($0 as? BatchKVCache)?.slotCaches.first is QSAKVCache
+                }) as? BatchKVCache
+            else { return nil }
+            return firstBatchQSA.slotCaches.map { ($0 as? QSAKVCache)?.mediaPositionOffset ?? 0 }
+        }()
         for (index, layer) in layers.enumerated() {
             let nextMixer: Qwen4ExpGatedResidual? = index + 1 == layers.count
                 ? mixer : (layers[index + 1].ple == nil ? layers[index + 1].attentionResidual : nil)
@@ -4124,6 +4279,7 @@ private final class Qwen4ExpTextModel: Module {
                 recordPrefixCommitStates: recordPrefixCommitStates,
                 positionIds: positionIds,
                 positionOffset: positionOffset,
+                perSlotPositionOffsets: perSlotPositionOffsets,
                 rotaryContext: rotaryContext, fuseGDNQKNorm: fuseGDNQKNorm,
                 fuseHCCombineNorm: fuseHCCombineNorm,
                 normalizedInput: normalizedNext,
@@ -4233,10 +4389,14 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     /// (`preserve_thinking = true` by default). Persisting the post-tool-call SSD checkpoint lets
     /// tool-response turns restore past the generated thinking and tool call instead of re-prefilling.
     public var toolCallTurnStopTokenIds: Set<Int> { [248_046] }
-    /// QSA index selection and its path-dependent cache currently require a
-    /// single sequence. Keep concurrent requests queued until a B-wide QSA
-    /// cache/indexer contract is implemented and proven.
-    public var maximumSupportedDecodeBatchSize: Int? { 1 }
+    /// Runtime toggle for `B > 1` continuous batching on `Qwen4Exp` (`Allosaurus-125B`,
+    /// `Qwen4-35B`, `Qwen3.8-Flash-Next`). Opt-out via `VMLX_QWEN4_BATCH_DECODE=0`.
+    public static let batchDecodeEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_QWEN4_BATCH_DECODE"] != "0"
+
+    /// QSA and PLE/GDN caches now support batched `B > 1` decode via `BatchKVCache` (per-slot
+    /// zero-copy QSA selection & RoPE) and multi-slot `BatchArraysCache` (GDN + PLE history/conv).
+    public var maximumSupportedDecodeBatchSize: Int? { Self.batchDecodeEnabled ? nil : 1 }
 
     // Internal qualification controls/counter. No process-global mutation and
     // no claim that an enabled flag by itself proves the submission executed.

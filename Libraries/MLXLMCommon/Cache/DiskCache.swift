@@ -598,6 +598,115 @@ public final class DiskCache: @unchecked Sendable {
     /// an inherited file before it can take the fast path.
     private var validatedFiles: [String: ValidatedRecord] = [:]
 
+    /// Content-addressed KV block width in tokens for delta-only multi-turn SSD writes (default 4096).
+    public var blockDeduplicationTokens: Int = DiskCacheBlockStore.defaultBlockTokens
+    /// Number of immutable 4K-token KV blocks reused from disk without rewriting.
+    public private(set) var blockStoreHits: Int = 0
+    /// Number of new 4K-token KV blocks written to `<cacheDir>/blocks/`.
+    public private(set) var blockStoreWrites: Int = 0
+    /// Block hashes already validated on disk in this process.
+    private var validatedBlocks: Set<String> = []
+    private var blocksDir: URL {
+        cacheDir.appendingPathComponent(DiskCacheBlockStore.blocksDirectoryName, isDirectory: true)
+    }
+
+    private func _blockExistsAndValidLocked(blockHash: String, url: URL) -> Bool {
+        if validatedBlocks.contains(blockHash) {
+            if let fp = _fileFingerprint(url: url), fp.size > 0 { return true }
+            validatedBlocks.remove(blockHash)
+            return false
+        }
+        guard let fp = _fileFingerprint(url: url), fp.size > 0,
+              Self.isCompleteSafetensors(url: url)
+        else { return false }
+        validatedBlocks.insert(blockHash)
+        return true
+    }
+
+    private func _recordBlockRefsLocked(
+        entryHash: String,
+        allBlockHashes: [String],
+        writtenBlockSizes: [(hash: String, size: Int)]
+    ) {
+        for (bHash, _) in writtenBlockSizes {
+            validatedBlocks.insert(bHash)
+        }
+        guard db != nil, indexHasV2Columns else { return }
+        for (bHash, bSize) in writtenBlockSizes {
+            _runLocked(
+                "INSERT OR IGNORE INTO kv_blocks (block_hash, file_size) VALUES (?, ?)",
+                [.text(bHash), .int(Int64(bSize))])
+        }
+        _runLocked("DELETE FROM kv_block_refs WHERE entry_hash = ?", [.text(entryHash)])
+        for (idx, bHash) in allBlockHashes.enumerated() {
+            _runLocked(
+                "INSERT OR REPLACE INTO kv_block_refs (entry_hash, block_hash, block_index) VALUES (?, ?, ?)",
+                [.text(entryHash), .text(bHash), .int(Int64(idx))])
+        }
+    }
+
+    private func _releaseBlockRefsForEntryLocked(hash: String) {
+        guard db != nil, indexHasV2Columns else { return }
+        _runLocked("DELETE FROM kv_block_refs WHERE entry_hash = ?", [.text(hash)])
+        var orphaned: [String] = []
+        _queryLocked(
+            """
+            SELECT b.block_hash FROM kv_blocks b
+            LEFT JOIN kv_block_refs r ON b.block_hash = r.block_hash
+            WHERE r.block_hash IS NULL
+            """
+        ) { stmt in
+            if let ptr = sqlite3_column_text(stmt, 0) {
+                orphaned.append(String(cString: ptr))
+            }
+        }
+        for bHash in orphaned {
+            validatedBlocks.remove(bHash)
+            let bURL = blocksDir.appendingPathComponent("\(bHash).safetensors")
+            _ = Self.removeRegularFile(at: bURL)
+            _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(bHash)])
+        }
+    }
+
+    private func _blockPayloadBytesLocked() -> Int64 {
+        guard db != nil, indexHasV2Columns else { return 0 }
+        var bytes: Int64 = 0
+        _queryLocked("SELECT \(_usageSQLLocked("file_size")) FROM kv_blocks") { stmt in
+            bytes = _indexedBytesLocked(stmt, 0)
+        }
+        return bytes
+    }
+
+    private static func writeMissingBlocks(
+        _ missingBlocks: [DiskCacheBlockStore.BlockWriteSpec],
+        blocksDir: URL
+    ) throws -> (writtenBytes: Int, sizes: [(hash: String, size: Int)]) {
+        guard !missingBlocks.isEmpty else { return (0, []) }
+        try FileManager.default.createDirectory(at: blocksDir, withIntermediateDirectories: true)
+        var totalWritten = 0
+        var sizes: [(hash: String, size: Int)] = []
+        sizes.reserveCapacity(missingBlocks.count)
+        for spec in missingBlocks {
+            let bTmp = Self.temporaryURL(for: spec.url)
+            _ = Self.removeRegularFile(at: bTmp)
+            let n = try SafetensorsByteWriter.write(spec.tensors, metadata: ["format": "mlx"], to: bTmp)
+            guard Self.isCompleteSafetensors(url: bTmp) else {
+                _ = Self.removeRegularFile(at: bTmp)
+                throw DiskCacheIntegrityError.incompleteWrite(spec.url.lastPathComponent)
+            }
+            let code = Self.renameFile(from: bTmp, to: spec.url)
+            guard code == 0 else {
+                _ = Self.removeRegularFile(at: bTmp)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            let fSize =
+                (try? FileManager.default.attributesOfItem(atPath: spec.url.path))?[.size] as? Int ?? n
+            totalWritten += n
+            sizes.append((spec.hash, fSize))
+        }
+        return (totalWritten, sizes)
+    }
+
     // MARK: Write-behind (publish the store, persist in the background)
     //
     // A store used to write its file synchronously: the producer task (and so the next turn, which
@@ -1017,7 +1126,8 @@ public final class DiskCache: @unchecked Sendable {
     private func completeWriteBehind(
         hash: String, finalURL: URL, tensors: [SafetensorsByteWriter.Tensor], tokenCount: Int,
         replayChunkSize: Int?, enforceQuota: Bool,
-        layout: [String], geometry: RecurrentGeometry, enqueued: Date, entry: InflightWrite
+        layout: [String], geometry: RecurrentGeometry, enqueued: Date, entry: InflightWrite,
+        blockPlan: DiskCacheBlockStore.WritePlan? = nil
     ) -> String? {
         if let delay = writeDelayForTesting { Thread.sleep(forTimeInterval: delay) }
         let start = Date()
@@ -1040,7 +1150,22 @@ public final class DiskCache: @unchecked Sendable {
             case .notRegularFile, .failed:
                 throw DiskCacheIntegrityError.occupiedTemporaryName(tmp.lastPathComponent)
             }
-            let written = try SafetensorsByteWriter.write(tensors, metadata: ["format": "mlx"], to: tmp)
+            let written: Int
+            var writtenBlockSizes: [(hash: String, size: Int)] = []
+            if let blockPlan {
+                let blkOut = try Self.writeMissingBlocks(blockPlan.missingBlocks, blocksDir: blocksDir)
+                writtenBlockSizes = blkOut.sizes
+                let tailWritten = try SafetensorsByteWriter.write(
+                    blockPlan.tailTensors,
+                    metadata: [
+                        "format": "mlx",
+                        DiskCacheBlockStore.manifestMetadataKey: blockPlan.manifestJSON,
+                    ],
+                    to: tmp)
+                written = blkOut.writtenBytes + tailWritten
+            } else {
+                written = try SafetensorsByteWriter.write(tensors, metadata: ["format": "mlx"], to: tmp)
+            }
             Self.paceSimulatedWrite(bytes: written, since: start)
             guard Self.isCompleteSafetensors(url: tmp) else {
                 _ = Self.removeRegularFile(at: tmp)
@@ -1081,6 +1206,14 @@ public final class DiskCache: @unchecked Sendable {
                         failedIndexWrites += 1
                         outcome = "index-insert-failed"
                     } else {
+                        if let blockPlan {
+                            blockStoreHits += blockPlan.reusedBlockCount
+                            blockStoreWrites += blockPlan.missingBlocks.count
+                            _recordBlockRefsLocked(
+                                entryHash: hash,
+                                allBlockHashes: blockPlan.allBlockHashes,
+                                writtenBlockSizes: writtenBlockSizes)
+                        }
                         if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                             validatedFiles[hash] = ValidatedRecord(
                                 file: fingerprint, layout: layout, recurrentGeometry: geometry)
@@ -1634,7 +1767,26 @@ public final class DiskCache: @unchecked Sendable {
         // non-finite is published or restored either way. The GPU screen here cost 417 ms at a
         // 130k-token Ornith 122B checkpoint (3.36 GB), on every turn's end and before every tool
         // call. Synchronous stores keep it.
-        let behindTensors = behind ? SafetensorsByteWriter.tensors(from: arrays) : nil
+        let blockPlan = DiskCacheBlockStore.planWrite(
+            tokens: tokens,
+            arrays: arrays,
+            blocksDir: blocksDir,
+            modelKey: modelKey,
+            mediaSalt: mediaSalt,
+            blockTokens: blockDeduplicationTokens,
+            blockExists: { [self] bHash, bURL in
+                _blockExistsAndValidLocked(blockHash: bHash, url: bURL)
+            })
+        let behindTensors: [SafetensorsByteWriter.Tensor]?
+        if behind {
+            if let blockPlan {
+                behindTensors = blockPlan.missingBlocks.flatMap(\.tensors) + blockPlan.tailTensors
+            } else {
+                behindTensors = SafetensorsByteWriter.tensors(from: arrays)
+            }
+        } else {
+            behindTensors = nil
+        }
         if behindTensors == nil {
             let nonFinite = Self.nonFiniteTensorNames(in: arrays)
             trace.mark("validation")
@@ -1653,7 +1805,7 @@ public final class DiskCache: @unchecked Sendable {
         }
         trace.mark("reuse-and-path-check")
         if behind, let tensors = behindTensors {
-            let bytes = tensors.reduce(0) { $0 + $1.byteCount }
+            let bytes = blockPlan?.totalNewBytes ?? tensors.reduce(0) { $0 + $1.byteCount }
             if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
                 // Payload shape of the handoff: strided = non-contiguous views written in place.
                 var strided = 0
@@ -1666,7 +1818,8 @@ public final class DiskCache: @unchecked Sendable {
                 }
                 RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/disk-write-behind] enqueue count=\(tokenCount) tensors=\(tensors.count) "
-                        + "strided=\(strided) stridedBytes=\(stridedBytes) bytes=\(bytes)\n").utf8))
+                        + "strided=\(strided) stridedBytes=\(stridedBytes) bytes=\(bytes) "
+                        + "blocks_reused=\(blockPlan?.reusedBlockCount ?? 0) blocks_new=\(blockPlan?.missingBlocks.count ?? 0)\n").utf8))
             }
             let geometry = Self.recurrentGeometry(arrays)
             let entry = InflightWrite(
@@ -1689,7 +1842,7 @@ public final class DiskCache: @unchecked Sendable {
                     hash: hash, finalURL: url, tensors: entry.tensors, tokenCount: tokenCount,
                     replayChunkSize: replayChunkSize,
                     enforceQuota: enforceQuota, layout: layout, geometry: geometry,
-                    enqueued: enqueued, entry: entry)
+                    enqueued: enqueued, entry: entry, blockPlan: blockPlan)
                 afterPublish?(finalizedChainId)
                 pendingWrites.leave()
             }
@@ -1713,10 +1866,25 @@ public final class DiskCache: @unchecked Sendable {
             case .notRegularFile, .failed:
                 throw DiskCacheIntegrityError.occupiedTemporaryName(url.lastPathComponent)
             }
-            try save(arrays: arrays, metadata: ["format": "mlx"], url: url)
+            var syncWrittenBlockSizes: [(hash: String, size: Int)] = []
+            let writtenBytesForPacing: Int
+            if let blockPlan {
+                let blkOut = try Self.writeMissingBlocks(blockPlan.missingBlocks, blocksDir: blocksDir)
+                syncWrittenBlockSizes = blkOut.sizes
+                let tailWritten = try SafetensorsByteWriter.write(
+                    blockPlan.tailTensors,
+                    metadata: [
+                        "format": "mlx",
+                        DiskCacheBlockStore.manifestMetadataKey: blockPlan.manifestJSON,
+                    ],
+                    to: url)
+                writtenBytesForPacing = blkOut.writtenBytes + tailWritten
+            } else {
+                try save(arrays: arrays, metadata: ["format": "mlx"], url: url)
+                writtenBytesForPacing = arrays.values.reduce(0) { $0 + $1.nbytes }
+            }
             synchronizeComputeStream()
-            Self.paceSimulatedWrite(
-                bytes: arrays.values.reduce(0) { $0 + $1.nbytes }, since: tEval)
+            Self.paceSimulatedWrite(bytes: writtenBytesForPacing, since: tEval)
             guard Self.isCompleteSafetensors(url: url) else {
                 _ = Self.removeRegularFile(at: url)
                 throw DiskCacheIntegrityError.incompleteWrite(finalURL.lastPathComponent)
@@ -1787,6 +1955,14 @@ public final class DiskCache: @unchecked Sendable {
                 return
             }
             trace.mark("index-insert")
+            if let blockPlan {
+                blockStoreHits += blockPlan.reusedBlockCount
+                blockStoreWrites += blockPlan.missingBlocks.count
+                _recordBlockRefsLocked(
+                    entryHash: hash,
+                    allBlockHashes: blockPlan.allBlockHashes,
+                    writtenBlockSizes: syncWrittenBlockSizes)
+            }
             if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                 validatedFiles[hash] = ValidatedRecord(
                     file: fingerprint, layout: Self.payloadLayout(arrays),
@@ -2127,14 +2303,39 @@ public final class DiskCache: @unchecked Sendable {
                         throw DiskCacheIntegrityError.nonFinitePayload(
                             result.nonFinite.joined(separator: ","))
                     }
-                    arrays = result.arrays
+                    if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                        entryArrays: result.arrays,
+                        metadata: result.metadata,
+                        blocksDir: blocksDir,
+                        screenNonFinite: !alreadyValidated,
+                        skipScreenKeys: skipKeys)
+                    {
+                        if !blockResult.nonFinite.isEmpty {
+                            refusedNonFiniteFetches += 1
+                            throw DiskCacheIntegrityError.nonFinitePayload(
+                                blockResult.nonFinite.joined(separator: ","))
+                        }
+                        arrays = blockResult.arrays
+                    } else {
+                        arrays = result.arrays
+                    }
                     screenedInReader = !alreadyValidated
                 } catch SafetensorsByteWriter.ReadError.unsupportedDType {
                     // Rare dtype (e.g. complex64): fall back cleanly to MLX loader.
                     Self.adviseReadAhead(url: url)
-                    let (loaded, _) = try loadArraysAndMetadata(url: url)
+                    let (loaded, meta) = try loadArraysAndMetadata(url: url)
                     MLX.eval(Array(loaded.values))
-                    arrays = loaded
+                    if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                        entryArrays: loaded,
+                        metadata: meta,
+                        blocksDir: blocksDir,
+                        screenNonFinite: false,
+                        skipScreenKeys: skipKeys)
+                    {
+                        arrays = blockResult.arrays
+                    } else {
+                        arrays = loaded
+                    }
                 } catch SafetensorsByteWriter.ReadError.openFailed(let code) {
                     return _unreadablePayloadMissLocked(
                         hash: hash, url: url, tokenCount: tokens.count,
@@ -2160,9 +2361,22 @@ public final class DiskCache: @unchecked Sendable {
                 }
                 try loadFaultForTesting?(url)
                 Self.adviseReadAhead(url: url)
-                let (loaded, _) = try loadArraysAndMetadata(url: url)
+                let (loaded, meta) = try loadArraysAndMetadata(url: url)
                 MLX.eval(Array(loaded.values))
-                arrays = loaded
+                if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                    entryArrays: loaded,
+                    metadata: meta,
+                    blocksDir: blocksDir,
+                    screenNonFinite: false,
+                    skipScreenKeys: [
+                        DFlash2PrefixContext.hiddenKey,
+                        DFlash2PrefixContext.metadataKey,
+                    ])
+                {
+                    arrays = blockResult.arrays
+                } else {
+                    arrays = loaded
+                }
             }
             let readMs = Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000
             if !alreadyValidated && !screenedInReader {
@@ -3857,6 +4071,12 @@ public final class DiskCache: @unchecked Sendable {
         // companion store clears or evicts it.
         if indexHasV2Columns {
             _runLocked(Self.moveLinkedCompanionsToLegacySQL + " WHERE companion_key IS NOT NULL")
+            _runLocked("DELETE FROM kv_block_refs")
+            _runLocked("DELETE FROM kv_blocks")
+        }
+        validatedBlocks.removeAll()
+        if FileManager.default.fileExists(atPath: blocksDir.path) {
+            try? FileManager.default.removeItem(at: blocksDir)
         }
         executeSQL("DELETE FROM cache_entries")
 
@@ -4796,7 +5016,7 @@ public final class DiskCache: @unchecked Sendable {
             _queryLocked("SELECT \(_usageSQLLocked("file_size")), COUNT(*) FROM cache_entries") {
                 stmt in
                 usage = (
-                    IndexedBytes.asInt(_indexedBytesLocked(stmt, 0)),
+                    IndexedBytes.asInt(IndexedBytes.sum(_indexedBytesLocked(stmt, 0), _blockPayloadBytesLocked())),
                     max(0, Int(sqlite3_column_int64(stmt, 1))))
             }
             return usage
@@ -5012,6 +5232,7 @@ public final class DiskCache: @unchecked Sendable {
             }
         }
         _runLocked("DELETE FROM cache_entries WHERE hash = ?", [.text(hash)])
+        _releaseBlockRefsForEntryLocked(hash: hash)
     }
 
     /// Evict entries until the total cache size is under `maxSizeBytes`:
@@ -5041,7 +5262,7 @@ public final class DiskCache: @unchecked Sendable {
         let indexedBytes = _countingAgainIfClampingBecameNecessary { () -> Int64 in
             var bytes: Int64 = 0
             _queryLocked("SELECT \(_usageSQLLocked("file_size")) FROM cache_entries") { stmt in
-                bytes = _indexedBytesLocked(stmt, 0)
+                bytes = IndexedBytes.sum(_indexedBytesLocked(stmt, 0), _blockPayloadBytesLocked())
             }
             return bytes
         }

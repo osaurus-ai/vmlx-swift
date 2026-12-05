@@ -87,6 +87,17 @@ extension LaneQMM {
 
     // MARK: helpers
 
+    /// Unify `EDGE` specialization for `block > 16` (`TMR = 2` uses `EDGE = 1` for both even-32 and
+    /// odd-16 prompt lengths, halving cold prefill PSO compilations without altering any output bit).
+    /// Opt-out via `VMLX_LANE_QMM_UNIFY_EDGE=0`.
+    static let unifyEdgeEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_LANE_QMM_UNIFY_EDGE"] != "0"
+
+    static func resolvedEdge(mp: Int, block: Int) -> Int {
+        if unifyEdgeEnabled && block > 16 { return 1 }
+        return mp % block != 0 ? 1 : 0
+    }
+
     /// K slices for an (n, k) weight: fixed by the shape, never by the row count (row independence).
     static func splitK(n: Int, k: Int) -> Int {
         let tiles = (n + nt - 1) / nt
@@ -285,7 +296,7 @@ extension LaneQMM {
         let kg = k / group
         let mdims = cachedMDims(m: m, mp: mp)
         let block = mp <= rowBlock ? mp : rowBlock
-        let edge = mp % block != 0 ? 1 : 0
+        let edge = resolvedEdge(mp: mp, block: block)
 
         let xsumK: MLXFast.MLXFastKernel
         let mainK: MLXFast.MLXFastKernel
@@ -402,7 +413,7 @@ extension LaneQMM {
         guard m >= minRows, m <= maxRows else { return nil }
         let mp = 16 * ((m + 15) / 16)
         let block = mp <= rowBlock ? mp : rowBlock
-        let edge = mp % block != 0 ? 1 : 0
+        let edge = resolvedEdge(mp: mp, block: block)
         let tmr = block / 16
         let sk = splitK(n: n, k: k)
         let isF16 = gSBT.dtype == .float16
@@ -467,7 +478,7 @@ extension LaneQMM {
         guard m >= minRows, m <= maxRows else { return nil }
         let mp = 16 * ((m + 15) / 16)
         let block = mp <= rowBlock ? mp : rowBlock
-        let edge = mp % block != 0 ? 1 : 0
+        let edge = resolvedEdge(mp: mp, block: block)
         let tmr = block / 16
         let tiles0 = (n0 + nt - 1) / nt
         let tiles1 = (n1 + nt - 1) / nt
@@ -870,7 +881,7 @@ public final class LaneQuantizedLinear: QuantizedLinear {
         else { return nil }
         let n = weight.dim(0)
         let block = shared.mp <= LaneQMM.rowBlock ? shared.mp : LaneQMM.rowBlock
-        let edge = shared.mp % block != 0 ? 1 : 0
+        let edge = LaneQMM.resolvedEdge(mp: shared.mp, block: block)
         let mainK: MLXFast.MLXFastKernel
         let sk: Int
         if shared.mp == 16 {
