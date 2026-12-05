@@ -235,7 +235,7 @@ final class JANGHWeightedDownKernel {
         let tokens = indices.dim(0)
         let routes = indices.dim(1)
         let yz = slotFastest && tokens > 1
-        if tokens <= 16 && routes >= 8 && n.isMultiple(of: 4)
+        if tokens <= 16 && routes >= 4 && n.isMultiple(of: 4)
             && (routes.isMultiple(of: 5) || routes.isMultiple(of: 4))
         {
             let psg = routes.isMultiple(of: 5) ? 5 : 4
@@ -281,7 +281,7 @@ final class JANGHWeightedDownKernel {
         let experts = packed.dim(0)
         guard preparedBasis == inputRotation,
             hidden.ndim == 2, hidden.dtype == .float16,
-            tokens <= 16, routes >= 8, n.isMultiple(of: 4),
+            tokens <= 16, routes >= 4, n.isMultiple(of: 4),
             (routes.isMultiple(of: 5) || routes.isMultiple(of: 4)),
             h.isMultiple(of: 32)
         else {

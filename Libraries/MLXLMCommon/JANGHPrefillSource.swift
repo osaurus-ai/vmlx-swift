@@ -1,3 +1,5 @@
+import MLX
+
 // JANGH codebook tile loader and fused Hadamard prefill.
 // Ported from the JANG reference; MLX native headers are generated separately.
 enum JANGHPrefillSource {
@@ -239,6 +241,165 @@ struct TQBlockLoader {
         }
 
         """#
+    /// Dense verify-window split-K for Metal 3 Steel (M1-M4): same 64-thread 16x32x32 `BlockMMA`
+    /// and vectorized `BlockLoader` + `TQBlockLoader` as `tq_gather_qmm_steel`, slicing K across
+    /// `tid.z` (`SPLITK`) and writing FP32 partials `[SPLITK, M, N]` for host reduction.
+    static let steelSplitK = #"""
+
+template <typename T, int bits>
+METAL_FUNC void tq_dense_qmm_steel_splitk(
+    const device T* x, const device uint32_t* wg, const device half* sg, device float* yp,
+    const int M, const int N, const int K, const int SPLITK,
+    threadgroup T* Xs, threadgroup T* Ws, uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::BlockMMA<T, float, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+  using loader_w_t = TQBlockLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE, bits>;
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_it = K / BK;
+  const int per = (K_it + SPLITK - 1) / SPLITK;
+  const int it0 = min(K_it, int(tid.z) * per);
+  const int it1 = min(K_it, it0 + per);
+  const int steps = it1 - it0;
+  const int y_row = tid.y * BM; const int y_col = tid.x * BN;
+  const short tgp_bm = short(min(BM, M - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  auto wl = (const device uint8_t*)wg;
+  x += size_t(y_row) * K + size_t(it0) * BK;
+  wl += size_t(y_col) * K_w + size_t(it0) * (BK * bytes_per_pack / pack_factor);
+  device float* y = yp + size_t(tid.z) * size_t(M) * size_t(N) + size_t(y_row) * N + y_col;
+  thread mma_t mma_op(simd_group_id, simd_lane_id);
+  if (steps > 0) {
+    thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
+    thread loader_w_t loader_w(wl, sg + y_col, K, Ws, simd_group_id, simd_lane_id, tgp_bn);
+    if (tgp_bm == BM && tgp_bn == BN) gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, steps);
+    else if (tgp_bn == BN) gemm_loop_unaligned<false, true, true>(Xs, Ws, mma_op, loader_x, loader_w, steps, tgp_bm, tgp_bn, (short)BK);
+    else if (tgp_bm == BM) gemm_loop_unaligned<true, false, true>(Xs, Ws, mma_op, loader_x, loader_w, steps, tgp_bm, tgp_bn, (short)BK);
+    else gemm_loop_unaligned<false, false, true>(Xs, Ws, mma_op, loader_x, loader_w, steps, tgp_bm, tgp_bn, (short)BK);
+  }
+  if (tgp_bm == BM && tgp_bn == BN) mma_op.store_result(y, N);
+  else mma_op.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));
+}
+
+"""#
+
+    /// `steel` with fused gate/up activation and optional expert-aligned tile plan on 64-thread `BlockMMA`.
+    static func steel(activation: JANGTActivation, expertAligned: Bool = false) -> String {
+        var s = steelFused
+        if activation != .silu {
+            let silu = "return (g / (1.0f + metal::fast::exp(-g))) * u;"
+            precondition(s.components(separatedBy: silu).count == 2, "tq_steel_act epilogue moved")
+            s = s.replacingOccurrences(of: silu, with: "return \(activation.metalValue());")
+        }
+        if expertAligned {
+            let sig = "const int M, const int N, const int K, const int EXPERTS, const float lim,"
+            let rowHdr = "  const int y_row = tid.y * BM; const int y_col = tid.x * BN;\n  const short tgp_bm = short(min(BM, M - y_row));"
+            precondition(s.contains(sig) && s.contains(rowHdr), "steel expert-aligned anchor moved")
+            s = s.replacingOccurrences(
+                of: sig,
+                with: sig + " const device int* expert_offsets, const device int* tile_offsets, const int SEGMENTS,")
+            s = s.replacingOccurrences(
+                of: rowHdr,
+                with: """
+                  if (int(tid.y) >= tile_offsets[SEGMENTS]) return;
+                  int seg_lo = 0, seg_hi = SEGMENTS;
+                  while (seg_lo < seg_hi) {
+                    const int mid = (seg_lo + seg_hi) / 2;
+                    if (tile_offsets[mid + 1] <= int(tid.y)) seg_lo = mid + 1; else seg_hi = mid;
+                  }
+                  const int y_row = expert_offsets[seg_lo] + (int(tid.y) - tile_offsets[seg_lo]) * BM;
+                  const int row_end = expert_offsets[seg_lo + 1];
+                  const int y_col = tid.x * BN;
+                  const short tgp_bm = short(min(BM, row_end - y_row));
+                """)
+        }
+        return s
+    }
+
+    static let steelFused = #"""
+
+METAL_FUNC float tq_steel_act(float g, float u, float lim) {
+  if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }
+  return (g / (1.0f + metal::fast::exp(-g))) * u;
+}
+
+template <typename T, int bits, int bits_u, bool FUSED>
+METAL_FUNC void tq_gather_qmm_steel(
+    const device T* x, const device uint32_t* wg, const device half* sg,
+    const device uint32_t* wu, const device half* su,
+    const device uint32_t* indices, device T* y,
+    const int M, const int N, const int K, const int EXPERTS, const float lim,
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  // MLX affine_gather_qmm_rhs (non-NAX, transpose=true) with TQ tile loader and optional fused gate+up+act
+  // in registers (zero threadgroup staging buffers, 64 threads = 2 SGs).
+  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+  using loader_w_t = TQBlockLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE, bits>;
+  using loader_u_t = TQBlockLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE, bits_u>;
+  const int K_w = K * bytes_per_pack / pack_factor; const int K_it = K / BK;
+  const size_t stride_w = size_t(N) * K_w;
+  const int K_wu = K * get_bytes_per_pack<bits_u>() / get_pack_factor<bits_u, 8>();
+  const size_t stride_wu = size_t(N) * K_wu;
+  const int y_row = tid.y * BM; const int y_col = tid.x * BN;
+  const short tgp_bm = short(min(BM, M - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  auto wgl = (const device uint8_t*)wg; auto wul = (const device uint8_t*)wu;
+  x += size_t(y_row) * K; y += size_t(y_row) * N + y_col;
+  wgl += size_t(y_col) * K_w; if (FUSED) wul += size_t(y_col) * K_wu;
+  uint32_t index; short offset; uint32_t index_next = indices[y_row]; short offset_next = 0; int n = 0;
+  while (n < tgp_bm) {
+    n++; offset = offset_next; index = index_next; offset_next = tgp_bm;
+    for (; n < tgp_bm; n++) { if (indices[y_row + n] != index) { offset_next = n; index_next = indices[y_row + n]; break; } }
+    if (index >= uint(EXPERTS)) {
+      for (int q = simd_group_id * 32 + simd_lane_id;
+           q < (offset_next - offset) * tgp_bn; q += WM * WN * 32)
+        y[(offset + q / tgp_bn) * N + q % tgp_bn] = T(as_type<float>(0x7fc00000u));
+      continue;
+    }
+    threadgroup_barrier(mem_flags::mem_none);
+    thread mma_t mma_g(simd_group_id, simd_lane_id);
+    thread mma_t mma_u(simd_group_id, simd_lane_id);
+    thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
+    thread loader_w_t loader_g(wgl + index * stride_w, sg + size_t(index) * N + y_col, K, Wg, simd_group_id, simd_lane_id, tgp_bn);
+    thread loader_u_t loader_u(FUSED ? wul + index * stride_wu : wul, FUSED ? su + size_t(index) * N + y_col : sg, K,
+                               FUSED ? Wu : Wg, simd_group_id, simd_lane_id, tgp_bn);
+    if (!FUSED) {
+      if (tgp_bm == BM && tgp_bn == BN) gemm_loop_aligned(Xs, Wg, mma_g, loader_x, loader_g, K_it);
+      else if (tgp_bn == BN) gemm_loop_unaligned<false, true, true>(Xs, Wg, mma_g, loader_x, loader_g, K_it, tgp_bm, tgp_bn, (short)BK);
+      else if (tgp_bm == BM) gemm_loop_unaligned<true, false, true>(Xs, Wg, mma_g, loader_x, loader_g, K_it, tgp_bm, tgp_bn, (short)BK);
+      else gemm_loop_unaligned<false, false, true>(Xs, Wg, mma_g, loader_x, loader_g, K_it, tgp_bm, tgp_bn, (short)BK);
+    } else {
+      const bool full_m = (tgp_bm == BM);
+      const bool full_n = (tgp_bn == BN);
+      for (int k = 0; k < K_it; k++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full_m) loader_x.load_unsafe(); else loader_x.load_safe(short2(BK, tgp_bm));
+        if (full_n) { loader_g.load_unsafe(); loader_u.load_unsafe(); }
+        else { loader_g.load_safe(short2(BK, tgp_bn)); loader_u.load_safe(short2(BK, tgp_bn)); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma_g.mma(Xs, Wg);
+        mma_u.mma(Xs, Wu);
+        loader_x.next(); loader_g.next(); loader_u.next();
+      }
+      for (short i = 0; i < decltype(mma_g.Ctile)::kElemsPerTile; i++) {
+        mma_g.Ctile.elems()[i] = tq_steel_act(mma_g.Ctile.elems()[i], mma_u.Ctile.elems()[i], lim);
+      }
+    }
+    if (offset_next - offset == BM && tgp_bn == BN) mma_g.store_result(y, N);
+    else mma_g.store_result_slice(y, N, short2(0, offset), short2(tgp_bn, offset_next));
+  }
+}
+
+"""#
+
     static let steel = #"""
 
 template <typename T, int bits>
