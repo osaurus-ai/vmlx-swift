@@ -103,7 +103,22 @@ public struct GenerateParameters: Sendable {
 
 
     /// Step size for processing the prompt
-    public var prefillStepSize: Int
+    public var prefillStepSize: Int {
+        didSet { hasExplicitPrefillStepSize = true }
+    }
+
+    /// Tracks whether the caller explicitly supplied or mutated `prefillStepSize` instead of
+    /// leaving the 512 library default untouched, so iterators can honor
+    /// `LanguageModel.recommendedPrefillStepSize` without overriding explicit caller choices.
+    internal var hasExplicitPrefillStepSize: Bool = false
+
+    internal mutating func applyRecommendedPrefillStepSize(for model: any LanguageModel) {
+        guard !hasExplicitPrefillStepSize,
+              let recommended = model.recommendedPrefillStepSize,
+              recommended > 0
+        else { return }
+        self.prefillStepSize = recommended
+    }
 
     /// Maximum tokens to generate
     public var maxTokens: Int?
@@ -343,7 +358,7 @@ public struct GenerateParameters: Sendable {
         presenceContextSize: Int? = nil,
         frequencyPenalty: Float? = nil,
         frequencyContextSize: Int? = nil,
-        prefillStepSize: Int = 512,
+        prefillStepSize: Int? = nil,
         extraStopStrings: [String] = [],
         suppressTokens: [Int] = []
     ) {
@@ -371,7 +386,8 @@ public struct GenerateParameters: Sendable {
         self.frequencyPenalty = frequencyPenalty
         self.frequencyContextSize = frequencyContextSize
         self.suppressTokens = suppressTokens
-        self.prefillStepSize = prefillStepSize
+        self.prefillStepSize = prefillStepSize ?? 512
+        self.hasExplicitPrefillStepSize = prefillStepSize != nil
         self.extraStopStrings = extraStopStrings
     }
 
@@ -2024,6 +2040,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             && !requiredToolTurnKeepsReuse
         let promptTokenCount = input.text.tokens.size
         var effectiveParameters = parameters
+        effectiveParameters.applyRecommendedPrefillStepSize(for: model)
         if let coordinator = cacheCoordinator {
             let resolvedPolicy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
@@ -2614,6 +2631,12 @@ public struct TokenIterator: TokenIteratorProtocol {
                     0, input.text.tokens.size - inputForPrepare.text.tokens.size))
         }
         AlignedPrefill.install(self.alignedPrefillPlan, into: self.cache)
+        let reservedPromptRows =
+            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            + inputForPrepare.text.tokens.size
+        for layer in self.cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+        }
         self.promptPrefillTime = try measure {
             try MLXPressGenerationProfile.time("prompt.prepare_total") {
                 try CanonicalTextPrefillCheckpointReporter.withCapture(canonicalCapture) {

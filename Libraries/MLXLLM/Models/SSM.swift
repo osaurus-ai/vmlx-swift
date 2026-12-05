@@ -163,7 +163,7 @@ public func ssmAttn(
     state: MLXArray? = nil,
     timeStepLimit: (Float, Float) = (0.001, 100.0),
     mask: MLXArray? = nil,
-    step: Int = 256
+    step: Int = 64
 ) -> (MLXArray, MLXArray) {
     // Port of mlx-lm `ssm_attn`: fp32 time steps (computeDt) and the sequence
     // processed in `step`-row chunks with the state carried between them. One

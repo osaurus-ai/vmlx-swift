@@ -498,6 +498,7 @@ public actor BatchEngine {
         }
 
         var parameters = parameters
+        parameters.applyRecommendedPrefillStepSize(for: context.model)
         if parameters.jsonSchema != nil {
             do {
                 try validateStructuredOutputRequest(
@@ -617,6 +618,7 @@ public actor BatchEngine {
         }
 
         var parameters = parameters
+        parameters.applyRecommendedPrefillStepSize(for: context.model)
         if parameters.jsonSchema != nil {
             do {
                 try validateStructuredOutputRequest(

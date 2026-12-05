@@ -633,6 +633,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             if let until = reservedRowsUntil {
                 needed = Swift.max(needed, until - previous)
                 reservedRowsUntil = nil
+            } else if let currentKeys = self.keys {
+                // Geometric-then-capped growth (2x up to +16384 rows per step) eliminates
+                // O(N^2 / 256) multi-TB copies at 128K-1M context while keeping short prompts
+                // (<= 256) at exact `step = 256` granularity.
+                let currentCap = currentKeys.dim(2)
+                let targetCap = Swift.min(Swift.max(step, currentCap * 2), currentCap + 16_384)
+                needed = Swift.max(needed, targetCap - previous)
             }
             let nSteps = (step + needed - 1) / step
             let kShape = [B, kvHeads, nSteps * step, kHeadDim]
@@ -928,7 +935,14 @@ public class QSAKVCache: KVCacheSimple {
             && indexerKeyStorage?.dtype == rawKeys.dtype
         if !sameLayout || end > indexerStorageCapacity {
             let quantum = max(1, step)
-            let capacity = ((end + quantum - 1) / quantum) * quantum
+            var targetEnd = end
+            if let until = reservedRowsUntil {
+                targetEnd = max(targetEnd, until)
+            } else if sameLayout, indexerStorageCapacity > 0 {
+                let geomCap = min(max(quantum, indexerStorageCapacity * 2), indexerStorageCapacity + 16_384)
+                targetEnd = max(targetEnd, geomCap)
+            }
+            let capacity = ((targetEnd + quantum - 1) / quantum) * quantum
             var storage = MLXArray.zeros(
                 [rawKeys.dim(0), capacity, rawKeys.dim(2)], dtype: rawKeys.dtype)
             if previous > 0, let old = indexerKeyStorage {

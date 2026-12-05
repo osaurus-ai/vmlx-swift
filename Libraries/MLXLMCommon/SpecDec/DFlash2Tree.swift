@@ -344,15 +344,28 @@ public struct DFlash2PromptLookup {
     public static let ngram = 4
     private static let positionsKept = 4
     private static let maxExtend = 128
+    /// Cap initial prompt indexing to the trailing 32K tokens so 128K-1M prompts do not spend
+    /// seconds and hundreds of MB indexing ancient n-grams before first-token emission.
+    private static let maxInitialIndexedTokens = 32_768
+
+    private struct NGram4: Hashable {
+        let a: Int32
+        let b: Int32
+        let c: Int32
+        let d: Int32
+    }
 
     public let minMatch: Int
     private var tokens: [Int] = []
-    private var index: [[Int]: [Int]] = [:]
+    private var index: [NGram4: [Int]] = [:]
 
     public init(minMatch: Int = 4, initialTokens: [Int] = []) {
         self.minMatch = Swift.max(Self.ngram, minMatch)
-        tokens.reserveCapacity(initialTokens.count + 512)
-        append(initialTokens)
+        let start = Swift.max(0, initialTokens.count - Self.maxInitialIndexedTokens)
+        let kept = start == 0 ? initialTokens : Array(initialTokens[start...])
+        tokens.reserveCapacity(kept.count + 512)
+        index.reserveCapacity(Swift.min(kept.count, Self.maxInitialIndexedTokens))
+        append(kept)
     }
 
     public mutating func append<S: Sequence>(_ newTokens: S) where S.Element == Int {
@@ -360,7 +373,11 @@ public struct DFlash2PromptLookup {
             tokens.append(t)
             let i = tokens.count - 1
             guard i >= Self.ngram - 1 else { continue }
-            let key = Array(tokens[(i - Self.ngram + 1) ... i])
+            let key = NGram4(
+                a: Int32(truncatingIfNeeded: tokens[i - 3]),
+                b: Int32(truncatingIfNeeded: tokens[i - 2]),
+                c: Int32(truncatingIfNeeded: tokens[i - 1]),
+                d: Int32(truncatingIfNeeded: tokens[i]))
             if var slot = index[key] {
                 slot.append(i)
                 if slot.count > Self.positionsKept { slot.removeFirst() }
@@ -376,7 +393,12 @@ public struct DFlash2PromptLookup {
     public func propose(maxLength: Int) -> (tokens: [Int], matchLength: Int) {
         let n = tokens.count
         guard maxLength > 0, n >= minMatch + 1 else { return ([], 0) }
-        guard let candidates = index[Array(tokens[(n - Self.ngram)...])] else { return ([], 0) }
+        let key = NGram4(
+            a: Int32(truncatingIfNeeded: tokens[n - 4]),
+            b: Int32(truncatingIfNeeded: tokens[n - 3]),
+            c: Int32(truncatingIfNeeded: tokens[n - 2]),
+            d: Int32(truncatingIfNeeded: tokens[n - 1]))
+        guard let candidates = index[key] else { return ([], 0) }
         var bestPos = -1
         var bestLen = 0
         for p in candidates.reversed() where p < n - 1 {

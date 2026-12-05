@@ -4288,6 +4288,16 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
     }
 
+    public var recommendedPrefillStepSize: Int? {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_PREFILL_STEP"), let v = Int(raw), v > 0 {
+            return v
+        }
+        let ram = ProcessInfo.processInfo.physicalMemory
+        if ram <= 17_179_869_184 { return 256 }
+        if ram <= 34_359_738_368 { return 1024 }
+        return 2048
+    }
+
     private func prepareText(
         _ input: LMInput, cache: [KVCache], windowSize: Int?
     ) throws -> PrepareResult {
@@ -4301,9 +4311,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             // cold or required-tool request cannot materialize a whole long
             // prompt's expert activations and vocabulary logits at once.
             let tokens = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
-            let defaultStep = ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 ? 256 : 512
-            let step = windowSize ?? defaultStep
+            let defaultStep = recommendedPrefillStepSize ?? 512
+            let envStep = RuntimeEnvironment.value("VMLX_QWEN4_PREFILL_STEP").flatMap(Int.init)
+            let step = (envStep.map { $0 > 0 ? $0 : nil } ?? nil) ?? windowSize ?? defaultStep
             let count = tokens.dim(1)
+            let reservedRows =
+                (cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0) + count
+            for layer in cache {
+                (layer as? KVCacheSimple)?.reserveRows(until: reservedRows)
+            }
             let beganWithEmptyCache = CanonicalTextPrefillCheckpointReporter.isActive
                 && !cache.isEmpty
                 && cache.allSatisfy { $0.offset == 0 && $0.state.isEmpty }
@@ -4322,7 +4338,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                         try error.check()
                         primer.fold(hidden: forward.preMixer, tokens: chunk)
                     } else {
-                        _ = forwardTokens(chunk, cache: cache)
+                        _ = textModel(chunk, cache: cache, positionOffset: ropeDelta(for: cache))
                     }
                     try error.check()
                     MLX.eval(cache)
@@ -4338,15 +4354,17 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             try Task.checkCancellation()
             try error.check()
+            let tail = tokens[0..., offset...]
+            let forward = textModel.forward(tail, cache: cache, positionOffset: ropeDelta(for: cache))
+            try error.check()
             if let primer {
-                let tail = tokens[0..., offset...]
-                let forward = textModel.forward(tail, cache: cache, positionOffset: ropeDelta(for: cache))
-                try error.check()
                 primer.fold(hidden: forward.preMixer, tokens: tail)
                 try error.check()
-                return .logits(LMOutput(logits: projectToLogits(forward.mixed)))
             }
-            return .logits(LMOutput(logits: forwardTokens(tokens[0..., offset...], cache: cache)))
+            // Only the last token's logits are sampled after prefill; projecting the full
+            // `[1, tail, 248320]` matrix allocates 254 MB–1.02 GB unnecessarily.
+            let lastHidden = forward.mixed[0..., (-1)..., 0...]
+            return .logits(LMOutput(logits: projectToLogits(lastHidden)))
         }
     }
 
@@ -4425,6 +4443,11 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         setRopeDelta(prefixDelta + deltas.reshaped(-1)[0].item(Int.self), for: cache)
 
         let total = inputIds.dim(1)
+        let reservedMediaRows =
+            (cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0) + total
+        for layer in cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: reservedMediaRows)
+        }
         let defaultStep = ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
         if total <= step {
