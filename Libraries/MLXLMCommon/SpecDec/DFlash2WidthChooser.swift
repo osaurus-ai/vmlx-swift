@@ -200,11 +200,17 @@ public protocol DFlash2WidthLadderPolicy {
     /// 32-cycle re-time. A failed probe costs about one extra target forward; a missed recovery cost Ripple 31 AR tokens
     /// on text accepting 11+ per verify (32 vs 52 tok/s, same text).
     var dflash2ProbesWhileEvidenceIsThin: Bool { get }
+    /// Maximum block width the drafter attends across when building a draft-tree lattice.
+    /// Returning `nil` drafts `rows` positions (existing behavior). A target whose drafter was
+    /// trained at `block_size = 8` (e.g. Qwen4) sets this to `8` so 12- and 16-node trees still
+    /// draft 100% in-distribution while verifying branching trees of 12–16 nodes.
+    var dflash2TreeLatticeMaxBlockSize: Int? { get }
 }
 
 extension DFlash2WidthLadderPolicy {
     public var dflash2BoundsCostsByWiderRungs: Bool { false }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { false }
+    public var dflash2TreeLatticeMaxBlockSize: Int? { nil }
 }
 
 /// The context window a drafter with a full-attention layer was trained on. Without it that layer's KV, the retained
@@ -233,6 +239,11 @@ struct DFlash2WidthChooser {
     private(set) var width: Int
     private var trials: [Double]
     private var hits: [Double]
+    /// Per-width decayed token average for branching draft trees (where a wider tree adds
+    /// branches at shallow depths rather than only deeper chain positions, and best-first pop
+    /// order gives exact counterfactual emitted-token counts for every narrower width `w' <= w`).
+    private var treeTokenSum: [Int: Double] = [:]
+    private var treeTokenWeight: [Int: Double] = [:]
     private var cycles = 0
     private var lastTimed: [Int: Int] = [:]
     /// Cycles between re-times. A probe that leaves the decision unchanged doubles it (a drafter
@@ -367,6 +378,9 @@ struct DFlash2WidthChooser {
     }
 
     func expectedTokens(_ w: Int) -> Double {
+        if w > 1, let weight = treeTokenWeight[w], weight > 0, let sum = treeTokenSum[w] {
+            return sum / weight
+        }
         var e = 1.0
         var run = 1.0
         var prev = Self.priorP
@@ -416,9 +430,24 @@ struct DFlash2WidthChooser {
     /// or thousands of prompt hidden rows in one shot) so that one-time cost never poisons steady-state
     /// per-cycle width costs.
     mutating func observe(
-        verifyWidth: Int, tokens: Int, seconds: Double, count: Int = 1, recordCost: Bool = true
+        verifyWidth: Int, tokens: Int, seconds: Double, count: Int = 1, recordCost: Bool = true,
+        treeKeptRows: [Int]? = nil
     ) {
         guard seconds > 0, widths.contains(verifyWidth) else { return }  // clipped final block
+        if let keptRows = treeKeptRows, verifyWidth > 1 {
+            // Best-first search emits nodes in pop order 0..<w, so for every narrower width
+            // w' <= verifyWidth, the exact prefix of `keptRows` whose indices are < w' is the
+            // exact accepted path that width w' would have produced on this cycle.
+            for w in widths where w > 1 && w <= verifyWidth {
+                var prefixCount = 0
+                for row in keptRows {
+                    if row < w { prefixCount += 1 } else { break }
+                }
+                let emittedAtW = Double(max(1, min(tokens, prefixCount)))
+                treeTokenSum[w] = (treeTokenSum[w] ?? 0) * decay + emittedAtW
+                treeTokenWeight[w] = (treeTokenWeight[w] ?? 0) * decay + 1.0
+            }
+        }
         let accepted = tokens - 1
         let lastVerified = min(accepted + 1, verifyWidth - 1)
         // Decay ages evidence by the cycles that produced new evidence. An AR cycle (width 1)

@@ -364,14 +364,44 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             // `JTMixedSwitchGLU.routed` with the lever).
             return JANGTFastDecode.routed(x, ids: ids, weights: weights, t).asType(input.dtype).reshaped(input.shape)
         }
+        // Qwen4-35B-A3B fast trellis path (`D=2048, I=512`): pack inputs once per token instead of
+        // 8,192x redundant `xm/exp2/log2` conversions, and fuse H32 rotation directly into gateUp on
+        // mixed trellis/codebook layers (29/40 of JANGHT3.0, 40/40 of JANGHT2.3). Respects explicit
+        // `JANGTFastDecode.override == false` and `VMLX_JANGT_FAST=0`.
+        let qwen4FastAllowed: Bool = {
+            if let ov = JANGTFastDecode.override { return ov }
+            if let raw = getenv("VMLX_JANGT_FAST"),
+                ["0", "false", "off", "no"].contains(String(cString: raw).trimmingCharacters(in: .whitespaces).lowercased())
+            {
+                return false
+            }
+            return hiddenSize == 2048 && intermediateSize == 512
+        }()
         do {
             let slotFastest = x.dim(0) > 1
             let hidden: MLXArray
+            var preRotatedH32 = false
             switch gateUp {
             case .trellis(let gate, let up, let signs):
-                hidden = JANGTKernels.gateUp(
-                    xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
-                    limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
+                if qwen4FastAllowed, JANGTFastDecode.supportsProjection(gate) {
+                    if case .codebook(let kernel, _, _) = down,
+                        kernel.inputRotation == .hadamard32,
+                        gate.outputs.isMultiple(of: 32)
+                    {
+                        hidden = JANGTFastDecode.gateUpH32Group(
+                            x, ids: ids, gate: gate, up: up, signs: signs,
+                            limit: limit, activation: activation)
+                        preRotatedH32 = true
+                    } else {
+                        hidden = JANGTFastDecode.gateUpGroup(
+                            x, ids: ids, gate: gate, up: up, signs: signs,
+                            limit: limit, activation: activation, outputDType: .float32)
+                    }
+                } else {
+                    hidden = JANGTKernels.gateUp(
+                        xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
+                        limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
+                }
             case .codebook(_, _, let gate, let up, let separate?):
                 let g = try separate.gateDecode.project(x, packed: gate.packed, scales: gate.scales, indices: ids)
                 let u = try separate.upDecode.project(x, packed: up.packed, scales: up.scales, indices: ids)
@@ -387,13 +417,20 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             let y: MLXArray
             switch down {
             case .trellis(let projection, let signs):
-                let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())
-                y = JANGTKernels.down(
-                    hr: rotated, h: hidden, indices: ids, weights: weights, projection: projection,
-                    slotFastest: slotFastest
-                ).asType(input.dtype)
+                if qwen4FastAllowed, JANGTFastDecode.supportsProjection(projection) {
+                    y = JANGTFastDecode.downGroup(
+                        hidden, ids: ids, weights: weights, projection: projection, signs: signs,
+                        roundSlotToBFloat16: false, combinedMultiRow: true
+                    ).asType(input.dtype)
+                } else {
+                    let rotated = JANGTKernels.rotateRows(hidden, signs: signs, rowExperts: ids.flattened())
+                    y = JANGTKernels.down(
+                        hr: rotated, h: hidden, indices: ids, weights: weights, projection: projection,
+                        slotFastest: slotFastest
+                    ).asType(input.dtype)
+                }
             case .codebook(let kernel, _, let bank):
-                let prepared = kernel.inputRotation == .hadamard32
+                let prepared = (kernel.inputRotation == .hadamard32 && !preRotatedH32)
                     ? try rowRotation(hidden, outputDType: .float32) : hidden
                 y = try kernel.projectPreparedHidden(
                     prepared, preparedBasis: kernel.inputRotation, packed: bank.packed, scales: bank.scales,

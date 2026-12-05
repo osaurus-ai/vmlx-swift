@@ -58,7 +58,13 @@ struct DFlash2PrefixContext {
 
     private var hasFiniteValues: Bool {
         // Reject malformed auxiliary data rather than poisoning a valid KV hit.
-        all(hidden .== hidden).item(Bool.self)
+        // Fast multi-threaded CPU bit-screen (zero 84 MB FP32 GPU cast and zero GPU sync);
+        // fall back to GPU check only if a direct host buffer view is unavailable.
+        MLX.eval(hidden)
+        if let tensors = SafetensorsByteWriter.tensors(from: [Self.hiddenKey: hidden]) {
+            return SafetensorsByteWriter.nonFiniteTensorNames(tensors, limit: 1).isEmpty
+        }
+        return all(hidden .== hidden).item(Bool.self)
             && MLX.max(abs(hidden.asType(.float32))).item(Float.self).isFinite
     }
 

@@ -13,8 +13,8 @@ struct DFlash2ARFallbackBatchTests {
     @Test(
         arguments: [1, 2],
         [
-            "media", "presence", "frequency", "repetition", "suppression", "min-p", "one-token",
-            "width-one",
+            "media", "windowed-presence", "frequency", "oversized-repetition", "suppression",
+            "min-p", "one-token", "width-one",
         ])
     func matchesExplicitAR(batchSize: Int, scenario: String) async throws {
         try await MLXMetalTestLock.withLock {
@@ -29,9 +29,13 @@ struct DFlash2ARFallbackBatchTests {
 
             var parameters = GenerateParameters(maxTokens: 4, temperature: 0)
             switch scenario {
-            case "presence": parameters.presencePenalty = 2
+            case "windowed-presence":
+                parameters.presencePenalty = 2
+                parameters.presenceContextSize = 8
             case "frequency": parameters.frequencyPenalty = 2
-            case "repetition": parameters.repetitionPenalty = 2
+            case "oversized-repetition":
+                parameters.repetitionPenalty = 2
+                parameters.repetitionContextSize = 512
             case "suppression": parameters.suppressTokens = [6]
             case "min-p": parameters.minP = 0.2
             case "one-token": parameters.maxTokens = 1

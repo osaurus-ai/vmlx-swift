@@ -418,11 +418,19 @@ public enum Qwen4ExpFusedAffineMoE {
             // verify enters the same scope; without it a 2-row verify fell back to the generic gather +
             // BF16 sum and differed from AR in the MoE output (Ornith 122B 4M, layer 9).
             // Keep ordinary prefill and other model geometries on their existing routes.
-            let rowLimit =
-                [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
-                    && FlashVerificationScope.usesRowExactVerification(
-                        inputShape: input.shape, site: "moe")
-                ? 8 : maximumRows
+            let isSpeculativeDFlash2 =
+                DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope
+            let rowLimit: Int
+            if isSpeculativeDFlash2 {
+                rowLimit = max(16, maximumRows)
+            } else if [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
+                && FlashVerificationScope.usesRowExactVerification(
+                    inputShape: input.shape, site: "moe")
+            {
+                rowLimit = 8
+            } else {
+                rowLimit = maximumRows
+            }
             guard input.dtype == .bfloat16,
                 scores.dtype == .bfloat16 || scores.dtype == .float32,
                 rows >= 1, rows <= rowLimit,

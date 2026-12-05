@@ -130,6 +130,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private let topP: Float
     private let topK: Int
     private let isGreedy: Bool
+    /// Active unbounded presence penalty (applied to generated tokens only, matching `PresencePenaltyContext`).
+    private let presencePenalty: Float
+    /// Active sliding-window repetition penalty (applied to prompt + generated tokens, matching `RepetitionContext`).
+    private let repetitionPenalty: Float
+    private let repetitionContextSize: Int
+    /// GPU `[vocabSize]` uint8 mask of generated tokens emitted so far (including `lastToken`), nil when `presencePenalty == 0`.
+    private var presenceSeenMask: MLXArray?
+    /// Last `repetitionContextSize` committed tokens (prompt + generated, ending with `lastToken`).
+    private var repetitionWindow: [Int32] = []
+    private var penaltyVocabSize: Int = 0
+    private var hasActivePenalties: Bool { presencePenalty != 0 || (repetitionPenalty > 0 && repetitionPenalty != 1.0) }
     private let blockSize: Int
     private let maskTokenID: Int
     /// Fixed steps per AR stretch for this target (`arBurstSteps(for:)`), or nil for the adaptive stretch.
@@ -208,6 +219,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let logits: MLXArray
         let greedyTargetIds: MLXArray?
         let targetProbs: MLXArray?
+        let targetTopKIds: MLXArray?
+        let targetTopKLogprobs: MLXArray?
         let newHidden: MLXArray
         let stagedCycle: Bool
         let usesInputCapture: Bool
@@ -357,11 +370,21 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // is the identity. Bundles ship those as explicit defaults —
         // Qwen3.8 stamps `repetition_penalty: 1.0` — so treating "set" as
         // "active" would disable DFlash 2 for the very models it targets.
-        if let repetition = parameters.repetitionPenalty, repetition != 1.0 {
-            return "repetition_penalty \(repetition) needs per-step logits"
+        let penaltiesEnabled = ProcessInfo.processInfo.environment["VMLX_DFLASH2_PENALTIES"] != "0"
+        if let repetition = parameters.repetitionPenalty,
+            repetition != 0, repetition != 1.0, !repetition.isNaN,
+            parameters.repetitionContextSize > 0
+        {
+            if !penaltiesEnabled || repetition < 0 || parameters.repetitionContextSize > 256 {
+                return "repetition_penalty \(repetition) needs per-step logits"
+            }
         }
-        if let presence = parameters.presencePenalty, presence != 0 {
-            return "presence_penalty \(presence) needs per-step logits"
+        if let presence = parameters.presencePenalty, presence != 0, !presence.isNaN,
+            parameters.presenceContextSize.map({ $0 > 0 }) ?? true
+        {
+            if !penaltiesEnabled || parameters.presenceContextSize != nil {
+                return "presence_penalty \(presence) needs per-step logits"
+            }
         }
         if let frequency = parameters.frequencyPenalty, frequency != 0 {
             return "frequency_penalty \(frequency) needs per-step logits"
@@ -484,6 +507,19 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         self.topP = effectiveParameters.topP
         self.topK = effectiveParameters.topK
         self.isGreedy = effectiveParameters.temperature <= 0
+        self.presencePenalty = {
+            guard let p = effectiveParameters.presencePenalty, p != 0, !p.isNaN,
+                effectiveParameters.presenceContextSize == nil
+            else { return 0 }
+            return p
+        }()
+        self.repetitionPenalty = {
+            guard let r = effectiveParameters.repetitionPenalty, r > 0, r != 1.0, !r.isNaN,
+                effectiveParameters.repetitionContextSize > 0
+            else { return 1.0 }
+            return r
+        }()
+        self.repetitionContextSize = effectiveParameters.repetitionContextSize
         self.blockSize = effectiveBlockSize
         // A caller-pinned block size is a measurement request — honour it
         // exactly. Only the bundle default adapts.
@@ -889,7 +925,28 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         MemoryStageTrace.log("prompt-snapshot", tokens: promptTokenIds.count,
                              detail: "dflash2 retained=\(retainedCheckpointTokenCounts)")
 
-        let first = self.sampler.sample(logits: prefill.lastLogits)
+        self.penaltyVocabSize = targetVocab
+        if self.presencePenalty != 0 {
+            self.presenceSeenMask = MLXArray.zeros([targetVocab], type: UInt8.self)
+        }
+        if self.repetitionPenalty > 0, self.repetitionPenalty != 1.0, self.repetitionContextSize > 0 {
+            self.repetitionWindow = self.promptTokenIds.suffix(self.repetitionContextSize).map(Int32.init)
+        }
+        let firstLogits: MLXArray
+        if self.repetitionPenalty > 0, self.repetitionPenalty != 1.0 {
+            firstLogits = DFlash2Kernels.applyPenalties(
+                logits: prefill.lastLogits,
+                presenceMask: nil,
+                repWindow: self.repetitionWindow,
+                repWindowCapacity: self.repetitionContextSize,
+                blockTokens: MLXArray([Int32(0)]),
+                parents: [-1],
+                presencePenalty: 0,
+                repetitionPenalty: self.repetitionPenalty)
+        } else {
+            firstLogits = prefill.lastLogits
+        }
+        let first = self.sampler.sample(logits: firstLogits)
         MLX.eval(first)
         if Self.traceEnabled {
             let firstShape = first.shape
@@ -899,6 +956,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             RuntimeDiagnostics.write(Data(line.utf8))
         }
         let firstToken = first.reshaped(-1)[0].item(Int.self)
+        self.recordPenaltyTokens([firstToken])
         self.lastToken = firstToken
         self.pendingTokens = [firstToken]
         if recordsGeneratedContext { committedTokenLog.append(firstToken) }
@@ -933,7 +991,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         {
             self.useStagedVerify = true
         }
-        if useStagedVerify, HardwareInfo.isCompiledDecodeSupported,
+        if useStagedVerify, !hasActivePenalties, HardwareInfo.isCompiledDecodeSupported,
             ProcessInfo.processInfo.environment["VMLX_DFLASH2_COMPILED_VERIFY"] == "1"
         {
             let promptOffset = self.cache.map(\.offset).max() ?? self.promptTokenIds.count
@@ -1169,7 +1227,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let cycleStart = Date.timeIntervalSinceReferenceDate
         let contextRowsBefore = contextHidden.dim(1)
         if treeMode == nil { treeMode = resolveTreeMode() }
-        if treeMode == true, let ok = runTreeCycle(rows: bs, cycleStart: cycleStart) {
+        if treeMode == true,
+            let ok = runTreeCycle(
+                rows: bs, cycleStart: cycleStart, contextRowsBefore: contextRowsBefore)
+        {
             return ok
         }
         guard let flight = issueVerify(bs: bs) else {
@@ -1193,11 +1254,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if ok, widthChooser != nil {
             // Wall time of the whole cycle (draft + verify + accept + commit) is the width's real cost.
             // Cycle 1 ingests the entire prompt's conditioning rows (`contextRowsBefore > bs`) in one
-            // shot; update acceptance evidence without poisoning steady-state per-cycle width costs.
+            // shot; also exclude the very first cold Metal shader compilation of each (target, width)
+            // so a ~2s JIT spike never poisons the cost table and locks early turns into AR.
+            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: bs)
             widthChooser!.observe(
                 verifyWidth: bs, tokens: pendingTokens.count,
                 seconds: Date.timeIntervalSinceReferenceDate - cycleStart,
-                recordCost: contextRowsBefore <= bs)
+                recordCost: contextRowsBefore <= bs && !wasColdWidth)
             stats.widthCycles[bs, default: 0] += 1
             traceWidthDecision(width: bs, tokens: pendingTokens.count)
         }
@@ -1318,9 +1381,21 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 let result = target.callAsFunction(
                     MLXArray([input]).reshaped(1, 1), cache: cache,
                     captureLayerIDs: captureLayerIDs)
-                let targetID = argMax(result.logits, axis: -1)
+                var stepLogits = result.logits
+                if hasActivePenalties {
+                    let prefixTokens = [Int32(lastToken)] + Array(draftIDs.prefix(row))
+                    let seqParents = Array(-1 ..< row)
+                    let padded = concatenated(
+                        Array(repeating: stepLogits, count: prefixTokens.count), axis: 1)
+                    let penalized = applyVerifyPenalties(
+                        logits: padded,
+                        blockTokens: MLXArray(prefixTokens),
+                        parents: seqParents)
+                    stepLogits = penalized[0..., row ..< (row + 1), 0...]
+                }
+                let targetID = argMax(stepLogits, axis: -1)
                 eval(targetID)
-                rowLogits.append(result.logits)
+                rowLogits.append(stepLogits)
                 rowTargets.append(targetID)
                 for id in captureLayerIDs {
                     rowHidden[id, default: []].append(result.capturedHiddenStates[id]!)
@@ -1345,7 +1420,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 let (l, captured) = NativeMTPVerifierStatePolicy.withVerifierMode(
                     "input_capture_staged")
                 {
-                    MultiRowDecodeAttention.withLinearChainMask {
+                    MultiRowDecodeAttention.withSpeculativeBlock {
                         target.callAsFunction(
                             verifyInput, cache: cache, captureLayerIDs: captureLayerIDs,
                             recordPrefixCommitStates: false)
@@ -1371,7 +1446,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             // Linear chain verify: its causal array mask may take the opt-in multi-row attention kernel
             // (MultiRowDecodeAttention; tree verify runs treeAttention and never reaches it).
             let (l, captured) = NativeMTPVerifierStatePolicy.withVerifierMode(verifierMode) {
-                MultiRowDecodeAttention.withLinearChainMask {
+                MultiRowDecodeAttention.withSpeculativeBlock {
                     target.callAsFunction(
                         verifyInput, cache: cache, captureLayerIDs: captureLayerIDs,
                         recordPrefixCommitStates: hasRecurrentState && !usesInputCapture)
@@ -1381,16 +1456,37 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             newHidden = extractContextFeature(
                 captured: captured, targetLayerIDs: orderedLayerIDs)
         }
-        // Greedy target ids or sampled probabilities join the same flush as the hidden states, so
-        // argmax / softmax+top-p never stall on an extra host sync after verify.
+        // Apply lossless per-row presence / repetition penalties before greedy argmax or
+        // sampled top-k/probability extraction so every position matches single-token AR exactly.
+        if hasActivePenalties, !sequentialVerify {
+            logits = applyVerifyPenalties(
+                logits: logits,
+                blockTokens: verifyInput.reshaped(verifyRows),
+                parents: Array(-1 ..< (verifyRows - 1)))
+            greedyTargetIds = nil
+        }
+        // Greedy target ids or sampled top-k / probabilities join the same flush as the hidden states,
+        // so argmax / top-k / softmax+top-p never stall on an extra host sync after verify.
         if isGreedy, greedyTargetIds == nil {
             greedyTargetIds = argMax(logits, axis: -1)
         }
-        let targetProbs: MLXArray? = isGreedy
-            ? nil
-            : DFlash2Sampling.probabilities(logits, temperature: temperature, topP: topP, topK: topK)
+        var targetProbs: MLXArray? = nil
+        var targetTopKIds: MLXArray? = nil
+        var targetTopKLogprobs: MLXArray? = nil
+        if !isGreedy {
+            if let filter = treeFilter, proposal.probabilities != nil {
+                let tk = SpeculativeTopKAcceptance.topK(logits: logits, filter: filter)
+                targetTopKIds = tk.ids
+                targetTopKLogprobs = tk.logprobs
+            } else {
+                targetProbs = DFlash2Sampling.probabilities(
+                    logits, temperature: temperature, topP: topP, topK: topK)
+            }
+        }
         if let greedyTargetIds {
             asyncEval(greedyTargetIds, newHidden)
+        } else if let targetTopKIds, let targetTopKLogprobs {
+            asyncEval(targetTopKIds, targetTopKLogprobs, newHidden)
         } else if let targetProbs {
             asyncEval(targetProbs, newHidden)
         } else {
@@ -1399,6 +1495,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if syncPhaseTiming {
             if let greedyTargetIds {
                 eval(greedyTargetIds, newHidden)
+            } else if let targetTopKIds, let targetTopKLogprobs {
+                eval(targetTopKIds, targetTopKLogprobs, newHidden)
             } else if let targetProbs {
                 eval(targetProbs, newHidden)
             } else {
@@ -1417,6 +1515,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             logits: logits,
             greedyTargetIds: greedyTargetIds,
             targetProbs: targetProbs,
+            targetTopKIds: targetTopKIds,
+            targetTopKLogprobs: targetTopKLogprobs,
             newHidden: newHidden,
             stagedCycle: stagedCycle,
             usesInputCapture: usesInputCapture,
@@ -1447,6 +1547,57 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let targetIDs = greedyTargetIds!.reshaped(-1).asArray(Int32.self).map(Int.init)
             acceptance = DFlash2Sampling.acceptGreedy(
                 draftTokens: draftIDs, targetTokens: targetIDs)
+        } else if let filter = treeFilter,
+            let tkIds = flight.targetTopKIds,
+            let tkLps = flight.targetTopKLogprobs,
+            let draftProbs = proposal.probabilities
+        {
+            // Fast lossless host acceptance over top-K support: reads back ~2.5 KB in a single
+            // sync instead of scattering a full-vocab FP32 probability tensor + 2 GPU syncs.
+            let rows = flight.verifyRows
+            let k = tkIds.dim(1)
+            let draftK = proposal.candidates.dim(-1)
+            let idRows = tkIds.asArray(Int32.self)
+            let lpRows = tkLps.asArray(Float.self)
+            let candRows = proposal.candidates.asArray(Int32.self)
+            let qRows = draftProbs.asArray(Float.self)
+
+            let distributions: [[(id: Int, p: Double)]] = (0 ..< rows).map { r in
+                SpeculativeTopKAcceptance.distribution(
+                    ids: idRows[(r * k) ..< (r * k + k)],
+                    logprobs: lpRows[(r * k) ..< (r * k + k)],
+                    filter: filter)
+            }
+            let gamma = draftIDs.count
+            var qAtKept: [[Double]] = []
+            qAtKept.reserveCapacity(gamma)
+            var qAtDraft: [Double] = []
+            qAtDraft.reserveCapacity(gamma)
+            for r in 0 ..< gamma {
+                let cBase = r * draftK
+                let draftId = draftIDs[r]
+                var qd = 0.0
+                for j in 0 ..< draftK where Int(candRows[cBase + j]) == draftId {
+                    qd += Double(qRows[cBase + j])
+                }
+                qAtDraft.append(qd)
+                let kept = distributions[r]
+                var qk: [Double] = []
+                qk.reserveCapacity(kept.count)
+                for entry in kept {
+                    var sumQ = 0.0
+                    for j in 0 ..< draftK where Int(candRows[cBase + j]) == entry.id {
+                        sumQ += Double(qRows[cBase + j])
+                    }
+                    qk.append(sumQ)
+                }
+                qAtKept.append(qk)
+            }
+            let decision = SpeculativeTopKAcceptance.acceptChain(
+                drafts: draftIDs, p: distributions, qAtKept: qAtKept, qAtDraft: qAtDraft,
+                rng: &treeRNG)
+            let bonus = decision.tokenIds.last ?? 0
+            acceptance = DFlash2Sampling.Acceptance(accepted: decision.accepted, bonus: bonus)
         } else {
             let targetProbs = flight.targetProbs ?? DFlash2Sampling.probabilities(
                 logits, temperature: temperature, topP: topP, topK: topK)
@@ -1461,7 +1612,28 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 draftIndices: proposal.candidates)
         }
 
-        let accepted = acceptance.accepted
+        var accepted = acceptance.accepted
+        var bonus = acceptance.bonus
+        var hitTurnStop = false
+        if let stopModel = target as? ToolCallTurnStopTokenModel {
+            let stopIds = stopModel.toolCallTurnStopTokenIds
+            if !stopIds.isEmpty {
+                if let stopIdx = draftIDs.prefix(accepted).firstIndex(where: { stopIds.contains($0) }) {
+                    // Cap committed inputs right AT the turn-closing stop token (e.g. `<|im_end|>`)
+                    // so untrimmable hybrid `MambaCache` layers never advance past the turn boundary
+                    // and `storePostAnswerBoundary` persists the exact post-tool-call checkpoint.
+                    // Keep the next token after the stop token as `bonus` so the iterator invariant
+                    // (`lastToken` not yet forwarded into cache) still holds if a caller ignores EOS.
+                    if stopIdx + 1 < accepted {
+                        bonus = draftIDs[stopIdx + 1]
+                    }
+                    accepted = stopIdx + 1
+                    hitTurnStop = true
+                } else if stopIds.contains(bonus) {
+                    hitTurnStop = true
+                }
+            }
+        }
         stats.acceptedTokens += accepted
 
         // MARK: commit
@@ -1532,12 +1704,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if recordsGeneratedContext { generatedContextRows.append(contextHidden) }
 
         var emitted = draftIDs.prefix(accepted).map { $0 }
-        emitted.append(acceptance.bonus)
+        emitted.append(bonus)
         if recordsGeneratedContext { committedTokenLog.append(contentsOf: emitted) }
         if emitted.count > budget {
             emitted = Array(emitted.prefix(budget))
         }
         guard let last = emitted.last else { return false }
+        recordPenaltyTokens(emitted)
         lastToken = last
         pendingTokens = emitted
         stats.emittedTokens += emitted.count
@@ -1550,7 +1723,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // committed prefix, so the next cycle can be built and dispatched
         // right here — it runs on the GPU while the caller detokenizes and
         // streams the tokens queued above.
-        prefetchNextVerify()
+        if !hitTurnStop {
+            prefetchNextVerify()
+        }
 
         if Self.traceEnabled {
             let line =
@@ -1573,10 +1748,16 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         return true
     }
 
+    private static let treeDraftMaxOverride: Int? =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_DRAFT_MAX"].flatMap(Int.init)
+
     private mutating func dispatchLattice(rows: Int) -> DFlash2LatticeArrays? {
+        let maxDraftRows = Self.treeDraftMaxOverride
+            ?? (target as? DFlash2WidthLadderPolicy)?.dflash2TreeLatticeMaxBlockSize
+        let draftRows = maxDraftRows.map { Swift.min(rows, $0) } ?? rows
         var blockIds = [Int32(lastToken)]
-        blockIds.append(contentsOf: Array(repeating: Int32(maskTokenID), count: rows - 1))
-        let block = MLXArray(blockIds).reshaped(1, rows)
+        blockIds.append(contentsOf: Array(repeating: Int32(maskTokenID), count: draftRows - 1))
+        let block = MLXArray(blockIds).reshaped(1, draftRows)
         clipDrafterContext()
         let arrays: DFlash2LatticeArrays?
         do {
@@ -1624,7 +1805,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     }
 
     /// One tree cycle. `nil` = could not draft a tree this cycle (caller runs the chain path).
-    private mutating func runTreeCycle(rows: Int, cycleStart: TimeInterval) -> Bool? {
+    private mutating func runTreeCycle(
+        rows: Int, cycleStart: TimeInterval, contextRowsBefore: Int
+    ) -> Bool? {
         guard rows >= 2, let treeTarget = target as? DFlash2TreeVerifyModel else { return nil }
         abandonInFlightVerify(keepLattice: true)
         foldARContextRows()
@@ -1651,13 +1834,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let verifyStart = Date.timeIntervalSinceReferenceDate
         let scope = DFlash2TreeScope(plan: plan)
         let input = MLXArray(plan.tokens.map(Int32.init)).reshaped(1, plan.rows)
-        let (logits, captured) = treeTarget.dflash2TreeForward(
+        let (rawLogits, captured) = treeTarget.dflash2TreeForward(
             input, cache: cache, captureLayerIDs: captureLayerIDs, scope: scope)
+        let logits = hasActivePenalties
+            ? applyVerifyPenalties(
+                logits: rawLogits, blockTokens: input.reshaped(plan.rows), parents: plan.parents)
+            : rawLogits
         let newHidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
 
         // MARK: accept — the cycle's one readback of the target
-        let keptRows: [Int]
-        let bonus: Int
+        var keptRows: [Int]
+        var bonus: Int
         if isGreedy {
             let ids = argMax(logits, axis: -1)
             MLX.eval(ids, newHidden)
@@ -1678,6 +1865,27 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let path = DFlash2TreeAcceptance.sampledPath(
                 plan: plan, distributions: distributions, rng: &treeRNG)
             (keptRows, bonus) = (path.rows, path.bonus)
+        }
+        var hitTurnStop = false
+        if let stopModel = target as? ToolCallTurnStopTokenModel {
+            let stopIds = stopModel.toolCallTurnStopTokenIds
+            if !stopIds.isEmpty {
+                let acceptedRows = keptRows.dropFirst()
+                if let stopOffset = acceptedRows.enumerated().first(where: {
+                    stopIds.contains(plan.tokens[$0.element])
+                })?.offset {
+                    // Cap committed tree path right AT the turn-closing stop token so hybrid
+                    // MambaCache never over-commits past `<|im_end|>`; preserve the following
+                    // token as unforwarded `bonus` for `ignore_eos` callers.
+                    if stopOffset + 2 < keptRows.count {
+                        bonus = plan.tokens[keptRows[stopOffset + 2]]
+                    }
+                    keptRows = Array(keptRows.prefix(stopOffset + 2))
+                    hitTurnStop = true
+                } else if stopIds.contains(bonus) {
+                    hitTurnStop = true
+                }
+            }
         }
         let cycleVerifySeconds = Date.timeIntervalSinceReferenceDate - verifyStart
         stats.verifySeconds += cycleVerifySeconds
@@ -1705,22 +1913,26 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if recordsGeneratedContext { committedTokenLog.append(contentsOf: emitted) }
         if emitted.count > budget { emitted = Array(emitted.prefix(budget)) }
         guard let last = emitted.last else { return false }
+        recordPenaltyTokens(emitted)
         lastToken = last
         pendingTokens = emitted
         stats.emittedTokens += emitted.count
         stats.verifiedEmittedTokens += emitted.count
         stats.treeCycles += 1
         if widthChooser != nil {
+            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: rows)
             widthChooser!.observe(
                 verifyWidth: rows, tokens: emitted.count,
-                seconds: Date.timeIntervalSinceReferenceDate - cycleStart)
+                seconds: Date.timeIntervalSinceReferenceDate - cycleStart,
+                recordCost: contextRowsBefore <= rows && !wasColdWidth,
+                treeKeptRows: keptRows)
             stats.widthCycles[rows, default: 0] += 1
             traceWidthDecision(width: rows, tokens: emitted.count)
         }
         // Draft the NEXT lattice at the width the chooser now picks: the block-diffusion drafter
         // attends across its whole block, so drafting wider than needed changes (worsens) the
         // early positions' candidates.
-        if Self.treePrefetchEnabled, emitted.count < budget {
+        if Self.treePrefetchEnabled, !hitTurnStop, emitted.count < budget {
             let nextRows = Swift.min(widthChooser?.width ?? rows, budget - emitted.count + 1)
             if nextRows >= 2 { pendingLattice = dispatchLattice(rows: nextRows) }
         }
@@ -1867,7 +2079,16 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     /// finished instead of paying the probe again. Purely a starting
     /// hint — every turn still re-probes and can move away from it.
     private nonisolated(unsafe) static var learnedBlockSize: Int?
+    private nonisolated(unsafe) static var warmedCostWidths: Set<String> = []
     private static let learnedBlockLock = NSLock()
+
+    /// Returns `true` on the very first call for `(target, width)` (cold Metal shader JIT compile).
+    private static func markWidthWarmIfFirst(target: AnyObject, width: Int) -> Bool {
+        let key = "\(ObjectIdentifier(target))|\(width)"
+        learnedBlockLock.lock()
+        defer { learnedBlockLock.unlock() }
+        return warmedCostWidths.insert(key).inserted
+    }
 
     private static func rememberLearnedBlockSize(_ size: Int) {
         learnedBlockLock.lock()
@@ -1940,6 +2161,38 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         return Swift.min(Self.maxAdaptiveARStretch, 1 << Swift.min(arStreak, 5))
     }
 
+    private mutating func recordPenaltyTokens(_ tokens: [Int]) {
+        guard hasActivePenalties, !tokens.isEmpty else { return }
+        if presencePenalty != 0, var mask = presenceSeenMask {
+            let valid = tokens.filter { $0 >= 0 && $0 < penaltyVocabSize }.map(Int32.init)
+            if !valid.isEmpty {
+                let idx = MLXArray(valid)
+                mask[idx] = MLXArray.ones([valid.count], type: UInt8.self)
+                presenceSeenMask = mask
+            }
+        }
+        if repetitionPenalty > 0, repetitionPenalty != 1.0, repetitionContextSize > 0 {
+            repetitionWindow.append(contentsOf: tokens.map(Int32.init))
+            if repetitionWindow.count > repetitionContextSize {
+                repetitionWindow.removeFirst(repetitionWindow.count - repetitionContextSize)
+            }
+        }
+    }
+
+    private func applyVerifyPenalties(
+        logits: MLXArray, blockTokens: MLXArray, parents: [Int]
+    ) -> MLXArray {
+        DFlash2Kernels.applyPenalties(
+            logits: logits,
+            presenceMask: presenceSeenMask,
+            repWindow: repetitionWindow,
+            repWindowCapacity: repetitionContextSize,
+            blockTokens: blockTokens,
+            parents: parents,
+            presencePenalty: presencePenalty,
+            repetitionPenalty: repetitionPenalty)
+    }
+
     /// `steps` single-token target steps, pipelined: step k + 1 is built on step k's lazy token and dispatched
     /// before step k is read back, so the GPU does not idle while the host builds the next graph (vMLX Python
     /// c7e751d5, "a pipelined AR loop"). The serial step paid a full host sync per token: GLM-5.3 32.6 ms against
@@ -1947,7 +2200,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     /// speculative: tokens after a stop token are dropped by the consumer exactly like accepted drafts after one.
     /// Returns the tokens emitted (0 on failure).
     private mutating func runAutoregressiveBurst(steps: Int) -> Int {
-        guard steps > 1 else { return runAutoregressiveStep() ? 1 : 0 }
+        guard steps > 1, !hasActivePenalties else {
+            return runAutoregressiveStep() ? 1 : 0
+        }
         let arStart = Date.timeIntervalSinceReferenceDate
         defer { stats.arSeconds += Date.timeIntervalSinceReferenceDate - arStart }
         abandonInFlightVerify()
@@ -1989,13 +2244,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // verify has already speculatively extended.
         abandonInFlightVerify()
         let input = MLXArray([Int32(lastToken)]).reshaped(1, 1)
-        let (logits, captured) = target.callAsFunction(
+        let (rawLogits, captured) = target.callAsFunction(
             input, cache: cache, captureLayerIDs: captureLayerIDs,
             recordPrefixCommitStates: false)
+        let logits = hasActivePenalties
+            ? applyVerifyPenalties(logits: rawLogits, blockTokens: input.reshaped(1), parents: [-1])
+            : rawLogits
         let hidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
         let sampled = sampler.sample(logits: logits[0..., -1, 0...])
         MLX.eval(sampled, hidden)
         let token = sampled.reshaped(-1)[0].item(Int.self)
+        recordPenaltyTokens([token])
         // Rows the drafter has not read yet accumulate across consecutive AR steps.
         arContextRows.append(hidden)
         if recordsGeneratedContext { generatedContextRows.append(hidden); committedTokenLog.append(token) }
@@ -2102,10 +2361,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             if let snapshot = hybridStripSnapshot,
                 snapshot.allSatisfy({ $0.offset == stripAt })
             {
+                let needsPaged = coordinator.config.usePagedCache
                 coordinator.storeAfterGeneration(
                     promptTokens: Array(promptTokenIds.prefix(stripAt)),
-                    perLayerData: extractLayerData(from: snapshot),
-                    ssmStates: extractSSMStates(from: snapshot),
+                    perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
+                    ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
                     cache: snapshot,
                     mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
                     chainId: cacheInitParameters.cacheChainId,
@@ -2146,10 +2406,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if let snapshot = promptSnapshot,
             snapshot.allSatisfy({ $0.offset == promptTokenIds.count })
         {
+            let needsPaged = coordinator.config.usePagedCache
             coordinator.storeAfterGeneration(
                 promptTokens: promptTokenIds,
-                perLayerData: extractLayerData(from: snapshot),
-                ssmStates: extractSSMStates(from: snapshot),
+                perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
+                ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
                 cache: snapshot,
                 mediaSalt: mediaSalt,
                 chainId: cacheInitParameters.cacheChainId,
@@ -2246,15 +2507,49 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             guard cache.allSatisfy({ $0.offset == keep }) else { return false }
         }
         let tokens = promptTokenIds + Array(committedTokenLog.prefix(keep - promptTokenIds.count))
-        var hidden = concatenated(
-            [promptContext.hidden] + generatedContextRows.map { $0.asType(promptContext.hidden.dtype) }, axis: 1)
-        hidden = hidden[0..., ..<(keep - promptContext.start), 0...]
-        let context = DFlash2PrefixContext(hidden: hidden, end: keep, layerIDs: orderedLayerIDs)?
-            .trailing(drafterContextLimit)
+        let targetDType = promptContext.hidden.dtype
+        let totalNeeded = keep - promptContext.start
+        let retainedLimit = drafterContextLimit.map { Swift.min(totalNeeded, $0) } ?? totalNeeded
+        let dropFromEnd = offset - keep
+        // Slice to the trailing `retainedLimit` rows BEFORE concatenating so long answers do not
+        // materialize and cast thousands of rows that `trailing(drafterContextLimit)` immediately drops.
+        var toConcat: [MLXArray] = []
+        var need = retainedLimit
+        var skipTail = dropFromEnd
+        for chunk in generatedContextRows.reversed() where need > 0 {
+            let len = chunk.dim(1)
+            if skipTail >= len {
+                skipTail -= len
+                continue
+            }
+            let endIdx = len - skipTail
+            skipTail = 0
+            let takeCount = Swift.min(need, endIdx)
+            let startIdx = endIdx - takeCount
+            let sliced = (startIdx == 0 && endIdx == len) ? chunk : chunk[0..., startIdx ..< endIdx, 0...]
+            toConcat.append(sliced.dtype == targetDType ? sliced : sliced.asType(targetDType))
+            need -= takeCount
+        }
+        if need > 0 {
+            let pLen = promptContext.hidden.dim(1)
+            let pEnd = Swift.max(0, pLen - skipTail)
+            let pTake = Swift.min(need, pEnd)
+            if pTake > 0 {
+                let pStart = pEnd - pTake
+                let pSlice = (pStart == 0 && pEnd == pLen)
+                    ? promptContext.hidden
+                    : promptContext.hidden[0..., pStart ..< pEnd, 0...]
+                toConcat.append(pSlice)
+            }
+        }
+        toConcat.reverse()
+        let hidden = toConcat.count == 1 ? toConcat[0] : concatenated(toConcat, axis: 1)
+        let context = DFlash2PrefixContext(hidden: hidden, end: keep, layerIDs: orderedLayerIDs)
+        let needsPaged = coordinator.config.usePagedCache
         coordinator.storeAfterGeneration(
             promptTokens: tokens,
-            perLayerData: extractLayerData(from: cache),
-            ssmStates: allTrimmable ? nil : extractSSMStates(from: cache),
+            perLayerData: needsPaged ? extractLayerData(from: cache) : [],
+            ssmStates: (needsPaged && !allTrimmable) ? extractSSMStates(from: cache) : nil,
             cache: cache,
             mediaSalt: cacheSaltPlan.salt(forBoundary: keep),
             chainId: cacheInitParameters.cacheChainId,

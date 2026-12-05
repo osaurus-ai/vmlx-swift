@@ -108,6 +108,8 @@ public final class DFlash2TreeScope: @unchecked Sendable {
     public var positionDelta = 0
     /// Per recurrent layer cache identity: whatever its commit needs (q, k, v, a, b, conv source…).
     public var records: [ObjectIdentifier: [MLXArray]] = [:]
+    /// Per PLE layer cache identity: normalized gated activations `[1, W, hc * H]` for tree commit.
+    public var pleRecords: [ObjectIdentifier: MLXArray] = [:]
     private var maskCache: (prefix: Int, mask: MLXArray)?
     private var convCache: [Int: MLXArray] = [:]
 
@@ -175,9 +177,12 @@ public struct DFlash2Lattice {
 
 public enum DFlash2TreeSearch {
     /// The reference fitted constants (`DFlashProposer.tree_*`).
-    public static let tau = 1.5
-    public static let edgeWeight = 0.6
-    public static let children = 4
+    public static let tau: Double =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_TAU"].flatMap(Double.init) ?? 1.5
+    public static let edgeWeight: Double =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_EDGE"].flatMap(Double.init) ?? 0.6
+    public static let children: Int =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_CHILDREN"].flatMap(Int.init) ?? 4
 
     /// Best-first tree over the lattice: node score = Σ log-softmax((unary/T + edge·E/T) / τ)
     /// along its path; pop the best frontier node until `maxNodes`. Returns (tokens, parents)
