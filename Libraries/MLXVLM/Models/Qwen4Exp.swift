@@ -1913,6 +1913,105 @@ internal enum Qwen4ExpHCMegakernel {
     }
 }
 
+/// Fused prefill mHC gate+multiply+mean kernel (`VMLX_QWEN4_MHC_PREFILL_FUSED != "0"`).
+///
+/// Replaces `sigmoid(projected) * normalized -> mean(axis: -2)` for `M > 16` prefill chunks,
+/// eliminating two `[B, S, hcCount * hiddenSize]` HBM intermediates (~23 GB saved per 2048-token
+/// prefill chunk on Allosaurus-125B across 97 mixers) and 291 dispatches/chunk across M1–M5+.
+enum Qwen4ExpMHCPrefillGateReduce {
+    static let enabled: Bool =
+        RuntimeEnvironment.value("VMLX_QWEN4_MHC_PREFILL_FUSED") != "0"
+
+    #if canImport(Metal)
+        private static let kernel = MLXFast.metalKernel(
+            name: "vmlx_qwen4_mhc_prefill_gate_reduce_v2",
+            inputNames: ["proj", "norm"],
+            outputNames: ["out"],
+            source: """
+                const uint d4 = thread_position_in_grid.x;
+                const uint m = thread_position_in_grid.y;
+                const uint d0 = d4 * 4u;
+                if (d0 >= uint(D)) return;
+
+                auto round_t = [](float v) -> float {
+                    if (sizeof(T) == 2 && !metal::is_same_v<T, half>) {
+                        uint u = as_type<uint>(v);
+                        u += 0x7fffu + ((u >> 16) & 1u);
+                        return as_type<float>(u & 0xffff0000u);
+                    }
+                    return float(T(v));
+                };
+
+                const device ushort* p_base = ((const device ushort*)proj) + (size_t)m * (size_t)HC * (size_t)D + (size_t)d0;
+                const device ushort* n_base = ((const device ushort*)norm) + (size_t)m * (size_t)HC * (size_t)D + (size_t)d0;
+
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint c = 0u; c < uint(HC); ++c) {
+                    const size_t off = (size_t)c * (size_t)D;
+                    const ushort4 pv = *((const device ushort4*)(p_base + off));
+                    const ushort4 nv = *((const device ushort4*)(n_base + off));
+
+                    const T px0 = as_type<T>(pv.x), px1 = as_type<T>(pv.y), px2 = as_type<T>(pv.z), px3 = as_type<T>(pv.w);
+                    const T y0 = T(1) / (T(1) + T(metal::precise::exp(metal::abs(float(px0)))));
+                    const T y1 = T(1) / (T(1) + T(metal::precise::exp(metal::abs(float(px1)))));
+                    const T y2 = T(1) / (T(1) + T(metal::precise::exp(metal::abs(float(px2)))));
+                    const T y3 = T(1) / (T(1) + T(metal::precise::exp(metal::abs(float(px3)))));
+
+                    const float g0 = float((px0 < T(0)) ? y0 : (T(1) - y0));
+                    const float g1 = float((px1 < T(0)) ? y1 : (T(1) - y1));
+                    const float g2 = float((px2 < T(0)) ? y2 : (T(1) - y2));
+                    const float g3 = float((px3 < T(0)) ? y3 : (T(1) - y3));
+
+                    a0 = round_t(a0 + round_t(g0 * float(as_type<T>(nv.x))));
+                    a1 = round_t(a1 + round_t(g1 * float(as_type<T>(nv.y))));
+                    a2 = round_t(a2 + round_t(g2 * float(as_type<T>(nv.z))));
+                    a3 = round_t(a3 + round_t(g3 * float(as_type<T>(nv.w))));
+                }
+                const float inv_hc = float(T(1.0f / float(HC)));
+                ushort4 ov;
+                ov.x = as_type<ushort>(T(round_t(a0 * inv_hc)));
+                ov.y = as_type<ushort>(T(round_t(a1 * inv_hc)));
+                ov.z = as_type<ushort>(T(round_t(a2 * inv_hc)));
+                ov.w = as_type<ushort>(T(round_t(a3 * inv_hc)));
+                *((device ushort4*)(((device ushort*)out) + (size_t)m * (size_t)D + (size_t)d0)) = ov;
+            """,
+            ensureRowContiguous: true)
+    #endif
+
+    static func apply(
+        projected: MLXArray, normalized: MLXArray,
+        hcCount: Int, hiddenSize: Int, outputDType: DType
+    ) -> MLXArray? {
+        #if canImport(Metal)
+            guard enabled, Device.defaultDevice().deviceType == .gpu,
+                !CompiledDecodeTrace.isActive,
+                projected.ndim == 3, normalized.shape == projected.shape,
+                projected.dtype == normalized.dtype, projected.dtype == outputDType,
+                outputDType == .bfloat16 || outputDType == .float16,
+                hcCount > 0, hiddenSize > 0, hiddenSize.isMultiple(of: 4),
+                projected.dim(2) == hcCount * hiddenSize
+            else { return nil }
+            let B = projected.dim(0), S = projected.dim(1)
+            let M = B * S
+            // Prefill only (M > 16): decode/verify keep their exact megakernel/row-exact paths.
+            guard M > 16 else { return nil }
+            let dGroups = hiddenSize / 4
+            let tgX = min(256, dGroups)
+            let gridX = ((dGroups + tgX - 1) / tgX) * tgX
+            let out = kernel(
+                [projected, normalized],
+                template: [("T", outputDType), ("D", hiddenSize), ("HC", hcCount)],
+                grid: (gridX, M, 1),
+                threadGroup: (tgX, 1, 1),
+                outputShapes: [[B, S, hiddenSize]],
+                outputDTypes: [outputDType])[0]
+            return out
+        #else
+            return nil
+        #endif
+    }
+}
+
 private final class Qwen4ExpGatedResidual: Module {
     private static let fuseDecodeInputs =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSE_DECODE_INPUTS") != "0"
@@ -2168,6 +2267,15 @@ private final class Qwen4ExpGatedResidual: Module {
             projected = rowExact
         } else {
             projected = mixUp(weights)
+        }
+        if let fusedMixed = Qwen4ExpMHCPrefillGateReduce.apply(
+            projected: projected, normalized: normalized,
+            hcCount: hcCount, hiddenSize: hiddenSize, outputDType: hyper.dtype)
+        {
+            let injection = injected.map {
+                (2 * sigmoid($0 / Float(hcCount))).asType(hyper.dtype)
+            }
+            return (fusedMixed, injection)
         }
         weights = sigmoid(projected)
             .reshaped(Array(weights.shape.dropLast()) + [hcCount, hiddenSize])
