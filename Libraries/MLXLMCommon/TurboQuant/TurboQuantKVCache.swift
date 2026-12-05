@@ -215,14 +215,11 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
             encodedKeys.sinkCount + encodedKeys.shape[2] + encodedKeys.tailCount
 
         if useDirect {
-            let B = encodedKeys.shape[0], H = encodedKeys.shape[1]
-            let winDType =
-                windowKeys?.dtype ?? encodedKeys.sinkData?.dtype ?? encodedKeys.tailData?.dtype
-                ?? .float16
+            // Zero upfront preallocation: decode window allocates lazily on first appended token.
             self.unifiedKeys = nil
             self.unifiedValues = nil
-            self.windowKeys = MLXArray.zeros([B, H, windowStep, keyDim], dtype: winDType)
-            self.windowValues = MLXArray.zeros([B, H, windowStep, valueDim], dtype: winDType)
+            self.windowKeys = nil
+            self.windowValues = nil
         } else {
             let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
             let dValues = TQEncoder.decodeValues(encodedValues, state: valueState)
@@ -455,14 +452,14 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
                 keyIndexBits: encodedKeys.indexBits, valueIndexBits: encodedValues.indexBits)
 
         if useDirect {
-            // Skip persistent FP16 decode completely (~5.3x lower KV footprint at long contexts).
+            // Skip persistent FP16 decode completely (~5.3x lower KV footprint at long contexts)
+            // and keep decode window nil until the first decode token arrives (zero preallocation).
             self.prefixTokenCount =
                 encodedKeys.sinkCount + encodedKeys.shape[2] + encodedKeys.tailCount
-            let B = keys.dim(0), H = keys.dim(1)
             self.unifiedKeys = nil
             self.unifiedValues = nil
-            self.windowKeys = MLXArray.zeros([B, H, windowStep, keyDim], dtype: keys.dtype)
-            self.windowValues = MLXArray.zeros([B, H, windowStep, valueDim], dtype: values.dtype)
+            self.windowKeys = nil
+            self.windowValues = nil
         } else {
             // Legacy / compilable path: decode once into persistent float buffer.
             let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
@@ -902,5 +899,31 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         offset = 0
         encoderState = nil
         valueEncoderState = nil
+    }
+}
+
+extension TurboQuantKVCache: CacheRetainedByteCountProviding {
+    /// Measure actual retained compressed/window bytes without decoding `.state` back to FP16.
+    public var retainedCacheByteCount: Int {
+        switch phase {
+        case .fill:
+            return (floatKeys?.nbytes ?? 0) + (floatValues?.nbytes ?? 0)
+        case .compressed:
+            var total = 0
+            if let uk = unifiedKeys { total += uk.nbytes }
+            if let uv = unifiedValues { total += uv.nbytes }
+            if let wk = windowKeys { total += wk.nbytes }
+            if let wv = windowValues { total += wv.nbytes }
+            if let ck = compressedKeys {
+                total += ck.indicesPacked.nbytes + ck.qjlPacked.nbytes
+                    + ck.residualNorms.nbytes + ck.vectorNorms.nbytes
+                    + (ck.sinkData?.nbytes ?? 0) + (ck.tailData?.nbytes ?? 0)
+            }
+            if let cv = compressedValues {
+                total += cv.indicesPacked.nbytes + cv.vectorNorms.nbytes
+                    + (cv.sinkData?.nbytes ?? 0) + (cv.tailData?.nbytes ?? 0)
+            }
+            return total
+        }
     }
 }

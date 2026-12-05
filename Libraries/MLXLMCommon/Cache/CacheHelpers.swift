@@ -150,14 +150,20 @@ func makeDiskStoreCache(
 /// companion-state proof before a lossy prompt-boundary record is eligible.
 func selectivePromptBoundaryDiskKVMode(
     cache: [any KVCache],
-    requested: KVQuantizationMode
+    requested: KVQuantizationMode,
+    compressForResidentRAM: Bool = false
 ) -> KVQuantizationMode {
-    guard case .turboQuant(let keyBits, let valueBits) = requested,
-          keyBits >= 4,
-          valueBits >= 4,
-          cache.contains(where: { $0 is ZayaCCACache })
-    else { return .none }
-    return requested
+    switch requested {
+    case .fp8:
+        return compressForResidentRAM ? .fp8 : .none
+    case .turboQuant(let keyBits, let valueBits):
+        if cache.contains(where: { $0 is ZayaCCACache }) {
+            return (keyBits >= 4 && valueBits >= 4) ? requested : .none
+        }
+        return compressForResidentRAM ? requested : .none
+    case .none, .affine:
+        return .none
+    }
 }
 
 /// A sub-4-bit encoded ZAYA cache is valid for the live decode path, but is not
@@ -658,8 +664,12 @@ public func restoreLayerData(
         if let simple = cache[cacheLayerIdx] as? KVCacheSimple {
             simple.state = [restoredKeys, restoredValues]
         } else if let quantizedCache = cache[cacheLayerIdx] as? QuantizedKVCache {
-            let qKeys = quantized(restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
-            let qValues = quantized(restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            let qKeys = quantized(
+                restoredKeys, groupSize: quantizedCache.groupSize,
+                bits: quantizedCache.bits, mode: quantizedCache.mode)
+            let qValues = quantized(
+                restoredValues, groupSize: quantizedCache.groupSize,
+                bits: quantizedCache.bits, mode: quantizedCache.mode)
             var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
             if let biases = qKeys.biases { stateArrays.append(biases) }
             stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -685,8 +695,12 @@ public func restoreLayerData(
                     break
                 }
                 if let quantizedCache = cacheList[i] as? QuantizedKVCache {
-                    let qKeys = quantized(restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
-                    let qValues = quantized(restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    let qKeys = quantized(
+                        restoredKeys, groupSize: quantizedCache.groupSize,
+                        bits: quantizedCache.bits, mode: quantizedCache.mode)
+                    let qValues = quantized(
+                        restoredValues, groupSize: quantizedCache.groupSize,
+                        bits: quantizedCache.bits, mode: quantizedCache.mode)
                     var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
                     if let biases = qKeys.biases { stateArrays.append(biases) }
                     stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -1454,9 +1468,11 @@ private func restoreKVLayer(
         return true
     } else if let quantizedCache = layer as? QuantizedKVCache {
         let qKeys = quantized(
-            restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            restoredKeys, groupSize: quantizedCache.groupSize,
+            bits: quantizedCache.bits, mode: quantizedCache.mode)
         let qValues = quantized(
-            restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            restoredValues, groupSize: quantizedCache.groupSize,
+            bits: quantizedCache.bits, mode: quantizedCache.mode)
         var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
         if let biases = qKeys.biases { stateArrays.append(biases) }
         stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -1479,10 +1495,12 @@ private func restoreKVLayer(
             }
             if let quantizedCache = cacheList[i] as? QuantizedKVCache {
                 let qKeys = quantized(
-                    restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    restoredKeys, groupSize: quantizedCache.groupSize,
+                    bits: quantizedCache.bits, mode: quantizedCache.mode)
                 let qValues = quantized(
                     restoredValues,
-                    groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    groupSize: quantizedCache.groupSize,
+                    bits: quantizedCache.bits, mode: quantizedCache.mode)
                 var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
                 if let biases = qKeys.biases { stateArrays.append(biases) }
                 stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -1517,13 +1535,13 @@ private func canRestoreQKVLayer(
     into layer: any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
     }
     if layer is KVCacheSimple { return true }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
             }
             if cacheList[i] is KVCacheSimple { return true }
         }
@@ -1536,13 +1554,15 @@ private func restoreQKVLayer(
     into layer: inout any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else { return false }
+        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
+            return false
+        }
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
         return true
     }
     if layer is KVCacheSimple {
-        let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
+        let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
         layer = qkv
@@ -1551,7 +1571,7 @@ private func restoreQKVLayer(
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else {
+                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
                     return false
                 }
                 qkv.state = comp.stateArrays
@@ -1559,7 +1579,7 @@ private func restoreQKVLayer(
                 return true
             }
             if cacheList[i] is KVCacheSimple {
-                let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
+                let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
                 qkv.state = comp.stateArrays
                 qkv.offset = comp.offset
                 cacheList.caches[i] = qkv

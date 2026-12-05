@@ -256,8 +256,15 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
                 field: "cache.legacyDisk.maxSizeGB",
                 message: "Legacy disk cache size must be positive."))
         }
-        if cache.liveKVCodec == .turboQuant {
-            if cache.turboQuantKeyBits == nil || cache.turboQuantValueBits == nil {
+        if cache.liveKVCodec == .turboQuant || cache.liveKVCodec == .fp8 {
+            if !cache.prefix.enabled || !cache.pagedKV.enabled {
+                issues.append(.error(
+                    field: "cache.liveKVCodec",
+                    message: "Compressed KV cache (FP8 / TurboQuant) requires Prefix Cache and In-RAM Cache to be enabled."))
+            }
+            if cache.liveKVCodec == .turboQuant,
+                cache.turboQuantKeyBits == nil || cache.turboQuantValueBits == nil
+            {
                 issues.append(.error(
                     field: "cache.liveKVCodec",
                     message: "TurboQuant KV requires explicit key and value bit widths."))
@@ -1499,15 +1506,26 @@ public struct VMLXServerCacheSettings: Codable, Sendable, Equatable {
         return lhs != rhs
     }
 
+    /// Compressed live KV codecs (FP8 and TurboQuant) are opt-in and only allowed when the
+    /// user explicitly toggles ON In-RAM Cache (`prefix.enabled && pagedKV.enabled`) to shrink
+    /// per-turn prefix RAM growth without upfront preallocation.
+    public var allowsCompressedLiveKV: Bool {
+        prefix.enabled && pagedKV.enabled
+    }
+
     public var defaultKVMode: KVQuantizationMode {
+        guard allowsCompressedLiveKV else {
+            return .none
+        }
         switch liveKVCodec {
         case .engineSelected:
-            // Engine-selected is the safe native default. TurboQuant KV is an
-            // explicit opt-in because its encode/decode cost and topology
-            // compatibility must be proven per runtime/model family.
+            // Engine-selected is the safe native FP16 default. Compressed KV (FP8 / TurboQuant)
+            // is strictly an explicit opt-in when In-RAM Cache is enabled.
             return .none
         case .native, .none:
             return .none
+        case .fp8:
+            return .fp8
         case .turboQuant:
             guard let keyBits = turboQuantKeyBits,
                   let valueBits = turboQuantValueBits
@@ -1646,6 +1664,7 @@ public struct VMLXPagedKVCacheSettings: Codable, Sendable, Equatable {
 public enum VMLXKVCacheCodec: String, Codable, Sendable, Equatable, CaseIterable {
     case engineSelected = "engine_selected"
     case native
+    case fp8
     case turboQuant = "turboquant"
     case none
 }

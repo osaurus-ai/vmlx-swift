@@ -348,6 +348,8 @@ private func cachePolicyDescription(_ mode: KVQuantizationMode) -> String {
         return "none"
     case .affine(let bits, let groupSize):
         return "affine(bits:\(bits),group:\(groupSize))"
+    case .fp8:
+        return "fp8"
     case .turboQuant(let keyBits, let valueBits):
         return "turboQuant(k:\(keyBits),v:\(valueBits))"
     }

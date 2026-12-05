@@ -743,8 +743,10 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
     /// Convert to quantized cache for maximum efficiency
     ///
     /// Use `updateQuantized()` and `quantizedScaledDotProductAttention()` for zero-overhead operation.
-    public func toQuantized(groupSize: Int = 64, bits: Int = 4) -> QuantizedKVCache {
-        let quantizedCache = QuantizedKVCache(groupSize: groupSize, bits: bits)
+    public func toQuantized(
+        groupSize: Int = 64, bits: Int = 4, mode: QuantizationMode = .affine
+    ) -> QuantizedKVCache {
+        let quantizedCache = QuantizedKVCache(groupSize: groupSize, bits: bits, mode: mode)
         quantizedCache.offset = self.offset
 
         if let keys = self.keys, let values = self.values {
@@ -752,8 +754,8 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             let currentKeys = keys[.ellipsis, ..<offset, 0...]
             let currentValues = values[.ellipsis, ..<offset, 0...]
 
-            let quantizedKeys = quantized(currentKeys, groupSize: groupSize, bits: bits)
-            let quantizedValues = quantized(currentValues, groupSize: groupSize, bits: bits)
+            let quantizedKeys = quantized(currentKeys, groupSize: groupSize, bits: bits, mode: mode)
+            let quantizedValues = quantized(currentValues, groupSize: groupSize, bits: bits, mode: mode)
 
             // Set the quantized state
             quantizedCache.state = [
@@ -1545,7 +1547,7 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
     {
         // Create temporary zero arrays and quantize them using native MLX Swift
         let tempArray = MLXArray.zeros(shape + [dim], dtype: dtype)
-        let quantized = quantized(tempArray, groupSize: groupSize, bits: bits)
+        let quantized = quantized(tempArray, groupSize: groupSize, bits: bits, mode: mode)
 
         return (quantized.wq, quantized.scales, quantized.biases)
     }
@@ -1631,8 +1633,8 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
 
         offset += numSteps
 
-        let quantizedKeys = quantized(keys, groupSize: groupSize, bits: bits)
-        let quantizedValues = quantized(values, groupSize: groupSize, bits: bits)
+        let quantizedKeys = quantized(keys, groupSize: groupSize, bits: bits, mode: mode)
+        let quantizedValues = quantized(values, groupSize: groupSize, bits: bits, mode: mode)
 
         // Convert named tuples to positional tuples
         let qKeys = (quantizedKeys.wq, quantizedKeys.scales, quantizedKeys.biases)
@@ -1682,12 +1684,19 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         return .causal
     }
 
-    /// This method is required by the KVCache protocol, but it is not intended to be used with QuantizedKVCache.
-    /// Use `updateQuantized` instead.
+    /// Transparent float fallback for models that call `cache.update(keys:values:)` directly
+    /// (Gemma4, FalconH1, BailingHybrid, Glm5Next, MiniMaxM3, etc.) instead of
+    /// `attentionWithCacheUpdate`. Stores compact quantized KV in memory and dequantizes on read.
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        fatalError(
-            "`update` was called on `QuantizedKVCache`. Use `updateQuantized` instead."
-        )
+        let (qKeys, qValues) = updateQuantized(keys: keys, values: values)
+        let outDType = keys.dtype
+        let dk = dequantized(
+            qKeys.0, scales: qKeys.1, biases: qKeys.2,
+            groupSize: groupSize, bits: bits, mode: mode, dtype: outDType)
+        let dv = dequantized(
+            qValues.0, scales: qValues.1, biases: qValues.2,
+            groupSize: groupSize, bits: bits, mode: mode, dtype: outDType)
+        return (dk, dv)
     }
 
     /// Array of keys and values -- this will have either 6 elements or 4 elements (if biases are nil).
@@ -1778,6 +1787,19 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         }
 
         return simpleCache
+    }
+}
+
+extension QuantizedKVCache: CacheRetainedByteCountProviding {
+    public var retainedCacheByteCount: Int {
+        var total = 0
+        if let k = keys {
+            total += k.0.nbytes + k.1.nbytes + (k.2?.nbytes ?? 0)
+        }
+        if let v = values {
+            total += v.0.nbytes + v.1.nbytes + (v.2?.nbytes ?? 0)
+        }
+        return total
     }
 }
 
@@ -2640,6 +2662,32 @@ public func quantizedScaledDotProductAttention(
             mode: mode)
     }
 
+    // For non-affine modes (such as OCP microscaling `.mxfp8` FP8 KV) on short decode/verify
+    // windows (`L <= 16`), dequantizing once into native Metal vector SDPA avoids materializing
+    // `[B, H_q, L, N]` score matrices in two `quantizedMM` calls.
+    if mode != .affine, queries.dim(2) <= 16 {
+        let elemBytes = queries.dtype == .float32 ? 4 : 2
+        let kShape = quantizedKeys.0.shape
+        let vShape = quantizedValues.0.shape
+        let nKV = kShape[kShape.count - 3]
+        let seqLen = kShape[kShape.count - 2]
+        let packK = quantizedKeys.0.dtype == .uint8 ? (8 / max(1, bits)) : (32 / max(1, bits))
+        let packV = quantizedValues.0.dtype == .uint8 ? (8 / max(1, bits)) : (32 / max(1, bits))
+        let dK = (kShape.last ?? 0) * max(1, packK)
+        let dV = (vShape.last ?? 0) * max(1, packV)
+        let approxBytes = queries.dim(0) * nKV * seqLen * (dK + dV) * elemBytes
+        if approxBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes {
+            let dk = dequantized(
+                quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
+            let dv = dequantized(
+                quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
+        }
+    }
+
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
     let nKVHeads = quantizedKeys.0.dim(-3)
     let nRepeats = nQHeads / nKVHeads
@@ -2749,6 +2797,29 @@ public func maybeQuantizeKVCache(
 
     // TurboQuant mode takes precedence
     switch kvMode {
+    case .fp8:
+        let hasEligibleLayer = cache.contains { layer in
+            if let simple = layer as? KVCacheSimple, !(layer is NonQuantizableKVCache),
+                !(layer is QSAKVCache)
+            {
+                return simple.offset > quantizedKVStart
+            }
+            return false
+        }
+        guard hasEligibleLayer else { return }
+
+        for i in 0 ..< cache.count {
+            if cache[i] is NonQuantizableKVCache || cache[i] is QSAKVCache { continue }
+            guard let simple = cache[i] as? KVCacheSimple,
+                type(of: simple) == KVCacheSimple.self,
+                simple.offset > quantizedKVStart,
+                let k = simple.keys, let v = simple.values,
+                k.dim(-1) % 32 == 0, v.dim(-1) % 32 == 0
+            else { continue }
+            cache[i] = simple.toQuantized(groupSize: 32, bits: 8, mode: .mxfp8)
+        }
+        return
+
     case .turboQuant(let keyBits, let valueBits):
         // TQ keeps exact sink tokens plus an exact recent tail; compression only
         // begins once there is a real middle span to encode. This preserves the

@@ -150,6 +150,9 @@ private func parseKVMode(_ raw: String?) -> KVQuantizationMode {
     guard let raw = raw?.lowercased(), !raw.isEmpty, raw != "none" else {
         return .none
     }
+    if raw == "fp8" || raw == "mxfp8" {
+        return .fp8
+    }
     if raw == "turboquant" || raw == "tq" {
         return .turboQuant(keyBits: 3, valueBits: 3)
     }
@@ -169,6 +172,8 @@ private func describe(_ mode: KVQuantizationMode) -> String {
         return "none"
     case .affine(let bits, let groupSize):
         return "affine(bits:\(bits),group:\(groupSize))"
+    case .fp8:
+        return "fp8"
     case .turboQuant(let keyBits, let valueBits):
         return "turboquant(keyBits:\(keyBits),valueBits:\(valueBits))"
     }

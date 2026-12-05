@@ -69,21 +69,20 @@ public enum BatchQuantize {
         parameters: GenerateParameters
     ) {
         switch parameters.kvMode {
-        case .turboQuant:
-            // Supported. Actual compression happens in `maybeCompress` after
-            // prefill once there is a compressible middle span between exact
-            // sink tokens and the exact recent tail.
+        case .turboQuant, .fp8:
+            // Supported. Actual compression happens in `maybeCompress` after prefill
+            // with zero upfront preallocation.
             break
 
         case .affine:
             logger.warning(
-                "Slot \(slotID.description, privacy: .public): affine KV quantization (kvMode: .affine) is not supported under batched decode. Request will run with float KV. Use .turboQuant for memory-efficient batched decode."
+                "Slot \(slotID.description, privacy: .public): affine KV quantization (kvMode: .affine) is not supported under batched decode. Request will run with float KV. Use .fp8 or .turboQuant for memory-efficient batched decode."
             )
 
         case .none:
             if parameters.kvBits != nil {
                 logger.warning(
-                    "Slot \(slotID.description, privacy: .public): legacy kvBits is not supported under batched decode. Request will run with float KV. Use kvMode: .turboQuant(...) for memory-efficient batched decode."
+                    "Slot \(slotID.description, privacy: .public): legacy kvBits is not supported under batched decode. Request will run with float KV. Use kvMode: .fp8 or .turboQuant(...) for memory-efficient batched decode."
                 )
             }
         }
@@ -91,39 +90,24 @@ public enum BatchQuantize {
 
     /// Called after prefill completes and after each batched decode step.
     ///
-    /// Stage 0 routes **only** `.turboQuant` through the shared
-    /// ``maybeQuantizeKVCache`` helper. Affine (`.affine` / legacy `kvBits`)
-    /// intentionally does **not** run here: `QuantizedKVCache` traps on
-    /// `update(keys:values:)` and requires every attention site to route
-    /// through `quantizedScaledDotProductAttention` on quantized tuples —
-    /// threading those through the batched path is out of scope for Stage 0
-    /// (see §2 of the batch-engine-blockers spec). Affine requests run with
-    /// float KV and a one-time admission warning (see
-    /// ``wrapNewCacheIfNeeded(slotID:parameters:)``).
-    ///
-    /// For TQ mode, delegates to ``maybeQuantizeKVCache`` which:
-    /// - Checks the first `KVCacheSimple` layer's offset against the
-    ///   configured quantization start and the TurboQuant sink/residual/middle
-    ///   token threshold.
-    /// - Skips if any layer is already `TurboQuantKVCache`.
-    /// - Preserves `RotatingKVCache`, `DeepseekV4Cache`, `MambaCache`,
-    ///   `CacheList` layers (hybrid models have mixed cache arrays — only
-    ///   ordinary `KVCacheSimple` layers compress).
-    ///
-    /// Calling this multiple times is safe: the helper's internal guard
-    /// prevents re-quantisation once a layer has been converted.
+    /// Routes `.turboQuant` and `.fp8` through ``maybeQuantizeKVCache`` with zero upfront
+    /// preallocation. Legacy `.affine` / `kvBits` stays float under batch with a warning.
     ///
     /// Exposed `public` for direct unit testing.
     public static func maybeCompress(
         cache: inout [KVCache],
         parameters: GenerateParameters
     ) {
-        // Gate on mode: only TQ compression runs under batch today.
-        guard case .turboQuant = parameters.kvMode else { return }
+        switch parameters.kvMode {
+        case .turboQuant, .fp8:
+            break
+        case .none, .affine:
+            return
+        }
 
         maybeQuantizeKVCache(
             cache: &cache,
-            kvBits: nil,  // force TQ-only path; never legacy affine
+            kvBits: nil,
             kvGroupSize: parameters.kvGroupSize,
             quantizedKVStart: parameters.quantizedKVStart,
             kvMode: parameters.kvMode
