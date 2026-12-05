@@ -109,6 +109,22 @@ public func attentionWithCacheUpdate(
             mask: mask
         )
     }
+    if let batchCache = cache as? BatchKVCache,
+        queries.dim(2) == 1,
+        keys.dim(2) == 1,
+        values.dim(2) == 1,
+        BatchKVCache.zeroCopyDecodeEnabled,
+        batchCache.supportsZeroCopyDecode,
+        let resolvedWindow = batchCache.zeroCopyDecodeWindow(for: mask)
+    {
+        return batchCache.attendZeroCopyDecode(
+            queries: queries,
+            keys: keys,
+            values: values,
+            scale: scale,
+            windowSize: resolvedWindow
+        )
+    }
     if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
         let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
             keys: keys, values: values)

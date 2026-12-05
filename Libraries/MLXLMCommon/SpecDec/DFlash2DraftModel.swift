@@ -1033,28 +1033,55 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         }
     }
 
+    /// Project raw concatenated target-layer hidden states `(B, ctx, len(target_layer_ids) * hidden)`
+    /// into the compact drafter conditioning space `(B, ctx, hidden)`.
+    ///
+    /// Both `fc` and `hiddenNorm` are strictly token-independent along the sequence axis, so
+    /// projecting chunks during prefill/commit produces the exact conditioning rows consumed by
+    /// drafter attention while cutting RAM and SSD conditioning storage by `len(target_layer_ids)×`
+    /// (typically 5×, e.g. 210 MB → 42 MB at 4096 rows on 27B) and avoiding repeated `fc` matmuls
+    /// after warm disk restores.
+    public func projectContext(_ targetHidden: MLXArray, dtype: DType? = nil) -> MLXArray {
+        let input: MLXArray
+        if let dtype, targetHidden.dtype != dtype {
+            input = targetHidden.asType(dtype)
+        } else {
+            input = targetHidden
+        }
+        return hiddenNorm(fc(input))
+    }
+
     /// Run the drafter backbone.
     ///
     /// - Parameters:
     ///   - inputs: `(B, block)` token IDs — `[anchor, mask, mask, …]`.
-    ///   - targetHidden: `(B, ctx, len(target_layer_ids) * hidden)` target
-    ///     hidden states for the newly committed positions.
+    ///   - targetHidden: `(B, ctx, len(target_layer_ids) * hidden)` raw target
+    ///     hidden states, or `(B, ctx, hidden)` post-`projectContext` features
+    ///     when `contextPreprojected` is `true`.
     ///   - cache: the drafter's own cache from ``makeCache()``.
     ///   - embedder: the target, whose embedding the drafter shares.
     ///   - logitsStart: drop this many leading positions before the final
     ///     norm. `1` skips the anchor, whose token is already known.
+    ///   - contextPreprojected: `true` when `targetHidden` was already passed
+    ///     through ``projectContext(_:dtype:)``.
     public func hiddenStates(
         inputs: MLXArray,
         targetHidden: MLXArray,
         cache: [KVCache],
         embedder: any TokenEmbedderModel,
-        logitsStart: Int = 0
+        logitsStart: Int = 0,
+        contextPreprojected: Bool = false
     ) -> MLXArray {
         var h = embedder.embed(inputs)
         if config.dflash.inputEmbeddingScale != 1.0 {
             h = h * config.dflash.inputEmbeddingScale
         }
-        let context = hiddenNorm(fc(targetHidden.asType(h.dtype)))
+        let context: MLXArray
+        if contextPreprojected {
+            context = targetHidden.dtype == h.dtype ? targetHidden : targetHidden.asType(h.dtype)
+        } else {
+            context = hiddenNorm(fc(targetHidden.asType(h.dtype)))
+        }
         for (layer, c) in zip(layers, cache) {
             h = layer(h, context: context, rope: rope, cache: c)
         }
@@ -1156,12 +1183,13 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         targetHidden: MLXArray,
         cache: [KVCache],
         embedder: any TokenEmbedderModel,
-        useActiveVocabSubset: Bool = false
+        useActiveVocabSubset: Bool = false,
+        contextPreprojected: Bool = false
     ) -> DFlash2LatticeArrays? {
         guard let candidateSelector else { return nil }
         let hidden = hiddenStates(
             inputs: inputs, targetHidden: targetHidden, cache: cache,
-            embedder: embedder, logitsStart: 1)
+            embedder: embedder, logitsStart: 1, contextPreprojected: contextPreprojected)
         guard hidden.ndim == 3 else { return nil }
         let applySoftcap = config.dflash.selectorSoftcapMode != "after_correction"
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
@@ -1196,17 +1224,20 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         embedder: any TokenEmbedderModel,
         temperature: Float,
         logitsStart: Int = 1,
-        useActiveVocabSubset: Bool = false
+        useActiveVocabSubset: Bool = false,
+        contextPreprojected: Bool = false
     ) -> DFlash2Proposal {
         if let markovHead {
             return proposeDSpark(
                 inputs: inputs, targetHidden: targetHidden, cache: cache, embedder: embedder,
                 temperature: temperature, markovHead: markovHead,
-                useActiveVocabSubset: useActiveVocabSubset)
+                useActiveVocabSubset: useActiveVocabSubset,
+                contextPreprojected: contextPreprojected)
         }
         let hidden = hiddenStates(
             inputs: inputs, targetHidden: targetHidden, cache: cache,
-            embedder: embedder, logitsStart: logitsStart)
+            embedder: embedder, logitsStart: logitsStart,
+            contextPreprojected: contextPreprojected)
         // A degraded husk (#123) from the backbone must reach the caller's
         // rank check as a degenerate proposal, not die in the selector's
         // host-side slicing. The iterator falls back to AR for the turn.
@@ -1251,7 +1282,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
     private func proposeDSpark(
         inputs: MLXArray, targetHidden: MLXArray, cache: [KVCache],
         embedder: any TokenEmbedderModel, temperature: Float, markovHead: DSparkMarkovHead,
-        useActiveVocabSubset: Bool = false
+        useActiveVocabSubset: Bool = false,
+        contextPreprojected: Bool = false
     ) -> DFlash2Proposal {
         let draftCount = inputs.dim(1) - 1
         guard draftCount > 0 else {
@@ -1259,7 +1291,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         }
         let hidden = hiddenStates(
             inputs: inputs[0..., ..<draftCount], targetHidden: targetHidden, cache: cache,
-            embedder: embedder, logitsStart: 0)
+            embedder: embedder, logitsStart: 0, contextPreprojected: contextPreprojected)
         guard hidden.ndim == 3 else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
         }

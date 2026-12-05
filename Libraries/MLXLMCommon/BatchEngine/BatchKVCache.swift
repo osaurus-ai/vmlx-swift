@@ -1,6 +1,7 @@
 // Copyright 2025 Osaurus AI. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+import Foundation
 import MLX
 import MLXNN
 
@@ -16,10 +17,14 @@ import MLXNN
 /// one `BatchKVCache` **per model layer** by collecting each sequence's cache for
 /// that layer.
 ///
-/// The model calls `cache.update(keys:values:)` with tensors shaped `[B, H, L, D]`.
-/// `BatchKVCache` splits along dim 0, dispatches each slice to the corresponding
-/// sequence's cache, pads shorter results to a common length, and stacks them back
-/// into `[B, H, maxLen, D]` for the attention computation.
+/// For `L == 1` decode steps routed through `attentionWithCacheUpdate`,
+/// ``attendZeroCopyDecode(queries:keys:values:scale:windowSize:)`` updates each
+/// slot's cache in place and runs unmasked single-slot FlashDecoding directly
+/// on each slot's zero-copy `[1, H_kv, seqLen_i, D]` storage without copying or
+/// padding KV history across the batch (`VMLX_BATCH_ZERO_COPY_ATTN != "0"`).
+///
+/// Models that call `cache.update(keys:values:)` directly fall back to the
+/// pad-and-stack `[B, H, maxLen, D]` contract seamlessly.
 ///
 /// ## RoPE Integration
 ///
@@ -36,9 +41,58 @@ import MLXNN
 /// ## Extensibility
 ///
 /// The underlying slot caches are typed as `KVCache` (protocol). This allows future
-/// cache types (TurboQuant, paged caches) to be used as slot caches — the split/pad/stack
-/// logic remains the same as long as `update()` returns `[1, H, seqLen, D]` tensors.
+/// cache types (TurboQuant, paged caches, quantized caches) to be used as slot caches.
 public final class BatchKVCache: BaseKVCache {
+
+    /// Runtime switch for zero-copy per-slot variable-length decode attention.
+    /// Default ON; set `VMLX_BATCH_ZERO_COPY_ATTN=0` to revert to padded `[B, H, maxLen, D]` SDPA.
+    public nonisolated(unsafe) static var zeroCopyDecodeEnabled: Bool = {
+        ProcessInfo.processInfo.environment["VMLX_BATCH_ZERO_COPY_ATTN"] != "0"
+    }()
+
+    /// Weak-reference ring of recently created `n == 1` `BatchKVCache.makeMask` arrays so
+    /// `attentionWithCacheUpdate` can prove by object identity (`===`) that an incoming
+    /// `.array(mask)` came from `BatchKVCache.makeMask(n: 1, windowSize: ...)` rather than
+    /// a custom model mask (e.g., bidirectional vision or additive bias mask), recovering
+    /// `windowSize` without ever forcing lazy evaluation of the mask tensor on the GPU.
+    private struct RecordedDecodeMask {
+        weak var array: MLXArray?
+        let batchSize: Int
+        let windowSize: Int?
+    }
+
+    private static let maskRegistryLock = NSLock()
+    private nonisolated(unsafe) static var recordedDecodeMasks: [RecordedDecodeMask] = []
+    private nonisolated(unsafe) static var maskRegistryCursor: Int = 0
+    private static let maskRegistryCapacity = 16
+
+    private static func recordDecodeMask(
+        _ mask: MLXArray, batchSize: Int, windowSize: Int?
+    ) {
+        let entry = RecordedDecodeMask(
+            array: mask, batchSize: batchSize, windowSize: windowSize)
+        maskRegistryLock.lock()
+        if recordedDecodeMasks.count < maskRegistryCapacity {
+            recordedDecodeMasks.append(entry)
+        } else {
+            recordedDecodeMasks[maskRegistryCursor] = entry
+            maskRegistryCursor = (maskRegistryCursor + 1) % maskRegistryCapacity
+        }
+        maskRegistryLock.unlock()
+    }
+
+    private static func lookupRecordedDecodeMask(
+        _ mask: MLXArray, expectedBatchSize: Int
+    ) -> Int?? {
+        maskRegistryLock.lock()
+        defer { maskRegistryLock.unlock() }
+        for entry in recordedDecodeMasks {
+            if let ref = entry.array, ref === mask, entry.batchSize == expectedBatchSize {
+                return .some(entry.windowSize)
+            }
+        }
+        return nil
+    }
 
     /// Per-sequence caches for this layer. Index matches batch dimension ordering.
     public let slotCaches: [KVCache]
@@ -135,6 +189,122 @@ public final class BatchKVCache: BaseKVCache {
     /// on Gemma-3/4 SWA, Mistral-4, MiMoV2Flash, BaichuanM1, and any
     /// other sliding-window family under the batch engine. See
     /// `GEMMA4-SLIDING-WINDOW-CRASH.md` in this directory.
+    /// Whether every wrapped slot supports zero-copy per-slot `L == 1` decode attention
+    /// (bounded/trimmed storage without full-buffer masking).
+    public var supportsZeroCopyDecode: Bool {
+        slotCaches.allSatisfy { slot in
+            type(of: slot) == KVCacheSimple.self
+                || type(of: slot) == QSAKVCache.self
+                || type(of: slot) == RotatingKVCache.self
+                || type(of: slot) == TurboQuantKVCache.self
+                || slot is QuantizedKVCacheProtocol
+        }
+    }
+
+    /// Resolve whether `mask` is safe for zero-copy per-slot `L == 1` decode attention.
+    ///
+    /// Returns `.some(windowSize)` when safe (`windowSize == nil` for full causal attention,
+    /// non-nil for sliding-window attention), or `nil` if `mask` is a custom model mask
+    /// that must take the general padded SDPA fallback.
+    func zeroCopyDecodeWindow(
+        for mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> Int?? {
+        switch mask {
+        case .none, .causal:
+            return .some(nil)
+        case .array(let arr):
+            return Self.lookupRecordedDecodeMask(arr, expectedBatchSize: batchSize)
+        case .arrays:
+            return nil
+        }
+    }
+
+    /// Update each slot's KV cache in place and run unmasked single-slot FlashDecoding
+    /// directly over each slot's native `[1, H_kv, seqLen_i, D]` storage.
+    ///
+    /// Eliminates the `O(B * H_kv * maxLen * D)` history copy, zero-padding, and
+    /// `[B, 1, 1, maxLen]` boolean mask materialization of padded batched SDPA on every
+    /// decode layer while also supporting heterogeneous slot lengths, sliding windows,
+    /// wrapped `RotatingKVCache` rings, `TurboQuantKVCache`, and `QuantizedKVCacheProtocol`.
+    public func attendZeroCopyDecode(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        windowSize: Int? = nil
+    ) -> MLXArray {
+        let B = queries.dim(0)
+        precondition(B == batchSize, "Query batch size \(B) != expected \(batchSize)")
+        precondition(keys.dim(0) == batchSize && values.dim(0) == batchSize,
+            "KV batch size mismatch for BatchKVCache.attendZeroCopyDecode")
+        precondition(queries.dim(2) == 1 && keys.dim(2) == 1 && values.dim(2) == 1,
+            "attendZeroCopyDecode requires single-token decode (L == 1)")
+
+        var outputs = [MLXArray]()
+        outputs.reserveCapacity(B)
+
+        for i in 0 ..< B {
+            let qi = queries[i ..< (i + 1)]
+            let ki = keys[i ..< (i + 1)]
+            let vi = values[i ..< (i + 1)]
+            let slot = slotCaches[i]
+            let prevOffset = slot.offset
+
+            if let qSlot = slot as? QuantizedKVCacheProtocol {
+                var (qk, qv) = qSlot.updateQuantized(keys: ki, values: vi)
+                let seqLen = qk.0.dim(2)
+                let isWrapped = seqLen < (prevOffset + 1)
+                if !isWrapped, let w = windowSize, w > 0, seqLen > w {
+                    let start = seqLen - w
+                    qk = (
+                        qk.0[0..., 0..., start..., 0...],
+                        qk.1[0..., 0..., start..., 0...],
+                        qk.2.map { $0[0..., 0..., start..., 0...] }
+                    )
+                    qv = (
+                        qv.0[0..., 0..., start..., 0...],
+                        qv.1[0..., 0..., start..., 0...],
+                        qv.2.map { $0[0..., 0..., start..., 0...] }
+                    )
+                }
+                outputs.append(
+                    quantizedScaledDotProductAttention(
+                        queries: qi,
+                        quantizedKeys: qk,
+                        quantizedValues: qv,
+                        scale: scale,
+                        mask: .none,
+                        groupSize: qSlot.groupSize,
+                        bits: qSlot.bits,
+                        mode: qSlot.mode
+                    ))
+            } else {
+                var (ck, cv) = slot.update(keys: ki, values: vi)
+                let seqLen = ck.dim(2)
+                let isWrapped = seqLen < (prevOffset + 1)
+                if !isWrapped, let w = windowSize, w > 0, seqLen > w {
+                    let start = seqLen - w
+                    ck = ck[0..., 0..., start..., 0...]
+                    cv = cv[0..., 0..., start..., 0...]
+                }
+                outputs.append(
+                    MLXFast.scaledDotProductAttention(
+                        queries: qi,
+                        keys: ck,
+                        values: cv,
+                        scale: scale,
+                        mask: .none
+                    ))
+            }
+        }
+
+        // Keep offset tracking identical to `update(keys:values:)`.
+        self.offsetArray = MLXArray(slotCaches.map { Int32($0.offset) })
+        self.offset = slotCaches.map(\.offset).max() ?? 0
+
+        return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
+    }
+
     public override func makeMask(
         n: Int, windowSize: Int?, returnArray: Bool
     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
@@ -146,11 +316,15 @@ public final class BatchKVCache: BaseKVCache {
             }
             return logical
         }
-        return .array(createBatchCausalMask(
+        let mask = createBatchCausalMask(
             queryLen: n,
             offsets: offsets,
             effectiveKeyLens: effectiveKeyLens,
-            windowSize: windowSize))
+            windowSize: windowSize)
+        if n == 1 {
+            Self.recordDecodeMask(mask, batchSize: batchSize, windowSize: windowSize)
+        }
+        return .array(mask)
     }
 
     public override var maxSize: Int? { nil }

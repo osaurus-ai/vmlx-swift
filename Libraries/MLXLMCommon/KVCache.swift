@@ -1553,9 +1553,19 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let vHeadDim = values.dim(3)
         let prev = offset
 
-        // Check if we need to expand the cache
+        // Check if we need to expand the cache (geometric-then-capped growth avoids O(N^2) copies at 32K–1M).
         if self.keys == nil || (prev + numSteps) > self.keys!.0.dim(-2) {
-            let newSteps = ((step + numSteps - 1) / step) * step
+            let existingCap = self.keys?.0.dim(-2) ?? 0
+            let required = prev + numSteps
+            let targetCap: Int
+            if existingCap > 0 {
+                let geomCap = min(max(step, existingCap * 2), existingCap + 16_384)
+                targetCap = max(required, geomCap)
+            } else {
+                targetCap = required
+            }
+            let alignedCap = ((targetCap + step - 1) / step) * step
+            let newSteps = existingCap > 0 ? (alignedCap - prev) : alignedCap
             let shape = [B, nKVHeads, newSteps]
 
             if let existingKeys = self.keys, let existingValues = self.values {
@@ -2540,6 +2550,24 @@ public func quantizedScaledDotProductAttention(
     bits: Int = 8,
     mode: QuantizationMode = .affine
 ) -> MLXArray {
+    if QuantizedFlashDecodeAttention.isEligible(
+        queries: queries,
+        quantizedKeys: quantizedKeys,
+        quantizedValues: quantizedValues,
+        mask: mask,
+        groupSize: groupSize,
+        bits: bits,
+        mode: mode)
+    {
+        return QuantizedFlashDecodeAttention.attend(
+            queries: queries,
+            quantizedKeys: quantizedKeys,
+            quantizedValues: quantizedValues,
+            scale: scale,
+            mask: mask,
+            groupSize: groupSize,
+            bits: bits)
+    }
 
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
     let nKVHeads = quantizedKeys.0.dim(-3)

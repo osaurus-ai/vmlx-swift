@@ -2338,8 +2338,13 @@ enum Qwen35Language {
 
             let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
             if let batchCache = cache as? BatchKVCache {
-                // Batch masks size the key axis from each slot's pre-update offset.
-                attentionMask = batchCache.makeMask(n: L, windowSize: nil, returnArray: true)
+                if L == 1, BatchKVCache.zeroCopyDecodeEnabled, batchCache.supportsZeroCopyDecode {
+                    // Zero-copy per-slot decode attention handles variable lengths without a batch mask.
+                    attentionMask = .none
+                } else {
+                    // Batch masks size the key axis from each slot's pre-update offset.
+                    attentionMask = batchCache.makeMask(n: L, windowSize: nil, returnArray: true)
+                }
             } else if let mask, Qwen35CausalPrefillMask.applies(
                 mask: mask, rows: L, batch: B, cache: cache, fullBufferCache: fullBufferCache)
             {

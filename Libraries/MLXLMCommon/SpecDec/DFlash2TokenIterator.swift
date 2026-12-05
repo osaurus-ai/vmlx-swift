@@ -210,10 +210,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private var promptConditioningContext: DFlash2PrefixContext?
 
     /// Target hidden states for the positions the drafter has not yet
-    /// consumed — `(1, rows, len(target_layer_ids) * hidden)`. After
-    /// prefill this is the tail of the prompt; afterwards it is exactly
-    /// the tokens committed by the previous cycle.
+    /// consumed — `(1, rows, hidden)` when post-`fc` compaction is active
+    /// (`compactConditioning == true`), or `(1, rows, len(target_layer_ids) * hidden)`
+    /// otherwise. After prefill this is the tail of the prompt; afterwards it is
+    /// exactly the tokens committed by the previous cycle.
     private var contextHidden: MLXArray
+    private let compactConditioning: Bool
+    private let contextDType: DType
 
     private var pendingTokens: [Int] = []
     private var pendingIndex = 0
@@ -227,6 +230,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_PROMPT_LOOKUP"] != "0"
     private static let activeVocabSubsetEnabled: Bool =
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_ACTIVE_VOCAB"] != "0"
+    private static let compactConditioningEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_COMPACT_CONTEXT"] != "0"
 
     private mutating func recordStreamTokens(_ tokens: [Int]) {
         promptLookup?.append(tokens)
@@ -628,6 +633,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         treeFilter?.nucleusWithinTopK = true
         self.treeFilter = treeFilter
         self.contextHidden = MLXArray.zeros([1, 0, 1])
+        self.compactConditioning = Self.compactConditioningEnabled
+        self.contextDType = target.embed(MLXArray([Int32(0)]).reshaped(1, 1)).dtype
         self.lastToken = 0
 
         // A hybrid target whose recurrent layers cannot record their
@@ -797,11 +804,23 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     } else {
                         tokensToPrefill = remainingTokens
                         if let diskArrays {
-                            restoredConditioningContext = DFlash2PrefixContext.restore(
+                            let restored = DFlash2PrefixContext.restore(
                                 from: diskArrays, boundary: matchedTokens,
                                 layerIDs: config.targetLayerIds,
                                 featureWidth: config.targetLayerIds.count * config.hiddenSize,
+                                projectedFeatureWidth: self.compactConditioning
+                                    ? config.hiddenSize : nil,
                                 limit: hiddenLimit)
+                            if let restored, self.compactConditioning, !restored.isProjected {
+                                let projected = drafter.projectContext(
+                                    restored.hidden, dtype: self.contextDType)
+                                MLX.eval(projected)
+                                restoredConditioningContext = DFlash2PrefixContext(
+                                    hidden: projected, end: restored.end,
+                                    layerIDs: restored.layerIDs, isProjected: true)
+                            } else {
+                                restoredConditioningContext = restored
+                            }
                         }
                     }
                 }
@@ -871,6 +890,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let ordered = self.orderedLayerIDs
             let restored = self.promptTokenIds.count - tokensToPrefill.count
             let cacheRef = self.cache
+            let compact = self.compactConditioning
+            let ctxDType = self.contextDType
             let lastLogits = try mediaTarget.dflash2MediaPrefill(
                 input, cache: self.cache, captureLayerIDs: self.captureLayerIDs,
                 stepSize: effectiveParameters.prefillStepSize,
@@ -881,15 +902,18 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     boundaryContext = conditioning
                 }
             ) { captured in
-                let chunkHidden = extractContextFeature(captured: captured, targetLayerIDs: ordered)
+                let rawChunk = extractContextFeature(captured: captured, targetLayerIDs: ordered)
+                let chunkHidden = compact
+                    ? drafter.projectContext(rawChunk, dtype: ctxDType) : rawChunk
                 completedMediaRows += chunkHidden.dim(1)
                 let end = restored + completedMediaRows
                 conditioning =
                     DFlash2PrefixContext.appending(
                         chunkHidden, endingAt: end, layerIDs: ordered,
-                        to: conditioning, limit: hiddenLimit)
+                        isProjected: compact, to: conditioning, limit: hiddenLimit)
                     ?? DFlash2PrefixContext.appending(
-                        chunkHidden, endingAt: end, layerIDs: ordered, to: nil, limit: hiddenLimit)
+                        chunkHidden, endingAt: end, layerIDs: ordered,
+                        isProjected: compact, to: nil, limit: hiddenLimit)
                 retained = conditioning?.hidden
                 if let retained { MLX.eval(retained) }
                 reportPrefill(completedMediaRows)
@@ -900,6 +924,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 lastLogits: lastLogits, hidden: retained, boundarySnapshot: boundarySnapshot,
                 boundaryContext: boundaryContext)
         } else {
+            let compact = self.compactConditioning
+            let ctxDType = self.contextDType
             prefill = try Self.prefill(
                 tokens: tokensToPrefill,
                 target: target,
@@ -910,7 +936,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 stepSize: effectiveParameters.prefillStepSize,
                 captureBoundaryAt: captureAt,
                 progressHandler: reportPrefill,
-                initialContext: restoredConditioningContext)
+                initialContext: restoredConditioningContext,
+                isProjected: compact,
+                projectChunk: compact
+                    ? { drafter.projectContext($0, dtype: ctxDType) } : nil)
         }
         prefillProgressHandler?(PrefillProgress(
             stage: .complete, completedUnitCount: totalPromptCount,
@@ -926,7 +955,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         self.promptConditioningContext =
             (cacheCoordinator?.canPersistBoundaries == true && input.cachePromptIntent != .auxiliary)
             ? DFlash2PrefixContext(
-                hidden: prefill.hidden, end: promptTokenIds.count, layerIDs: orderedLayerIDs) : nil
+                hidden: prefill.hidden, end: promptTokenIds.count, layerIDs: orderedLayerIDs,
+                isProjected: self.compactConditioning) : nil
         self.recordsGeneratedContext =
             cacheCoordinator?.canPersistBoundaries == true && input.cachePromptIntent != .auxiliary
             && promptConditioningContext != nil
@@ -1099,7 +1129,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         stepSize: Int,
         captureBoundaryAt: Int? = nil,
         progressHandler: ((Int) -> Void)? = nil,
-        initialContext: DFlash2PrefixContext? = nil
+        initialContext: DFlash2PrefixContext? = nil,
+        isProjected: Bool = false,
+        projectChunk: ((MLXArray) -> MLXArray)? = nil
     ) throws -> PrefillResult {
         guard !tokens.isEmpty else {
             throw DFlash2RuntimeError.emptyPrompt
@@ -1148,15 +1180,16 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 recordPrefixCommitStates: false)
             logits = chunkLogits
             if needCapture {
-                let chunkHidden = extractContextFeature(
+                let rawHidden = extractContextFeature(
                     captured: captured, targetLayerIDs: orderedLayerIDs)
+                let chunkHidden = projectChunk?(rawHidden) ?? rawHidden
                 conditioning =
                     DFlash2PrefixContext.appending(
                         chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
-                        to: conditioning, limit: hiddenLimit)
+                        isProjected: isProjected, to: conditioning, limit: hiddenLimit)
                     ?? DFlash2PrefixContext.appending(
                         chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
-                        to: nil, limit: hiddenLimit)
+                        isProjected: isProjected, to: nil, limit: hiddenLimit)
                 retained = conditioning?.hidden
             }
             if end == captureBoundaryAt {
@@ -1362,7 +1395,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     embedder: target,
                     temperature: isGreedy ? 0 : temperature,
                     logitsStart: 1,
-                    useActiveVocabSubset: draftActiveVocabInRange)
+                    useActiveVocabSubset: draftActiveVocabInRange,
+                    contextPreprojected: compactConditioning)
             }
         } catch {
             RuntimeDiagnostics.write(Data(
@@ -1765,7 +1799,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         stats.commitSeconds += Date.timeIntervalSinceReferenceDate - commitStart
 
-        contextHidden = newHidden[0..., ..<committedInputs, 0...]
+        let committedRaw = newHidden[0..., ..<committedInputs, 0...]
+        contextHidden = compactConditioning
+            ? drafter.projectContext(committedRaw, dtype: contextDType) : committedRaw
         if recordsGeneratedContext { appendGeneratedContextRow(contextHidden) }
 
         var emitted = draftIDs.prefix(accepted).map { $0 }
@@ -1830,7 +1866,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             arrays = try withError {
                 drafter.proposeLattice(
                     inputs: block, targetHidden: contextHidden, cache: draftCache,
-                    embedder: target, useActiveVocabSubset: draftActiveVocabInRange)
+                    embedder: target, useActiveVocabSubset: draftActiveVocabInRange,
+                    contextPreprojected: compactConditioning)
             }
         } catch {
             return nil
@@ -1985,7 +2022,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             return false
         }
         stats.commitSeconds += Date.timeIntervalSinceReferenceDate - commitStart
-        contextHidden = take(newHidden, MLXArray(keptRows.map(Int32.init)), axis: 1)
+        let committedTreeRaw = take(newHidden, MLXArray(keptRows.map(Int32.init)), axis: 1)
+        contextHidden = compactConditioning
+            ? drafter.projectContext(committedTreeRaw, dtype: contextDType) : committedTreeRaw
         if recordsGeneratedContext { appendGeneratedContextRow(contextHidden) }
 
         let budget = maxTokens.map { $0 - tokenCount } ?? Int.max
@@ -2295,7 +2334,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let (logits, captured) = target.callAsFunction(
                 input, cache: cache, captureLayerIDs: captureLayerIDs,
                 recordPrefixCommitStates: false)
-            let hidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
+            let rawHidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
+            let hidden = compactConditioning
+                ? drafter.projectContext(rawHidden, dtype: contextDType) : rawHidden
             let sampled = sampler.sample(logits: logits[0..., -1, 0...])
             asyncEval(sampled, hidden)
             sampledSteps.append(sampled)
@@ -2332,7 +2373,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let logits = hasActivePenalties
             ? applyVerifyPenalties(logits: rawLogits, blockTokens: input.reshaped(1), parents: [-1])
             : rawLogits
-        let hidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
+        let rawHidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
+        let hidden = compactConditioning
+            ? drafter.projectContext(rawHidden, dtype: contextDType) : rawHidden
         let sampled = sampler.sample(logits: logits[0..., -1, 0...])
         MLX.eval(sampled, hidden)
         let token = sampled.reshaped(-1)[0].item(Int.self)
@@ -2519,7 +2562,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let rows = boundary - promptContext.start
             let context = rows > 0
                 ? DFlash2PrefixContext(
-                    hidden: promptContext.hidden[0..., ..<rows, 0...], end: boundary, layerIDs: orderedLayerIDs)?
+                    hidden: promptContext.hidden[0..., ..<rows, 0...], end: boundary,
+                    layerIDs: orderedLayerIDs, isProjected: promptContext.isProjected)?
                     .trailing(drafterContextLimit) : nil
             coordinator.storeAfterGeneration(
                 promptTokens: tokens,
@@ -2631,7 +2675,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         toConcat.reverse()
         let hidden = toConcat.count == 1 ? toConcat[0] : concatenated(toConcat, axis: 1)
-        let context = DFlash2PrefixContext(hidden: hidden, end: keep, layerIDs: orderedLayerIDs)
+        let context = DFlash2PrefixContext(
+            hidden: hidden, end: keep, layerIDs: orderedLayerIDs,
+            isProjected: promptContext.isProjected)
         let needsPaged = coordinator.usesPagedTier
         let pagedOnlyToolCallBoundary =
             endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary

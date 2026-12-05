@@ -213,6 +213,15 @@ struct BatchSlot {
     /// double-buffered lookahead so `finishSlot` keys the post-answer cache accurately.
     var forwardedEOSTokenID: Int? = nil
 
+    /// Whether `stepPrefill` has already executed the one-time prefix cache lookup for this slot.
+    var prefillCacheLookupDone: Bool = false
+
+    /// Remaining prompt input awaiting chunked prefill when interleaved with active decode slots.
+    var pendingPrefillInput: LMInput? = nil
+
+    /// Whether prefill began from a genuinely cold zero-offset cache covering the entire prompt.
+    var canonicalPrefillStart: Bool = false
+
     // MARK: - Sampling
 
     /// Sample a token from logits, applying processor and sampler.
