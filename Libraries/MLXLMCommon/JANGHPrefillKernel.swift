@@ -13,6 +13,7 @@ final class JANGHPrefillKernel {
     private let upBits: Int
     private let codebookHeader: String
     private var kernels: [String: MLXFast.MLXFastKernel] = [:]
+    private var splitKMetaCache: [String: MLXArray] = [:]
     private let lock = NSLock()
     /// The fused gate/up epilogue's activation (NAX `tq_act` and the steel fallback). `.silu` keeps every existing
     /// kernel source and cache key unchanged.
@@ -209,7 +210,17 @@ final class JANGHPrefillKernel {
             kernels[key] = kernel
         }
         lock.unlock()
-        let metadata = MLXArray([Int32(m), Int32(n), Int32(k), Int32(split)])
+        lock.lock()
+        let metaKey = "\(m)_\(n)_\(k)_\(split)"
+        let metadata: MLXArray
+        if let cached = splitKMetaCache[metaKey] {
+            metadata = cached
+        } else {
+            let created = MLXArray([Int32(m), Int32(n), Int32(k), Int32(split)])
+            splitKMetaCache[metaKey] = created
+            metadata = created
+        }
+        lock.unlock()
         let partial = kernel(
             [contiguous(input), packed, scales, metadata],
             grid: (tiles * 64, (m + 15) / 16, split), threadGroup: (64, 1, 1),
