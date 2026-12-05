@@ -9,15 +9,20 @@ import MLX
 struct DFlash2PrefixContext {
     static let metadataKey = "__dflash2_context_descriptor__"
     static let hiddenKey = "__dflash2_context_hidden__"
-    private static let version: Int64 = 1
+    private static let rawVersion: Int64 = 1
+    private static let projectedVersion: Int64 = 2
 
     let hidden: MLXArray
     let end: Int
     let layerIDs: [Int]
+    /// `true` when `hidden` stores post-`fc`/`hiddenNorm` compact drafter conditioning
+    /// (`[1, rows, draftHidden]`, v2 on disk); `false` for legacy raw concatenated
+    /// target-layer taps (`[1, rows, targetLayers * hidden]`, v1 on disk).
+    let isProjected: Bool
 
     var start: Int { end - hidden.dim(1) }
 
-    init?(hidden: MLXArray, end: Int, layerIDs: [Int]) {
+    init?(hidden: MLXArray, end: Int, layerIDs: [Int], isProjected: Bool = false) {
         guard hidden.ndim == 3, hidden.dim(0) == 1,
             hidden.dim(1) > 0, hidden.dim(2) > 0,
             [.float16, .bfloat16, .float32].contains(hidden.dtype),
@@ -28,6 +33,7 @@ struct DFlash2PrefixContext {
         self.hidden = hidden
         self.end = end
         self.layerIDs = layerIDs
+        self.isProjected = isProjected
     }
 
     func trailing(_ limit: Int?) -> Self? {
@@ -36,24 +42,27 @@ struct DFlash2PrefixContext {
         guard hidden.dim(1) > limit else { return self }
         return Self(
             hidden: hidden[0..., (hidden.dim(1) - limit)..., 0...],
-            end: end, layerIDs: layerIDs)
+            end: end, layerIDs: layerIDs, isProjected: isProjected)
     }
 
     /// Join only contiguous features from the same ordered capture taps.
     /// A missing earlier window must never be represented by synthetic rows.
     static func appending(
         _ suffix: MLXArray, endingAt end: Int, layerIDs: [Int],
-        to previous: Self?, limit: Int?
+        isProjected: Bool = false, to previous: Self?, limit: Int?
     ) -> Self? {
-        guard let next = Self(hidden: suffix, end: end, layerIDs: layerIDs) else { return nil }
+        guard let next = Self(
+            hidden: suffix, end: end, layerIDs: layerIDs, isProjected: isProjected)
+        else { return nil }
         guard let previous else { return next.trailing(limit) }
         guard previous.end == next.start, previous.layerIDs == layerIDs,
+            previous.isProjected == isProjected,
             previous.hidden.dtype == suffix.dtype,
             previous.hidden.dim(2) == suffix.dim(2)
         else { return nil }
         return Self(
             hidden: concatenated([previous.hidden, suffix], axis: 1),
-            end: end, layerIDs: layerIDs)?.trailing(limit)
+            end: end, layerIDs: layerIDs, isProjected: isProjected)?.trailing(limit)
     }
 
     private var hasFiniteValues: Bool {
@@ -73,8 +82,9 @@ struct DFlash2PrefixContext {
         guard end == boundary, Int64(exactly: end) != nil,
             Int64(exactly: start) != nil
         else { return nil }
+        let version = isProjected ? Self.projectedVersion : Self.rawVersion
         let descriptor =
-            [Self.version, Int64(start), Int64(end), Int64(hidden.dim(2))]
+            [version, Int64(start), Int64(end), Int64(hidden.dim(2))]
             + layerIDs.map(Int64.init)
         let descriptorBytes = descriptor.count.multipliedReportingOverflow(by: 8)
         guard !descriptorBytes.overflow,
@@ -88,22 +98,36 @@ struct DFlash2PrefixContext {
 
     static func restore(
         from arrays: [String: MLXArray], boundary: Int,
-        layerIDs: [Int], featureWidth: Int, limit: Int?
+        layerIDs: [Int], featureWidth: Int,
+        projectedFeatureWidth: Int? = nil, limit: Int?
     ) -> Self? {
         guard let metadata = arrays[metadataKey], let hidden = arrays[hiddenKey],
             metadata.dtype == .int64, metadata.shape == [4 + layerIDs.count],
             !layerIDs.isEmpty, featureWidth > 0,
             hidden.ndim == 3, hidden.dim(0) == 1,
-            hidden.dim(2) == featureWidth,
             [.float16, .bfloat16, .float32].contains(hidden.dtype)
         else { return nil }
         let descriptor = metadata.asArray(Int64.self)
-        guard descriptor[0] == version,
+        let isProjected: Bool
+        let expectedWidth: Int
+        if descriptor[0] == rawVersion {
+            isProjected = false
+            expectedWidth = featureWidth
+        } else if descriptor[0] == projectedVersion,
+            let projectedWidth = projectedFeatureWidth, projectedWidth > 0
+        {
+            isProjected = true
+            expectedWidth = projectedWidth
+        } else {
+            return nil
+        }
+        guard hidden.dim(2) == expectedWidth,
             let start = Int(exactly: descriptor[1]), let end = Int(exactly: descriptor[2]),
             start >= 0, end == boundary, end > start,
-            end - start == hidden.dim(1), descriptor[3] == Int64(featureWidth),
+            end - start == hidden.dim(1), descriptor[3] == Int64(expectedWidth),
             descriptor.dropFirst(4).elementsEqual(layerIDs.map(Int64.init)),
-            let context = Self(hidden: hidden, end: end, layerIDs: layerIDs),
+            let context = Self(
+                hidden: hidden, end: end, layerIDs: layerIDs, isProjected: isProjected),
             context.hasFiniteValues
         else { return nil }
         return context.trailing(limit)
