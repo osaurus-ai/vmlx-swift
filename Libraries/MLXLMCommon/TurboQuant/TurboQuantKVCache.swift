@@ -96,6 +96,24 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
     internal var unifiedKeys: MLXArray?
     internal var unifiedValues: MLXArray?
 
+    /// Compact float-only decode window `[B, H, capacity, D]` used when direct compressed
+    /// attention (`TurboQuantFlashAttention`) is active and persistent FP16 `unifiedKeys` /
+    /// `unifiedValues` are omitted (~5.3x lower KV memory at long contexts).
+    internal var windowKeys: MLXArray?
+    internal var windowValues: MLXArray?
+
+    /// Whether this cache instance should store compressed prefixes directly without
+    /// materializing persistent FP16 `unifiedKeys`/`unifiedValues`. Subclasses that require a
+    /// fixed-size unified float buffer (`CompilableTurboQuantKVCache`) override this to `false`.
+    open var prefersDirectCompressedStorage: Bool {
+        TurboQuantFlashAttention.enabled
+    }
+
+    /// True when this cache is in `.compressed` phase with zero persistent FP16 prefix copy.
+    public var usesDirectCompressedStorage: Bool {
+        phase == .compressed && unifiedKeys == nil && compressedKeys != nil && compressedValues != nil
+    }
+
     /// Number of tokens in the decoded prefix.
     internal var prefixTokenCount: Int = 0
 
@@ -178,29 +196,49 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         let keySeed = encodedKeys.seed
         let valueSeed = encodedValues.seed
 
-        let keyState = TQEncoder.EncoderState(
+        let keyState = TQEncoder.EncoderState.shared(
             dim: keyDim, keyBits: kBits, valueBits: vBits, seed: keySeed)
-        let valueState = TQEncoder.EncoderState(
+        let valueState = TQEncoder.EncoderState.shared(
             dim: valueDim, keyBits: kBits, valueBits: vBits, seed: valueSeed)
         self.encoderState = keyState
         self.valueEncoderState = valueState
 
-        let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
-        let dValues = TQEncoder.decodeValues(encodedValues, state: valueState)
-
-        // Force lazy materialization so MLX doesn't graph 30+ layers at once.
-        MLX.eval(dKeys, dValues)
+        let useDirect =
+            prefersDirectCompressedStorage
+            && TurboQuantFlashAttention.supportsCacheGeometry(
+                keyDim: keyDim, valueDim: valueDim,
+                keyIndexBits: encodedKeys.indexBits, valueIndexBits: encodedValues.indexBits)
 
         self.compressedKeys = encodedKeys
         self.compressedValues = encodedValues
-        self.prefixTokenCount = dKeys.dim(2)
+        self.prefixTokenCount =
+            encodedKeys.sinkCount + encodedKeys.shape[2] + encodedKeys.tailCount
 
-        let B = dKeys.dim(0), H = dKeys.dim(1)
-        let kD = dKeys.dim(3), vD = dValues.dim(3)
-        let windowK = MLXArray.zeros([B, H, windowStep, kD], dtype: dKeys.dtype)
-        let windowV = MLXArray.zeros([B, H, windowStep, vD], dtype: dValues.dtype)
-        self.unifiedKeys = concatenated([dKeys, windowK], axis: 2)
-        self.unifiedValues = concatenated([dValues, windowV], axis: 2)
+        if useDirect {
+            let B = encodedKeys.shape[0], H = encodedKeys.shape[1]
+            let winDType =
+                windowKeys?.dtype ?? encodedKeys.sinkData?.dtype ?? encodedKeys.tailData?.dtype
+                ?? .float16
+            self.unifiedKeys = nil
+            self.unifiedValues = nil
+            self.windowKeys = MLXArray.zeros([B, H, windowStep, keyDim], dtype: winDType)
+            self.windowValues = MLXArray.zeros([B, H, windowStep, valueDim], dtype: winDType)
+        } else {
+            let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
+            let dValues = TQEncoder.decodeValues(encodedValues, state: valueState)
+            // Force lazy materialization so MLX doesn't graph 30+ layers at once.
+            MLX.eval(dKeys, dValues)
+            self.prefixTokenCount = dKeys.dim(2)
+
+            let B = dKeys.dim(0), H = dKeys.dim(1)
+            let kD = dKeys.dim(3), vD = dValues.dim(3)
+            let windowK = MLXArray.zeros([B, H, windowStep, kD], dtype: dKeys.dtype)
+            let windowV = MLXArray.zeros([B, H, windowStep, vD], dtype: dValues.dtype)
+            self.unifiedKeys = concatenated([dKeys, windowK], axis: 2)
+            self.unifiedValues = concatenated([dValues, windowV], axis: 2)
+            self.windowKeys = nil
+            self.windowValues = nil
+        }
         self.windowOffset = 0
 
         self.phase = .compressed
@@ -234,25 +272,37 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
             resetToEmpty()
             return
         }
-        _ = appendDecodeTokens(keys: windowKeys, values: windowValues)
+        if useDirect {
+            appendWindowTokens(keys: windowKeys, values: windowValues)
+        } else {
+            _ = appendDecodeTokens(keys: windowKeys, values: windowValues)
+        }
     }
 
     /// Exact full-precision tokens appended after the immutable compressed
     /// payload was created. The disk serializer stores this beside the encoded
     /// prefix rather than re-encoding an already lossy decoded prefix.
     internal var serializedWindowState: (keys: MLXArray, values: MLXArray)? {
-        guard phase == .compressed,
-              windowOffset > 0,
-              let unifiedKeys, let unifiedValues
-        else { return nil }
-        let end = prefixTokenCount + windowOffset
-        guard end == offset,
-              unifiedKeys.dim(2) >= end,
-              unifiedValues.dim(2) >= end
+        guard phase == .compressed, windowOffset > 0 else { return nil }
+        if let unifiedKeys, let unifiedValues {
+            let end = prefixTokenCount + windowOffset
+            guard end == offset,
+                  unifiedKeys.dim(2) >= end,
+                  unifiedValues.dim(2) >= end
+            else { return nil }
+            return (
+                unifiedKeys[.ellipsis, prefixTokenCount..<end, 0...],
+                unifiedValues[.ellipsis, prefixTokenCount..<end, 0...]
+            )
+        }
+        guard let windowKeys, let windowValues,
+              prefixTokenCount + windowOffset == offset,
+              windowKeys.dim(2) >= windowOffset,
+              windowValues.dim(2) >= windowOffset
         else { return nil }
         return (
-            unifiedKeys[.ellipsis, prefixTokenCount..<end, 0...],
-            unifiedValues[.ellipsis, prefixTokenCount..<end, 0...]
+            windowKeys[.ellipsis, ..<windowOffset, 0...],
+            windowValues[.ellipsis, ..<windowOffset, 0...]
         )
     }
 
@@ -285,11 +335,11 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         if encoderState == nil {
             // Default seed (matches compressFloatKV path which doesn't
             // pass an explicit seed either — EncoderState picks one).
-            encoderState = TQEncoder.EncoderState(
+            encoderState = TQEncoder.EncoderState.shared(
                 dim: keyDim, keyBits: keyBits, valueBits: valueBits)
         }
         if valueEncoderState == nil {
-            valueEncoderState = TQEncoder.EncoderState(
+            valueEncoderState = TQEncoder.EncoderState.shared(
                 dim: valueDim, keyBits: keyBits, valueBits: valueBits)
         }
 
@@ -305,6 +355,8 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         let windowV = MLXArray.zeros([B, H, windowStep, vD], dtype: dValues.dtype)
         self.unifiedKeys = concatenated([dKeys, windowK], axis: 2)
         self.unifiedValues = concatenated([dValues, windowV], axis: 2)
+        self.windowKeys = nil
+        self.windowValues = nil
         self.windowOffset = 0
 
         self.phase = .compressed
@@ -361,9 +413,9 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         let keyDim = keys.dim(keys.ndim - 1)
         let valueDim = values.dim(values.ndim - 1)
 
-        let keyState = TQEncoder.EncoderState(
+        let keyState = TQEncoder.EncoderState.shared(
             dim: keyDim, keyBits: keyBits, valueBits: valueBits)
-        let valueState = TQEncoder.EncoderState(
+        let valueState = TQEncoder.EncoderState.shared(
             dim: valueDim, keyBits: keyBits, valueBits: valueBits)
         self.encoderState = keyState
         self.valueEncoderState = valueState
@@ -380,29 +432,52 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
             sinkTokens: sinkTokens,
             tailTokens: residualTokens)
 
-        // Evaluate immediately so MLX doesn't graph 30+ layers at once and freeze.
-        // MLX.eval() is MLX's lazy tensor materialization — NOT code evaluation.
-        MLX.eval(
+        // Evaluate immediately (including detached sink/tail slices) so MLX drops the lazy
+        // graph and immediately releases the full-size source FP16 keys/values buffers.
+        var toEval: [MLXArray] = [
             encodedKeys.indicesPacked, encodedKeys.qjlPacked,
-            encodedKeys.residualNorms, encodedKeys.vectorNorms)
-        MLX.eval(encodedValues.indicesPacked, encodedValues.vectorNorms)
+            encodedKeys.residualNorms, encodedKeys.vectorNorms,
+            encodedValues.indicesPacked, encodedValues.vectorNorms,
+        ]
+        if let sk = encodedKeys.sinkData { toEval.append(sk) }
+        if let tk = encodedKeys.tailData { toEval.append(tk) }
+        if let sv = encodedValues.sinkData { toEval.append(sv) }
+        if let tv = encodedValues.tailData { toEval.append(tv) }
+        MLX.eval(toEval)
 
-        // Decode once into persistent float buffer
-        let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
-        let dValues = TQEncoder.decodeValues(encodedValues, state: valueState)
-
-        // Store compressed data
         self.compressedKeys = encodedKeys
         self.compressedValues = encodedValues
-        self.prefixTokenCount = dKeys.dim(2)
 
-        // Pre-allocate unified buffer: [decoded_prefix | windowStep slots]
-        let B = dKeys.dim(0), H = dKeys.dim(1)
-        let kD = dKeys.dim(3), vD = dValues.dim(3)
-        let windowK = MLXArray.zeros([B, H, windowStep, kD], dtype: dKeys.dtype)
-        let windowV = MLXArray.zeros([B, H, windowStep, vD], dtype: dValues.dtype)
-        self.unifiedKeys = concatenated([dKeys, windowK], axis: 2)
-        self.unifiedValues = concatenated([dValues, windowV], axis: 2)
+        let useDirect =
+            prefersDirectCompressedStorage
+            && TurboQuantFlashAttention.supportsCacheGeometry(
+                keyDim: keyDim, valueDim: valueDim,
+                keyIndexBits: encodedKeys.indexBits, valueIndexBits: encodedValues.indexBits)
+
+        if useDirect {
+            // Skip persistent FP16 decode completely (~5.3x lower KV footprint at long contexts).
+            self.prefixTokenCount =
+                encodedKeys.sinkCount + encodedKeys.shape[2] + encodedKeys.tailCount
+            let B = keys.dim(0), H = keys.dim(1)
+            self.unifiedKeys = nil
+            self.unifiedValues = nil
+            self.windowKeys = MLXArray.zeros([B, H, windowStep, keyDim], dtype: keys.dtype)
+            self.windowValues = MLXArray.zeros([B, H, windowStep, valueDim], dtype: values.dtype)
+        } else {
+            // Legacy / compilable path: decode once into persistent float buffer.
+            let dKeys = TQEncoder.decodeKeys(encodedKeys, state: keyState)
+            let dValues = TQEncoder.decodeValues(encodedValues, state: valueState)
+            self.prefixTokenCount = dKeys.dim(2)
+
+            let B = dKeys.dim(0), H = dKeys.dim(1)
+            let kD = dKeys.dim(3), vD = dValues.dim(3)
+            let windowK = MLXArray.zeros([B, H, windowStep, kD], dtype: dKeys.dtype)
+            let windowV = MLXArray.zeros([B, H, windowStep, vD], dtype: dValues.dtype)
+            self.unifiedKeys = concatenated([dKeys, windowK], axis: 2)
+            self.unifiedValues = concatenated([dValues, windowV], axis: 2)
+            self.windowKeys = nil
+            self.windowValues = nil
+        }
         self.windowOffset = 0
 
         self.phase = .compressed
@@ -413,6 +488,132 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         self.floatValues = nil
     }
 
+    // MARK: - Direct Compressed Attention (Wave 9E)
+
+    /// Whether `attentionWithCacheUpdate` can run direct Split-KV attention over compressed
+    /// storage without materializing persistent FP16 `unifiedKeys`/`unifiedValues`.
+    public func canAttendDirectly(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> Bool {
+        guard phase == .compressed,
+            unifiedKeys == nil,
+            let ck = compressedKeys, let cv = compressedValues,
+            encoderState != nil, valueEncoderState != nil
+        else { return false }
+        switch mask {
+        case .none, .causal:
+            break
+        default:
+            return false
+        }
+        guard queries.ndim == 4, keys.ndim == 4, values.ndim == 4 else { return false }
+        let B = queries.dim(0)
+        let nQ = queries.dim(1)
+        let D = queries.dim(3)
+        let nKV = ck.shape[1]
+        guard B == ck.shape[0], B == keys.dim(0),
+            nKV == keys.dim(1), nKV == values.dim(1),
+            nQ >= nKV, nQ % nKV == 0,
+            D == ck.shape[3], D == cv.shape[3],
+            D == keys.dim(3), D == values.dim(3),
+            queries.dim(2) == keys.dim(2), keys.dim(2) == values.dim(2),
+            queries.dtype == .float16 || queries.dtype == .bfloat16 || queries.dtype == .float32
+        else { return false }
+        return TurboQuantFlashAttention.supportsCacheGeometry(
+            keyDim: D, valueDim: D, keyIndexBits: ck.indexBits, valueIndexBits: cv.indexBits)
+    }
+
+    /// Append new tokens to the compact float decode window and attend directly over compressed
+    /// middle tokens + exact `sink` / `tail` / `window` regions via `TurboQuantFlashAttention`.
+    public func attendDirectly(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        appendWindowTokens(keys: keys, values: values)
+        return TurboQuantFlashAttention.attend(
+            queries: queries,
+            encodedKeys: compressedKeys!,
+            encodedValues: compressedValues!,
+            keyState: encoderState!,
+            valueState: valueEncoderState!,
+            windowKeys: windowKeys,
+            windowValues: windowValues,
+            windowLength: windowOffset,
+            scale: scale,
+            mask: mask)
+    }
+
+    /// O(1) scatter-append into the compact float-only decode window (`windowKeys`/`windowValues`).
+    private func appendWindowTokens(keys: MLXArray, values: MLXArray) {
+        let newTokens = keys.dim(2)
+        offset += newTokens
+
+        let writePos = windowOffset
+        let needsRealloc: Bool
+        if let existing = windowKeys {
+            needsRealloc = (writePos + newTokens) > existing.dim(2) || existing.dtype != keys.dtype
+        } else {
+            needsRealloc = true
+        }
+
+        if needsRealloc {
+            let B = keys.dim(0), H = keys.dim(1)
+            let kD = keys.dim(3), vD = values.dim(3)
+            let nSteps = max(1, (windowStep + newTokens - 1) / windowStep)
+            let newK = MLXArray.zeros([B, H, nSteps * windowStep, kD], dtype: keys.dtype)
+            let newV = MLXArray.zeros([B, H, nSteps * windowStep, vD], dtype: values.dtype)
+
+            if let existingK = windowKeys, let existingV = windowValues, writePos > 0 {
+                let prevK = existingK[.ellipsis, ..<writePos, 0...]
+                let prevV = existingV[.ellipsis, ..<writePos, 0...]
+                windowKeys = concatenated(
+                    [prevK.dtype == keys.dtype ? prevK : prevK.asType(keys.dtype), newK], axis: 2)
+                windowValues = concatenated(
+                    [prevV.dtype == values.dtype ? prevV : prevV.asType(values.dtype), newV], axis: 2)
+            } else {
+                windowKeys = newK
+                windowValues = newV
+            }
+        }
+
+        windowKeys?[.ellipsis, writePos..<(writePos + newTokens), 0...] = keys
+        windowValues?[.ellipsis, writePos..<(writePos + newTokens), 0...] = values
+        windowOffset += newTokens
+    }
+
+    /// Lazily materialize `unifiedKeys`/`unifiedValues` if a legacy caller invokes `update(...)`
+    /// directly instead of `attentionWithCacheUpdate(...)`.
+    private func materializeUnifiedBuffersIfNeeded() {
+        guard phase == .compressed, unifiedKeys == nil,
+              let ck = compressedKeys, let cv = compressedValues,
+              let ks = encoderState, let vs = valueEncoderState
+        else { return }
+        let dKeys = TQEncoder.decodeKeys(ck, state: ks)
+        let dValues = TQEncoder.decodeValues(cv, state: vs)
+        MLX.eval(dKeys, dValues)
+        self.prefixTokenCount = dKeys.dim(2)
+
+        let B = dKeys.dim(0), H = dKeys.dim(1)
+        let kD = dKeys.dim(3), vD = dValues.dim(3)
+        let allocSlots = max(windowStep, ((windowOffset + windowStep - 1) / windowStep) * windowStep)
+        var winK = MLXArray.zeros([B, H, allocSlots, kD], dtype: dKeys.dtype)
+        var winV = MLXArray.zeros([B, H, allocSlots, vD], dtype: dValues.dtype)
+        if windowOffset > 0, let wk = windowKeys, let wv = windowValues {
+            winK[.ellipsis, ..<windowOffset, 0...] = wk[.ellipsis, ..<windowOffset, 0...].asType(dKeys.dtype)
+            winV[.ellipsis, ..<windowOffset, 0...] = wv[.ellipsis, ..<windowOffset, 0...].asType(dValues.dtype)
+        }
+        self.unifiedKeys = concatenated([dKeys, winK], axis: 2)
+        self.unifiedValues = concatenated([dValues, winV], axis: 2)
+        self.windowKeys = nil
+        self.windowValues = nil
+    }
+
     // MARK: - KVCache Protocol
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -420,6 +621,7 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         case .fill:
             return appendFloat(keys: keys, values: values)
         case .compressed:
+            materializeUnifiedBuffersIfNeeded()
             return appendDecodeTokens(keys: keys, values: values)
         }
     }
@@ -505,13 +707,25 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
                 return [keys, values]
             case .compressed:
                 let totalTokens = prefixTokenCount + windowOffset
-                guard let uk = unifiedKeys, let uv = unifiedValues, totalTokens > 0 else {
-                    return []
+                guard totalTokens > 0 else { return [] }
+                if let uk = unifiedKeys, let uv = unifiedValues {
+                    return [
+                        uk[.ellipsis, ..<totalTokens, 0...],
+                        uv[.ellipsis, ..<totalTokens, 0...],
+                    ]
                 }
-                return [
-                    uk[.ellipsis, ..<totalTokens, 0...],
-                    uv[.ellipsis, ..<totalTokens, 0...],
-                ]
+                guard let ck = compressedKeys, let cv = compressedValues,
+                      let ks = encoderState, let vs = valueEncoderState
+                else { return [] }
+                var dKeys = TQEncoder.decodeKeys(ck, state: ks)
+                var dValues = TQEncoder.decodeValues(cv, state: vs)
+                if windowOffset > 0, let wk = windowKeys, let wv = windowValues {
+                    let wSliceK = wk[.ellipsis, ..<windowOffset, 0...]
+                    let wSliceV = wv[.ellipsis, ..<windowOffset, 0...]
+                    dKeys = concatenated([dKeys, wSliceK.asType(dKeys.dtype)], axis: 2)
+                    dValues = concatenated([dValues, wSliceV.asType(dValues.dtype)], axis: 2)
+                }
+                return [dKeys, dValues]
             }
         }
         set {
@@ -550,6 +764,8 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         }
         if let uk = unifiedKeys { arrays.append(uk) }
         if let uv = unifiedValues { arrays.append(uv) }
+        if let wk = windowKeys { arrays.append(wk) }
+        if let wv = windowValues { arrays.append(wv) }
         return arrays
     }
 
@@ -587,16 +803,14 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
 
             // Slow path: trim reaches into compressed prefix.
             // Decode full KV, truncate, re-compress.
-            let totalTokens = prefixTokenCount + windowOffset
-            guard let uk = unifiedKeys, let uv = unifiedValues, totalTokens > 0 else {
+            let fullState = self.state
+            guard fullState.count == 2 else {
                 resetToEmpty()
                 return trimmed
             }
 
-            let fullKeys = uk[.ellipsis, ..<totalTokens, 0...]
-            let fullValues = uv[.ellipsis, ..<totalTokens, 0...]
-            let trimmedKeys = fullKeys[.ellipsis, ..<targetOffset, 0...]
-            let trimmedValues = fullValues[.ellipsis, ..<targetOffset, 0...]
+            let trimmedKeys = fullState[0][.ellipsis, ..<targetOffset, 0...]
+            let trimmedValues = fullState[1][.ellipsis, ..<targetOffset, 0...]
 
             // Reset and re-compress
             resetToEmpty()
@@ -649,6 +863,8 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         new.floatValues = floatValues.map { $0[.ellipsis] }
         new.unifiedKeys = unifiedKeys.map { $0[.ellipsis] }
         new.unifiedValues = unifiedValues.map { $0[.ellipsis] }
+        new.windowKeys = windowKeys.map { $0[.ellipsis] }
+        new.windowValues = windowValues.map { $0[.ellipsis] }
 
         return new
     }
@@ -663,6 +879,8 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
         compressedValues = nil
         unifiedKeys = nil
         unifiedValues = nil
+        windowKeys = nil
+        windowValues = nil
         windowOffset = 0
         prefixTokenCount = 0
         offset = 0

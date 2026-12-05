@@ -82,10 +82,51 @@ public struct TQEncoder: Sendable {
 
         public let rotationSigns: MLXArray
         public let keyCodebook: [Float]
+        public let keyCodebookArray: MLXArray
         public let keyIndexBits: Int
         public let valueCodebook: [Float]
+        public let valueCodebookArray: MLXArray
         public let valueIndexBits: Int
         public let qjlS: MLXArray
+        /// Precomputed `(sqrt(pi/2) / dim) * qjlS.transposed()` in FP16 (`[dim, dim]`, row-contiguous)
+        /// so all 32 simdgroup lanes coalesce 128-bit `half4` loads across columns in `prepQueryKernel`
+        /// with 2× lower L1/L2 footprint (128 KB at D=256).
+        public let qjlSTransposedScaled: MLXArray
+
+        private struct CacheKey: Hashable {
+            let dim: Int
+            let keyBits: Int
+            let valueBits: Int
+            let seed: Int
+        }
+        private static let cacheLock = NSLock()
+        private nonisolated(unsafe) static var sharedStates: [CacheKey: EncoderState] = [:]
+
+        /// Return a cached `EncoderState` for `(dim, keyBits, valueBits, seed)` so all layers
+        /// with identical geometry share one set of rotation signs, codebooks, and FP16 QJL `S^T`
+        /// instead of duplicating buffers per layer (keeps `qjlSTransposedScaled` hot in L2).
+        public static func shared(
+            dim: Int, keyBits: Int = 3, valueBits: Int = 3, seed: Int = 42
+        ) -> EncoderState {
+            let key = CacheKey(dim: dim, keyBits: keyBits, valueBits: valueBits, seed: seed)
+            cacheLock.lock()
+            if let existing = sharedStates[key] {
+                cacheLock.unlock()
+                return existing
+            }
+            cacheLock.unlock()
+            let created = EncoderState(dim: dim, keyBits: keyBits, valueBits: valueBits, seed: seed)
+            MLX.eval(
+                created.rotationSigns, created.keyCodebookArray,
+                created.valueCodebookArray, created.qjlS, created.qjlSTransposedScaled)
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            if let existing = sharedStates[key] {
+                return existing
+            }
+            sharedStates[key] = created
+            return created
+        }
 
         public init(dim: Int, keyBits: Int = 3, valueBits: Int = 3, seed: Int = 42) {
             self.dim = dim
@@ -97,16 +138,35 @@ public struct TQEncoder: Sendable {
 
             // Keys: (b-1) bits for MSE codebook, 1 bit for QJL
             let kMseBits = max(keyBits - 1, 1)
-            self.keyCodebook = TQCodebook.computeCodebook(dim: dim, bits: kMseBits)
+            let kBook = TQCodebook.computeCodebook(dim: dim, bits: kMseBits)
+            self.keyCodebook = kBook
+            self.keyCodebookArray = MLXArray(kBook)
             self.keyIndexBits = kMseBits
 
             // Values: all b bits for MSE codebook (no QJL)
-            self.valueCodebook = TQCodebook.computeCodebook(dim: dim, bits: valueBits)
+            let vBook = TQCodebook.computeCodebook(dim: dim, bits: valueBits)
+            self.valueCodebook = vBook
+            self.valueCodebookArray = MLXArray(vBook)
             self.valueIndexBits = valueBits
 
             // QJL projection matrix (offset seed to avoid correlation with rotation signs)
-            self.qjlS = TQQJL.generateProjection(dim: dim, seed: seed + 1000)
+            let sMatrix = TQQJL.generateProjection(dim: dim, seed: seed + 1000)
+            self.qjlS = sMatrix
+            let qjlScale = Float(Foundation.sqrt(Double.pi / 2.0)) / Float(dim)
+            self.qjlSTransposedScaled = contiguous((MLXArray(qjlScale) * sMatrix.transposed()).asType(.float16))
         }
+    }
+
+    /// Copy a tiny sink/tail slice into its own compact Metal buffer so retaining `sinkData` or
+    /// `tailData` on `EncodedKeys`/`EncodedValues` never pins the entire source FP16 KV buffer.
+    private static func detachedCopy(_ slice: MLXArray) -> MLXArray {
+        let flat = contiguous(slice)
+        if flat.ndim == 4, flat.dim(0) * flat.dim(1) == 1 {
+            let empty = MLXArray.zeros(
+                [flat.dim(0), flat.dim(1), 0, flat.dim(3)], dtype: flat.dtype)
+            return concatenated([flat, empty], axis: 2)
+        }
+        return flat
     }
 
     // MARK: - Encode Keys
@@ -142,12 +202,12 @@ public struct TQEncoder: Sendable {
         let tailData: MLXArray?
         let compressKeys: MLXArray
         if prefixCount > 0 {
-            sinkData = keys[.ellipsis, 0..<prefixCount, 0...]
+            sinkData = detachedCopy(keys[.ellipsis, 0..<prefixCount, 0...])
         } else {
             sinkData = nil
         }
         if tailCount > 0 {
-            tailData = keys[.ellipsis, middleEnd..<seqLen, 0...]
+            tailData = detachedCopy(keys[.ellipsis, middleEnd..<seqLen, 0...])
         } else {
             tailData = nil
         }
@@ -268,12 +328,12 @@ public struct TQEncoder: Sendable {
         let tailData: MLXArray?
         let compressValues: MLXArray
         if prefixCount > 0 {
-            sinkData = values[.ellipsis, 0..<prefixCount, 0...]
+            sinkData = detachedCopy(values[.ellipsis, 0..<prefixCount, 0...])
         } else {
             sinkData = nil
         }
         if tailCount > 0 {
-            tailData = values[.ellipsis, middleEnd..<seqLen, 0...]
+            tailData = detachedCopy(values[.ellipsis, middleEnd..<seqLen, 0...])
         } else {
             tailData = nil
         }

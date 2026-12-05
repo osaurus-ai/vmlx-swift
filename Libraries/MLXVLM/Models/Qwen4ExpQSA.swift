@@ -19,6 +19,8 @@ enum Qwen4ExpQSA {
         RuntimeEnvironment.value("VMLX_QSA_DECODE_MASK") != "0"
     static let sparseGatherEnabled =
         RuntimeEnvironment.value("VMLX_QSA_SPARSE_GATHER") != "0"
+    static let fusedIndexerScoreEnabled =
+        RuntimeEnvironment.value("VMLX_QSA_FUSED_SCORE") != "0"
 
     /// Result of QSA sparse selection for attention.
     /// - `indices`: compact `[K_sel]` Int32 token indices for `S == 1, B == 1`
@@ -280,11 +282,188 @@ enum Qwen4ExpQSA {
             """,
         ensureRowContiguous: true)
 
+    /// Pure Metal 3 fused QSA indexer scorer: computes
+    /// `scores[b, s, blk] = sum_h max(0, <q[b, h, s], k[b, 0, blk]>) / sqrt(D)`
+    /// (with optional inline causal block mask `blk >= row_complete[s] -> -inf`) in ONE dispatch.
+    ///
+    /// - `S == 1` fast path (`H_idx <= 8`): hoists all `H_idx` query heads into registers ONCE and
+    ///   sweeps 16 pooled blocks per simdgroup with contiguous vectorized loads (hits HBM roofline
+    ///   all the way to 1M context with zero intermediate `[B, H_idx, 1, N_blk]` tensors).
+    /// - `S >= 2` multi-row verify path: loads each pooled block ONCE into registers and sweeps
+    ///   all `S` query rows and `H_idx` heads with inline causal `-inf` masking.
+    private static let fusedScoreKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_indexer_score_v2",
+        inputNames: ["q", "k", "row_complete", "meta"],
+        outputNames: ["scores"],
+        source: """
+            constexpr int E = D / 32;
+            const uint tid = thread_position_in_threadgroup.x;
+            const int sg = int(tid >> 5);
+            const int lane = int(tid & 31u);
+            const int b = int(threadgroup_position_in_grid.y);
+
+            const int H_idx = meta[1];
+            const int S = meta[2];
+            const int N_blk = meta[3];
+            const int has_causal = meta[4];
+            const float inv_sqrt_d = as_type<float>(meta[5]);
+
+            const size_t q_b_off = (size_t)b * q_strides[0] + (size_t)(lane * E) * q_strides[3];
+            const size_t q_hstride = q_strides[1];
+            const size_t q_sstride = q_strides[2];
+            const size_t q_dstride = q_strides[3];
+            const size_t k_b_off = (size_t)b * k_strides[0] + (size_t)(lane * E) * k_strides[3];
+            const size_t k_bstride = k_strides[2];
+            const size_t k_dstride = k_strides[3];
+            const size_t out_b_off = (size_t)b * (size_t)S * (size_t)N_blk;
+
+            if (S == 1 && H_FAST > 0) {
+                // Decode fast path: hoist all H_FAST query heads into registers once, sweep 16 blocks/SG.
+                constexpr int BLK_PER_SG = 16;
+                const int blk0 = (int(threadgroup_position_in_grid.x) * 4 + sg) * BLK_PER_SG;
+                if (blk0 >= N_blk) return;
+                const int blk1 = min(N_blk, blk0 + BLK_PER_SG);
+                const int causal_lim = (has_causal != 0) ? row_complete[0] : N_blk;
+
+                float q_reg[H_FAST > 0 ? H_FAST : 1][E];
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < H_FAST; h++) {
+                    const size_t q_off = q_b_off + (size_t)h * q_hstride;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        q_reg[h][j] = float(q[q_off + (size_t)j * q_dstride]);
+                    }
+                }
+
+                for (int blk = blk0; blk < blk1; blk++) {
+                    if (blk >= causal_lim) {
+                        if (lane == 0) scores[out_b_off + (size_t)blk] = -INFINITY;
+                        continue;
+                    }
+                    const size_t k_off = k_b_off + (size_t)blk * k_bstride;
+                    float k_reg[E];
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        k_reg[j] = float(k[k_off + (size_t)j * k_dstride]);
+                    }
+                    float acc = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < H_FAST; h++) {
+                        float dot = 0.0f;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < E; j++) {
+                            dot = fma(q_reg[h][j], k_reg[j], dot);
+                        }
+                        acc += max(0.0f, simd_sum(dot));
+                    }
+                    if (lane == 0) {
+                        scores[out_b_off + (size_t)blk] = acc * inv_sqrt_d;
+                    }
+                }
+                return;
+            }
+
+            const int blk = int(threadgroup_position_in_grid.x) * 4 + sg;
+            if (blk >= N_blk) return;
+
+            const size_t k_off = k_b_off + (size_t)blk * k_bstride;
+            float k_reg[E];
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < E; j++) {
+                k_reg[j] = float(k[k_off + (size_t)j * k_dstride]);
+            }
+
+            for (int s = 0; s < S; s++) {
+                if (has_causal != 0 && blk >= row_complete[s]) {
+                    if (lane == 0) {
+                        scores[out_b_off + (size_t)s * (size_t)N_blk + (size_t)blk] = -INFINITY;
+                    }
+                    continue;
+                }
+                const size_t q_s_off = q_b_off + (size_t)s * q_sstride;
+                float acc = 0.0f;
+                for (int h = 0; h < H_idx; h++) {
+                    const size_t q_off = q_s_off + (size_t)h * q_hstride;
+                    float dot = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        dot = fma(float(q[q_off + (size_t)j * q_dstride]), k_reg[j], dot);
+                    }
+                    acc += max(0.0f, simd_sum(dot));
+                }
+                if (lane == 0) {
+                    scores[out_b_off + (size_t)s * (size_t)N_blk + (size_t)blk] = acc * inv_sqrt_d;
+                }
+            }
+            """,
+        ensureRowContiguous: false)
+
+    private nonisolated(unsafe) static let dummyRowComplete = MLXArray([Int32(0)])
+
     private static let reportDecodeMask: Void = {
         RuntimeDiagnostics.write(Data(
             "[Qwen4Exp] qsa_decode_mask=active score_math=unchanged selection=unchanged\n".utf8))
     }()
     #endif
+
+    /// Fused QSA indexer scoring (`ReLU(q @ k^T).sum(axis: 1) / sqrt(D)` + optional causal mask).
+    /// Dispatches the single-pass pure Metal 3 kernel for decode & multi-row verify (`1 <= S <= 32`)
+    /// when `pooledKeys` has 1 KV head and `D in {64, 128, 256}`, falling back cleanly otherwise.
+    static func computeIndexerScores(
+        query: MLXArray,
+        pooledKeys: MLXArray,
+        rowComplete: MLXArray? = nil,
+        useFused: Bool? = nil
+    ) -> MLXArray {
+        let B = query.dim(0)
+        let HIdx = query.dim(1)
+        let S = query.dim(2)
+        let D = query.dim(3)
+        let nBlk = pooledKeys.dim(2)
+
+        #if canImport(Metal)
+        let eligibleSize = (S == 1) || ((S * nBlk) <= 131_072)
+        if (useFused ?? fusedIndexerScoreEnabled),
+            Device.defaultDevice().deviceType == .gpu,
+            pooledKeys.dim(1) == 1,
+            (1 ... 32).contains(S),
+            eligibleSize,
+            nBlk > 0,
+            (D == 64 || D == 128 || D == 256),
+            query.dtype == pooledKeys.dtype,
+            [.float16, .bfloat16, .float32].contains(query.dtype)
+        {
+            let invSqrtD = 1.0 / sqrt(Float(D))
+            let hasCausal: Int32 = rowComplete != nil ? 1 : 0
+            let meta = MLXArray([
+                Int32(B), Int32(HIdx), Int32(S), Int32(nBlk),
+                hasCausal, Int32(bitPattern: invSqrtD.bitPattern),
+            ])
+            let hFast = (S == 1 && HIdx <= 8) ? HIdx : 0
+            let blocksPerTG = hFast > 0 ? (4 * 16) : 4
+            let tgBlocks = (nBlk + blocksPerTG - 1) / blocksPerTG
+            return fusedScoreKernel(
+                [query, pooledKeys, rowComplete ?? dummyRowComplete, meta],
+                template: [("D", D), ("H_FAST", hFast)],
+                grid: (tgBlocks * 128, B, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[B, S, nBlk]],
+                outputDTypes: [.float32])[0]
+        }
+        #endif
+
+        var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
+        scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
+        scores = scores / sqrt(Float(D))
+        if let rowComplete {
+            let blockIdx = MLXArray.arange(0, nBlk, dtype: .int32)
+            let validBlocks = MLX.less(
+                blockIdx.reshaped(1, 1, nBlk),
+                rowComplete.reshaped(1, S, 1))
+            scores = MLX.where(validBlocks, scores, MLXArray(-Float.infinity))
+        }
+        return scores
+    }
 
     /// Selects compact sparse token indices (`S == 1, B == 1`) for O(1) K/V gather + unmasked
     /// SDPA, GPU-compacted sparse blocks (`2 <= S <= 16, B == 1` when `allowSparseBlocks` is set)
@@ -308,9 +487,7 @@ enum Qwen4ExpQSA {
         if (useSparseGather ?? sparseGatherEnabled),
             query.dim(0) == 1, seqLen == 1, pastLen + 1 == keyLen
         {
-            var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
-            scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
-            scores = scores / sqrt(Float(query.dim(3)))
+            let scores = computeIndexerScores(query: query, pooledKeys: pooledKeys)
             let selectedBlocks = argPartition(scores, kth: -blockTopK, axis: -1)[
                 0, 0, (-blockTopK)...]
             let blockOffsets = MLXArray((0 ..< compressRatio).map(Int32.init))
@@ -333,16 +510,10 @@ enum Qwen4ExpQSA {
             Device.defaultDevice().deviceType == .gpu,
             RuntimeEnvironment.value("VMLX_QSA_LINEAR_PACKED") != "0"
         {
-            var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
-            scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
-            scores = scores / sqrt(Float(query.dim(3)))
             let rowComplete = (0 ..< seqLen).map { Int32((pastLen + $0 + 1) / compressRatio) }
             let completeCounts = MLXArray(rowComplete)
-            let blockIdx = MLXArray.arange(0, maxCompleteBlocks, dtype: .int32)
-            let validBlocks = MLX.less(
-                blockIdx.reshaped(1, 1, maxCompleteBlocks),
-                completeCounts.reshaped(1, seqLen, 1))
-            scores = MLX.where(validBlocks, scores, MLXArray(-Float.infinity))
+            let scores = computeIndexerScores(
+                query: query, pooledKeys: pooledKeys, rowComplete: completeCounts)
             let selected = argPartition(scores, kth: -blockTopK, axis: -1)[
                 .ellipsis, (-blockTopK)...]
             let committedBlocks = pastLen / compressRatio
@@ -416,12 +587,6 @@ enum Qwen4ExpQSA {
         let maxCompleteBlocks = keyLen / compressRatio
         guard maxCompleteBlocks > blockTopK else { return nil }
 
-        // ReLU(q·k̄) summed over indexer heads, scaled by sqrt(D).
-        var scores = matmul(query, pooledKeys.transposed(0, 1, 3, 2))
-        scores = maximum(scores.asType(.float32), MLXArray(Float(0))).sum(axis: 1)
-        scores = scores / sqrt(Float(query.dim(3)))
-        // scores: [B, T, numBlocks]
-
         #if canImport(Metal)
         if useDecodeMask ?? decodeMaskEnabled,
             query.dim(0) == 1, seqLen == 1, pastLen + 1 == keyLen,
@@ -430,6 +595,7 @@ enum Qwen4ExpQSA {
             // Every complete block is behind this single query. The generic
             // valid-block where() would retain every score unchanged. Keep the
             // same partition and tie handling, and fuse only boolean mask work.
+            let scores = computeIndexerScores(query: query, pooledKeys: pooledKeys)
             let selected = argPartition(scores, kth: -blockTopK, axis: -1)[
                 .ellipsis, (-blockTopK)...]
             let blocks = (keyLen + compressRatio - 1) / compressRatio
@@ -447,12 +613,8 @@ enum Qwen4ExpQSA {
         let queryEnds = MLXArray(
             (0 ..< seqLen).map { Int32(pastLen + $0 + 1) })  // [T]
         let completeCounts = floorDivide(queryEnds, MLXArray(Int32(compressRatio)))  // [T]
-        let blockIdx = MLXArray((0 ..< maxCompleteBlocks).map(Int32.init))  // [numBlocks]
-        let validBlocks = MLX.less(
-            blockIdx.reshaped(1, 1, maxCompleteBlocks),
-            completeCounts.reshaped(1, seqLen, 1))
-        scores = MLX.where(
-            validBlocks, scores, MLXArray(-Float.infinity))
+        let scores = computeIndexerScores(
+            query: query, pooledKeys: pooledKeys, rowComplete: completeCounts)
 
         let selectedBlocks = argPartition(scores, kth: -blockTopK, axis: -1)[
             .ellipsis, (-blockTopK)...]
@@ -558,10 +720,7 @@ enum Qwen4ExpQSA {
         let rowComplete = (0 ..< W).map { Int32((pastLen + plan.paths[$0].count) / compressRatio) }
 
         let baseScores = committedBlocks > 0
-            ? maximum(
-                matmul(query, committedPooled.transposed(0, 1, 3, 2)).asType(.float32),
-                MLXArray(Float(0))
-            ).sum(axis: 1) / scale
+            ? computeIndexerScores(query: query, pooledKeys: committedPooled)
             : nil
 
         let fullScores: MLXArray
