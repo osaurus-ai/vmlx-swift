@@ -1498,8 +1498,16 @@ private func vlmGatedDeltaTree(
     else if plan.maxSlots <= 4 { slotBucket = 4 }
     else if plan.maxSlots <= 8 { slotBucket = 8 }
     else { slotBucket = Swift.max(16, plan.maxSlots) }
-    let tgY = [4, 2, 1].first { Dv % $0 == 0 && $0 * slotBucket * Dk * 4 <= 16_384 } ?? 1
-    precondition(tgY * slotBucket * Dk * 4 <= 32_768)
+    let slotBytes = slotBucket * Dk * 4
+    let tgY: Int
+    if Dv % 4 == 0 && 4 * slotBytes <= 16_384 {
+        tgY = 4
+    } else if Dv % 2 == 0 && 2 * slotBytes <= 16_384 {
+        tgY = 2
+    } else {
+        tgY = 1
+    }
+    precondition(tgY * slotBytes <= 32_768)
     let outputs = vlmGatedDeltaTreeKernel(
         [q, k, v, g, b, state, MLXArray(plan.loadSlot), MLXArray(plan.saveSlot), MLXArray([Int32(W)])],
         template: [
