@@ -112,6 +112,8 @@ public enum RowExactDenseGEMV {
         }
         """
 
+    // METAL-ONLY: case 2. Metal kernel; `supports` admits it only on a Metal GPU, and elsewhere the caller keeps its
+    // per-row path.
     private static let kernel = MLXFast.metalKernel(
         name: "vmlx_row_exact_dense_gemv_rows",
         inputNames: ["x", "w"],
@@ -132,6 +134,7 @@ public enum RowExactDenseGEMV {
 
     /// Whether this kernel is MLX's one-row tile for the shape (else the caller keeps its own path). A custom Metal
     /// kernel runs only on the GPU.
+    // METAL-ONLY: case 1. Guards the Metal kernel; other devices keep the caller's per-row path.
     public static func supports(rows: Int, k: Int, n: Int, dtype: DType) -> Bool {
         enabled && (2 ... maxRows).contains(rows) && (dtype == .bfloat16 || dtype == .float16)
             && k > 64 && k < 16 * n && k % 128 == 0 && n >= 4 && Device.defaultDevice().deviceType == .gpu

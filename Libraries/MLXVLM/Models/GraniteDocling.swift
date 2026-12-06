@@ -588,6 +588,7 @@ enum GraniteDoclingLanguage {
         }
         // MLX launches a custom Metal kernel only on the GPU (elsewhere, Linux included, the launch is a fatal
         // error); there the per-row calls are the route.
+        // METAL-ONLY: case 1. Guards the row-exact Metal kernels; other devices keep the per-row calls.
         let onGPU = Device.defaultDevice().deviceType == .gpu
         if onGPU, let affine,
             let y = RowExactAffineQMV.project(
