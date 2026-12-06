@@ -1,0 +1,170 @@
+{
+ "generator": "generate_mtp_fixture.py",
+ "generator_sha256": "c92a89b005f372bfe8fb8253ebf14ee2eae5eb77fb16a5ac6062a26183b937e6",
+ "reference": "mlx-vlm 0.8.2, mlx 0.32.5, CPU float32",
+ "target": "generate_model_fixture.py's configuration and weights (seed 0); head weights seed 2",
+ "prompt_ids": [
+  3,
+  17,
+  29,
+  201,
+  210,
+  200,
+  200,
+  200,
+  200,
+  201,
+  211,
+  200,
+  200,
+  200,
+  200,
+  10,
+  10,
+  201,
+  202,
+  200,
+  200,
+  200,
+  200,
+  201,
+  41,
+  201,
+  210,
+  200,
+  200,
+  200,
+  200,
+  10,
+  41,
+  5,
+  7,
+  9
+ ],
+ "first_token": 9,
+ "commits": [
+  {
+   "depth": 3,
+   "rows": 36,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 4,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 2,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 1,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 1,
+   "rows": 2,
+   "heads_drafted": 1
+  },
+  {
+   "depth": 3,
+   "rows": 2,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 3,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 1,
+   "heads_drafted": 3
+  },
+  {
+   "depth": 3,
+   "rows": 4,
+   "heads_drafted": 3
+  }
+ ],
+ "rounds": [
+  {
+   "drafted": [
+    100,
+    147,
+    253
+   ],
+   "accepted": 3,
+   "bonus": 253,
+   "block": 4
+  },
+  {
+   "drafted": [
+    47,
+    174,
+    146
+   ],
+   "accepted": 1,
+   "bonus": 47,
+   "block": 4
+  },
+  {
+   "drafted": [
+    141,
+    96,
+    129
+   ],
+   "accepted": 0,
+   "bonus": 47,
+   "block": 4
+  },
+  {
+   "drafted": [
+    141
+   ],
+   "accepted": 1,
+   "bonus": 141,
+   "block": 2
+  },
+  {
+   "drafted": [
+    110
+   ],
+   "accepted": 1,
+   "bonus": 110,
+   "block": 4
+  },
+  {
+   "drafted": [
+    20,
+    246,
+    255
+   ],
+   "accepted": 2,
+   "bonus": 246,
+   "block": 4
+  },
+  {
+   "drafted": [
+    178,
+    118,
+    30
+   ],
+   "accepted": 0,
+   "bonus": 246,
+   "block": 4
+  },
+  {
+   "drafted": [
+    178,
+    118,
+    30
+   ],
+   "accepted": 3,
+   "bonus": 30,
+   "block": 4
+  }
+ ]
+}
