@@ -4824,6 +4824,12 @@ extension NativeMTPTokenIterator {
         let resumes: Int
     }
 
+    /// The head cache's rows, how many of them are the current drafts' speculative rows, and how many sampled
+    /// tokens `next()` has not returned yet.
+    var testingHeadRows: (rows: Int, speculative: Int, queuedTokens: Int) {
+        (mtpCache.first?.offset ?? 0, headChainPairs, pendingTokens.count - pendingIndex)
+    }
+
     var testingGovernorSnapshot: GovernorTestSnapshot {
         .init(depth: currentDepth, paused: arSafetyPaused, pendingTokens: pendingTokens,
               pendingLossEnd: arSafetyMeanLoss.pendingEndCycle,
@@ -4831,12 +4837,12 @@ extension NativeMTPTokenIterator {
               resumes: arSafetyResumes)
     }
 
-    mutating func testingSeedMeasuredGovernor(depth: Int, now: TimeInterval) {
+    mutating func testingSeedMeasuredGovernor(depth: Int, now: TimeInterval, arStepSec: TimeInterval = 0.025) {
         verifyCalls = Self.arSafetyWarmupCycles
         currentDepth = depth
         arSafetyMeanLoss.reset(afterCycle: verifyCalls)
-        arSafetySeedStepSec = 0.025
-        arSafetyLiveStepSec = 0.025
+        arSafetySeedStepSec = arStepSec
+        arSafetyLiveStepSec = arStepSec
         arSafetyLastMeasuredToken = tokenCount
         arSafetyEmittedTotal = 0
         arSafetyRing = [.init(emitted: 0, wall: now, verifyTotal: targetVerifyTime)]
