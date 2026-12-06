@@ -269,6 +269,26 @@ private let unsortWeightedSumKernel = MLXFast.metalKernel(
         """,
     ensureRowContiguous: true)
 
+private let directWeightedSumKernel = MLXFast.metalKernel(
+    name: "vmlx_switchglu_direct_weighted_sum",
+    inputNames: ["down_slots", "scores"],
+    outputNames: ["out"],
+    source: """
+        const uint d = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint rows = uint(scores_shape[0]);
+        const uint routes = uint(scores_shape[1]);
+        const uint D = uint(down_slots_shape[2]);
+        if (d >= D || row >= rows) return;
+        const size_t rbase = (size_t)row * (size_t)routes;
+        float acc = 0.0f;
+        for (uint k = 0u; k < routes; ++k) {
+          acc = fma(float(down_slots[(rbase + k) * (size_t)D + (size_t)d]), float(scores[rbase + k]), acc);
+        }
+        out[(size_t)row * (size_t)D + (size_t)d] = static_cast<OutT>(acc);
+        """,
+    ensureRowContiguous: true)
+
 private nonisolated(unsafe) let switchGLUZeroLimitF32 = MLXArray([Float(0)])
 #endif
 
@@ -634,14 +654,41 @@ public class SwitchGLU: Module, SwitchGLULayer {
     private static let fusedSortedReduceEnabled: Bool =
         RuntimeEnvironment.value("VMLX_SWITCHGLU_FUSED_REDUCE") != "0"
 
+    /// Direct zero-sort deduplicated routed-MoE slots (`[rows, routes, inputDim]`) in original
+    /// `(row, route)` order so callers (e.g. Qwen3.5 / Qwen4) can fuse weighted reduction +
+    /// shared-expert sigmoid gate + add into a single final kernel with zero `[rows, D]` HBM round-trip.
+    public func callDirectSlots(
+        _ input: MLXArray, indices: MLXArray
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Self.fusedSortedReduceEnabled,
+            !CompiledDecodeTrace.isActive,
+            !SwitchLayerRuntime.propagatePromotedOutput,
+            supportsFusedSwiGLUReduction,
+            Device.defaultDevice().deviceType == .gpu,
+            let gate = gateProj as? QuantizedSwitchLinear,
+            let up = upProj as? QuantizedSwitchLinear,
+            let down = downProj as? QuantizedSwitchLinear,
+            indices.size >= 16,
+            input.dtype == .bfloat16
+        else { return nil }
+        return PrefillQMMNAX.directMoEDedupVerify(
+            x: input, indices: indices,
+            gate: gate, up: up, down: down, swigluLimit: swigluLimit)
+        #else
+        return nil
+        #endif
+    }
+
     /// Fused sorted routed-MoE reduction for prefill and multi-row DFlash2 verification
-    /// (`indices.size >= 64`):
+    /// (`indices.size >= 32`):
+    /// - For small/verify slabs (`rows >= 2, nTok <= 256, E <= 512, Q4, dim % 512 == 0`), uses the
+    ///   zero-sort TG-SRAM planner (`directMoEDedupVerify`) + direct weighted sum across M1-M5.
     /// - On M5+ NAX mixed `bf16 x f16-scales` prefill (`N_tok >= 256`), executes Metal 4 NAX
-    ///   fused `gate+up+SwiGLU` and `down` (`PrefillQMMNAX.sortedMoEPrefill`) with zero FP32
-    ///   metadata promotion.
-    /// - On all other sorted calls (including `R = 5...16` DFlash2 verify and M1-M4 prefill),
-    ///   eliminates intermediate FP32->BF16 casts, `scatterUnsort`, and the `[rows, routes, D]`
-    ///   weighted-sum materialization via `fusedSwiGLUCastKernel` + `unsortWeightedSumKernel`.
+    ///   fused `gate+up+SwiGLU` and `down` with zero FP32 metadata promotion.
+    /// - On all other sorted calls, eliminates intermediate FP32->BF16 casts, `scatterUnsort`, and
+    ///   the `[rows, routes, D]` weighted-sum materialization via `fusedSwiGLUCastKernel` +
+    ///   `unsortWeightedSumKernel`.
     public func callReduced(
         _ input: MLXArray, indices: MLXArray, scores: MLXArray
     ) -> MLXArray? {
@@ -665,6 +712,25 @@ public class SwitchGLU: Module, SwitchGLULayer {
         guard rows > 0, routes > 0,
             indices.size == rows * routes, scores.size == rows * routes
         else { return nil }
+
+        if !SwitchLayerRuntime.propagatePromotedOutput,
+            rows >= 2,
+            let downSlots = PrefillQMMNAX.directMoEDedupVerify(
+                x: input, indices: indices,
+                gate: gate, up: up, down: down, swigluLimit: swigluLimit)
+        {
+            let scores2D = scores.reshaped(rows, routes)
+            let tgX = min(256, inputDim)
+            let gridX = ((inputDim + tgX - 1) / tgX) * tgX
+            let out = directWeightedSumKernel(
+                [downSlots, scores2D],
+                template: [("OutT", input.dtype)],
+                grid: (gridX, rows, 1),
+                threadGroup: (tgX, 1, 1),
+                outputShapes: [[rows, inputDim]],
+                outputDTypes: [input.dtype])[0]
+            return out.reshaped(input.shape)
+        }
 
         let xExp = MLX.expandedDimensions(input, axes: [-2, -3])
         let sorted = gatherSortWithOrder(x: xExp, indices: indices)

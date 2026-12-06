@@ -2065,7 +2065,9 @@ internal enum Qwen4ExpHCMegakernel {
                     outputDTypes: [.bfloat16, .bfloat16])
                 return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
             }
-            if rowExact, (2 ... 8).contains(m), hcCount <= 4 {
+            let useM3MultiQMVBF16 = rowExact
+                || (RuntimeEnvironment.value("VMLX_HC_M3_MULTI_QMV") != "0" && (2 ... 8).contains(m))
+            if useM3MultiQMVBF16, (2 ... 8).contains(m), hcCount <= 4 {
                 let bm = m <= 4 ? 4 : 8
                 guard bm * r <= 4096 else { return nil }
                 let rn = bm <= 4 ? 4 : 2
@@ -2320,7 +2322,15 @@ internal enum Qwen4ExpHCMegakernel {
                 outputDTypes: [.bfloat16, .bfloat16])
             return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
-        if rowExact {
+        let hcQ8QMVMaxRows: Int =
+            RuntimeEnvironment.value("VMLX_HC_Q8_QMV_MAX_ROWS").flatMap(Int.init)
+            ?? (LaneQMM.available() ? 0 : 8)
+        let useMultiQ8QMV = rowExact
+            || (RuntimeEnvironment.value("VMLX_HC_M3_MULTI_QMV") != "0"
+                && m >= 2 && m <= hcQ8QMVMaxRows
+                && hcCount <= 4
+                && (m <= 4 ? 4 : 8) * r <= 4096)
+        if useMultiQ8QMV {
             guard (2 ... 8).contains(m), hcCount <= 4 else { return nil }
             let bm = m <= 4 ? 4 : 8
             guard bm * r <= 4096 else { return nil }
@@ -4336,6 +4346,7 @@ private final class Qwen4ExpAttention: Module {
         let useSharedXSum = !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
             && !CompiledDecodeTrace.isActive && x.dtype == .bfloat16 && S >= 4
             && (qProj is LaneQuantizedLinear)
+            && !PrefillQMMNAX.isQ8MultiRowEligible(qProj, rows: S)
         let sharedXSum = useSharedXSum ? LaneQMM.computeSharedXSum(x, group: 64) : nil
         let cacheKVIsBF16 = cache.map {
             (type(of: $0) == QSAKVCache.self || type(of: $0) == KVCacheSimple.self)
@@ -5245,7 +5256,7 @@ private final class Qwen4ExpTextModel: Module {
     private var verifyEarlySubmissionEnabled =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_EARLY_SUBMIT") == "1"
     private static let verifyFlushStride =
-        Int(RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_FLUSH_STRIDE") ?? "8") ?? 8
+        Int(RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_FLUSH_STRIDE") ?? "4") ?? 4
     private var rotaryReuseEnabled = Qwen4ExpEarlySubmission.parse(
         RuntimeEnvironment.value("VMLX_QWEN4_AR_ROTARY_REUSE"))
     private var reportedRotaryReuseShapes: Set<String> = []
@@ -6229,7 +6240,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let prefix: MLXArray
         let suffix: MLXArray
         if let lane = head as? LaneQuantizedLinear, !lane.laneTiled {
-            let shared = LaneQMM.computeSharedXSum(headInput, group: lane.groupSize)
+            var rows = 1
+            for d in headInput.shape.dropLast() { rows *= d }
+            let usesContiguousSliceFastPath =
+                PrefillQMMNAX.isQ8MultiRowEligible(lane, rows: rows)
+                || (PrefillQMMNAX.isEnabled && lane.scales.dtype == .float16 && rows >= PrefillQMMNAX.minDenseRows)
+            let needsSharedXSum = !usesContiguousSliceFastPath
+                && rows >= lane.laneUntiledMinRows
+                && rows <= (lane.scales.dtype == .float16 ? LaneQuantizedLinear.untiledF16MaxRows : LaneQMM.maxRows)
+            let shared = needsSharedXSum ? LaneQMM.computeSharedXSum(headInput, group: lane.groupSize) : nil
             guard let p = lane.callRowSlice(headInput, range: 0 ..< prefixCount, sharedXSum: shared),
                 let s = lane.callRowSlice(headInput, range: suffixStart ..< vocab, sharedXSum: shared)
             else { return nil }
@@ -6879,7 +6898,7 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
         if !hasNAX {
             return bits <= 4 ? [4, 8, 12] : [4, 8]
         }
-        return bits <= 4 ? [16] : [8, 12]
+        return bits <= 4 ? [4, 8, 12, 16] : [8, 12]
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }

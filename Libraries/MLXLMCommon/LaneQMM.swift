@@ -387,6 +387,9 @@ extension LaneQMM {
     public static func fusedGateUpSwiGLU(
         _ x: MLXArray, gate: Linear, up: Linear
     ) -> MLXArray? {
+        if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
+            return fastQ8
+        }
         if !available() {
             return Metal3LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up)
         }
@@ -451,6 +454,9 @@ extension LaneQMM {
     public static func fusedDual(
         _ x: MLXArray, first: Linear, second: Linear
     ) -> (MLXArray, MLXArray)? {
+        if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
+            return fastQ8
+        }
         if !available() {
             return Metal3LaneQMM.fusedDual(x, first: first, second: second)
         }
@@ -841,7 +847,7 @@ public final class LaneQuantizedLinear: QuantizedLinear {
     let laneGroup: Int
     /// Untiled modules run MLX's matmul below this many rows (``LaneQMM/minRows`` unless the target's
     /// ``LaneQMMTargetPolicy`` measured a different crossover).
-    let laneUntiledMinRows: Int
+    public let laneUntiledMinRows: Int
     /// Pre-resolved `xsum` and 16-row (`m <= 16`) kernels bound once at install time — zero lock,
     /// hash, or string work per projection during DFlash2 draft/verify!
     private let boundXSumKernel: MLXFast.MLXFastKernel
@@ -876,8 +882,13 @@ public final class LaneQuantizedLinear: QuantizedLinear {
     /// Execute using a precomputed `SharedXSum` to skip redundant `xsum` launches across sibling
     /// projections that share the exact same activation tensor `x` (e.g. QSA `idx/q/k/v`).
     public func callWithSharedXSum(_ shared: LaneQMM.SharedXSum) -> MLXArray? {
+        let effectiveMaxRows =
+            (!laneTiled && !Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
+                && scales.dtype == .float16 && biases?.dtype == .float16)
+            ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
+            : LaneQMM.maxRows
         guard shared.group == laneGroup,
-            shared.m <= LaneQMM.maxRows,
+            shared.m <= effectiveMaxRows,
             (laneTiled || shared.m >= laneUntiledMinRows)
         else { return nil }
         let n = weight.dim(0)
@@ -927,9 +938,32 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             !laneTiled, x.dtype == .bfloat16
         else { return nil }
         let wSlice = weight[lo ..< hi]
+        let sSlice = scales[lo ..< hi]
+        let bSlice = biases?[lo ..< hi]
+        var rows = 1
+        for d in x.shape.dropLast() { rows *= d }
+        let effectiveMaxRows =
+            (!Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
+                && scales.dtype == .float16 && biases?.dtype == .float16)
+            ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
+            : LaneQMM.maxRows
         var y: MLXArray
-        if let shared = sharedXSum, shared.group == laneGroup,
-            shared.m <= LaneQMM.maxRows, shared.m >= laneUntiledMinRows
+        if !Self.propagatePromotedOutput, bits == 8, let bSlice,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
+        {
+            y = fastQ8
+        } else if !Self.propagatePromotedOutput, PrefillQMMNAX.isEnabled,
+            scales.dtype == .float16, let bSlice,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice,
+                groupSize: groupSize, bits: bits)
+        {
+            // Axis-0 slices of weight/scales/biases are 100% contiguous (zero copy), whereas
+            // slicing `laneSBT[0..., lo..<hi, 0...]` copies ~19 MB per draft on 248K-vocab heads.
+            y = fast
+        } else if let shared = sharedXSum, shared.group == laneGroup,
+            shared.m <= effectiveMaxRows, shared.m >= laneUntiledMinRows
         {
             let block = shared.mp <= LaneQMM.rowBlock ? shared.mp : LaneQMM.rowBlock
             let edge = shared.mp % block != 0 ? 1 : 0
@@ -944,7 +978,7 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                 args = [shared.x2, shared.xs, wSlice, laneSBT[0..., lo ..< hi, 0...], shared.mdims]
             } else {
                 args = [
-                    shared.x2, shared.xs, wSlice, scales[lo ..< hi], biases![lo ..< hi],
+                    shared.x2, shared.xs, wSlice, sSlice, bSlice!,
                     shared.mdims,
                 ]
             }
@@ -957,9 +991,15 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                 threadGroup: (32 * resolved.sk, 1, 1),
                 outputShapes: [[shared.m, sliceN]], outputDTypes: [.bfloat16])[0]
                 .reshaped(shared.lead + [sliceN])
+        } else if !Self.propagatePromotedOutput, let bSlice,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice,
+                groupSize: groupSize, bits: bits)
+        {
+            y = fast
         } else {
             y = quantizedMM(
-                x, wSlice, scales: scales[lo ..< hi], biases: biases?[lo ..< hi],
+                x, wSlice, scales: sSlice, biases: bSlice,
                 transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
         }
         if let bias { y = y + bias[lo ..< hi] }
@@ -969,11 +1009,28 @@ public final class LaneQuantizedLinear: QuantizedLinear {
         return y
     }
 
+    /// For untiled mixed-precision (`bf16 x f16-scales`) projections on M5+ NAX, MLX's native
+    /// `qmm_t_nax` (via `PrefillQMMNAX`) beats 2-launch untiled `LaneQMM` (`xsum` + `main`) once
+    /// `rows > untiledF16MaxRows` (measured crossover on 35B-A3B: Lane wins -1.04 ms at R=4 and
+    /// -0.14 ms at R=8; `PrefillQMMNAX` wins -0.75 ms at R=12 and -0.68 ms at R=16).
+    public static let untiledF16MaxRows: Int =
+        Int(ProcessInfo.processInfo.environment["VMLX_LANE_QMM_UNTILED_MAX_ROWS"] ?? "") ?? 8
+
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         var rows = 1
         for d in x.shape.dropLast() { rows *= d }
+        let effectiveMaxRows =
+            (!laneTiled && !Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
+                && scales.dtype == .float16 && biases?.dtype == .float16)
+            ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
+            : LaneQMM.maxRows
         var y: MLXArray
-        if rows <= LaneQMM.maxRows && x.dtype == .bfloat16 && (laneTiled || rows >= laneUntiledMinRows)
+        if !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
+                x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
+        {
+            y = fastQ8
+        } else if rows <= effectiveMaxRows && x.dtype == .bfloat16 && (laneTiled || rows >= laneUntiledMinRows)
         {
             if let laneSBT {
                 y = LaneQMM.laneMatmul(

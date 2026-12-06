@@ -455,6 +455,9 @@ public enum Metal3LaneQMM {
     }
 
     public static func fusedGateUpSwiGLU(_ x: MLXArray, gate: Linear, up: Linear) -> MLXArray? {
+        if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
+            return fastQ8
+        }
         guard isEnabled, x.dtype == .bfloat16,
             let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
             supports(g), supports(u),
@@ -470,6 +473,17 @@ public enum Metal3LaneQMM {
         let x2 = x.reshaped(-1, k)
         let m = x2.dim(0)
         guard (2 ... 16).contains(m) else { return nil }
+        if !LaneQuantizedLinear.propagatePromotedOutput,
+            m >= 5, g.scales.dtype == .float16, PrefillQMMNAX.isEnabled,
+            let gOut = PrefillQMMNAX.matmul(
+                x, weight: g.weight, scales: g.scales, biases: gB,
+                groupSize: g.groupSize, bits: g.bits),
+            let uOut = PrefillQMMNAX.matmul(
+                x, weight: u.weight, scales: u.scales, biases: uB,
+                groupSize: u.groupSize, bits: u.bits)
+        {
+            return silu(gOut) * uOut
+        }
         let bm = m <= 8 ? 8 : 16
         let isF16 = g.scales.dtype == .float16
         let key = Key(kind: 1, bits: g.bits, groupSize: g.groupSize, bm: bm, n0: n, n1: 0, k: k, sk: 1, scaleF16: isF16)
@@ -489,6 +503,9 @@ public enum Metal3LaneQMM {
     }
 
     public static func fusedDual(_ x: MLXArray, first: Linear, second: Linear) -> (MLXArray, MLXArray)? {
+        if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
+            return fastQ8
+        }
         guard isEnabled, x.dtype == .bfloat16,
             let a = first as? QuantizedLinear, let b = second as? QuantizedLinear,
             supports(a), supports(b),
@@ -505,6 +522,17 @@ public enum Metal3LaneQMM {
         let x2 = x.reshaped(-1, k)
         let m = x2.dim(0)
         guard (2 ... 16).contains(m) else { return nil }
+        if !LaneQuantizedLinear.propagatePromotedOutput,
+            m >= 5, a.scales.dtype == .float16, PrefillQMMNAX.isEnabled,
+            let y0 = PrefillQMMNAX.matmul(
+                x, weight: a.weight, scales: a.scales, biases: aB,
+                groupSize: a.groupSize, bits: a.bits),
+            let y1 = PrefillQMMNAX.matmul(
+                x, weight: b.weight, scales: b.scales, biases: bB,
+                groupSize: b.groupSize, bits: b.bits)
+        {
+            return (y0, y1)
+        }
         let bm = m <= 8 ? 8 : 16
         let sk = splitK(n: n0 + n1, k: k)
         let isF16 = a.scales.dtype == .float16
@@ -563,7 +591,21 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
         var rows = 1
         for d in x.shape.dropLast() { rows *= d }
         var y: MLXArray
-        if (2 ... 16).contains(rows), x.dtype == .bfloat16, let b = biases,
+        if !LaneQuantizedLinear.propagatePromotedOutput, bits == 8, let b = biases,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
+                x, weight: weight, scales: scales, biases: b, groupSize: groupSize)
+        {
+            y = fastQ8
+        } else if !LaneQuantizedLinear.propagatePromotedOutput,
+            rows >= 4, scales.dtype == .float16, let b = biases,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: weight, scales: scales, biases: b,
+                groupSize: groupSize, bits: bits)
+        {
+            // On M1-M4 Metal 3, native double-buffered `qmm_t` (via PrefillQMMNAX BF16 scale cast)
+            // beats Metal3LaneQMM's 2-barrier-per-32K loop by -2.4 to -6.0 ms across R=4..16.
+            y = fast
+        } else if (2 ... 16).contains(rows), x.dtype == .bfloat16, let b = biases,
             let fast = Metal3LaneQMM.matmul(x, weight: weight, scales: scales, biases: b, bits: bits, groupSize: groupSize)
         {
             y = fast
@@ -601,7 +643,19 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
         let sSlice = scales[lo ..< hi]
         let bSlice = b[lo ..< hi]
         var y: MLXArray
-        if (2 ... 16).contains(rows),
+        if !LaneQuantizedLinear.propagatePromotedOutput, bits == 8,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
+        {
+            y = fastQ8
+        } else if !LaneQuantizedLinear.propagatePromotedOutput,
+            rows >= 4, scales.dtype == .float16,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice,
+                groupSize: groupSize, bits: bits)
+        {
+            y = fast
+        } else if (2 ... 16).contains(rows),
             let fast = Metal3LaneQMM.matmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice, bits: bits, groupSize: groupSize)
         {

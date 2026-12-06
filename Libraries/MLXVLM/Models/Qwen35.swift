@@ -4771,6 +4771,13 @@ enum Qwen35Language {
 
             let routed: MLXArray?
             let eagerCombined: MLXArray?
+            var directDownSlots: MLXArray? = nil
+            let canFuseDirectSlotsWithShared =
+                !CompiledDecodeTrace.isActive && !Qwen4ExpRowExactCapture.enabled
+                && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe")
+                && RuntimeEnvironment.value("VMLX_MOE_FUSED_SHARED_GATE_ADD") != "0"
+                && type(of: sharedExpertGate) == Linear.self
+                && sharedExpertGate.bias == nil
             if let streaming = switchMLP as? StreamingTurboQuantSwitchGLU {
                 routed = nil
                 eagerCombined = streaming.reduced(x, indices: inds, scores: scores)
@@ -4784,6 +4791,12 @@ enum Qwen35Language {
                 {
                     routed = nil
                     eagerCombined = combined
+                } else if canFuseDirectSlotsWithShared,
+                    let slots = affine.callDirectSlots(x, indices: inds)
+                {
+                    routed = nil
+                    eagerCombined = nil
+                    directDownSlots = slots
                 } else if !FlashVerificationScope.usesRowExactVerification(
                     inputShape: x.shape, site: "moe"),
                     !Qwen4ExpRowExactCapture.enabled,
@@ -4802,6 +4815,39 @@ enum Qwen35Language {
                 eagerCombined = weighted.callRouted(x, indices: inds, scores: scores)
             } else {
                 fatalError("Unsupported Qwen35 VLM MoE switch_mlp: \(type(of: switchMLP))")
+            }
+
+            if let directDownSlots {
+                let sharedY: MLXArray
+                if let gateLin = sharedExpert.gateProj as? Linear,
+                    let upLin = sharedExpert.upProj as? Linear,
+                    let fusedAct = LaneQMM.fusedGateUpSwiGLU(x, gate: gateLin, up: upLin)
+                {
+                    sharedY = sharedExpert.downProj(fusedAct)
+                } else {
+                    sharedY = sharedExpert(x)
+                }
+                if let fusedOut = Self.fusedDirectSlotsSharedGateAdd(
+                    downSlots: directDownSlots,
+                    scores: scores,
+                    shared: sharedY,
+                    x: x,
+                    gateWeight: sharedExpertGate.weight)
+                {
+                    return fusedOut
+                }
+                let fallbackRouted = (directDownSlots * scores.asType(directDownSlots.dtype)[.ellipsis, .newAxis])
+                    .sum(axis: -2)
+                    .reshaped(x.shape)
+                if let fusedOut = Self.fusedSharedGateSigmoidAdd(
+                    routed: fallbackRouted,
+                    shared: sharedY,
+                    x: x,
+                    gateWeight: sharedExpertGate.weight)
+                {
+                    return fusedOut
+                }
+                return fallbackRouted + compiledSigmoidGate(sharedExpertGate(x), sharedY)
             }
 
             let preferFusedSharedGateAdd =
@@ -4944,7 +4990,98 @@ enum Qwen35Language {
                 """,
             header: "#include <metal_stdlib>\nusing namespace metal;\n",
             ensureRowContiguous: true)
+
+        /// Single-launch fusion of router-weighted routed-slot reduction + `sharedExpertGate(x)`
+        /// dot product + sigmoid + `routed + sigmoid(gate) * shared`, eliminating the intermediate
+        /// `[rows, D]` routed buffer HBM write/read across all 40 MoE layers on M1-M5.
+        private static let fusedDirectSlotsSharedGateAddKernel = MLXFast.metalKernel(
+            name: "vmlx_qwen4_fused_direct_slots_shared_gate_add",
+            inputNames: ["down_slots", "scores", "shared", "x", "gate_w"],
+            outputNames: ["out"],
+            source: """
+                threadgroup float sg_sums[8];
+                threadgroup float shared_sig[1];
+                const uint r = threadgroup_position_in_grid.y;
+                const uint lid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const size_t base = size_t(r) * uint(D);
+                float gacc = 0.0f;
+                for (uint j = lid; j < uint(D); j += 256u) {
+                    gacc = fma(float(x[base + j]), float(gate_w[j]), gacc);
+                }
+                gacc = simd_sum(gacc);
+                if (lane == 0u) sg_sums[sg] = gacc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float total = (lane < 8u) ? sg_sums[lane] : 0.0f;
+                    total = simd_sum(total);
+                    if (lane == 0u) {
+                        const float g = float(T(total));
+                        shared_sig[0] = 1.0f / (1.0f + metal::exp(-g));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float sig = shared_sig[0];
+                const size_t sbase = size_t(r) * uint(ROUTES);
+                for (uint j = lid; j < uint(D); j += 256u) {
+                    float racc = 0.0f;
+                    for (uint k = 0u; k < uint(ROUTES); ++k) {
+                        racc = fma(float(down_slots[(sbase + k) * uint(D) + j]), float(scores[sbase + k]), racc);
+                    }
+                    const size_t idx = base + j;
+                    out[idx] = T(float(T(racc)) + float(T(sig * float(shared[idx]))));
+                }
+                """,
+            header: "#include <metal_stdlib>\nusing namespace metal;\n",
+            ensureRowContiguous: true)
         #endif
+
+        static func fusedDirectSlotsSharedGateAdd(
+            downSlots: MLXArray,
+            scores: MLXArray,
+            shared: MLXArray,
+            x: MLXArray,
+            gateWeight: MLXArray
+        ) -> MLXArray? {
+            #if canImport(Metal)
+            guard Device.defaultDevice().deviceType == .gpu,
+                downSlots.ndim == 3,
+                shared.shape == x.shape,
+                (downSlots.dtype == .bfloat16 || downSlots.dtype == .float16),
+                shared.dtype == downSlots.dtype,
+                x.dtype == downSlots.dtype,
+                (scores.dtype == .bfloat16 || scores.dtype == .float16 || scores.dtype == .float32),
+                gateWeight.ndim == 2,
+                gateWeight.dim(0) == 1,
+                gateWeight.dtype == downSlots.dtype
+            else { return nil }
+            let rows = downSlots.dim(0)
+            let routes = downSlots.dim(1)
+            let d = downSlots.dim(2)
+            guard rows >= 1, rows <= 64, routes >= 1, d > 0,
+                gateWeight.dim(1) == d,
+                shared.size == rows * d,
+                scores.size == rows * routes
+            else { return nil }
+            return Self.fusedDirectSlotsSharedGateAddKernel(
+                [
+                    downSlots,
+                    scores.reshaped(rows, routes),
+                    shared.reshaped(rows, d),
+                    x.reshaped(rows, d),
+                    gateWeight,
+                ],
+                template: [("T", downSlots.dtype), ("D", d), ("ROUTES", routes)],
+                grid: (256, rows, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[rows, d]],
+                outputDTypes: [downSlots.dtype])[0]
+                .reshaped(x.shape)
+            #else
+            return nil
+            #endif
+        }
 
         static func fusedSharedGateSigmoidAdd(
             routed: MLXArray,

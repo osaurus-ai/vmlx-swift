@@ -50,13 +50,18 @@ struct SpeculativeTopKAcceptance {
         let vocab = logits.dim(-1)
         let rows = logits.size / vocab
         let k = Swift.min(filter.topK, vocab)
-        if filter.nucleusWithinTopK, k <= 24 {
+        if filter.nucleusWithinTopK, k <= 64 {
             let logits3D = logits.ndim == 3 ? logits : logits.reshaped(1, rows, vocab)
             if let fast = DFlash2Kernels.topK(logits: logits3D, topK: k) {
                 let ids = fast.candidates.reshaped(rows, k).asType(.int32)
                 let scaled = fast.unary.reshaped(rows, k) * (1 / filter.temperature)
                 return (ids, scaled)
             }
+        } else if !filter.nucleusWithinTopK, k <= 64,
+            let fast = DFlash2Kernels.topKWithLSE(
+                logits: logits, topK: k, inverseTemperature: 1 / filter.temperature)
+        {
+            return (fast.ids, fast.logprobs)
         }
         let x = logits.reshaped(rows, vocab).asType(.float32) * (1 / filter.temperature)
         let ids = argPartition(-x, kth: k - 1, axis: -1)[0..., ..<k]

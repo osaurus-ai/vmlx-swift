@@ -602,9 +602,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 targetLadder: (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
                     ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil))
             if widths != [effectiveBlockSize] {
+                let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] == "1"
                 self.widthChooser = DFlash2WidthChooser(
                     widths: widths,
-                    costs: DFlash2WidthCostTable.shared(for: target as AnyObject, widths: widths),
+                    costs: DFlash2WidthCostTable.shared(
+                        for: target as AnyObject, widths: widths, tracksClock: tracksClock),
                     boundsCostsByWiderRungs:
                         (target as? DFlash2WidthLadderPolicy)?.dflash2BoundsCostsByWiderRungs == true
                         && ProcessInfo.processInfo.environment["VMLX_DFLASH2_BOUND_COSTS"] != "0",
@@ -2085,9 +2087,19 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // Draft the NEXT lattice at the width the chooser now picks: the block-diffusion drafter
         // attends across its whole block, so drafting wider than needed changes (worsens) the
         // early positions' candidates.
+        let prefetchStart = Date.timeIntervalSinceReferenceDate
         if Self.treePrefetchEnabled, !hitTurnStop, emitted.count < budget {
             let nextRows = Swift.min(widthChooser?.width ?? rows, budget - emitted.count + 1)
             if nextRows >= 2 { pendingLattice = dispatchLattice(rows: nextRows) }
+        }
+        stats.draftSeconds += Date.timeIntervalSinceReferenceDate - prefetchStart
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_ASYNC_COMMIT"] == "1" {
+            var commitState: [MLXArray] = []
+            commitState.reserveCapacity(cache.count * 2)
+            for layer in cache {
+                commitState.append(contentsOf: layer.state)
+            }
+            if !commitState.isEmpty { asyncEval(commitState) }
         }
         if Self.traceEnabled {
             RuntimeDiagnostics.write(Data(
