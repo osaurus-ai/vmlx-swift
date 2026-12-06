@@ -4837,12 +4837,12 @@ extension NativeMTPTokenIterator {
               resumes: arSafetyResumes)
     }
 
-    mutating func testingSeedMeasuredGovernor(depth: Int, now: TimeInterval) {
+    mutating func testingSeedMeasuredGovernor(depth: Int, now: TimeInterval, arStepSec: TimeInterval = 0.025) {
         verifyCalls = Self.arSafetyWarmupCycles
         currentDepth = depth
         arSafetyMeanLoss.reset(afterCycle: verifyCalls)
-        arSafetySeedStepSec = 0.025
-        arSafetyLiveStepSec = 0.025
+        arSafetySeedStepSec = arStepSec
+        arSafetyLiveStepSec = arStepSec
         arSafetyLastMeasuredToken = tokenCount
         arSafetyEmittedTotal = 0
         arSafetyRing = [.init(emitted: 0, wall: now, verifyTotal: targetVerifyTime)]

@@ -9,9 +9,10 @@ import XCTest
 #if DEBUG
 /// The AR-safety governor decodes two short stretches autoregressively: the two seed steps of every request, and each
 /// two-step calibration, which pauses inside a real verify cycle. Neither may cost the MTP head its history
-/// (`preservePrimedHeadAcrossShortAR`). After every verify cycle the head holds one row per confirmed position, plus
-/// the current drafts' speculative rows: the n primed prompt rows, unchanged (the last pairs the prompt with the first
-/// sampled token), then one row per later sampled token.
+/// (`preservePrimedHeadAcrossShortAR`), and nor may the governor's wall-clock demotion when the cycle it happens in
+/// allows it (`canPreserveHeadOnAdaptiveDemotion`). After every verify cycle the head holds one row per confirmed
+/// position, plus the current drafts' speculative rows: the n primed prompt rows, unchanged (the last pairs the prompt
+/// with the first sampled token), then one row per later sampled token.
 final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
     private func model(seed: UInt64) throws -> Qwen4Exp {
         MLXRandom.seed(seed)
@@ -23,14 +24,18 @@ final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
         var emitted: [Int] = []
         var checkedCycles = 0
         var calibrationPauses = 0
+        var demotions = 0
+        var headRefreshes = 0
         var failures: [String] = []
     }
 
     /// Runs until `cycles` verify cycles have run. Before every `calibrateEvery`-th cycle `tokenCount` jumps 300
     /// ahead, so that cycle pauses for the governor's AR calibration; the jump is subtracted again when counting.
+    /// After `loseAfter` cycles the governor is seeded with a 1 µs AR step, so its next judgement, a full window
+    /// later and inside a real verify cycle, finds speculation slower than AR and demotes.
     private func run(
         _ model: Qwen4Exp, prompt: [Int32], depth: Int, adaptive: Bool, primed: Bool, cycles: Int,
-        calibrateEvery: Int?
+        calibrateEvery: Int?, loseAfter: Int? = nil
     ) throws -> Run {
         let previous = NativeMTPPromptPrimer.enabled
         NativeMTPPromptPrimer.enabled = primed
@@ -46,8 +51,19 @@ final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
         MLX.eval(promptKeys)
         var result = Run()
         var jumped = 0
+        var losing = false
         while iterator.verifyCalls < cycles, result.emitted.count < 4 * cycles + 64 {
+            if let after = loseAfter, !losing, iterator.verifyCalls >= after,
+                !iterator.testingGovernorSnapshot.paused, iterator.testingHeadRows.queuedTokens == 0
+            {
+                // The ring's first sample at time 0 makes the window's mean cost the whole uptime, and every real
+                // cycle costs more than 1 µs per token, so both the mean and the median lose.
+                iterator.testingSeedMeasuredGovernor(depth: depth, now: 0, arStepSec: 1e-6)
+                losing = true
+            }
             let before = iterator.verifyCalls
+            let depthBefore = iterator.testingGovernorSnapshot.depth
+            let refreshesBefore = iterator.mtpCacheRefreshCount
             let wasPaused = iterator.testingGovernorSnapshot.paused
             if let every = calibrateEvery, before > 0, before % every == 0, !wasPaused,
                 iterator.testingHeadRows.queuedTokens == 0
@@ -61,6 +77,8 @@ final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
             if snapshot.paused, !wasPaused, iterator.verifyCalls > before { result.calibrationPauses += 1 }
             guard iterator.verifyCalls > before else { continue }
             result.checkedCycles += 1
+            if snapshot.depth < depthBefore { result.demotions += 1 }
+            result.headRefreshes += iterator.mtpCacheRefreshCount - refreshesBefore
             let head = iterator.testingHeadRows
             let sampled = iterator.tokenCount - jumped + head.queuedTokens
             // Unprimed, the head's history begins with the first draft's pair (h_n, second token).
@@ -126,14 +144,31 @@ final class NativeMTPARSafetyHeadHistoryTests: XCTestCase {
         guard governorOn else { throw XCTSkip("Needs the AR-safety governor, the aligned head cache and head preservation") }
         try MLXMetalTestLock.withLock {
             let prompt: [Int32] = [2, 3, 5, 7, 11, 13, 17]
-            // The first cycle only: Qwen4Exp's GDN caches cannot be trimmed, so a later depth change may
-            // legitimately restart the head (`canPreserveHeadOnAdaptiveDemotion`). The resume after the seed must
-            // drop the first drafts' two speculative rows before it commits the seed's pairs.
+            // The first cycle only: the resume after the seed must drop the first drafts' two speculative rows
+            // before it commits the seed's pairs. (A later demotion keeps the head too; see
+            // `testGovernorDemotionKeepsEveryConfirmedPair`.)
             let result = try run(
                 try model(seed: 7389), prompt: prompt, depth: 3, adaptive: false, primed: true, cycles: 1,
                 calibrateEvery: nil)
             XCTAssertEqual(result.checkedCycles, 1)
             XCTAssertEqual(result.failures, [])
+        }
+    }
+
+    /// The governor's wall-clock demotion runs inside a verify cycle, after the target's commit. Since #844 it keeps
+    /// the head whenever that cycle allows it (`canPreserveHeadOnAdaptiveDemotion`), as the acceptance controller's
+    /// demotion does; before, it replaced the head cache on every demotion. Qwen4Exp's greedy verify is staged, so
+    /// its hybrid caches allow it.
+    func testGovernorDemotionKeepsEveryConfirmedPair() throws {
+        guard governorOn else { throw XCTSkip("Needs the AR-safety governor, the aligned head cache and head preservation") }
+        try MLXMetalTestLock.withLock {
+            let prompt: [Int32] = [6, 28, 12, 44, 3, 91, 17, 60]
+            let result = try run(
+                try model(seed: 7390), prompt: prompt, depth: 3, adaptive: false, primed: true, cycles: 20,
+                calibrateEvery: nil, loseAfter: 2)
+            XCTAssertEqual(result.demotions, 1, "the governor must demote once, inside a real verify cycle")
+            XCTAssertEqual(result.headRefreshes, 0, "the demotion must not replace the head cache")
+            XCTAssertEqual(result.failures, [], "the demotion must keep every confirmed pair")
         }
     }
 
