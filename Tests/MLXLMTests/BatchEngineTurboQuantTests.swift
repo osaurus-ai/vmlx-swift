@@ -212,6 +212,15 @@ struct BatchQuantizeHookTests {
         return c
     }
 
+    /// A `RotatingKVCache` that has seen `tokens` tokens, so its `offset` equals `tokens`.
+    private func makePopulatedRotatingCache(maxSize: Int, tokens: Int) -> RotatingKVCache {
+        let c = RotatingKVCache(maxSize: maxSize, keep: 0)
+        _ = c.update(
+            keys: MLXArray.ones([1, 4, tokens, 64]),
+            values: MLXArray.ones([1, 4, tokens, 64]))
+        return c
+    }
+
     @Test("maybeCompress swaps simple to TurboQuant when safe middle threshold crossed")
     func testThresholdTriggersSwap() {
         MLXMetalTestLock.withLock {
@@ -380,25 +389,35 @@ struct BatchQuantizeHookTests {
         let gemmaSource = try String(
             contentsOfFile: "Libraries/MLXLLM/Models/Gemma4Text.swift",
             encoding: .utf8)
-        let batchQuantizeSource = try String(
-            contentsOfFile: "Libraries/MLXLMCommon/BatchEngine/BatchQuantize.swift",
-            encoding: .utf8)
 
         #expect(gemmaSource.contains(#"if layerType == "full_attention""#))
         #expect(gemmaSource.contains("return KVCacheSimple()"))
         #expect(gemmaSource.contains(#"return RotatingKVCache(maxSize: config.slidingWindow, keep: 0)"#))
-        #expect(batchQuantizeSource.contains("ordinary `KVCacheSimple` layers compress"))
-        #expect(batchQuantizeSource.contains("Preserves `RotatingKVCache`, `DeepseekV4Cache`, `MambaCache`,"))
 
-        let topology = ModelCacheTopologySnapshot(cache: [
-            TurboQuantKVCache(),
-            RotatingKVCache(maxSize: 1024, keep: 0),
-            RotatingKVCache(maxSize: 1024, keep: 0),
-            TurboQuantKVCache(),
-        ])
-        #expect(topology.turboQuantKVLayerCount == 2)
-        #expect(topology.rotatingKVLayerCount == 2)
-        #expect(topology.requiresDiskBackedCoordinatorRestore)
+        // The batch hook compresses Gemma's full-attention layers and leaves its sliding ones, all past the
+        // threshold.
+        MLXMetalTestLock.withLock {
+            var cache: [KVCache] = [
+                makePopulatedSimpleCache(tokens: 96),
+                makePopulatedRotatingCache(maxSize: 1024, tokens: 96),
+                makePopulatedRotatingCache(maxSize: 1024, tokens: 96),
+                makePopulatedSimpleCache(tokens: 96),
+            ]
+            let params = GenerateParameters(
+                maxTokens: 5,
+                kvMode: .turboQuant(keyBits: 3, valueBits: 3),
+                temperature: 0)
+            BatchQuantize.maybeCompress(cache: &cache, parameters: params)
+
+            #expect(cache[0] is TurboQuantKVCache)
+            #expect(cache[1] is RotatingKVCache, "a sliding layer must stay rotating")
+            #expect(cache[2] is RotatingKVCache, "a sliding layer must stay rotating")
+            #expect(cache[3] is TurboQuantKVCache)
+            let topology = ModelCacheTopologySnapshot(cache: cache)
+            #expect(topology.turboQuantKVLayerCount == 2)
+            #expect(topology.rotatingKVLayerCount == 2)
+            #expect(topology.requiresDiskBackedCoordinatorRestore)
+        }
     }
 }
 
