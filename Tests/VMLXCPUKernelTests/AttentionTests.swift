@@ -237,9 +237,13 @@
                 let (inputs, expected) = try Self.prepare(c)
                 vmlx_cpu_reset_counters()
                 if c.dtype == .float64 {
-                    // ml-explore/mlx#4989 makes the fallback zero NaNs with nan_to_num, which has no float64 yet,
-                    // so MLX raises. withError turns that into a throw, so the other kernel tests still run.
-                    withKnownIssue("float64 attention raises since ml-explore/mlx#4989: nan_to_num has no float64") {
+                    // ml-explore/mlx#4989 makes the fallback zero NaNs with nan_to_num, which had no float64, so MLX
+                    // raises. Intermittent: an mlx whose nan_to_num supports float64 runs the case. withError turns
+                    // the raise into a throw, so the other kernel tests still run.
+                    withKnownIssue(
+                        "float64 attention raises since ml-explore/mlx#4989: nan_to_num has no float64",
+                        isIntermittent: true
+                    ) {
                         let got = try withError { Self.attention(c, inputs) }
                         expectWithin(got, expected, "sdpa \(c)")
                     }
