@@ -298,4 +298,100 @@ final class DFlash2TreeAndTopKAcceptanceTests: XCTestCase {
             }
         }
     }
+
+    func testRotatingKVCacheUpdateRingInPlaceMatchesConcatAcrossWrapAround() throws {
+        try FocusedMLXTestSupport.withLock {
+            MLXRandom.seed(77)
+            for keep in [0, 4] {
+                let ringCache = RotatingKVCache(maxSize: 32, keep: keep, step: 16)
+                let refCache = RotatingKVCache(maxSize: 32, keep: keep, step: 16)
+                for stepLen in [12, 15, 9, 14, 11, 16, 7] {
+                    let k = MLXRandom.normal([1, 2, stepLen, 128]).asType(.bfloat16)
+                    let v = MLXRandom.normal([1, 2, stepLen, 128]).asType(.bfloat16)
+                    ringCache.updateRingInPlace(keys: k, values: v)
+                    _ = refCache.update(keys: k, values: v)
+                    refCache.compactToWindow()
+
+                    XCTAssertEqual(ringCache.offset, refCache.offset, "keep=\(keep) step=\(stepLen)")
+                    let ringOrd = try XCTUnwrap(ringCache.temporallyOrderedKV())
+                    let refOrd = try XCTUnwrap(refCache.temporallyOrderedKV())
+                    let checkLen = min(32, ringCache.offset)
+                    let rK = ringOrd.keys[0..., 0..., (ringOrd.keys.dim(2) - checkLen)..., 0...]
+                    let eK = refOrd.keys[0..., 0..., (refOrd.keys.dim(2) - checkLen)..., 0...]
+                    let rV = ringOrd.values[0..., 0..., (ringOrd.values.dim(2) - checkLen)..., 0...]
+                    let eV = refOrd.values[0..., 0..., (refOrd.values.dim(2) - checkLen)..., 0...]
+                    XCTAssertEqual(rK.asType(.float32).asArray(Float.self), eK.asType(.float32).asArray(Float.self))
+                    XCTAssertEqual(rV.asType(.float32).asArray(Float.self), eV.asType(.float32).asArray(Float.self))
+
+                    if Device.defaultDevice().deviceType == .gpu {
+                        let q = MLXRandom.normal([1, 16, 8, 128]).asType(.bfloat16)
+                        let pk = MLXRandom.normal([1, 2, 8, 128]).asType(.bfloat16)
+                        let pv = MLXRandom.normal([1, 2, 8, 128]).asType(.bfloat16)
+                        let rv = try XCTUnwrap(ringCache.rawRingView())
+                        let ev = try XCTUnwrap(refCache.rawRingView())
+                        let outRing = try XCTUnwrap(DFlash2Kernels.ringBlockAttention(
+                            queries: q, contextKeys: rv.keys, contextValues: rv.values,
+                            proposalKeys: pk, proposalValues: pv,
+                            keepCount: rv.keepCount, ringStart: rv.ringStart,
+                            ringCapacity: rv.ringCapacity, contextLength: rv.contextLength,
+                            scale: pow(128.0, -0.5), isCausal: false, slidingWindow: 32))
+                        let outRef = try XCTUnwrap(DFlash2Kernels.ringBlockAttention(
+                            queries: q, contextKeys: ev.keys, contextValues: ev.values,
+                            proposalKeys: pk, proposalValues: pv,
+                            keepCount: ev.keepCount, ringStart: ev.ringStart,
+                            ringCapacity: ev.ringCapacity, contextLength: ev.contextLength,
+                            scale: pow(128.0, -0.5), isCausal: false, slidingWindow: 32))
+                        MLX.eval(outRing, outRef)
+                        XCTAssertTrue(
+                            allClose(outRing.asType(.float32), outRef.asType(.float32), rtol: 1e-3, atol: 1e-3)
+                                .item(Bool.self))
+                    }
+                }
+            }
+        }
+    }
+
+    func testProactiveTreeWidthSelectionBalancesConfidenceAndCost() {
+        let costs = DFlash2WidthCostTable()
+        costs.seedPrewarmed(
+            arSeconds: 0.013,
+            widthSeconds: [4: 0.0138, 8: 0.0160, 12: 0.0195, 16: 0.0225])
+        var chooser = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 12,
+            boundsCostsByWiderRungs: true, lazyExploration: true,
+            proactiveTree: true, initialTemperature: 1.0)
+
+        let K = 8, L = 15
+        let confident = DFlash2Lattice(
+            candidates: (0 ..< L).map { d in (0 ..< K).map { 10 + d * K + $0 } },
+            unary: (0 ..< L).map { _ in [Float(12), 0, 0, 0, 0, 0, 0, 0] },
+            rootEdges: [Float](repeating: 0, count: K),
+            edges: (0 ..< (L - 1)).map { _ in (0 ..< K).map { _ in [Float](repeating: 0, count: K) } })
+        let confTree = DFlash2TreeSearch.bestFirstWithDepths(
+            lattice: confident, maxNodes: 15, temperature: 1.0)
+        let confExp = DFlash2TreeSearch.proactiveExpectedDrafts(
+            scores: confTree.scores, depths: confTree.depths,
+            candidateWidths: [4, 8, 12, 16], trainedDepth: 7)
+        XCTAssertEqual(chooser.selectProactiveWidth(expectedDraftsByWidth: confExp), 16)
+
+        // Typical T=1.0 prose/thinking fork: 3 plausible next words carry >99% of depth-1 mass
+        // while depth >= 2 is diffuse across K=16, so w=4 captures almost all expected accepts
+        // and beats wider rungs (w=8, 12, 16) on expected tokens/sec.
+        let K16 = 16
+        let uncertain = DFlash2Lattice(
+            candidates: (0 ..< L).map { d in (0 ..< K16).map { 10 + d * K16 + $0 } },
+            unary: (0 ..< L).map { d in
+                d == 0
+                    ? ([Float(4.0), 3.5, 3.0] + [Float](repeating: -6.0, count: K16 - 3))
+                    : [Float](repeating: 0, count: K16)
+            },
+            rootEdges: [Float](repeating: 0, count: K16),
+            edges: (0 ..< (L - 1)).map { _ in (0 ..< K16).map { _ in [Float](repeating: 0, count: K16) } })
+        let uncTree = DFlash2TreeSearch.bestFirstWithDepths(
+            lattice: uncertain, maxNodes: 15, temperature: 1.0)
+        let uncExp = DFlash2TreeSearch.proactiveExpectedDrafts(
+            scores: uncTree.scores, depths: uncTree.depths,
+            candidateWidths: [4, 8, 12, 16], trainedDepth: 7)
+        XCTAssertEqual(chooser.selectProactiveWidth(expectedDraftsByWidth: uncExp), 4)
+    }
 }

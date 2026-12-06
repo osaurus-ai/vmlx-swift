@@ -602,11 +602,19 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 targetLadder: (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
                     ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil))
             if widths != [effectiveBlockSize] {
-                let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] == "1"
+                let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] != "0"
                 let sharedCosts = DFlash2WidthCostTable.shared(
                     for: target as AnyObject, widths: widths, tracksClock: tracksClock)
-                let isTreeCapable = target is DFlash2TreeVerifyModel && drafter.supportsLattice
+                let isTreeCapable =
+                    (target as? DFlash2TreeVerifyModel)?.dflash2SupportsTree(cache: self.cache) == true
+                    && drafter.supportsLattice
                     && ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] != "0"
+                    && (effectiveParameters.temperature <= 0
+                        || SpeculativeTopKAcceptance.Filter(
+                            temperature: effectiveParameters.temperature,
+                            topP: effectiveParameters.topP,
+                            topK: effectiveParameters.topK,
+                            minP: 0) != nil)
                 let smartInitial: Int? = {
                     guard sharedCosts.isPrewarmed || isTreeCapable else { return nil }
                     if widths.contains(12) {
@@ -635,7 +643,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                         (target as? DFlash2WidthLadderPolicy)?.dflash2ProbesWhileEvidenceIsThin == true,
                     lazyExploration: sharedCosts.isPrewarmed,
                     saturatesStepUp: isTreeCapable
-                        && ProcessInfo.processInfo.environment["VMLX_DFLASH2_SATURATES_STEP_UP"] != "0")
+                        && ProcessInfo.processInfo.environment["VMLX_DFLASH2_SATURATES_STEP_UP"] != "0",
+                    proactiveTree: isTreeCapable
+                        && ProcessInfo.processInfo.environment["VMLX_DFLASH2_PROACTIVE_TREE"] == "1",
+                    initialTemperature: effectiveParameters.temperature)
             }
         }
         self.arBurstSteps = Self.arBurstSteps(for: target)
@@ -1993,14 +2004,48 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let draftStart = Date.timeIntervalSinceReferenceDate
         let prefetched = pendingLattice
         pendingLattice = nil
-        // A prefetched lattice was drafted at the width the chooser held after the previous
-        // cycle; if the chooser moved since, it is still valid (nodes are capped by `rows`).
-        guard let latticeArrays = prefetched ?? dispatchLattice(rows: rows) else { return nil }
+        let budgetBefore = maxTokens.map { $0 - tokenCount } ?? Int.max
+        let useProactive = widthChooser?.proactiveTree == true
+        let maxTreeRows = useProactive
+            ? Swift.max(2, Swift.min(widthChooser!.maxSpeculativeWidth, budgetBefore + 1))
+            : rows
+        guard let latticeArrays = prefetched ?? dispatchLattice(rows: maxTreeRows) else { return nil }
         MLX.eval(latticeArrays.arrays)
         trimDraftCacheToCommitted()
         let lattice = latticeArrays.host()
-        let rawTree = DFlash2TreeSearch.bestFirst(
-            lattice: lattice, maxNodes: rows - 1, temperature: isGreedy ? 0 : temperature)
+        let rawFull = DFlash2TreeSearch.bestFirstWithDepths(
+            lattice: lattice, maxNodes: Swift.max(1, maxTreeRows - 1),
+            temperature: isGreedy ? 0 : temperature)
+        guard !rawFull.tokens.isEmpty else { return nil }
+        let lookupProposal: (tokens: [Int], matchLength: Int) = promptLookup.map {
+            $0.propose(maxLength: Swift.max(1, maxTreeRows - 1))
+        } ?? ([], 0)
+        let chosenRows: Int
+        let predictedDrafts: Double?
+        if useProactive {
+            let candidateRungs = widthChooser!.speculativeWidths.filter { $0 <= budgetBefore + 1 }
+            let expMap = DFlash2TreeSearch.proactiveExpectedDrafts(
+                scores: rawFull.scores,
+                depths: rawFull.depths,
+                candidateWidths: candidateRungs.isEmpty ? [maxTreeRows] : candidateRungs,
+                trainedDepth: Swift.max(1, drafter.config.blockSize - 1),
+                lookupChainCount: lookupProposal.tokens.count,
+                lookupMatchLength: lookupProposal.matchLength)
+            chosenRows = expMap.isEmpty ? rows : widthChooser!.selectProactiveWidth(expectedDraftsByWidth: expMap)
+            predictedDrafts = expMap[chosenRows]
+        } else {
+            chosenRows = rows
+            predictedDrafts = nil
+        }
+        let targetDraftCount = Swift.max(1, Swift.min(chosenRows - 1, rawFull.tokens.count))
+        let rawTree: (tokens: [Int], parents: [Int], scores: [Double]) =
+            targetDraftCount < rawFull.tokens.count
+            ? (
+                Array(rawFull.tokens.prefix(targetDraftCount)),
+                Array(rawFull.parents.prefix(targetDraftCount)),
+                Array(rawFull.scores.prefix(targetDraftCount))
+            )
+            : (rawFull.tokens, rawFull.parents, rawFull.scores)
         let tree = DFlash2TreeSearch.minConfidenceProb > 0
             ? DFlash2TreeSearch.pruneByConfidence(
                 tokens: rawTree.tokens, parents: rawTree.parents, scores: rawTree.scores,
@@ -2008,16 +2053,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             : rawTree
         guard !tree.tokens.isEmpty else { return nil }
         let finalTree: (tokens: [Int], parents: [Int])
-        if let lookup = promptLookup {
-            let proposal = lookup.propose(maxLength: rows - 1)
-            if !proposal.tokens.isEmpty {
-                finalTree = DFlash2TreeSearch.mergeLookupChain(
-                    tokens: tree.tokens, parents: tree.parents, scores: tree.scores,
-                    chain: proposal.tokens, matchLength: proposal.matchLength,
-                    maxNodes: rows - 1)
-            } else {
-                finalTree = (tree.tokens, tree.parents)
-            }
+        if !lookupProposal.tokens.isEmpty {
+            let cappedChain = Array(lookupProposal.tokens.prefix(Swift.max(1, chosenRows - 1)))
+            finalTree = DFlash2TreeSearch.mergeLookupChain(
+                tokens: tree.tokens, parents: tree.parents, scores: tree.scores,
+                chain: cappedChain, matchLength: lookupProposal.matchLength,
+                maxNodes: Swift.max(1, chosenRows - 1))
         } else {
             finalTree = (tree.tokens, tree.parents)
         }
@@ -2123,25 +2164,31 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let verifiedRows = plan.rows
             let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: verifiedRows)
             let leafHadChild = keptRows.last.map { !plan.children[$0].isEmpty } ?? true
+            let maxRecordedCtx = useProactive ? widthChooser!.maxSpeculativeWidth : chosenRows
             widthChooser!.observe(
-                verifyWidth: rows, tokens: emitted.count,
+                verifyWidth: chosenRows, tokens: emitted.count,
                 seconds: Date.timeIntervalSinceReferenceDate - cycleStart,
-                recordCost: verifiedRows == rows && contextRowsBefore <= rows && !wasColdWidth,
+                recordCost: verifiedRows == chosenRows && contextRowsBefore <= maxRecordedCtx && !wasColdWidth,
                 treeKeptRows: keptRows,
-                treeLeafHadChild: leafHadChild)
+                treeLeafHadChild: leafHadChild,
+                predictedDrafts: predictedDrafts)
             stats.widthCycles[verifiedRows, default: 0] += 1
             traceWidthDecision(width: verifiedRows, tokens: emitted.count)
         }
-        // Draft the NEXT lattice at the width the chooser now picks: the block-diffusion drafter
-        // attends across its whole block, so drafting wider than needed changes (worsens) the
-        // early positions' candidates.
+        // Draft the NEXT lattice at the width the chooser now picks (or `maxSpeculativeWidth` when
+        // proactive per-cycle tree sizing is active so all candidate widths are scored before verify).
         let prefetchStart = Date.timeIntervalSinceReferenceDate
         if Self.treePrefetchEnabled, !hitTurnStop, emitted.count < budget {
-            let nextRows = Swift.min(widthChooser?.width ?? rows, budget - emitted.count + 1)
-            if nextRows >= 2 { pendingLattice = dispatchLattice(rows: nextRows) }
+            let nextChooserW = widthChooser?.width ?? chosenRows
+            if nextChooserW >= 2 {
+                let draftCap = (widthChooser?.proactiveTree == true)
+                    ? widthChooser!.maxSpeculativeWidth : nextChooserW
+                let nextRows = Swift.min(draftCap, budget - emitted.count + 1)
+                if nextRows >= 2 { pendingLattice = dispatchLattice(rows: nextRows) }
+            }
         }
         stats.draftSeconds += Date.timeIntervalSinceReferenceDate - prefetchStart
-        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_ASYNC_COMMIT"] == "1" {
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_ASYNC_COMMIT"] != "0" {
             var commitState: [MLXArray] = []
             commitState.reserveCapacity(cache.count * 2)
             for layer in cache {

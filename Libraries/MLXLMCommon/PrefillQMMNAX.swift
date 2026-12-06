@@ -2300,4 +2300,46 @@ public enum PrefillQMMNAX {
             bits: bits,
             mode: .affine)
     }
+
+    public static let narrowLinearSplitEnabled =
+        ProcessInfo.processInfo.environment["VMLX_NARROW_LINEAR_SPLIT"] != "0"
+
+    /// Evaluates dense `Linear` projections (`16 <= rows <= 24`, `1 <= N <= 512`, `K >= 1024`)
+    /// by splitting into two `<= 12`-row halves so MLX stays on its full-occupancy split-K GEMV
+    /// path instead of transitioning at `M >= 16` to a low-occupancy `BN = 64` tiled GEMM
+    /// (`ceil(N / 64) <= 8` threadgroups across 40-80 GPU cores).
+    public static func narrowLinear(_ module: Linear, _ x: MLXArray) -> MLXArray {
+        #if canImport(Metal)
+        guard narrowLinearSplitEnabled,
+            !CompiledDecodeTrace.isActive,
+            type(of: module) == Linear.self,
+            Device.defaultDevice().deviceType == .gpu,
+            x.ndim >= 2,
+            (x.dtype == .bfloat16 || x.dtype == .float16)
+        else { return module(x) }
+        let w = module.weight
+        guard w.ndim == 2, w.dtype == x.dtype else { return module(x) }
+        let k = x.dim(-1)
+        let n = w.dim(0)
+        guard k >= 1024, (1 ... 512).contains(n), w.dim(1) == k else { return module(x) }
+        let rows = x.size / k
+        guard (16 ... 24).contains(rows) else { return module(x) }
+        if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "router") {
+            return module(x)
+        }
+        let lead = Array(x.shape.dropLast())
+        let x2 = x.reshaped(rows, k)
+        let half = rows / 2
+        let wt = w.transposed()
+        var y = concatenated(
+            [MLX.matmul(x2[..<half], wt), MLX.matmul(x2[half...], wt)],
+            axis: 0)
+        if let bias = module.bias {
+            y = y + bias
+        }
+        return y.reshaped(lead + [n])
+        #else
+        return module(x)
+        #endif
+    }
 }

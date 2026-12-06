@@ -3716,9 +3716,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         } else {
             qk = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(projection, $0) }
         }
-        let split = MLX.split(
-            qk, indices: [keyStart], axis: -1)
-        let rawKeys = split[1]
+        let rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
         let allKeys = cache?.updateIndexerKeys(rawKeys) ?? rawKeys
         let total = allKeys.dim(1)
 
@@ -3730,7 +3728,21 @@ private final class Qwen4ExpQSAIndexer: Module {
             let blockTopK = extras.indexerBudget / ratio
             guard (past + maxDepth + 1) / ratio > blockTopK else { return nil }
 
+            let scopeCache = Qwen4ExpQSA.scopeCache(
+                for: scope, pastLen: past, compressRatio: ratio, blockTopK: blockTopK)
+
             func processBlocks(_ range: Range<Int>) -> MLXArray {
+                if let fused = Qwen4ExpQSA.poolNormRopeBlocks(
+                    allKeys: allKeys,
+                    range: range,
+                    compressRatio: ratio,
+                    normWeight: kNorm.weight,
+                    eps: eps,
+                    rotaryDim: rotaryDim,
+                    ropeTheta: ropeTheta)
+                {
+                    return fused
+                }
                 var chunk = allKeys[0..., (range.lowerBound * ratio) ..< (range.upperBound * ratio), 0...]
                     .reshaped(B, range.count, ratio, extras.indexerHeadDim)
                     .asType(.float32).mean(axis: 2).asType(allKeys.dtype)
@@ -3763,12 +3775,28 @@ private final class Qwen4ExpQSAIndexer: Module {
                 committedPooled = MLXArray.zeros([1, 1, 0, extras.indexerHeadDim], dtype: allKeys.dtype)
             }
 
-            var query = qNorm(split[0].reshaped(B, S, extras.indexerNHeads, extras.indexerHeadDim))
-                .transposed(0, 2, 1, 3)
-            let qPositions = MLXArray(scope.plan.depths.map { Int32(past + $0) }).reshaped(1, S)
-            let (qCos, qSin) = rotary(x: query, positionIds: qPositions)
-            query = Qwen35Language.applyMultimodalRotaryPosEmb(
-                q: query, k: query, cos: qCos, sin: qSin).0
+            let query: MLXArray
+            if let fusedQ = Qwen4ExpQSA.qNormRopeTree(
+                qk: qk,
+                nHeads: extras.indexerNHeads,
+                headDim: extras.indexerHeadDim,
+                normWeight: qNorm.weight,
+                eps: eps,
+                positions: scopeCache.qPositionsArray,
+                rotaryDim: rotaryDim,
+                ropeTheta: ropeTheta)
+            {
+                query = fusedQ
+            } else {
+                var qFallback = qNorm(
+                    qk[0..., 0..., ..<keyStart].reshaped(B, S, extras.indexerNHeads, extras.indexerHeadDim)
+                ).transposed(0, 2, 1, 3)
+                let qPositions = scopeCache.qPositionsArray.reshaped(1, S)
+                let (qCos, qSin) = rotary(x: qFallback, positionIds: qPositions)
+                qFallback = Qwen35Language.applyMultimodalRotaryPosEmb(
+                    q: qFallback, k: qFallback, cos: qCos, sin: qSin).0
+                query = qFallback
+            }
 
             return Qwen4ExpQSA.selectTree(
                 query: query,
@@ -3779,7 +3807,12 @@ private final class Qwen4ExpQSAIndexer: Module {
                 blockTopK: blockTopK,
                 plan: scope.plan,
                 windowBits: scope.multiRowWindowBits,
-                allowSparseBlocks: allowSparseBlocks
+                allowSparseBlocks: allowSparseBlocks,
+                scopeCache: scopeCache,
+                kNormWeight: kNorm.weight,
+                eps: eps,
+                rotaryDim: rotaryDim,
+                ropeTheta: ropeTheta
             ) { rawMeanBlocks, blockPositions in
                 let normed = kNorm(rawMeanBlocks)
                 let chunk4 = expandedDimensions(normed, axis: 1)
@@ -3795,8 +3828,9 @@ private final class Qwen4ExpQSAIndexer: Module {
         // whose result would be all-visible anyway.
         guard total > extras.indexerBudget else { return nil }
 
-        var query = qNorm(split[0].reshaped(B, S, extras.indexerNHeads, extras.indexerHeadDim))
-            .transposed(0, 2, 1, 3)
+        var query = qNorm(
+            qk[0..., 0..., ..<keyStart].reshaped(B, S, extras.indexerNHeads, extras.indexerHeadDim)
+        ).transposed(0, 2, 1, 3)
         let blocks = total / extras.indexerCompressRatio
         guard blocks > 0 else { return nil }
 
@@ -3807,6 +3841,18 @@ private final class Qwen4ExpQSAIndexer: Module {
         /// all at once.
         func processBlocks(_ range: Range<Int>) -> MLXArray {
             let ratio = extras.indexerCompressRatio
+            if rotaryContext == nil,
+                let fused = Qwen4ExpQSA.poolNormRopeBlocks(
+                    allKeys: allKeys,
+                    range: range,
+                    compressRatio: ratio,
+                    normWeight: kNorm.weight,
+                    eps: eps,
+                    rotaryDim: rotaryDim,
+                    ropeTheta: ropeTheta)
+            {
+                return fused
+            }
             var chunk = allKeys[0..., (range.lowerBound * ratio) ..< (range.upperBound * ratio), 0...]
                 .reshaped(B, range.count, ratio, extras.indexerHeadDim)
                 .asType(.float32).mean(axis: 2).asType(allKeys.dtype)

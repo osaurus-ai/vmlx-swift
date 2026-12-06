@@ -110,6 +110,9 @@ public final class DFlash2TreeScope: @unchecked Sendable {
     public var records: [ObjectIdentifier: [MLXArray]] = [:]
     /// Per PLE layer cache identity: normalized gated activations `[1, W, hc * H]` for tree commit.
     public var pleRecords: [ObjectIdentifier: MLXArray] = [:]
+    /// Target-specific cached auxiliary metadata (e.g. deduplicated QSA branch-block indices)
+    /// shared across all layers within a single tree-verify forward.
+    public var qsaTreePlanCache: AnyObject?
     private var maskCache: (prefix: Int, mask: MLXArray)?
     private var convCache: [Int: MLXArray] = [:]
 
@@ -161,50 +164,167 @@ public protocol DFlash2TreeVerifyModel {
     func dflash2SupportsTree(cache: [KVCache]) -> Bool
 }
 
-/// The drafter's lattice for one round, on the host.
+/// The drafter's lattice for one round, on the host (flat contiguous buffers; zero nested heap arrays).
 public struct DFlash2Lattice {
-    /// `[D][K]` candidate token ids per depth.
-    public let candidates: [[Int]]
-    /// `[D][K]` candidate logits (unscaled).
-    public let unary: [[Float]]
-    /// `[K]` selector edge from the anchor to each depth-0 candidate.
+    public let depth: Int
+    public let topK: Int
+    /// Flat `[depth * topK]` candidate token ids.
+    public let flatCandidates: [Int32]
+    /// Flat `[depth * topK]` candidate unary logits (unscaled).
+    public let flatUnary: [Float]
+    /// `[topK]` selector edge from the anchor to each depth-0 candidate.
     public let rootEdges: [Float]
-    /// `[D-1][K][K]` edge from depth-d candidate i to depth-(d+1) candidate j.
-    public let edges: [[[Float]]]
+    /// Flat `[max(0, depth - 1) * topK * topK]` edge from depth-d candidate i to depth-(d+1) candidate j.
+    public let flatEdges: [Float]
+    /// Optional post-correction logit softcap (`selectorSoftcapMode == "after_correction"`).
+    public let postSoftcap: Float?
 
-    public var depth: Int { candidates.count }
+    public init(
+        depth: Int,
+        topK: Int,
+        flatCandidates: [Int32],
+        flatUnary: [Float],
+        rootEdges: [Float],
+        flatEdges: [Float],
+        postSoftcap: Float? = nil
+    ) {
+        self.depth = depth
+        self.topK = topK
+        self.flatCandidates = flatCandidates
+        self.flatUnary = flatUnary
+        self.rootEdges = rootEdges
+        self.flatEdges = flatEdges
+        self.postSoftcap = postSoftcap
+    }
+
+    public init(
+        candidates: [[Int]],
+        unary: [[Float]],
+        rootEdges: [Float],
+        edges: [[[Float]]],
+        postSoftcap: Float? = nil
+    ) {
+        let L = candidates.count
+        let K = candidates.first?.count ?? 0
+        self.depth = L
+        self.topK = K
+        self.flatCandidates = candidates.flatMap { $0.map(Int32.init) }
+        self.flatUnary = unary.flatMap { $0 }
+        self.rootEdges = rootEdges
+        self.flatEdges = edges.flatMap { $0.flatMap { $0 } }
+        self.postSoftcap = postSoftcap
+    }
+
+    public var candidates: [[Int]] {
+        guard depth > 0, topK > 0 else { return [] }
+        return (0 ..< depth).map { d in
+            let base = d * topK
+            return (0 ..< topK).map { Int(flatCandidates[base + $0]) }
+        }
+    }
+
+    public var unary: [[Float]] {
+        guard depth > 0, topK > 0 else { return [] }
+        return (0 ..< depth).map { d in
+            let base = d * topK
+            return Array(flatUnary[base ..< (base + topK)])
+        }
+    }
+
+    public var edges: [[[Float]]] {
+        guard depth > 1, topK > 0 else { return [] }
+        return (0 ..< (depth - 1)).map { d in
+            (0 ..< topK).map { i in
+                let base = (d * topK + i) * topK
+                return Array(flatEdges[base ..< (base + topK)])
+            }
+        }
+    }
 }
 
 public enum DFlash2TreeSearch {
-    /// The reference fitted constants (`DFlashProposer.tree_*`).
-    public static let tau: Double =
-        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_TAU"].flatMap(Double.init) ?? 1.5
-    public static let edgeWeight: Double =
-        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_EDGE"].flatMap(Double.init) ?? 0.6
-    public static let children: Int =
-        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_CHILDREN"].flatMap(Int.init) ?? 4
+    private static let explicitTau: Double? =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_TAU"].flatMap(Double.init)
+    private static let explicitEdgeWeight: Double? =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_EDGE"].flatMap(Double.init)
+    private static let explicitChildren: Int? =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_CHILDREN"].flatMap(Int.init)
+    private static let explicitTreeTemp: Double? =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_TEMP"].flatMap(Double.init)
+    private static let trainedScoringEnabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRAINED_TREE_SCORE"] != "0"
+
+    public static let tau: Double = explicitTau ?? 1.0
+    public static let edgeWeight: Double = explicitEdgeWeight ?? (trainedScoringEnabled ? 1.0 : 0.6)
+    public static let children: Int = explicitChildren ?? 4
     public static let minConfidenceProb: Double =
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_MIN_PROB"].flatMap(Double.init) ?? 0
 
-    /// Best-first tree over the lattice: node score = Σ log-softmax((unary/T + edge·E/T) / τ)
-    /// along its path; pop the best frontier node until `maxNodes`. Returns (tokens, parents)
-    /// in pop order with parent -1 = the anchor. Port of `best_first_tree` (no noise, no prior).
-    public static func bestFirst(
+    /// Best-first tree over the lattice using the trained candidate-selector transition model
+    /// `log_softmax((unary + edge) / max(T, 0.75))` (`edgeWeight = 1.0`, `tau = 1.0`), root seed
+    /// up to `maxNodes`, `depth == 1` fanout `5`, `depth >= 2` fanout `3`, and `(parent, token)`
+    /// deduplication. Returns `(tokens, parents, scores, depths)` in best-first pop order with
+    /// `parent == -1` denoting the anchor (`depths` starts at `1` for children of the anchor).
+    public static func bestFirstWithDepths(
         lattice: DFlash2Lattice, maxNodes: Int, temperature: Float
-    ) -> (tokens: [Int], parents: [Int], scores: [Double]) {
-        let t = temperature > 0 ? Double(temperature) : 1
-        func normalized(depth: Int, edgeRow: [Float]) -> [Double] {
-            let u = lattice.unary[depth]
-            var s = (0 ..< u.count).map { j in
-                (Double(u[j]) / t + edgeWeight * Double(edgeRow[j]) / t) / tau
+    ) -> (tokens: [Int], parents: [Int], scores: [Double], depths: [Int]) {
+        let L = lattice.depth
+        let K = lattice.topK
+        guard L > 0, K > 0, maxNodes > 0 else { return ([], [], [], []) }
+
+        let useLegacy = !trainedScoringEnabled || explicitTau != nil
+        let legacyT = temperature > 0 ? Double(temperature) : 1.0
+        let legacyTau = explicitTau ?? 1.5
+        let edgeW = explicitEdgeWeight ?? (useLegacy ? 0.6 : 1.0)
+        let tempEff = explicitTreeTemp.map { Swift.max(0.25, $0) }
+            ?? (temperature > 0 ? Swift.max(Double(temperature), 0.75) : 0.75)
+        let invT = 1.0 / tempEff
+        let softcap = lattice.postSoftcap.flatMap { $0 > 0 ? Double($0) : nil }
+
+        var scratch = [Double](repeating: 0, count: K)
+        var orderBuf = Array(0 ..< K)
+
+        func computeNormalizedScores(depth: Int, predIndex: Int) {
+            let uBase = depth * K
+            let eBase = predIndex < 0 ? 0 : (((depth - 1) * K + predIndex) * K)
+            var maxVal = -Double.infinity
+            for j in 0 ..< K {
+                let u = Double(lattice.flatUnary[uBase + j])
+                let e = predIndex < 0
+                    ? Double(lattice.rootEdges[j])
+                    : Double(lattice.flatEdges[eBase + j])
+                let s: Double
+                if useLegacy {
+                    s = (u / legacyT + edgeW * e / legacyT) / legacyTau
+                } else {
+                    var raw = u + edgeW * e
+                    if let cap = softcap {
+                        raw = tanh(raw / cap) * cap
+                    }
+                    s = raw * invT
+                }
+                scratch[j] = s
+                if s > maxVal { maxVal = s }
             }
-            let m = s.max() ?? 0
-            let lse = m + log(s.reduce(0) { $0 + exp($1 - m) })
-            for j in s.indices { s[j] -= lse }
-            return s
+            var sumExp = 0.0
+            for j in 0 ..< K {
+                sumExp += exp(scratch[j] - maxVal)
+            }
+            let lse = maxVal + log(sumExp)
+            for j in 0 ..< K {
+                scratch[j] -= lse
+            }
         }
-        struct Entry { let score: Double; let parent: Int; let depth: Int; let index: Int }
+
+        struct Entry {
+            let score: Double
+            let parent: Int
+            let depth: Int
+            let index: Int
+        }
         var heap: [Entry] = []
+        heap.reserveCapacity(maxNodes * 4)
+
         func push(_ e: Entry) {
             heap.append(e)
             var i = heap.count - 1
@@ -215,6 +335,7 @@ public enum DFlash2TreeSearch {
                 i = p
             }
         }
+
         func pop() -> Entry {
             let top = heap[0]
             let last = heap.removeLast()
@@ -233,34 +354,125 @@ public enum DFlash2TreeSearch {
             }
             return top
         }
-        func expand(score: Double, parent: Int, depth: Int, edgeRow: [Float]) {
-            let s = normalized(depth: depth, edgeRow: edgeRow)
-            let fanout = depth == 0 ? Swift.max(children, Swift.min(s.count, 6)) : children
-            let order = s.indices.sorted { s[$0] > s[$1] }.prefix(fanout)
-            for j in order {
-                push(Entry(score: score + s[j], parent: parent, depth: depth, index: j))
+
+        struct ParentTokenKey: Hashable {
+            let parent: Int
+            let token: Int32
+        }
+        var seenChild = Set<ParentTokenKey>(minimumCapacity: maxNodes * 4)
+
+        func expand(score: Double, parent: Int, depth: Int, predIndex: Int) {
+            computeNormalizedScores(depth: depth, predIndex: predIndex)
+            let fanout: Int
+            if depth == 0 {
+                fanout = Swift.min(K, Swift.max(useLegacy ? 6 : maxNodes, children))
+            } else if let explicitChildren {
+                fanout = Swift.min(K, explicitChildren)
+            } else if useLegacy {
+                fanout = Swift.min(K, 4)
+            } else {
+                fanout = Swift.min(K, depth == 1 ? 5 : 3)
+            }
+            for idx in 0 ..< K { orderBuf[idx] = idx }
+            // Partial selection sort for top `fanout` out of `K <= 24` (~30 ops, zero heap allocs).
+            for a in 0 ..< fanout {
+                var best = a
+                var bestScore = scratch[orderBuf[a]]
+                if a + 1 < K {
+                    for b in (a + 1) ..< K {
+                        let sc = scratch[orderBuf[b]]
+                        if sc > bestScore {
+                            bestScore = sc
+                            best = b
+                        }
+                    }
+                }
+                if best != a { orderBuf.swapAt(a, best) }
+                let j = orderBuf[a]
+                let tok = lattice.flatCandidates[depth * K + j]
+                if seenChild.insert(ParentTokenKey(parent: parent, token: tok)).inserted {
+                    push(Entry(score: score + bestScore, parent: parent, depth: depth, index: j))
+                }
             }
         }
+
         var tokens: [Int] = []
         var parents: [Int] = []
         var scores: [Double] = []
-        var nodeDepthIndex: [(depth: Int, index: Int)] = []
-        guard lattice.depth > 0, maxNodes > 0 else { return ([], [], []) }
-        expand(score: 0, parent: -1, depth: 0, edgeRow: lattice.rootEdges)
+        var depths: [Int] = []
+        tokens.reserveCapacity(maxNodes)
+        parents.reserveCapacity(maxNodes)
+        scores.reserveCapacity(maxNodes)
+        depths.reserveCapacity(maxNodes)
+
+        expand(score: 0, parent: -1, depth: 0, predIndex: -1)
         while !heap.isEmpty, tokens.count < maxNodes {
             let e = pop()
-            tokens.append(lattice.candidates[e.depth][e.index])
+            tokens.append(Int(lattice.flatCandidates[e.depth * K + e.index]))
             parents.append(e.parent)
             scores.append(e.score)
-            nodeDepthIndex.append((e.depth, e.index))
+            depths.append(e.depth + 1)
             let me = tokens.count - 1
-            if e.depth + 1 < lattice.depth {
-                expand(
-                    score: e.score, parent: me, depth: e.depth + 1,
-                    edgeRow: lattice.edges[e.depth][e.index])
+            if e.depth + 1 < L {
+                expand(score: e.score, parent: me, depth: e.depth + 1, predIndex: e.index)
             }
         }
-        return (tokens, parents, scores)
+        return (tokens, parents, scores, depths)
+    }
+
+    public static func bestFirst(
+        lattice: DFlash2Lattice, maxNodes: Int, temperature: Float
+    ) -> (tokens: [Int], parents: [Int], scores: [Double]) {
+        let r = bestFirstWithDepths(lattice: lattice, maxNodes: maxNodes, temperature: temperature)
+        return (r.tokens, r.parents, r.scores)
+    }
+
+    /// Computes exact per-width expected accepted drafts `sum_{i < w-1} P_cal(node_i)` by
+    /// linearity of expectation over the best-first priority prefix for every candidate width `w`.
+    public static func proactiveExpectedDrafts(
+        scores: [Double],
+        depths: [Int],
+        candidateWidths: [Int],
+        trainedDepth: Int,
+        lookupChainCount: Int = 0,
+        lookupMatchLength: Int = 0
+    ) -> [Int: Double] {
+        let n = Swift.min(scores.count, depths.count)
+        let tdCap = Swift.max(1, trainedDepth)
+        var prefixExp = [Double](repeating: 0.0, count: n + 2)
+        var running = 0.0
+        for i in 0 ..< n {
+            let lp = scores[i]
+            let d = depths[i]
+            var p = lp > -20.0 ? exp(lp * 1.15) : 0.0
+            if d > tdCap && lp < -0.35 {
+                p *= pow(0.85, Double(d - tdCap))
+            }
+            running += p
+            prefixExp[i + 2] = running
+        }
+        let hasLookup = lookupChainCount > 0 && lookupMatchLength >= 6
+        let lkDecay = lookupMatchLength >= 8 ? 0.88 : 0.72
+        var result: [Int: Double] = [:]
+        result.reserveCapacity(candidateWidths.count)
+        for w in candidateWidths where w > 1 {
+            let wEff = Swift.max(2, Swift.min(w, n + 1))
+            var ew = prefixExp[wEff]
+            if hasLookup {
+                let capLk = Swift.min(lookupChainCount, Swift.max(0, wEff - 1))
+                if capLk > 0 {
+                    var lkMass = 0.0
+                    var cur = 1.0
+                    for _ in 0 ..< capLk {
+                        cur *= lkDecay
+                        lkMass += cur
+                    }
+                    if lkMass > ew { ew = lkMass }
+                }
+            }
+            result[w] = ew
+        }
+        return result
     }
 
     /// Prune low-confidence tail leaves whose cumulative log-probability `scores[i]` falls below

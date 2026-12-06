@@ -135,7 +135,7 @@ class Qwen3MoESparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gates = gate(x)
+        let gates = PrefillQMMNAX.narrowLinear(gate, x)
         let softGates = MLX.softmax(gates, axis: -1, precise: true)
 
         let k = topK

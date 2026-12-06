@@ -1256,4 +1256,141 @@ struct Qwen4MegaKernelAndTreeTests {
             #expect(moe.requiresDecodeEquivalentRows(batchB2X) == false)
         }
     }
+
+    @Test("Wave 14: Fused QSA tree pool/norm/RoPE, branch scorer, and 32-bit radix top-K match fallback")
+    func wave14QSATreeFastIndexerMatchesFallback() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            MLXRandom.seed(1401)
+            let pastLen = 2402
+            let W = 12
+            let ratio = 4
+            let blockTopK = 512
+            let headDim = 128
+            let nHeads = 4
+            let rotaryDim = 64
+            let ropeTheta: Float = 1_000_000.0
+            let eps: Float = 1e-6
+
+            let parents = [-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10]
+            let tokens = Array(100 ..< (100 + W))
+            let plan = DFlash2TreePlan(tokens: tokens, parents: parents)
+            let scope = DFlash2TreeScope(plan: plan)
+            let scopeCache = Qwen4ExpQSA.scopeCache(
+                for: scope, pastLen: pastLen, compressRatio: ratio, blockTopK: blockTopK)
+
+            // Offset non-rotated tail channels [64..<128] slightly positive so > 512 blocks have
+            // strictly positive distinct ReLU scores (avoiding unstable 0.0 tie-order in argPartition).
+            let posBias = concatenated(
+                [MLXArray.zeros([1, 1, rotaryDim]), MLXArray.full([1, 1, headDim - rotaryDim], values: MLXArray(Float(0.35)))],
+                axis: -1).asType(.bfloat16)
+            let allKeys = ((MLXRandom.normal([1, pastLen + W, headDim]) * 0.4).asType(.bfloat16) + posBias)
+            let qBias = tiled(posBias, repetitions: [1, 1, nHeads + 1])
+            let qk = ((MLXRandom.normal([1, W, (nHeads + 1) * headDim]) * 0.4).asType(.bfloat16) + qBias)
+            let qNorm = RMSNorm(dimensions: headDim, eps: eps)
+            let kNorm = RMSNorm(dimensions: headDim, eps: eps)
+            let rotary = Qwen35Language.RotaryEmbedding(
+                dim: rotaryDim, base: ropeTheta, mropeSection: [11, 11, 10], textPositionFastPath: true)
+
+            let committedBlocks = pastLen / ratio
+            let fusedPooled = try #require(Qwen4ExpQSA.poolNormRopeBlocks(
+                allKeys: allKeys, range: 0 ..< committedBlocks, compressRatio: ratio,
+                normWeight: kNorm.weight.asType(.bfloat16), eps: eps,
+                rotaryDim: rotaryDim, ropeTheta: ropeTheta))
+            var refChunk = allKeys[0..., 0 ..< (committedBlocks * ratio), 0...]
+                .reshaped(1, committedBlocks, ratio, headDim)
+                .asType(.float32).mean(axis: 2).asType(.bfloat16)
+            refChunk = kNorm(refChunk).asType(.bfloat16)
+            let refChunk4 = expandedDimensions(refChunk, axis: 1)
+            let blockPos = MLXArray(stride(from: 0, to: committedBlocks * ratio, by: ratio))
+                .asType(.int32).reshaped(1, committedBlocks)
+            let (kCos, kSin) = rotary(x: refChunk4, positionIds: blockPos)
+            let refPooled = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: refChunk4, k: refChunk4, cos: kCos, sin: kSin).0[0..., 0, 0..., 0...]
+
+            let fusedQ = try #require(Qwen4ExpQSA.qNormRopeTree(
+                qk: qk, nHeads: nHeads, headDim: headDim,
+                normWeight: qNorm.weight.asType(.bfloat16), eps: eps,
+                positions: scopeCache.qPositionsArray, rotaryDim: rotaryDim, ropeTheta: ropeTheta))
+            var refQ = qNorm(qk[0..., 0..., ..<(nHeads * headDim)].reshaped(1, W, nHeads, headDim))
+                .asType(.bfloat16).transposed(0, 2, 1, 3)
+            let (qCos, qSin) = rotary(x: refQ, positionIds: scopeCache.qPositionsArray.reshaped(1, W))
+            refQ = Qwen35Language.applyMultimodalRotaryPosEmb(
+                q: refQ, k: refQ, cos: qCos, sin: qSin).0
+
+            MLX.eval(fusedPooled, refPooled, fusedQ, refQ)
+            // 1 bfloat16 ULP on [2.0, 4.0) is 2^-6 = 0.015625
+            #expect(abs(fusedPooled.asType(.float32) - refPooled.asType(.float32)).max().item(Float.self) <= 0.015625)
+            #expect(abs(fusedQ.asType(.float32) - refQ.asType(.float32)).max().item(Float.self) <= 0.015625)
+
+            let committed4 = expandedDimensions(fusedPooled, axis: 1)
+            let branchFallback: (MLXArray, MLXArray) -> MLXArray = { rawMean, pos in
+                let normed = kNorm(rawMean).asType(.bfloat16)
+                let c4 = expandedDimensions(normed, axis: 1)
+                let (bc, bs) = rotary(x: c4, positionIds: pos)
+                return Qwen35Language.applyMultimodalRotaryPosEmb(q: c4, k: c4, cos: bc, sin: bs).0[0..., 0, 0..., 0...]
+            }
+
+            setenv("VMLX_QSA_TREE_FAST_INDEXER", "1", 1)
+            let fastSel = try #require(Qwen4ExpQSA.selectTree(
+                query: fusedQ, committedPooled: committed4, allKeys: allKeys,
+                pastLen: pastLen, compressRatio: ratio, blockTopK: blockTopK,
+                plan: plan, windowBits: scope.multiRowWindowBits, allowSparseBlocks: true,
+                scopeCache: scopeCache, kNormWeight: kNorm.weight.asType(.bfloat16),
+                eps: eps, rotaryDim: rotaryDim, ropeTheta: ropeTheta,
+                processBranchBlocks: branchFallback))
+
+            setenv("VMLX_QSA_TREE_FAST_INDEXER", "0", 1)
+            defer { unsetenv("VMLX_QSA_TREE_FAST_INDEXER") }
+            let refSel = try #require(Qwen4ExpQSA.selectTree(
+                query: fusedQ, committedPooled: committed4, allKeys: allKeys,
+                pastLen: pastLen, compressRatio: ratio, blockTopK: blockTopK,
+                plan: plan, windowBits: scope.multiRowWindowBits, allowSparseBlocks: true,
+                scopeCache: scopeCache, kNormWeight: kNorm.weight.asType(.bfloat16),
+                eps: eps, rotaryDim: rotaryDim, ropeTheta: ropeTheta,
+                processBranchBlocks: branchFallback))
+
+            guard case .packedSparseBlocks(let fBlk, let fVis, let fTail, let fCnt, _, _, _) = fastSel,
+                case .packedSparseBlocks(let rBlk, let rVis, let rTail, let rCnt, _, _, _) = refSel
+            else {
+                Issue.record("Expected packedSparseBlocks selection")
+                return
+            }
+            MLX.eval(fBlk, fVis, fTail, fCnt, rBlk, rVis, rTail, rCnt)
+            let fc = Int(fCnt.asArray(Int32.self)[0])
+            let rc = Int(rCnt.asArray(Int32.self)[0])
+            #expect(fc == rc)
+            #expect(fTail.asArray(UInt32.self) == rTail.asArray(UInt32.self))
+            var fastMap: [Int32: UInt32] = [:]
+            var refMap: [Int32: UInt32] = [:]
+            let fBlkArr = fBlk.asArray(Int32.self), fVisArr = fVis.asArray(UInt32.self)
+            let rBlkArr = rBlk.asArray(Int32.self), rVisArr = rVis.asArray(UInt32.self)
+            for i in 0 ..< fc { fastMap[fBlkArr[i]] = fVisArr[i] }
+            for i in 0 ..< rc { refMap[rBlkArr[i]] = rVisArr[i] }
+            #expect(fastMap == refMap)
+        }
+    }
+
+    @Test("Wave 14: PrefillQMMNAX.narrowLinear M in 16..24 split matches exact router matmul")
+    func wave14NarrowLinearSplitMatchesExactMatmul() async throws {
+        try await MLXMetalTestLock.withLock {
+            guard Device.defaultDevice().deviceType == .gpu else { return }
+            MLXRandom.seed(2026_1215)
+            let lin = Linear(2048, 256, bias: false)
+            lin.update(parameters: ModuleParameters.unflattened([
+                "weight": (MLXRandom.normal([256, 2048]) * 0.05).asType(.bfloat16)
+            ]))
+            for rows in [16, 20, 24] {
+                let x = (MLXRandom.normal([1, rows, 2048]) * 0.7).asType(.bfloat16)
+                let fast = PrefillQMMNAX.narrowLinear(lin, x)
+                let ref = lin(x)
+                MLX.eval(fast, ref)
+                let diff = abs(fast.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                #expect(diff <= 0.015625, "narrowLinear rows=\(rows) maxAbsDiff=\(diff)")
+                let topFast = argMax(fast, axis: -1).asArray(Int32.self)
+                let topRef = argMax(ref, axis: -1).asArray(Int32.self)
+                #expect(topFast == topRef, "narrowLinear rows=\(rows) top1 mismatch")
+            }
+        }
+    }
 }
