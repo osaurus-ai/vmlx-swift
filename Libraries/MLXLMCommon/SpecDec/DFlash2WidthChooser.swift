@@ -244,6 +244,8 @@ struct DFlash2WidthChooser {
     /// order gives exact counterfactual emitted-token counts for every narrower width `w' <= w`).
     private var treeTokenSum: [Int: Double] = [:]
     private var treeTokenWeight: [Int: Double] = [:]
+    private var treeLastCycle: [Int: Int] = [:]
+    private var treeCycleCounter = 0
     private var cycles = 0
     private var lastTimed: [Int: Int] = [:]
     /// Cycles between re-times. A probe that leaves the decision unchanged doubles it (a drafter
@@ -378,9 +380,6 @@ struct DFlash2WidthChooser {
     }
 
     func expectedTokens(_ w: Int) -> Double {
-        if w > 1, let weight = treeTokenWeight[w], weight > 0, let sum = treeTokenSum[w] {
-            return sum / weight
-        }
         var e = 1.0
         var run = 1.0
         var prev = Self.priorP
@@ -390,6 +389,16 @@ struct DFlash2WidthChooser {
                 run *= prev
                 e += run
             }
+        }
+        if w > 1, let weight = treeTokenWeight[w], weight > 0, let sum = treeTokenSum[w] {
+            if treeLastCycle[w] == treeCycleCounter {
+                // Fresh observation on the latest tree cycle: exact counterfactual average.
+                return sum / weight
+            }
+            // Stale wider width (not observed during recent narrow-width cycles): blend decayed
+            // tree evidence with current chain extrapolation and enforce monotonicity against `e`
+            // so high acceptance at a narrow width (e.g. w=4) never starves wider widths (w=8..16).
+            return max((sum + e) / (weight + 1.0), e)
         }
         return e
     }
@@ -435,17 +444,26 @@ struct DFlash2WidthChooser {
     ) {
         guard seconds > 0, widths.contains(verifyWidth) else { return }  // clipped final block
         if let keptRows = treeKeptRows, verifyWidth > 1 {
+            treeCycleCounter += 1
             // Best-first search emits nodes in pop order 0..<w, so for every narrower width
             // w' <= verifyWidth, the exact prefix of `keptRows` whose indices are < w' is the
             // exact accepted path that width w' would have produced on this cycle.
-            for w in widths where w > 1 && w <= verifyWidth {
-                var prefixCount = 0
-                for row in keptRows {
-                    if row < w { prefixCount += 1 } else { break }
+            for w in widths where w > 1 {
+                if w <= verifyWidth {
+                    var prefixCount = 0
+                    for row in keptRows {
+                        if row < w { prefixCount += 1 } else { break }
+                    }
+                    let emittedAtW = Double(max(1, min(tokens, prefixCount)))
+                    treeTokenSum[w] = (treeTokenSum[w] ?? 0) * decay + emittedAtW
+                    treeTokenWeight[w] = (treeTokenWeight[w] ?? 0) * decay + 1.0
+                    treeLastCycle[w] = treeCycleCounter
+                } else if let prevSum = treeTokenSum[w], let prevWeight = treeTokenWeight[w] {
+                    // Decay unobserved wider-width evidence so stale low-acceptance estimates from
+                    // earlier text fade out instead of permanently starving wider rungs.
+                    treeTokenSum[w] = prevSum * decay
+                    treeTokenWeight[w] = prevWeight * decay
                 }
-                let emittedAtW = Double(max(1, min(tokens, prefixCount)))
-                treeTokenSum[w] = (treeTokenSum[w] ?? 0) * decay + emittedAtW
-                treeTokenWeight[w] = (treeTokenWeight[w] ?? 0) * decay + 1.0
             }
         }
         let accepted = tokens - 1

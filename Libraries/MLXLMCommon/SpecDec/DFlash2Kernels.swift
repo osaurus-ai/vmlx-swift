@@ -72,9 +72,9 @@ public enum DFlash2Kernels {
             float vals[MAX_E];
             uint  idxs[MAX_E];
             uint count = 0u;
-            const device float* row = logits + size_t(pos) * size_t(V);
+            const device T* row = logits + size_t(pos) * size_t(V);
             for (uint j = base + tid; j < end && count < MAX_E; j += 256u) {
-                vals[count] = row[j];
+                vals[count] = float(row[j]);
                 idxs[count] = j;
                 count++;
             }
@@ -226,9 +226,9 @@ public enum DFlash2Kernels {
             float vals[MAX_E];
             uint  idxs[MAX_E];
             uint count = 0u;
-            const device float* row = logits + size_t(pos) * size_t(V);
+            const device T* row = logits + size_t(pos) * size_t(V);
             for (uint j = base + tid; j < end && count < MAX_E; j += 256u) {
-                vals[count] = row[j];
+                vals[count] = float(row[j]);
                 idxs[count] = j;
                 count++;
             }
@@ -1020,22 +1020,236 @@ public enum DFlash2Kernels {
         #endif
     }
 
+    #if canImport(Metal)
+    /// Fused Stage 1 exact Top-K + online full-vocab safe-`logSumExp` directly over native
+    /// `bfloat16`/`float16`/`float32` logits (`ZERO` FP32 logit cast, `ZERO` `argPartition`).
+    private static let topKWithLSEStage1Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_topk_lse_s1",
+        inputNames: ["logits", "inv_temp"],
+        outputNames: ["blk_vals", "blk_idxs", "blk_max", "blk_sum"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint blk  = threadgroup_position_in_grid.x;
+            const uint pos  = threadgroup_position_in_grid.y;
+
+            const uint V = uint(logits_shape[1]);
+            const uint n_blk = threadgroups_per_grid.x;
+            const uint chunk = (V + n_blk - 1u) / n_blk;
+            const uint base = blk * chunk;
+            const uint end  = min(base + chunk, V);
+            const float invT = inv_temp[0];
+
+            float vals[MAX_E];
+            uint  idxs[MAX_E];
+            uint count = 0u;
+            const device T* row = logits + size_t(pos) * size_t(V);
+            for (uint j = base + tid; j < end && count < uint(MAX_E); j += 256u) {
+                vals[count] = float(row[j]) * invT;
+                idxs[count] = j;
+                count++;
+            }
+            for (uint c = count; c < uint(MAX_E); ++c) {
+                vals[c] = -INFINITY;
+                idxs[c] = 0xFFFFFFFFu;
+            }
+
+            threadgroup float sg_v[8];
+            threadgroup float sg_s[8];
+            threadgroup uint  sg_i[8];
+            threadgroup uint  win_idx_sh;
+
+            // Block-level safe logSumExp over all valid elements BEFORE top-K peeling mutates `vals`.
+            float tmax = -INFINITY;
+            for (uint c = 0u; c < uint(MAX_E); ++c) {
+                tmax = metal::max(tmax, vals[c]);
+            }
+            float smax = simd_max(tmax);
+            if (lane == 0u) sg_v[sg] = smax;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float bmax = sg_v[0];
+            for (uint s = 1u; s < 8u; ++s) bmax = metal::max(bmax, sg_v[s]);
+            float tsum = 0.0f;
+            if (bmax > -INFINITY) {
+                for (uint c = 0u; c < uint(MAX_E); ++c) {
+                    if (idxs[c] != 0xFFFFFFFFu) {
+                        tsum += metal::exp(vals[c] - bmax);
+                    }
+                }
+            }
+            float ssum = simd_sum(tsum);
+            if (lane == 0u) sg_s[sg] = ssum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float bsum = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) bsum += sg_s[s];
+                const size_t loff = size_t(pos) * size_t(n_blk) + size_t(blk);
+                blk_max[loff] = bmax;
+                blk_sum[loff] = bsum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const size_t out_off = (size_t(pos) * size_t(n_blk) + size_t(blk)) * uint(TOPK);
+            for (uint k = 0u; k < uint(TOPK); ++k) {
+                float bv = vals[0];
+                uint  bi = idxs[0];
+                uint  bc = 0u;
+                for (uint c = 1u; c < uint(MAX_E); ++c) {
+                    if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+                        bv = vals[c];
+                        bi = idxs[c];
+                        bc = c;
+                    }
+                }
+                float sm = simd_max(bv);
+                uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_v[sg] = sm;
+                    sg_i[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float gv = sg_v[0];
+                    uint  gi = sg_i[0];
+                    for (uint s = 1u; s < 8u; ++s) {
+                        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                            gv = sg_v[s];
+                            gi = sg_i[s];
+                        }
+                    }
+                    win_idx_sh = gi;
+                    blk_vals[out_off + k] = gv;
+                    blk_idxs[out_off + k] = gi;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+                    vals[bc] = -INFINITY;
+                    idxs[bc] = 0xFFFFFFFFu;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Fused Stage 2 exact Top-K merge + global `logSumExp` subtraction (`out_logprobs = topK - lse`).
+    private static let topKWithLSEStage2Kernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_topk_lse_s2",
+        inputNames: ["blk_vals", "blk_idxs", "blk_max", "blk_sum"],
+        outputNames: ["out_logprobs", "out_idxs"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint pos  = threadgroup_position_in_grid.y;
+
+            const uint n_blk = uint(blk_max_shape[1]);
+            const device float* rmax = blk_max + size_t(pos) * size_t(n_blk);
+            const device float* rsum = blk_sum + size_t(pos) * size_t(n_blk);
+
+            threadgroup float sg_v[8];
+            threadgroup float sg_s[8];
+            threadgroup uint  sg_i[8];
+            threadgroup uint  win_idx_sh;
+            threadgroup float lse_sh;
+
+            // Global safe logSumExp across all Stage-1 blocks (n_blk <= 256).
+            const float bm = (tid < n_blk) ? rmax[tid] : -INFINITY;
+            const float bs = (tid < n_blk) ? rsum[tid] : 0.0f;
+            float smax = simd_max(bm);
+            if (lane == 0u) sg_v[sg] = smax;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float gmax = sg_v[0];
+            for (uint s = 1u; s < 8u; ++s) gmax = metal::max(gmax, sg_v[s]);
+            const float contrib = (bs > 0.0f && gmax > -INFINITY) ? (bs * metal::exp(bm - gmax)) : 0.0f;
+            float ssum = simd_sum(contrib);
+            if (lane == 0u) sg_s[sg] = ssum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float gsum = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) gsum += sg_s[s];
+                lse_sh = (gsum > 0.0f) ? (gmax + metal::log(gsum)) : gmax;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float lse = lse_sh;
+
+            const uint M = uint(blk_vals_shape[1]);
+            const device float* rv = blk_vals + size_t(pos) * size_t(M);
+            const device uint*  ri = blk_idxs + size_t(pos) * size_t(M);
+
+            float vals[S2_E];
+            uint  idxs[S2_E];
+            for (uint c = 0u; c < uint(S2_E); ++c) {
+                uint j = tid + c * 256u;
+                if (j < M) {
+                    vals[c] = rv[j];
+                    idxs[c] = ri[j];
+                } else {
+                    vals[c] = -INFINITY;
+                    idxs[c] = 0xFFFFFFFFu;
+                }
+            }
+
+            const size_t out_off = size_t(pos) * uint(TOPK);
+            for (uint k = 0u; k < uint(TOPK); ++k) {
+                float bv = vals[0];
+                uint  bi = idxs[0];
+                uint  bc = 0u;
+                for (uint c = 1u; c < uint(S2_E); ++c) {
+                    if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+                        bv = vals[c];
+                        bi = idxs[c];
+                        bc = c;
+                    }
+                }
+                float sm = simd_max(bv);
+                uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_v[sg] = sm;
+                    sg_i[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float gv = sg_v[0];
+                    uint  gi = sg_i[0];
+                    for (uint s = 1u; s < 8u; ++s) {
+                        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                            gv = sg_v[s];
+                            gi = sg_i[s];
+                        }
+                    }
+                    win_idx_sh = gi;
+                    out_logprobs[out_off + k] = gv - lse;
+                    out_idxs[out_off + k] = gi;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+                    vals[bc] = -INFINITY;
+                    idxs[bc] = 0xFFFFFFFFu;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+    #endif
+
     public static func topK(logits: MLXArray, topK: Int) -> (unary: MLXArray, candidates: MLXArray)? {
         #if canImport(Metal)
         guard Device.defaultDevice().deviceType == .gpu,
             logits.ndim == 3, logits.dim(0) == 1,
-            (1 ... 64).contains(topK)
+            (1 ... 64).contains(topK),
+            [.bfloat16, .float16, .float32].contains(logits.dtype)
         else { return nil }
         let p = logits.dim(1)
         let v = logits.dim(2)
         guard p >= 1, v > topK else { return nil }
+        let l2 = logits.reshaped(p, v)
         if topK <= 24 {
             let nBlocks = 256
             guard v <= nBlocks * 256 * 6 else { return nil }
-            let l2 = logits.reshaped(p, v).asType(.float32)
             let s1 = topKStage1Kernel(
                 [l2],
-                template: [("TOPK", topK)],
+                template: [("T", l2.dtype), ("TOPK", topK)],
                 grid: (nBlocks * 256, p, 1),
                 threadGroup: (256, 1, 1),
                 outputShapes: [[p, nBlocks * topK], [p, nBlocks * topK]],
@@ -1053,10 +1267,9 @@ public enum DFlash2Kernels {
         // Stage 2 has M = 64 * topK <= 4096 = 256 * 16 elems/thread.
         let nBlocks = 64
         guard v <= nBlocks * 256 * 16 else { return nil }
-        let l2 = logits.reshaped(p, v).asType(.float32)
         let s1 = topKWideStage1Kernel(
             [l2],
-            template: [("TOPK", topK)],
+            template: [("T", l2.dtype), ("TOPK", topK)],
             grid: (nBlocks * 256, p, 1),
             threadGroup: (256, 1, 1),
             outputShapes: [[p, nBlocks * topK], [p, nBlocks * topK]],
@@ -1069,6 +1282,56 @@ public enum DFlash2Kernels {
             outputShapes: [[p, topK], [p, topK]],
             outputDTypes: [.float32, .uint32])
         return (s2[0].reshaped(1, p, topK), s2[1].reshaped(1, p, topK).asType(.int32))
+        #else
+        return nil
+        #endif
+    }
+
+    /// Fused exact Top-K + full-vocabulary `logSumExp` directly over native `bfloat16`/`float16`/`float32`
+    /// logits (`1 <= topK <= 64`). Replaces `asType(.float32)` + `argPartition` + `takeAlong` + `logSumExp`
+    /// in sampled speculative verification (saving ~2.5-3.5 ms/cycle on 248K-vocab models across M1-M5).
+    public static func topKWithLSE(
+        logits: MLXArray, topK: Int, inverseTemperature: Float
+    ) -> (ids: MLXArray, logprobs: MLXArray)? {
+        #if canImport(Metal)
+        guard RuntimeEnvironment.value("VMLX_DFLASH2_TOPK_LSE") != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            (1 ... 64).contains(topK),
+            [.bfloat16, .float16, .float32].contains(logits.dtype)
+        else { return nil }
+        let v = logits.dim(-1)
+        let rows = logits.size / v
+        guard rows >= 1, v > topK else { return nil }
+        let l2 = logits.reshaped(rows, v)
+        let nBlocks: Int
+        let maxE: Int
+        let s2E: Int
+        if topK <= 24 {
+            nBlocks = 256
+            maxE = 6
+            s2E = topK
+        } else {
+            nBlocks = 64
+            maxE = 16
+            s2E = (nBlocks * topK + 255) / 256
+        }
+        guard v <= nBlocks * 256 * maxE else { return nil }
+        let invT = MLXArray([inverseTemperature])
+        let s1 = topKWithLSEStage1Kernel(
+            [l2, invT],
+            template: [("T", l2.dtype), ("TOPK", topK), ("MAX_E", maxE)],
+            grid: (nBlocks * 256, rows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[rows, nBlocks * topK], [rows, nBlocks * topK], [rows, nBlocks], [rows, nBlocks]],
+            outputDTypes: [.float32, .uint32, .float32, .float32])
+        let s2 = topKWithLSEStage2Kernel(
+            [s1[0], s1[1], s1[2], s1[3]],
+            template: [("TOPK", topK), ("S2_E", s2E)],
+            grid: (256, rows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[rows, topK], [rows, topK]],
+            outputDTypes: [.float32, .uint32])
+        return (ids: s2[1].asType(.int32), logprobs: s2[0])
         #else
         return nil
         #endif
