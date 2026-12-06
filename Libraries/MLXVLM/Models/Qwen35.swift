@@ -1087,6 +1087,132 @@ private func vlmGatedDeltaKernel(
     return (outputs[0], outputs[1])
 }
 
+// MARK: - TG-SRAM tiled GatedDelta prefill kernel (BT = 16, 8.8 KB TG SRAM, M1-M5 safe)
+//
+// Stages 16 timesteps of `q`, `k`, `v`, `g`, `beta` into threadgroup SRAM shared across 8 `dv`
+// simdgroups per threadgroup (`TG = (32, 8, 1)`), cutting redundant `q/k` device loads by 8x,
+// `fast::exp` SFU evaluations by 256x, and coalescing `y` writes into 16-byte `uint4` stores
+// while preserving the exact per-step FP32 recurrence arithmetic of `vlmGatedDeltaKernel`.
+private let vlmGatedDeltaPrefillTiledKernel: MLXFast.MLXFastKernel = {
+    let source = """
+        const uint dk_idx = thread_position_in_threadgroup.x;
+        const uint sg = thread_position_in_threadgroup.y;
+        const uint tid = sg * 32u + dk_idx;
+        const uint dv0 = threadgroup_position_in_grid.y * 8u;
+        const uint dv_idx = dv0 + sg;
+        const uint n = thread_position_in_grid.z;
+        const uint b_idx = n / uint(Hv);
+        const uint hv_idx = n % uint(Hv);
+        const uint hk_idx = hv_idx / uint(Hv / Hk);
+        const int T = T_buf[0];
+
+        const device StT* i_state = state_in + ((size_t)n * size_t(Dv) + size_t(dv_idx)) * 128u;
+        device StT* o_state = state_out + ((size_t)n * size_t(Dv) + size_t(dv_idx)) * 128u;
+
+        float state[4];
+        state[0] = static_cast<float>(i_state[4u * dk_idx + 0u]);
+        state[1] = static_cast<float>(i_state[4u * dk_idx + 1u]);
+        state[2] = static_cast<float>(i_state[4u * dk_idx + 2u]);
+        state[3] = static_cast<float>(i_state[4u * dk_idx + 3u]);
+
+        threadgroup InT q_sh[16][128];
+        threadgroup InT k_sh[16][128];
+        threadgroup InT v_sh[16][8];
+        threadgroup InT y_sh[16][8];
+        threadgroup float g_sh[16];
+        threadgroup float beta_sh[16];
+
+        const int qt0 = int(tid >> 5u);
+        const int qt1 = qt0 + 8;
+        const uint qc = (tid & 31u) * 4u;
+
+        for (int t0 = 0; t0 < T; t0 += 16) {
+          const int t_cnt = min(16, T - t0);
+          if (qt0 < t_cnt) {
+            const size_t qk_off0 = ((size_t(b_idx) * size_t(T) + size_t(t0 + qt0)) * size_t(Hk) + size_t(hk_idx)) * 128u + size_t(qc);
+            *(threadgroup vec<InT, 4>*)(&q_sh[qt0][qc]) = *(const device vec<InT, 4>*)(q + qk_off0);
+            *(threadgroup vec<InT, 4>*)(&k_sh[qt0][qc]) = *(const device vec<InT, 4>*)(k + qk_off0);
+          }
+          if (qt1 < t_cnt) {
+            const size_t qk_off1 = ((size_t(b_idx) * size_t(T) + size_t(t0 + qt1)) * size_t(Hk) + size_t(hk_idx)) * 128u + size_t(qc);
+            *(threadgroup vec<InT, 4>*)(&q_sh[qt1][qc]) = *(const device vec<InT, 4>*)(q + qk_off1);
+            *(threadgroup vec<InT, 4>*)(&k_sh[qt1][qc]) = *(const device vec<InT, 4>*)(k + qk_off1);
+          }
+          if (int(tid) < t_cnt) {
+            const size_t gb_off = (size_t(b_idx) * size_t(T) + size_t(t0 + int(tid))) * size_t(Hv) + size_t(hv_idx);
+            g_sh[tid] = static_cast<float>(g[gb_off]);
+            beta_sh[tid] = 1.0f / (1.0f + metal::fast::exp(-static_cast<float>(b[gb_off])));
+            const size_t v_off = gb_off * size_t(Dv) + size_t(dv0);
+            *(threadgroup uint4*)(&v_sh[tid][0]) = *(const device uint4*)(v + v_off);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          for (int dt = 0; dt < t_cnt; ++dt) {
+            const float g_val = g_sh[dt];
+            const vec<InT, 4> k4 = *(const threadgroup vec<InT, 4>*)(&k_sh[dt][dk_idx * 4u]);
+            const float k0 = float(k4.x), k1 = float(k4.y), k2 = float(k4.z), k3 = float(k4.w);
+            state[0] *= g_val; state[1] *= g_val; state[2] *= g_val; state[3] *= g_val;
+            float kv_mem = state[0] * k0 + state[1] * k1 + state[2] * k2 + state[3] * k3;
+            kv_mem = simd_sum(kv_mem);
+            const float delta = (static_cast<float>(v_sh[dt][sg]) - kv_mem) * beta_sh[dt];
+            const vec<InT, 4> q4 = *(const threadgroup vec<InT, 4>*)(&q_sh[dt][dk_idx * 4u]);
+            state[0] = fma(k0, delta, state[0]);
+            state[1] = fma(k1, delta, state[1]);
+            state[2] = fma(k2, delta, state[2]);
+            state[3] = fma(k3, delta, state[3]);
+            float out = state[0] * float(q4.x) + state[1] * float(q4.y) + state[2] * float(q4.z) + state[3] * float(q4.w);
+            out = simd_sum(out);
+            if (dk_idx == 0u) {
+              y_sh[dt][sg] = static_cast<InT>(out);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (int(tid) < t_cnt) {
+            const size_t y_off = ((size_t(b_idx) * size_t(T) + size_t(t0 + int(tid))) * size_t(Hv) + size_t(hv_idx)) * size_t(Dv) + size_t(dv0);
+            *(device uint4*)(y + y_off) = *(const threadgroup uint4*)(&y_sh[tid][0]);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        o_state[4u * dk_idx + 0u] = static_cast<StT>(state[0]);
+        o_state[4u * dk_idx + 1u] = static_cast<StT>(state[1]);
+        o_state[4u * dk_idx + 2u] = static_cast<StT>(state[2]);
+        o_state[4u * dk_idx + 3u] = static_cast<StT>(state[3]);
+        """
+    // METAL-ONLY: case 2. TG-SRAM tiled GDN prefill kernel; falls back to vlmGatedDeltaKernel.
+    return MLXFast.metalKernel(
+        name: "vlm_gated_delta_prefill_tiled",
+        inputNames: ["q", "k", "v", "g", "b", "state_in", "T_buf"],
+        outputNames: ["y", "state_out"],
+        source: source,
+        ensureRowContiguous: true)
+}()
+
+private func vlmGatedDeltaPrefillTiled(
+    q: MLXArray, k: MLXArray, v: MLXArray,
+    g: MLXArray, b: MLXArray, state: MLXArray
+) -> (MLXArray, MLXArray) {
+    let B = k.dim(0)
+    let T = k.dim(1)
+    let Hk = k.dim(2)
+    let Hv = v.dim(2)
+    let Dv = v.dim(3)
+    let outputs = vlmGatedDeltaPrefillTiledKernel(
+        [q, k, v, g, b, state, MLXArray([Int32(T)])],
+        template: [
+            ("InT", q.dtype),
+            ("StT", state.dtype),
+            ("Dv", Dv),
+            ("Hk", Hk),
+            ("Hv", Hv),
+        ],
+        grid: (32, Dv, B * Hv),
+        threadGroup: (32, 8, 1),
+        outputShapes: [[B, T, Hv, Dv], state.shape],
+        outputDTypes: [q.dtype, state.dtype])
+    return (outputs[0], outputs[1])
+}
+
 // MARK: - Fused MoE router tail (softmax + top-k + normalize, one dispatch)
 //
 // After the router gemv, `routerSelection` ran precise softmax, argPartition (a full GPU merge sort),
@@ -1234,11 +1360,12 @@ enum Qwen35RouterTail {
 // MARK: - DFlash 2 tree GatedDelta
 //
 // One verify window holding a draft TREE: row r continues from its parent's state, not from row
-// r-1. Each thread keeps the state of every row in registers (`states[MAXW][n_per_t]`, Dk/32
-// floats per row) so a child reads its parent's state without touching device memory; only y is
-// written. The per-step arithmetic is the chain kernel's (`makeVLMGatedDeltaKernel`) verbatim, so
-// a chain-shaped tree produces the chain kernel's bits. The committed state is NOT produced here:
-// the commit replays the kept path from the pre-window state with the chain kernel.
+// r-1. Host liveness slot allocation assigns branch points to conflict-free threadgroup SRAM
+// slots (`tg_states[TG_Y][MAX_SLOTS][Dk]`, indexed `[i * 32 + dk_idx]`, <= 16 KB/TG, 0 barriers,
+// 0 device stack spill) while adjacent chain steps (`parent == node - 1`) stay purely in registers.
+// The per-step FP32 arithmetic matches the chain kernel (`makeVLMGatedDeltaKernel`) verbatim.
+// The committed state is NOT produced here: the commit replays the kept path from the pre-window
+// state with the chain kernel.
 private let vlmGatedDeltaTreeKernel: MLXFast.MLXFastKernel = {
     let source = """
         auto n = thread_position_in_grid.z;
@@ -1246,51 +1373,113 @@ private let vlmGatedDeltaTreeKernel: MLXFast.MLXFastKernel = {
         auto hk_idx = hv_idx / (Hv / Hk);
         constexpr int n_per_t = Dk / 32;
         auto dk_idx = thread_position_in_threadgroup.x;
+        auto tg_y = thread_position_in_threadgroup.y;
         auto dv_idx = thread_position_in_grid.y;
+        if (dv_idx >= Dv) return;
         auto i_state = state_in + (hv_idx * Dv + dv_idx) * Dk;
-        float s0[n_per_t];
-        for (int i = 0; i < n_per_t; ++i) {
-          s0[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
-        }
-        float states[MAXW][n_per_t];
+        threadgroup float tg_states[TG_Y][MAX_SLOTS][Dk];
+        float state[n_per_t];
         const int W = rows[0];
         for (int node = 0; node < W; ++node) {
-          const int parent = parents[node];
-          float state[n_per_t];
-          for (int i = 0; i < n_per_t; ++i) state[i] = parent < 0 ? s0[i] : states[parent][i];
+          const int lslot = load_slot[node];
+          if (lslot == -2) {
+            for (int i = 0; i < n_per_t; ++i) {
+              state[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
+            }
+          } else if (lslot >= 0) {
+            for (int i = 0; i < n_per_t; ++i) {
+              state[i] = tg_states[tg_y][lslot][i * 32 + dk_idx];
+            }
+          }
           auto q_ = q + (node * Hk + hk_idx) * Dk;
           auto k_ = k + (node * Hk + hk_idx) * Dk;
           auto v_ = v + (node * Hv + hv_idx) * Dv;
           const float g_ = static_cast<float>(g[node * Hv + hv_idx]);
+          float kv[n_per_t];
           float kv_mem = 0.0f;
           for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
+            kv[i] = static_cast<float>(k_[s_idx]);
             state[i] = state[i] * g_;
-            kv_mem += state[i] * k_[s_idx];
+            kv_mem += state[i] * kv[i];
           }
           kv_mem = simd_sum(kv_mem);
           auto beta_value = 1.0f
               / (1.0f + metal::fast::exp(-static_cast<float>(b[node * Hv + hv_idx])));
-          auto delta = (v_[dv_idx] - kv_mem) * beta_value;
+          auto delta = (static_cast<float>(v_[dv_idx]) - kv_mem) * beta_value;
           float out = 0.0f;
           for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
-            state[i] = state[i] + k_[s_idx] * delta;
-            out += state[i] * q_[s_idx];
+            state[i] = state[i] + kv[i] * delta;
+            out += state[i] * static_cast<float>(q_[s_idx]);
           }
           out = simd_sum(out);
           if (thread_index_in_simdgroup == 0) {
             y[(node * Hv + hv_idx) * Dv + dv_idx] = static_cast<InT>(out);
           }
-          for (int i = 0; i < n_per_t; ++i) states[node][i] = state[i];
+          const int sslot = save_slot[node];
+          if (sslot >= 0) {
+            for (int i = 0; i < n_per_t; ++i) {
+              tg_states[tg_y][sslot][i * 32 + dk_idx] = state[i];
+            }
+          }
         }
     """
     return MLXFast.metalKernel(
-        name: "vlm_gated_delta_tree",
-        inputNames: ["q", "k", "v", "g", "b", "state_in", "parents", "rows"],
+        name: "vlm_gated_delta_tree_sram",
+        inputNames: ["q", "k", "v", "g", "b", "state_in", "load_slot", "save_slot", "rows"],
         outputNames: ["y"],
         source: source)
 }()
+
+/// Host liveness slot allocation for a topological draft tree (`parents[r] < r`):
+/// - Adjacent children (`parents[r] == r - 1`) continue directly in registers (`loadSlot = -1`).
+/// - Only nodes with a non-adjacent child (`c > r + 1`) allocate a slot, released immediately
+///   after their last non-adjacent child loads it. Provably needs at most `floor(W / 2)` slots.
+private func vlmGatedDeltaTreeSlots(parents: [Int]) -> (loadSlot: [Int32], saveSlot: [Int32], maxSlots: Int) {
+    let W = parents.count
+    var lastNonAdjChild = [Int](repeating: -1, count: W)
+    for node in 0 ..< W {
+        let p = parents[node]
+        precondition(p < node, "vlmGatedDeltaTree requires topological parent ordering")
+        if p >= 0 && p != node - 1 {
+            lastNonAdjChild[p] = node
+        }
+    }
+    var freeSlots: [Int] = []
+    var nextSlot = 0
+    var activeSlot = [Int](repeating: -1, count: W)
+    var loadSlot = [Int32](repeating: -2, count: W)
+    var saveSlot = [Int32](repeating: -1, count: W)
+    for node in 0 ..< W {
+        let p = parents[node]
+        if p < 0 {
+            loadSlot[node] = -2
+        } else if p == node - 1 {
+            loadSlot[node] = -1
+        } else {
+            let s = activeSlot[p]
+            precondition(s >= 0)
+            loadSlot[node] = Int32(s)
+            if lastNonAdjChild[p] == node {
+                freeSlots.append(s)
+                activeSlot[p] = -1
+            }
+        }
+        if lastNonAdjChild[node] >= 0 {
+            let s: Int
+            if let reused = freeSlots.popLast() {
+                s = reused
+            } else {
+                s = nextSlot
+                nextSlot += 1
+            }
+            activeSlot[node] = s
+            saveSlot[node] = Int32(s)
+        }
+    }
+    return (loadSlot, saveSlot, Swift.max(1, nextSlot))
+}
 
 /// y `[1, W, Hv, Dv]` for a draft tree (B == 1). `state` `[1, Hv, Dv, Dk]` float32.
 private func vlmGatedDeltaTree(
@@ -1302,16 +1491,23 @@ private func vlmGatedDeltaTree(
     let Dk = k.dim(3)
     let Hv = v.dim(2)
     let Dv = v.dim(3)
-    // Size register storage for the actual tree, including the chooser's
-    // 32-row candidates. Keep the existing specialization for small trees.
     precondition(W > 0 && parents.count == W && Dk % 32 == 0)
+    let plan = vlmGatedDeltaTreeSlots(parents: parents)
+    let slotBucket: Int
+    if plan.maxSlots <= 1 { slotBucket = 1 }
+    else if plan.maxSlots <= 4 { slotBucket = 4 }
+    else if plan.maxSlots <= 8 { slotBucket = 8 }
+    else { slotBucket = Swift.max(16, plan.maxSlots) }
+    let tgY = [4, 2, 1].first { Dv % $0 == 0 && $0 * slotBucket * Dk * 4 <= 16_384 } ?? 1
+    precondition(tgY * slotBucket * Dk * 4 <= 32_768)
     let outputs = vlmGatedDeltaTreeKernel(
-        [q, k, v, g, b, state, MLXArray(parents.map(Int32.init)), MLXArray([Int32(W)])],
+        [q, k, v, g, b, state, MLXArray(plan.loadSlot), MLXArray(plan.saveSlot), MLXArray([Int32(W)])],
         template: [
-            ("InT", q.dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv), ("MAXW", Swift.max(16, W)),
+            ("InT", q.dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv),
+            ("TG_Y", tgY), ("MAX_SLOTS", slotBucket),
         ],
         grid: (32, Dv, Hv),
-        threadGroup: (32, 4, 1),
+        threadGroup: (32, tgY, 1),
         outputShapes: [[1, W, Hv, Dv]],
         outputDTypes: [q.dtype])
     return outputs[0]
@@ -1645,6 +1841,16 @@ private func gatedDeltaUpdate(
     let selectedKernel = manager.kernel(
         hasMask: mask != nil,
         roundStateEachStep: roundStateEachStep)
+    #if canImport(Metal)
+    if mask == nil, !roundStateEachStep, !CompiledDecodeTrace.isActive,
+        Device.defaultDevice().deviceType == .gpu,
+        T >= 32, Dk == 128, Dv % 8 == 0,
+        (q.dtype == .bfloat16 || q.dtype == .float16),
+        RuntimeEnvironment.value("VMLX_GDN_PREFILL_TILED") != "0"
+    {
+        return vlmGatedDeltaPrefillTiled(q: q, k: k, v: v, g: g, b: b, state: state)
+    }
+    #endif
     if selectedKernel != nil && Dk >= 32 && Dk % 32 == 0 {
         return vlmGatedDeltaKernel(
             q: q, k: k, v: v, g: g, b: b, state: state, mask: mask,
@@ -4570,6 +4776,14 @@ enum Qwen35Language {
                 {
                     routed = nil
                     eagerCombined = combined
+                } else if !FlashVerificationScope.usesRowExactVerification(
+                    inputShape: x.shape, site: "moe"),
+                    !Qwen4ExpRowExactCapture.enabled,
+                    let fastCombined = affine.callReduced(
+                        x, indices: inds, scores: scores)
+                {
+                    routed = nil
+                    eagerCombined = fastCombined
                 } else {
                     routed = affine(x, inds)
                     eagerCombined = nil
@@ -6950,6 +7164,17 @@ enum Qwen35CausalPrefillMask {
         let serial = vlmGatedDeltaKernel(
             q: q, k: k, v: v, g: g, b: b, state: state, mask: nil, roundStateEachStep: false)
         return (chunked, serial)
+    }
+
+    /// Test hook verifying TG-SRAM tiled GDN prefill parity against `vlmGatedDeltaKernel`.
+    static func testCompareGDNPrefillTiled(
+        q: MLXArray, k: MLXArray, v: MLXArray,
+        g: MLXArray, b: MLXArray, state: MLXArray
+    ) -> (tiled: (MLXArray, MLXArray), serial: (MLXArray, MLXArray)) {
+        let tiled = vlmGatedDeltaPrefillTiled(q: q, k: k, v: v, g: g, b: b, state: state)
+        let serial = vlmGatedDeltaKernel(
+            q: q, k: k, v: v, g: g, b: b, state: state, mask: nil, roundStateEachStep: false)
+        return (tiled, serial)
     }
 }
 

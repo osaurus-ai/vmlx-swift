@@ -333,6 +333,10 @@ public func loadWeights(
     jangConfig: JangConfig? = nil,
     loadPreservedMTP: Bool = false
 ) throws {
+    // Register universal mixed bf16 x f16-scales multi-row/prefill NAX hook once per process
+    // so every model family (dense, MoE, hybrid, VL, 1B-125B) benefits with zero RAM overhead.
+    PrefillQMMNAX.installQuantizedLinearHook()
+
     // load the weights and collect metadata from the first safetensor file
     var weights = [String: MLXArray]()
     var metadata = [String: String]()

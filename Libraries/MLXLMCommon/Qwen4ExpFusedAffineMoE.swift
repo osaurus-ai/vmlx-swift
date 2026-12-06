@@ -89,6 +89,15 @@ public enum Qwen4ExpFusedAffineMoE {
         return 4
     }()
 
+    private static let ornith35SwitchGLUMinRows: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_ORNITH35_SWITCHGLU_MIN_ROWS"),
+            let value = Int(raw), value >= 2
+        {
+            return value
+        }
+        return 4
+    }()
+
     private static let enabled: Bool = {
         let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE") ?? "1"
         return raw != "0" && raw.lowercased() != "false"
@@ -146,10 +155,23 @@ public enum Qwen4ExpFusedAffineMoE {
               uint xbase = pack_idx * G_VALUES_PER_PACK;
               float qsg = 0.0f;
               float xs = 0.0f;
-              for (uint j = 0; j < G_VALUES_PER_PACK; ++j) {
-                float xv = float(x[row * INPUT_DIM + xbase + j]);
-                xs += xv;
-                qsg += xv * float((gwrd >> (G_BITS * j)) & G_CODE_MASK);
+              if (G_BITS == 4 && sizeof(T) == 2) {
+                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase);
+                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase + 4u);
+                const float f0 = float(x0.x), f1 = float(x0.y), f2 = float(x0.z), f3 = float(x0.w);
+                const float f4 = float(x1.x), f5 = float(x1.y), f6 = float(x1.z), f7 = float(x1.w);
+                xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                const uint w32 = uint(gwrd);
+                qsg = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                      fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                      fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                      fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+              } else {
+                for (uint j = 0; j < G_VALUES_PER_PACK; ++j) {
+                  float xv = float(x[row * INPUT_DIM + xbase + j]);
+                  xs += xv;
+                  qsg += xv * float((gwrd >> (G_BITS * j)) & G_CODE_MASK);
+                }
               }
               gacc += gsc * qsg + gbi * xs;
             }
@@ -170,10 +192,23 @@ public enum Qwen4ExpFusedAffineMoE {
               uint xbase = pack_idx * U_VALUES_PER_PACK;
               float qsu = 0.0f;
               float xs = 0.0f;
-              for (uint j = 0; j < U_VALUES_PER_PACK; ++j) {
-                float xv = float(x[row * INPUT_DIM + xbase + j]);
-                xs += xv;
-                qsu += xv * float((uwrd >> (U_BITS * j)) & U_CODE_MASK);
+              if (U_BITS == 4 && sizeof(T) == 2) {
+                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase);
+                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase + 4u);
+                const float f0 = float(x0.x), f1 = float(x0.y), f2 = float(x0.z), f3 = float(x0.w);
+                const float f4 = float(x1.x), f5 = float(x1.y), f6 = float(x1.z), f7 = float(x1.w);
+                xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                const uint w32 = uint(uwrd);
+                qsu = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                      fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                      fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                      fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+              } else {
+                for (uint j = 0; j < U_VALUES_PER_PACK; ++j) {
+                  float xv = float(x[row * INPUT_DIM + xbase + j]);
+                  xs += xv;
+                  qsu += xv * float((uwrd >> (U_BITS * j)) & U_CODE_MASK);
+                }
               }
               uacc += usc * qsu + ubi * xs;
             }
@@ -250,10 +285,23 @@ public enum Qwen4ExpFusedAffineMoE {
                     + pack_idx * VALUES_PER_PACK;
                 float qs = 0.0f;
                 float xs = 0.0f;
-                for (uint j = 0; j < VALUES_PER_PACK; ++j) {
-                  float av = float(act[abase + j]);
-                  xs += av;
-                  qs += av * float((wrd >> (BITS * j)) & CODE_MASK);
+                if (BITS == 4 && sizeof(T) == 2) {
+                  const vec<T, 4> a0 = *reinterpret_cast<const device vec<T, 4>*>(act + abase);
+                  const vec<T, 4> a1 = *reinterpret_cast<const device vec<T, 4>*>(act + abase + 4u);
+                  const float f0 = float(a0.x), f1 = float(a0.y), f2 = float(a0.z), f3 = float(a0.w);
+                  const float f4 = float(a1.x), f5 = float(a1.y), f6 = float(a1.z), f7 = float(a1.w);
+                  xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                  const uint w32 = uint(wrd);
+                  qs = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                       fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                       fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                       fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+                } else {
+                  for (uint j = 0; j < VALUES_PER_PACK; ++j) {
+                    float av = float(act[abase + j]);
+                    xs += av;
+                    qs += av * float((wrd >> (BITS * j)) & CODE_MASK);
+                  }
                 }
                 acc += sc * qs + bi * xs;
               }
@@ -444,6 +492,15 @@ public enum Qwen4ExpFusedAffineMoE {
                 Array(scores.shape.dropLast()) == leadingShape
             else {
                 reportInvocationRejection(input: input, indices: indices, scores: scores)
+                return nil
+            }
+
+            if (isSpeculativeDFlash2 || isBatchedDecode),
+                shape == ornith35Shape,
+                rows >= ornith35SwitchGLUMinRows,
+                RuntimeEnvironment.value("VMLX_QWEN4_GROUPED_AFFINE_MOE") != "1",
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe")
+            {
                 return nil
             }
 

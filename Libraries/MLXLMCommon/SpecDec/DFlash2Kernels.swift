@@ -1527,6 +1527,130 @@ public enum DFlash2Kernels {
         header: metalHeader,
         ensureRowContiguous: true)
 
+    /// Single-row GPU penalty application supporting up to 32 additional lazy GPU tokens
+    /// (`extra_tokens[0..<extra_len]`) emitted earlier in a pipelined AR burst with zero host sync.
+    private static let applyStepPenaltiesKernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_apply_step_penalties",
+        inputNames: [
+            "logits", "presence_mask", "rep_window", "extra_tokens", "pen_params", "meta",
+        ],
+        outputNames: ["out"],
+        source: """
+            const uint v = thread_position_in_grid.x;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint V = uint(meta[2]);
+            const int extra_len = meta[3];
+
+            threadgroup int extra_sh[32];
+            threadgroup int rep_toks[256];
+            threadgroup int rep_count_sh;
+
+            if (tid == 0u) {
+                const int el = extra_len < 32 ? extra_len : 32;
+                for (int i = 0; i < el; ++i) {
+                    extra_sh[i] = extra_tokens[i];
+                }
+                if (HAS_REP) {
+                    const int rep_cap = meta[0];
+                    const int rep_len = meta[1];
+                    int drop = rep_len + el - rep_cap;
+                    if (drop < 0) drop = 0;
+                    int cnt = 0;
+                    for (int i = drop; i < rep_len && cnt < 256; ++i) {
+                        rep_toks[cnt++] = rep_window[i];
+                    }
+                    int start_e = (el > rep_cap) ? (el - rep_cap) : 0;
+                    for (int i = start_e; i < el && cnt < 256; ++i) {
+                        rep_toks[cnt++] = extra_sh[i];
+                    }
+                    rep_count_sh = cnt;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (v >= V) return;
+            float val = float(logits[v]);
+            if (HAS_REP) {
+                const int rep_count = rep_count_sh;
+                bool in_rep = false;
+                for (int i = 0; i < rep_count; ++i) {
+                    if (rep_toks[i] == int(v)) { in_rep = true; break; }
+                }
+                if (in_rep) {
+                    const float rp = float(T(pen_params[1]));
+                    val = float(T((val < 0.0f) ? (val * rp) : (val / rp)));
+                }
+            }
+            if (HAS_PRESENCE) {
+                bool in_pres = (presence_mask[v] != 0u);
+                if (!in_pres) {
+                    const int el = extra_len < 32 ? extra_len : 32;
+                    for (int i = 0; i < el; ++i) {
+                        if (extra_sh[i] == int(v)) { in_pres = true; break; }
+                    }
+                }
+                if (in_pres) {
+                    val -= pen_params[0];
+                }
+            }
+            out[v] = val;
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Single-dispatch lossless draft-logit penalty alignment: applies committed `presence_penalty`
+    /// and `repetition_penalty` to `[P, V_draft]` drafter logits (mapping active-vocab subset columns
+    /// back to real token IDs when `prefixCount > 0`) so the drafter proposes from the same penalized
+    /// support the target verifies against.
+    private static let applyDraftPenaltiesKernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_apply_draft_penalties",
+        inputNames: ["logits", "presence_mask", "rep_window", "pen_params", "meta"],
+        outputNames: ["out"],
+        source: """
+            const uint col = thread_position_in_grid.x;
+            const uint r = thread_position_in_grid.y;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint V_draft = uint(meta[0]);
+            const uint prefix_cnt = uint(meta[1]);
+            const uint suffix_start = uint(meta[2]);
+            const uint full_v = uint(meta[3]);
+            const int rep_len = meta[4];
+
+            threadgroup int rep_toks[256];
+            if (HAS_REP && tid == 0u) {
+                const int cnt = rep_len < 256 ? rep_len : 256;
+                for (int i = 0; i < cnt; ++i) {
+                    rep_toks[i] = rep_window[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (col >= V_draft) return;
+            const uint tok = (prefix_cnt > 0u && col >= prefix_cnt)
+                ? (suffix_start + (col - prefix_cnt))
+                : col;
+            float val = float(logits[size_t(r) * size_t(V_draft) + size_t(col)]);
+            if (HAS_REP && tok < full_v) {
+                const int cnt = rep_len < 256 ? rep_len : 256;
+                bool in_rep = false;
+                for (int i = 0; i < cnt; ++i) {
+                    if (rep_toks[i] == int(tok)) { in_rep = true; break; }
+                }
+                if (in_rep) {
+                    const float rp = pen_params[1];
+                    val = (val < 0.0f) ? (val * rp) : (val / rp);
+                }
+            }
+            if (HAS_PRESENCE && tok < full_v) {
+                if (presence_mask[tok] != 0u) {
+                    val -= pen_params[0];
+                }
+            }
+            out[size_t(r) * size_t(V_draft) + size_t(col)] = T(val);
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
     /// Wave 9B zero-copy circular-ring + transient-block single-pass attention (`numSplits == 1`).
     /// Eliminates `RotatingKVCache.temporallyOrderedKV()`, `concatenated([keys, propKeys])`, and
     /// `[L, ctxLen + L]` Bool mask materialization across every DFlash2/dSpark drafter layer on
@@ -2139,5 +2263,106 @@ public enum DFlash2Kernels {
             rows.append(row.reshaped(1, 1, v))
         }
         return concatenated(rows, axis: 1)
+    }
+
+    /// Losslessly aligns drafter logits `[1, P, V_draft]` with committed `presence_penalty` and
+    /// `repetition_penalty` before candidate selection. Never alters target verify distributions.
+    static func applyDraftPenalties(
+        logits: MLXArray,
+        presenceMask: MLXArray?,
+        repWindow: [Int32],
+        repWindowCapacity: Int,
+        presencePenalty: Float,
+        repetitionPenalty: Float,
+        activeVocabSplit: (prefixCount: Int, suffixStart: Int)?
+    ) -> MLXArray {
+        let hasPresence = presencePenalty != 0 && presenceMask != nil
+        let hasRep = repetitionPenalty > 0 && repetitionPenalty != 1.0 && repWindowCapacity > 0 && !repWindow.isEmpty
+        guard hasPresence || hasRep, logits.ndim == 3, logits.dim(0) == 1 else { return logits }
+        let p = logits.dim(1)
+        let vDraft = logits.dim(2)
+        guard p >= 1, vDraft >= 1, repWindowCapacity <= 256 else { return logits }
+
+        #if canImport(Metal)
+        if Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16, .float32].contains(logits.dtype)
+        {
+            let presBuf = presenceMask ?? MLXArray([UInt8(0)])
+            let fullV = presenceMask?.size ?? (activeVocabSplit.map { $0.suffixStart + (vDraft - $0.prefixCount) } ?? vDraft)
+            let repLen = hasRep ? Swift.min(repWindow.count, repWindowCapacity) : 0
+            let repSlice = repLen > 0 ? Array(repWindow.suffix(repLen)) : [Int32(0)]
+            let repBuf = MLXArray(repSlice)
+            let penParams = MLXArray([presencePenalty, repetitionPenalty])
+            let prefixCnt = activeVocabSplit?.prefixCount ?? 0
+            let suffixStart = activeVocabSplit?.suffixStart ?? 0
+            let meta = MLXArray([Int32(vDraft), Int32(prefixCnt), Int32(suffixStart), Int32(fullV), Int32(repLen)])
+            let gridX = ((vDraft + 255) / 256) * 256
+            let out = applyDraftPenaltiesKernel(
+                [logits.reshaped(p, vDraft), presBuf, repBuf, penParams, meta],
+                template: [
+                    ("T", logits.dtype),
+                    ("HAS_PRESENCE", hasPresence),
+                    ("HAS_REP", hasRep),
+                ],
+                grid: (gridX, p, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[p, vDraft]],
+                outputDTypes: [logits.dtype])[0]
+            return out.reshaped(1, p, vDraft)
+        }
+        #endif
+        return logits
+    }
+
+    /// Losslessly applies `presence_penalty` and `repetition_penalty` to single-row `[1, 1, V]`
+    /// AR burst logits with `extraTokens` (the `0...32` lazy GPU tokens already sampled in this
+    /// burst) without reading any token back to the host. Bit-identical to `applyPenalties`.
+    static func applyStepPenalties(
+        logits: MLXArray,
+        presenceMask: MLXArray?,
+        repWindow: [Int32],
+        repWindowCapacity: Int,
+        extraTokens: MLXArray?,
+        extraCount: Int,
+        presencePenalty: Float,
+        repetitionPenalty: Float
+    ) -> MLXArray {
+        let hasPresence = presencePenalty != 0 && presenceMask != nil
+        let hasRep = repetitionPenalty > 0 && repetitionPenalty != 1.0 && repWindowCapacity > 0
+        guard hasPresence || hasRep, logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) == 1 else {
+            return logits
+        }
+        let v = logits.dim(2)
+        guard extraCount >= 0, extraCount <= 32, repWindowCapacity <= 256 else { return logits }
+
+        #if canImport(Metal)
+        if Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16, .float32].contains(logits.dtype)
+        {
+            let presBuf = presenceMask ?? MLXArray([UInt8(0)])
+            let repLen = hasRep ? Swift.min(repWindow.count, repWindowCapacity) : 0
+            let repSlice = repLen > 0 ? Array(repWindow.suffix(repLen)) : [Int32(0)]
+            let repBuf = MLXArray(repSlice)
+            let extraBuf = (extraCount > 0 && extraTokens != nil)
+                ? extraTokens!.reshaped(extraCount).asType(.int32)
+                : MLXArray([Int32(0)])
+            let penParams = MLXArray([presencePenalty, repetitionPenalty])
+            let meta = MLXArray([Int32(repWindowCapacity), Int32(repLen), Int32(v), Int32(extraCount)])
+            let gridX = ((v + 255) / 256) * 256
+            let out = applyStepPenaltiesKernel(
+                [logits.reshaped(v), presBuf, repBuf, extraBuf, penParams, meta],
+                template: [
+                    ("T", logits.dtype),
+                    ("HAS_PRESENCE", hasPresence),
+                    ("HAS_REP", hasRep),
+                ],
+                grid: (gridX, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[v]],
+                outputDTypes: [.float32])[0]
+            return out.reshaped(1, 1, v)
+        }
+        #endif
+        return logits
     }
 }

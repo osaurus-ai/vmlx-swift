@@ -23,8 +23,27 @@ enum Qwen4ExpQSA {
         RuntimeEnvironment.value("VMLX_QSA_FUSED_SCORE") != "0"
     static let sparsePrefillEnabled =
         RuntimeEnvironment.value("VMLX_QSA_SPARSE_PREFILL") != "0"
-    static let sparsePrefillMinCtx: Int =
-        RuntimeEnvironment.value("VMLX_QSA_SPARSE_PREFILL_MIN_CTX").flatMap(Int.init) ?? 16_384
+    static let sparsePrefillMinCtx: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QSA_SPARSE_PREFILL_MIN_CTX"),
+            let v = Int(raw)
+        {
+            return v
+        }
+        return LaneQMM.available() ? 4096 : 16_384
+    }()
+
+    /// Packed macro-batch sparse QSA prefill metadata for `MultiRowDecodeAttention.attendSparseQSAPrefill`.
+    struct PackedPrefillTiles {
+        let activeBlocks: MLXArray
+        let activeVis: MLXArray
+        let tailVis: MLXArray
+        let tileMeta: MLXArray
+        let activeCap: Int
+        let maxTailLen: Int
+        let ratio: Int
+        let numTiles: Int
+        let tileRows: Int
+    }
 
     /// Result of QSA sparse selection for attention.
     /// - `indices`: compact `[K_sel]` Int32 token indices for `S == 1, B == 1`
@@ -286,6 +305,171 @@ enum Qwen4ExpQSA {
             """,
         ensureRowContiguous: true)
 
+    /// Multi-tile (256 threads x `numTiles`) exact active-block compaction + tail visibility builder
+    /// for macro-batched QSA sparse prefill (`BQ = 16` rows per tile). Eliminates per-16-row host
+    /// launch loops while matching `packActiveKernel` / `selectedTokenMask` bit-for-bit.
+    private static let packPrefillTilesKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_prefill_pack_tiles",
+        inputNames: ["selected", "limits"],
+        outputNames: ["active_blocks", "active_vis", "tail_vis", "tile_meta", "block_vis"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = tid / 32u;
+            const uint tile = threadgroup_position_in_grid.y;
+
+            const int macro_past = limits[0];
+            const int M = limits[1];
+            const int block_top_k = limits[2];
+            const int ratio = limits[3];
+            const int active_cap = limits[4];
+            const int max_tail_len = limits[5];
+            const int max_complete_all = limits[6];
+            const int tile_rows = limits[7];
+
+            const int r0 = int(tile) * tile_rows;
+            const int W_t = min(tile_rows, M - r0);
+            const int tile_past = macro_past + r0;
+            const int committed_blocks = tile_past / ratio;
+            const int max_complete = (tile_past + W_t) / ratio;
+            const int tail_start = committed_blocks * ratio;
+            const int tail_len = (tile_past + W_t) - tail_start;
+
+            uint dense_mask = 0u;
+            for (int r = 0; r < W_t; ++r) {
+                const int cb_r = (tile_past + r + 1) / ratio;
+                if (cb_r <= block_top_k) {
+                    dense_mask |= (1u << uint(r));
+                }
+            }
+
+            const size_t sel_base = size_t(r0) * size_t(block_top_k);
+            const int total_sel = W_t * block_top_k;
+            device uint* bvis_row = block_vis + size_t(tile) * size_t(max_complete_all);
+            device atomic_uint* atomic_vis = (device atomic_uint*)bvis_row;
+            device int* ab_out = active_blocks + size_t(tile) * size_t(active_cap);
+            device uint* av_out = active_vis + size_t(tile) * size_t(active_cap);
+            device uint* tv_out = tail_vis + size_t(tile) * size_t(max_tail_len);
+
+            threadgroup uint sg_counts[8];
+            threadgroup uint sg_offsets[8];
+            int out_count = 0;
+
+            if (dense_mask == 0u) {
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const int b = selected[sel_base + size_t(idx)];
+                    if (b >= 0 && b < max_complete) {
+                        bvis_row[b] = 0u;
+                    }
+                }
+                for (int b = committed_blocks + int(tid); b < max_complete; b += 256) {
+                    bvis_row[b] = 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const uint r = uint(idx / block_top_k);
+                    const int b = selected[sel_base + size_t(idx)];
+                    if (b >= 0 && b < max_complete) {
+                        atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int base = 0; base < total_sel; base += 256) {
+                    const int idx = base + int(tid);
+                    const int b = (idx < total_sel) ? selected[sel_base + size_t(idx)] : -1;
+                    const uint v = (b >= 0 && b < committed_blocks)
+                        ? atomic_exchange_explicit(atomic_vis + b, 0u, memory_order_relaxed)
+                        : 0u;
+                    const uint nz = (v != 0u) ? 1u : 0u;
+                    const uint in_sg = simd_prefix_exclusive_sum(nz);
+                    const uint sg_tot = simd_sum(nz);
+                    if (lane == 0u) sg_counts[sg] = sg_tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint acc = 0u;
+                        for (uint s = 0u; s < 8u; ++s) {
+                            sg_offsets[s] = acc;
+                            acc += sg_counts[s];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (nz != 0u) {
+                        const int dst = out_count + int(sg_offsets[sg] + in_sg);
+                        ab_out[dst] = b;
+                        av_out[dst] = v;
+                    }
+                    out_count += int(sg_offsets[7] + sg_counts[7]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            } else {
+                for (int b = int(tid); b < max_complete; b += 256) {
+                    bvis_row[b] = (b < committed_blocks) ? dense_mask : 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int idx = int(tid); idx < total_sel; idx += 256) {
+                    const uint r = uint(idx / block_top_k);
+                    if (((dense_mask >> r) & 1u) != 0u) continue;
+                    const int b = selected[sel_base + size_t(idx)];
+                    if (b >= 0 && b < max_complete) {
+                        atomic_fetch_or_explicit(atomic_vis + b, 1u << r, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+
+                for (int base = 0; base < committed_blocks; base += 256) {
+                    const int b = base + int(tid);
+                    const uint v = (b < committed_blocks) ? bvis_row[b] : 0u;
+                    const uint nz = (v != 0u) ? 1u : 0u;
+                    const uint in_sg = simd_prefix_exclusive_sum(nz);
+                    const uint sg_tot = simd_sum(nz);
+                    if (lane == 0u) sg_counts[sg] = sg_tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint acc = 0u;
+                        for (uint s = 0u; s < 8u; ++s) {
+                            sg_offsets[s] = acc;
+                            acc += sg_counts[s];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (nz != 0u) {
+                        const int dst = out_count + int(sg_offsets[sg] + in_sg);
+                        ab_out[dst] = b;
+                        av_out[dst] = v;
+                    }
+                    out_count += int(sg_offsets[7] + sg_counts[7]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (tid == 0u) {
+                tile_meta[size_t(tile) * 4u + 0u] = out_count;
+                tile_meta[size_t(tile) * 4u + 1u] = tail_start;
+                tile_meta[size_t(tile) * 4u + 2u] = tail_len;
+                tile_meta[size_t(tile) * 4u + 3u] = W_t;
+            }
+
+            for (int k = int(tid); k < tail_len; k += 256) {
+                const int pos = tail_start + k;
+                const int blk = pos / ratio;
+                const uint blk_sel = (blk < max_complete) ? bvis_row[blk] : 0u;
+                uint mask = 0u;
+                for (int r = 0; r < W_t; ++r) {
+                    if (pos > tile_past + r) continue;
+                    const int cb_r = (tile_past + r + 1) / ratio;
+                    if (cb_r <= block_top_k || blk >= cb_r || (((blk_sel >> uint(r)) & 1u) != 0u)) {
+                        mask |= (1u << uint(r));
+                    }
+                }
+                tv_out[k] = mask;
+            }
+            """,
+        header: "#include <metal_atomic>\n",
+        ensureRowContiguous: true)
+
     /// Pure Metal 3 fused QSA indexer scorer: computes
     /// `scores[b, s, blk] = sum_h max(0, <q[b, h, s], k[b, 0, blk]>) / sqrt(D)`
     /// (with optional inline causal block mask `blk >= row_complete[s] -> -inf`) in ONE dispatch.
@@ -408,6 +592,270 @@ enum Qwen4ExpQSA {
         RuntimeDiagnostics.write(Data(
             "[Qwen4Exp] qsa_decode_mask=active score_math=unchanged selection=unchanged\n".utf8))
     }()
+
+    /// Metal 4 NAX fused QSA prefill indexer scorer: computes
+    /// `scores[m, blk] = half(min(65504, sum_h ReLU(<q[0, h, m], k[0, 0, blk]>) / sqrt(D)))`
+    /// with inline causal block masking (`blk >= row_complete[m] -> -inf`) directly into a
+    /// compact `[M, N_blk]` `float16` buffer (eliminating `[H_idx, M, N_blk]` FP32 temporaries).
+    private static let fusedScorePrefillNAXKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_prefill_score_nax_f16",
+        inputNames: ["q", "k", "row_complete", "meta"],
+        outputNames: ["scores"],
+        source: """
+            constexpr int K_PAD = D + 8;
+            constexpr int DC8 = D / 8;
+            constexpr int D_CHUNKS = D / 64;
+            const int H_idx = meta[0];
+            const int M = meta[1];
+            const int N_blk = meta[2];
+            const float inv_sqrt_d = as_type<float>(meta[3]);
+
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            const uint tid = uint(sg) * 32u + uint(lane);
+            const short qid = lane >> 2;
+            const short fm = (qid & 4) | ((lane >> 1) & 3);
+            const short fn = ((qid & 2) | (lane & 1)) * 4;
+
+            const int b0 = int(threadgroup_position_in_grid.x) * 64;
+            const int m0 = int(threadgroup_position_in_grid.y) * 64;
+            const int rb = m0 + int(sg) * 16;
+            const int rows_avail = M - rb;
+
+            threadgroup bfloat K_sh[64 * K_PAD];
+            const device ushort* kw = (const device ushort*)k;
+            threadgroup ushort* k_u16 = (threadgroup ushort*)K_sh;
+            for (int w = int(tid); w < 64 * DC8; w += 128) {
+                const int kr = w / DC8;
+                const int c8 = (w % DC8) * 8;
+                const int blk = b0 + kr;
+                if (blk < N_blk) {
+                    *(threadgroup uint4*)(k_u16 + kr * K_PAD + c8) =
+                        *(const device uint4*)(kw + (size_t)blk * D + c8);
+                } else {
+                    *(threadgroup uint4*)(k_u16 + kr * K_PAD + c8) = uint4(0u);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (rows_avail <= 0) return;
+
+            constexpr auto desc = matmul2d_descriptor(
+                16, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> op;
+            tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+                K_sh, dextents<int32_t, 2>(K_PAD, 64));
+
+            const int safe_rows = min(16, rows_avail);
+            const size_t q_hstride = (size_t)M * (size_t)D;
+
+            float acc[32];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+            for (int h = 0; h < H_idx; ++h) {
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(
+                    (device bfloat*)q + (size_t)h * q_hstride + (size_t)rb * (size_t)D,
+                    dextents<int32_t, 2>(D, safe_rows));
+                auto q0 = tQ.slice(0, 0);
+                auto k0 = tK.slice(0, 0);
+                auto P = op.template get_destination_cooperative_tensor<
+                    decltype(q0), decltype(k0), float>();
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 32; ++i) P[i] = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < D_CHUNKS; ++c) {
+                    auto qc = tQ.slice(c * 64, 0);
+                    auto kc = tK.slice(c * 64, 0);
+                    op.run(qc, kc, P);
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 32; ++i) acc[i] += max(0.0f, P[i]);
+            }
+
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 2; ++r) {
+                const int m = rb + fm + 8 * r;
+                if (m < M) {
+                    const int lim = row_complete[m];
+                    const size_t srow = (size_t)m * (size_t)N_blk;
+                    #pragma clang loop unroll(full)
+                    for (int f = 0; f < 4; ++f) {
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            const int blk = b0 + f * 16 + fn + j;
+                            if (blk < N_blk) {
+                                const float v = (blk < lim)
+                                    ? min(65504.0f, acc[f * 8 + r * 4 + j] * inv_sqrt_d)
+                                    : -INFINITY;
+                                scores[srow + (size_t)blk] = half(v);
+                            }
+                        }
+                    }
+                }
+            }
+            """,
+        header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n",
+        ensureRowContiguous: true)
+
+    /// Exact O(N_blk) 2-pass L1-resident radix histogram top-K selector over non-negative `float16`
+    /// QSA indexer scores `[M, N_blk]`. One 256-thread TG per query row, eliminating O(N log N)
+    /// `argPartition` sorting at 8K-1M context lengths.
+    private static let radixTopKPrefillKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_prefill_radix_topk_f16",
+        inputNames: ["scores", "row_complete", "meta"],
+        outputNames: ["selected"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const int m = int(threadgroup_position_in_grid.y);
+            const int M = meta[0];
+            const int N_blk = meta[1];
+            const int K = meta[2];
+            if (m >= M) return;
+
+            const int lim = min(N_blk, row_complete[m]);
+            device int* out_row = selected + (size_t)m * (size_t)K;
+            if (lim <= K) {
+                for (int i = int(tid); i < K; i += 256) {
+                    out_row[i] = (i < lim) ? i : 0;
+                }
+                return;
+            }
+
+            const device half* srow = scores + (size_t)m * (size_t)N_blk;
+            threadgroup uint hist_raw[256];
+            threadgroup atomic_uint* hist = (threadgroup atomic_uint*)hist_raw;
+            threadgroup uint smeta[6];  // 0:T_hi, 1:rem_hi, 2:T_key, 3:ties_needed, 4:out_pos, 5:tie_cnt
+
+            // Pass 1: 128-bin coarse histogram over high byte of non-negative float16 key
+            if (tid < 128u) hist_raw[tid] = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int b = int(tid); b < lim; b += 256) {
+                const ushort raw = as_type<ushort>(srow[b]);
+                const ushort key = ((raw & 0x8000u) != 0u || (raw & 0x7C00u) == 0x7C00u) ? 0u : raw;
+                atomic_fetch_add_explicit(hist + (key >> 8), 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                uint acc = 0u;
+                uint t_hi = 0u;
+                uint above_hi = 0u;
+                for (int hi = 127; hi >= 0; --hi) {
+                    const uint c = hist_raw[hi];
+                    if (acc + c >= uint(K)) {
+                        t_hi = uint(hi);
+                        above_hi = acc;
+                        break;
+                    }
+                    acc += c;
+                }
+                smeta[0] = t_hi;
+                smeta[1] = uint(K) - above_hi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Pass 2: 256-bin fine histogram over low byte inside bucket T_hi
+            const uint T_hi = smeta[0];
+            hist_raw[tid] = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int b = int(tid); b < lim; b += 256) {
+                const ushort raw = as_type<ushort>(srow[b]);
+                const ushort key = ((raw & 0x8000u) != 0u || (raw & 0x7C00u) == 0x7C00u) ? 0u : raw;
+                if (uint(key >> 8) == T_hi) {
+                    atomic_fetch_add_explicit(hist + (key & 0xFFu), 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                const uint rem_hi = smeta[1];
+                uint acc2 = 0u;
+                uint t_lo = 0u;
+                uint above_lo = 0u;
+                for (int lo = 255; lo >= 0; --lo) {
+                    const uint c = hist_raw[lo];
+                    if (acc2 + c >= rem_hi) {
+                        t_lo = uint(lo);
+                        above_lo = acc2;
+                        break;
+                    }
+                    acc2 += c;
+                }
+                smeta[2] = (T_hi << 8) | t_lo;
+                smeta[3] = rem_hi - above_lo;
+                smeta[4] = 0u;
+                smeta[5] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Pass 3: deterministic zero-atomic ascending-index emission via simd_prefix_exclusive_sum.
+            // Under ReLU indexers, many trailing blocks tie at exact score 0.0; ascending-index
+            // selection guarantees bitwise-identical top-K results across runs without atomic races.
+            const uint T_key = smeta[2];
+            const uint ties_needed = smeta[3];
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            threadgroup uint sg_gt[8];
+            threadgroup uint sg_eq[8];
+            threadgroup uint sg_gt_off[8];
+            threadgroup uint sg_eq_off[8];
+            uint out_pos = 0u;
+            uint tie_used = 0u;
+
+            for (int base = 0; base < lim; base += 256) {
+                const int b = base + int(tid);
+                uint is_gt = 0u;
+                uint is_eq = 0u;
+                if (b < lim) {
+                    const ushort raw = as_type<ushort>(srow[b]);
+                    const ushort key = ((raw & 0x8000u) != 0u || (raw & 0x7C00u) == 0x7C00u) ? 0u : raw;
+                    is_gt = (uint(key) > T_key) ? 1u : 0u;
+                    is_eq = (uint(key) == T_key) ? 1u : 0u;
+                }
+                const uint gt_in_sg = simd_prefix_exclusive_sum(is_gt);
+                const uint eq_in_sg = simd_prefix_exclusive_sum(is_eq);
+                const uint gt_sg_tot = simd_sum(is_gt);
+                const uint eq_sg_tot = simd_sum(is_eq);
+                if (lane == 0u) {
+                    sg_gt[sg] = gt_sg_tot;
+                    sg_eq[sg] = eq_sg_tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint ag = 0u;
+                    uint ae = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        sg_gt_off[s] = ag;
+                        ag += sg_gt[s];
+                        sg_eq_off[s] = ae;
+                        ae += sg_eq[s];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint chunk_gt = sg_gt_off[7] + sg_gt[7];
+                const uint chunk_eq = sg_eq_off[7] + sg_eq[7];
+                const uint ties_rem = (ties_needed > tie_used) ? (ties_needed - tie_used) : 0u;
+                const uint chunk_eq_take = min(chunk_eq, ties_rem);
+                if (is_gt != 0u) {
+                    const uint p = out_pos + sg_gt_off[sg] + gt_in_sg;
+                    if (p < uint(K)) out_row[p] = b;
+                } else if (is_eq != 0u) {
+                    const uint ti = sg_eq_off[sg] + eq_in_sg;
+                    if (ti < chunk_eq_take) {
+                        const uint p = out_pos + chunk_gt + ti;
+                        if (p < uint(K)) out_row[p] = b;
+                    }
+                }
+                out_pos += chunk_gt + chunk_eq_take;
+                tie_used += chunk_eq_take;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: "#include <metal_atomic>\n",
+        ensureRowContiguous: true)
     #endif
 
     /// Fused QSA indexer scoring (`ReLU(q @ k^T).sum(axis: 1) / sqrt(D)` + optional causal mask).
@@ -574,6 +1022,110 @@ enum Qwen4ExpQSA {
             compressRatio: compressRatio, blockTopK: blockTopK, keyLen: keyLen,
             useDecodeMask: useDecodeMask
         ).map(Selection.mask)
+    }
+
+    /// Batched macro-tile QSA block selection for `M`-row prefill macro-batches (`B == 1`, GPU).
+    /// Runs 1 batched indexer score matmul + 1 `argPartition` + 1 `packPrefillTilesKernel` across
+    /// all `ceil(M / 16)` 16-row query tiles. Returns `nil` if every row falls below `blockTopK`
+    /// (caller runs plain causal SDPA) or if GPU Metal packing is unavailable.
+    static func selectPrefillMacroBatch(
+        query: MLXArray,
+        pooledKeys: MLXArray,
+        pastLen: Int,
+        compressRatio: Int,
+        blockTopK: Int,
+        keyLen: Int,
+        tileRows: Int = 16
+    ) -> PackedPrefillTiles? {
+        #if canImport(Metal)
+        let M = query.dim(2)
+        guard query.dim(0) == 1, M >= 1, pastLen + M <= keyLen,
+            (1 ... 16).contains(tileRows),
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let maxKeyEnd = pastLen + M
+        let maxCompleteAll = maxKeyEnd / compressRatio
+        guard maxCompleteAll > blockTopK else { return nil }
+
+        let subPooled = pooledKeys.dim(2) > maxCompleteAll
+            ? pooledKeys[0..., 0..., ..<maxCompleteAll, 0...] : pooledKeys
+        let rowComplete = MLXArray((0 ..< M).map { Int32((pastLen + $0 + 1) / compressRatio) })
+        let selected: MLXArray
+        let dIdx = query.dim(3)
+        let hIdx = query.dim(1)
+        if LaneQMM.available(),
+            M >= 16,
+            (dIdx == 64 || dIdx == 128),
+            hIdx >= 1, hIdx <= 8,
+            subPooled.dim(1) == 1,
+            query.dtype == .bfloat16, subPooled.dtype == .bfloat16,
+            RuntimeEnvironment.value("VMLX_QSA_PREFILL_RADIX_TOPK") != "0"
+        {
+            let invSqrtD = 1.0 / sqrt(Float(dIdx))
+            let scoreMeta = MLXArray([
+                Int32(hIdx), Int32(M), Int32(maxCompleteAll),
+                Int32(bitPattern: invSqrtD.bitPattern),
+            ])
+            let scoreTGX = (maxCompleteAll + 63) / 64
+            let scoreTGY = (M + 63) / 64
+            let scoresF16 = fusedScorePrefillNAXKernel(
+                [query, subPooled, rowComplete, scoreMeta],
+                template: [("D", dIdx)],
+                grid: (scoreTGX * 128, scoreTGY, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[M, maxCompleteAll]],
+                outputDTypes: [.float16])[0]
+            let topkMeta = MLXArray([Int32(M), Int32(maxCompleteAll), Int32(blockTopK)])
+            selected = radixTopKPrefillKernel(
+                [scoresF16, rowComplete, topkMeta],
+                grid: (256, M, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[M, blockTopK]],
+                outputDTypes: [.int32])[0]
+        } else {
+            let scores = computeIndexerScores(
+                query: query, pooledKeys: subPooled, rowComplete: rowComplete)
+            selected = argPartition(scores, kth: -blockTopK, axis: -1)[
+                .ellipsis, (-blockTopK)...].reshaped(M, blockTopK).asType(.int32)
+        }
+
+        let numTiles = (M + tileRows - 1) / tileRows
+        let lastTilePast = pastLen + (numTiles - 1) * tileRows
+        let maxCommitted = lastTilePast / compressRatio
+        let activeCap = max(1, min(maxCommitted, tileRows * blockTopK))
+        let maxTailLen = max(1, compressRatio + tileRows)
+        let packed = packPrefillTilesKernel(
+            [
+                selected,
+                MLXArray([
+                    Int32(pastLen), Int32(M), Int32(blockTopK), Int32(compressRatio),
+                    Int32(activeCap), Int32(maxTailLen), Int32(max(1, maxCompleteAll)),
+                    Int32(tileRows),
+                ]),
+            ],
+            grid: (256, numTiles, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [
+                [numTiles, activeCap],
+                [numTiles, activeCap],
+                [numTiles, maxTailLen],
+                [numTiles, 4],
+                [numTiles, max(1, maxCompleteAll)],
+            ],
+            outputDTypes: [.int32, .uint32, .uint32, .int32, .uint32])
+        return PackedPrefillTiles(
+            activeBlocks: packed[0],
+            activeVis: packed[1],
+            tailVis: packed[2],
+            tileMeta: packed[3],
+            activeCap: activeCap,
+            maxTailLen: maxTailLen,
+            ratio: compressRatio,
+            numTiles: numTiles,
+            tileRows: tileRows)
+        #else
+        return nil
+        #endif
     }
 
     /// Boolean attention mask [B, 1, T, keyLen] from indexer scores.

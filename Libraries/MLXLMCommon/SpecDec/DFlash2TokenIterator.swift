@@ -1873,12 +1873,33 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let block = MLXArray(blockIds).reshaped(1, draftRows)
         clipDrafterContext()
         let arrays: DFlash2LatticeArrays?
+        let draftLogitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)?
+        if hasActivePenalties {
+            let pMask = presenceSeenMask
+            let rWin = repetitionWindow
+            let rCap = repetitionContextSize
+            let pPen = presencePenalty
+            let rPen = repetitionPenalty
+            draftLogitTransform = { logits, split in
+                DFlash2Kernels.applyDraftPenalties(
+                    logits: logits,
+                    presenceMask: pMask,
+                    repWindow: rWin,
+                    repWindowCapacity: rCap,
+                    presencePenalty: pPen,
+                    repetitionPenalty: rPen,
+                    activeVocabSplit: split)
+            }
+        } else {
+            draftLogitTransform = nil
+        }
         do {
             arrays = try withError {
                 drafter.proposeLattice(
                     inputs: block, targetHidden: contextHidden, cache: draftCache,
                     embedder: target, useActiveVocabSubset: draftActiveVocabInRange,
-                    contextPreprojected: compactConditioning)
+                    contextPreprojected: compactConditioning,
+                    logitTransform: draftLogitTransform)
             }
         } catch {
             return nil
@@ -2332,19 +2353,45 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     /// speculative: tokens after a stop token are dropped by the consumer exactly like accepted drafts after one.
     /// Returns the tokens emitted (0 on failure).
     private mutating func runAutoregressiveBurst(steps: Int) -> Int {
-        guard steps > 1, !hasActivePenalties else {
+        guard steps > 1 else {
             return runAutoregressiveStep() ? 1 : 0
         }
+        #if !canImport(Metal)
+        if hasActivePenalties {
+            return runAutoregressiveStep() ? 1 : 0
+        }
+        #else
+        if hasActivePenalties && Device.defaultDevice().deviceType != .gpu {
+            return runAutoregressiveStep() ? 1 : 0
+        }
+        #endif
         let arStart = Date.timeIntervalSinceReferenceDate
         defer { stats.arSeconds += Date.timeIntervalSinceReferenceDate - arStart }
         abandonInFlightVerify()
         var input = MLXArray([Int32(lastToken)]).reshaped(1, 1)
         var sampledSteps: [MLXArray] = []
         var hiddenSteps: [MLXArray] = []
-        for _ in 0 ..< steps {
-            let (logits, captured) = target.callAsFunction(
+        for k in 0 ..< steps {
+            let (rawLogits, captured) = target.callAsFunction(
                 input, cache: cache, captureLayerIDs: captureLayerIDs,
                 recordPrefixCommitStates: false)
+            let logits: MLXArray
+            if hasActivePenalties {
+                let extra: MLXArray? = k > 0
+                    ? concatenated(sampledSteps.map { $0.reshaped(1) }, axis: 0)
+                    : nil
+                logits = DFlash2Kernels.applyStepPenalties(
+                    logits: rawLogits,
+                    presenceMask: presenceSeenMask,
+                    repWindow: repetitionWindow,
+                    repWindowCapacity: repetitionContextSize,
+                    extraTokens: extra,
+                    extraCount: k,
+                    presencePenalty: presencePenalty,
+                    repetitionPenalty: repetitionPenalty)
+            } else {
+                logits = rawLogits
+            }
             let rawHidden = extractContextFeature(captured: captured, targetLayerIDs: orderedLayerIDs)
             let hidden = compactConditioning
                 ? drafter.projectContext(rawHidden, dtype: contextDType) : rawHidden
@@ -2363,6 +2410,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             pendingTokens.append(token)
             lastToken = token
         }
+        recordPenaltyTokens(pendingTokens)
+        recordStreamTokens(pendingTokens)
         pendingIndex = 0
         stats.emittedTokens += steps
         stats.autoregressiveFallbackTokens += steps

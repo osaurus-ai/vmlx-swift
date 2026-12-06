@@ -397,20 +397,37 @@ open class QuantizedLinear: Linear, Quantized {
         self.freeze(recursive: false)
     }
 
+    /// Optional mixed-precision prefill acceleration hook installed by `MLXLMCommon`
+    /// (`PrefillQMMNAX`), avoiding `bf16 x f16 -> fp32` promotion on M5+ Metal 4 NAX.
+    public nonisolated(unsafe) static var mixedBF16F16PrefillMatmul:
+        (@Sendable (_ x: MLXArray, _ weight: MLXArray, _ scales: MLXArray, _ biases: MLXArray, _ groupSize: Int, _ bits: Int) -> MLXArray?)?
+
     open override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let inputDType = x.dtype
-        var x = quantizedMM(
-            x,
-            weight,
-            scales: scales,
-            biases: biases,
-            transpose: true,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode
-        )
+        var result: MLXArray
+        if !QuantizedRuntime.propagatePromotedOutput,
+            mode == .affine,
+            inputDType == .bfloat16,
+            scales.dtype == .float16,
+            let biases, biases.dtype == .float16,
+            let hook = Self.mixedBF16F16PrefillMatmul,
+            let fast = hook(x, weight, scales, biases, groupSize, bits)
+        {
+            result = fast
+        } else {
+            result = quantizedMM(
+                x,
+                weight,
+                scales: scales,
+                biases: biases,
+                transpose: true,
+                groupSize: groupSize,
+                bits: bits,
+                mode: mode
+            )
+        }
         if let bias {
-            x = x + bias
+            result = result + bias
         }
         // MLX types quantizedMM output as promote_types(x, scales): bf16
         // activations against the f16 scales JANG bundles stamp promote to
@@ -420,12 +437,12 @@ open class QuantizedLinear: Linear, Quantized {
         // decode regions refusing their dtype gates. fp32 stays where it
         // belongs: inside the matmul as the accumulator. The env var
         // restores the historical promote-and-propagate behavior for A/B.
-        if !QuantizedRuntime.propagatePromotedOutput, x.dtype != inputDType,
+        if !QuantizedRuntime.propagatePromotedOutput, result.dtype != inputDType,
             inputDType == .bfloat16 || inputDType == .float16
         {
-            x = x.asType(inputDType)
+            result = result.asType(inputDType)
         }
-        return x
+        return result
     }
 
     /// Returns a QuantizedLinear layer that applies the same linear transformation up to the quantization error.

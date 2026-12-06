@@ -567,6 +567,12 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
             let fast = Metal3LaneQMM.matmul(x, weight: weight, scales: scales, biases: b, bits: bits, groupSize: groupSize)
         {
             y = fast
+        } else if !LaneQuantizedLinear.propagatePromotedOutput, let b = biases,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: weight, scales: scales, biases: b,
+                groupSize: groupSize, bits: bits)
+        {
+            y = fast
         } else {
             y = quantizedMM(
                 x, weight, scales: scales, biases: biases, transpose: true,
@@ -598,6 +604,12 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
         if (2 ... 16).contains(rows),
             let fast = Metal3LaneQMM.matmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice, bits: bits, groupSize: groupSize)
+        {
+            y = fast
+        } else if !LaneQuantizedLinear.propagatePromotedOutput,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: wSlice, scales: sSlice, biases: bSlice,
+                groupSize: groupSize, bits: bits)
         {
             y = fast
         } else {

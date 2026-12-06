@@ -625,6 +625,7 @@ extension LaneQMM {
     /// to ``LaneQMMTargetPolicy`` chooses tiling and the untiled row threshold from its own measured
     /// row costs; other targets keep the defaults below.
     public static func installForDFlash2Target(_ target: Any) {
+        PrefillQMMNAX.installQuantizedLinearHook()
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
             let module = target as? Module,
             (target as? LaneQMMTargetPolicy)?.laneQMMEnabled ?? true
@@ -987,6 +988,12 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                     preboundXSum: boundXSumKernel, preboundMain16: boundMain16Kernel,
                     preboundSK: boundSK)
             }
+        } else if !laneTiled, !Self.propagatePromotedOutput, let biases,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            y = fast
         } else {
             let w = laneTiled ? LaneQMM.untileWeight(weight, bits: bits, group: laneGroup) : weight
             y = quantizedMM(

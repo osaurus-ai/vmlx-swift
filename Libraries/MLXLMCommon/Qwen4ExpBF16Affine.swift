@@ -571,6 +571,13 @@ public enum Qwen4ExpBF16Affine {
             // without this the promoted result poisons the residual stream
             // and disables every dtype-gated fused kernel downstream
             // (measured 40 -> 25 tok/s on JANG_2L).
+            if mode == .affine, let biases,
+                let fast = PrefillQMMNAX.matmul(
+                    input, weight: weight, scales: scales, biases: biases,
+                    groupSize: groupSize, bits: bits)
+            {
+                return fast
+            }
             return quantizedMM(
                 input, weight, scales: scales, biases: biases,
                 transpose: true, groupSize: groupSize, bits: bits, mode: mode
@@ -596,6 +603,13 @@ public enum Qwen4ExpBF16Affine {
                     grid: (rows * 32, ((outputDimensions + 7) / 8) * 2, 1), threadGroup: (32, 2, 1),
                     outputShapes: [[rows, outputDimensions]], outputDTypes: [.bfloat16])[0]
             })
+        {
+            return fast
+        }
+        if rows >= 17,
+            let fast = PrefillQMMNAX.matmul(
+                input, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
         {
             return fast
         }
