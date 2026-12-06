@@ -96,6 +96,15 @@ public struct LoadConfiguration: Sendable, Equatable {
     /// and reloading the model.
     public var deepseekV4ActivationQAT: Bool?
 
+    /// Prewarm a bundled `dflash2/` or `dspark/` drafter (and seed per-width target verify costs)
+    /// at model load when sufficient RAM headroom exists, eliminating Request #1 Metal PSO stalls
+    /// and blind width-exploration cycles across both LLM and VLM targets.
+    public var prewarmBundledDFlash2: Bool = true
+
+    /// Explicit DFlash 2 drafter directory (user-selected or resolved bundle drafter) to prewarm
+    /// during model load.
+    public var prewarmDFlash2DrafterPath: URL? = nil
+
     /// Canonical owned-weight loading with the existing allocator and memory policies.
     public static let `default` = LoadConfiguration()
     public static let osaurusProduction = LoadConfiguration.default

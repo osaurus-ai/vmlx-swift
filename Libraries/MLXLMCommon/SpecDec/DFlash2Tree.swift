@@ -183,6 +183,8 @@ public enum DFlash2TreeSearch {
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_EDGE"].flatMap(Double.init) ?? 0.6
     public static let children: Int =
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_CHILDREN"].flatMap(Int.init) ?? 4
+    public static let minConfidenceProb: Double =
+        ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_MIN_PROB"].flatMap(Double.init) ?? 0
 
     /// Best-first tree over the lattice: node score = Σ log-softmax((unary/T + edge·E/T) / τ)
     /// along its path; pop the best frontier node until `maxNodes`. Returns (tokens, parents)
@@ -233,7 +235,8 @@ public enum DFlash2TreeSearch {
         }
         func expand(score: Double, parent: Int, depth: Int, edgeRow: [Float]) {
             let s = normalized(depth: depth, edgeRow: edgeRow)
-            let order = s.indices.sorted { s[$0] > s[$1] }.prefix(children)
+            let fanout = depth == 0 ? Swift.max(children, Swift.min(s.count, 6)) : children
+            let order = s.indices.sorted { s[$0] > s[$1] }.prefix(fanout)
             for j in order {
                 push(Entry(score: score + s[j], parent: parent, depth: depth, index: j))
             }
@@ -260,6 +263,38 @@ public enum DFlash2TreeSearch {
         return (tokens, parents, scores)
     }
 
+    /// Prune low-confidence tail leaves whose cumulative log-probability `scores[i]` falls below
+    /// `log(minProb)` while retaining at least `minNodes` nodes. Because every parent's score is
+    /// strictly greater than its children's (`s[j] <= 0`), keeping `exp(score) >= minProb` preserves
+    /// tree connectivity and topological parent order (`newParent < newIndex`).
+    public static func pruneByConfidence(
+        tokens: [Int], parents: [Int], scores: [Double],
+        minProb: Double, minNodes: Int = 3
+    ) -> (tokens: [Int], parents: [Int], scores: [Double]) {
+        guard minProb > 0, tokens.count > minNodes,
+            tokens.count == parents.count, tokens.count == scores.count
+        else { return (tokens, parents, scores) }
+        let threshold = log(minProb)
+        var outTokens: [Int] = []
+        var outParents: [Int] = []
+        var outScores: [Double] = []
+        var remap = [Int](repeating: -1, count: tokens.count)
+        outTokens.reserveCapacity(tokens.count)
+        outParents.reserveCapacity(tokens.count)
+        outScores.reserveCapacity(tokens.count)
+        for i in 0 ..< tokens.count {
+            let parentRemapped = parents[i] < 0 ? -1 : remap[parents[i]]
+            if parents[i] >= 0 && parentRemapped < 0 { continue }
+            if outTokens.count < minNodes || scores[i] >= threshold {
+                remap[i] = outTokens.count
+                outTokens.append(tokens[i])
+                outParents.append(parentRemapped)
+                outScores.append(scores[i])
+            }
+        }
+        return (outTokens, outParents, outScores)
+    }
+
     /// Merge a prompt-lookup continuation chain into a best-first draft tree within `maxNodes`.
     /// Shared prefix nodes reuse existing draft nodes so zero verify rows are wasted on duplicates.
     /// Newly added lookup nodes receive calibrated priority based on `matchLength` and displace only
@@ -270,6 +305,11 @@ public enum DFlash2TreeSearch {
         chain: [Int], matchLength: Int, maxNodes: Int
     ) -> (tokens: [Int], parents: [Int]) {
         guard !chain.isEmpty, maxNodes > 0 else { return (tokens, parents) }
+        // When the neural drafter already has a high-confidence chain (`scores[3] > -0.65`), skip
+        // short 4-5 token boilerplate n-gram injection so deep neural chains keep all verify slots.
+        if matchLength < 6, scores.count >= 4, scores[3] > -0.65 {
+            return (tokens, parents)
+        }
         struct Node {
             let token: Int
             let parent: Int  // -1 = anchor, else index in `nodes`

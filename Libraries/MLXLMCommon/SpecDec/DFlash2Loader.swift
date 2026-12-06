@@ -93,12 +93,24 @@ public enum DFlash2Loader {
         let alreadyQuantized = root["quantization"] != nil
         let quantOptOut =
             ProcessInfo.processInfo.environment["VMLX_DFLASH2_NO_DRAFT_QUANT"] == "1"
+        let selectiveQuant =
+            RuntimeEnvironment.value("VMLX_DFLASH2_SELECTIVE_QUANT") != "0"
         if !alreadyQuantized && !quantOptOut {
-            // Same predicate as Python's nn.quantize default: only modules
-            // whose weight's last dim divides the group size.
+            // Selective quantization keeps `candidate_selector` (codebooks + hidden_projection)
+            // and dynamic 2-tap `attention_conv`/`mlp_conv` in native BF16 (~109 MiB) while
+            // quantizing `layers.*.self_attn`, `layers.*.mlp`, and `fc` to 4-bit (~170 MiB vs
+            // ~610 MiB), preserving full selector bigram & conv fidelity (+19% acceptLen on code).
             quantize(
                 model: model, groupSize: 64, bits: 4,
-                filter: { _, module in
+                filter: { path, module in
+                    if selectiveQuant {
+                        if path.hasPrefix("candidate_selector.")
+                            || path.contains(".attention_conv.")
+                            || path.contains(".mlp_conv.")
+                        {
+                            return false
+                        }
+                    }
                     if let linear = module as? Linear {
                         return linear.weight.dim(-1) % 64 == 0
                     }
@@ -108,6 +120,11 @@ public enum DFlash2Loader {
                     return true
                 })
         }
+
+        // Align any float16 quantized scales/biases on a bfloat16-trained drafter (e.g.
+        // pre-quantized bundles) to bfloat16 so `float16 + bfloat16 -> float32` never cascades
+        // across drafter layers (0 B net RAM delta).
+        model.alignQuantizedMetadataAndConvolutions()
 
         MLX.eval(model)
         if !alreadyQuantized && !quantOptOut {

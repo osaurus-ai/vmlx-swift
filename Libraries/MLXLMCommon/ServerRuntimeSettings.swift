@@ -902,6 +902,13 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
         } else {
             resolved.nativeMTP = false
         }
+        if case .dflash2(let path, _)? = strategy {
+            resolved.prewarmBundledDFlash2 = true
+            resolved.prewarmDFlash2DrafterPath = path
+        } else {
+            resolved.prewarmBundledDFlash2 = false
+            resolved.prewarmDFlash2DrafterPath = nil
+        }
         // Thread the manual depth into the load scope so the activation gate
         // accepts a tensor-complete head without a measured tuning artifact.
         resolved.nativeMTPManualDepth =

@@ -357,7 +357,7 @@ final class MiniMaxM3DSparkDrafter: Module {
     ) -> (MLXArray, MLXArray?) {
         let w1 = markovHead.w1
         let w2 = markovHead.w2
-        let logits = head(hidden[0..., ..<count, 0...])[0].asType(.float32)  // [count, V]
+        let rawLogits = head(hidden[0..., ..<count, 0...])[0]  // [count, V]
         var confW: MLXArray?
         var confB: MLXArray?
         if wantConfidences {
@@ -378,7 +378,7 @@ final class MiniMaxM3DSparkDrafter: Module {
         if !wantConfidences, !(w1 is QuantizedEmbedding), !(w2 is QuantizedLinear), w2.bias == nil {
             if candidates > 0 && candidates < draftVocabulary, candidates <= 64,
                 let (unary3, cand3) = DFlash2Kernels.topK(
-                    logits: logits.expandedDimensions(axis: 0), topK: candidates),
+                    logits: rawLogits.expandedDimensions(axis: 0), topK: candidates),
                 let (path, _) = DFlash2Kernels.dsparkMarkovChain(
                     unary: unary3[0],
                     candidates: cand3[0],
@@ -398,7 +398,7 @@ final class MiniMaxM3DSparkDrafter: Module {
                 var allFused = true
                 for i in 0 ..< count {
                     if let next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
-                        baseRow: logits[i],
+                        baseRow: rawLogits[i],
                         w1: w1.weight,
                         w2: w2.weight,
                         previousId: prev,
@@ -417,6 +417,7 @@ final class MiniMaxM3DSparkDrafter: Module {
                 }
             }
         }
+        let logits = rawLogits.asType(.float32)
         if candidates > 0 && candidates < draftVocabulary {
             let k = candidates
             let cand = argPartition(-logits, kth: k - 1, axis: -1)[0..., ..<k]  // [count, K]

@@ -1419,6 +1419,7 @@ public enum DFlash2Kernels {
             baseRow.ndim == 1, w1.ndim == 2, w2.ndim == 2,
             w2.dim(0) == baseRow.dim(0), w1.dim(1) == w2.dim(1),
             (1 ... 512).contains(w1.dim(1)),
+            [.bfloat16, .float16, .float32].contains(baseRow.dtype),
             [.bfloat16, .float16, .float32].contains(w1.dtype),
             [.bfloat16, .float16, .float32].contains(w2.dtype)
         else { return nil }
@@ -1427,7 +1428,7 @@ public enum DFlash2Kernels {
         let nTG = 256
         let s1 = dsparkFullVocabStage1Kernel(
             [
-                baseRow.asType(.float32),
+                baseRow,
                 w1,
                 w2,
                 previousId.reshaped(1).asType(.int32),

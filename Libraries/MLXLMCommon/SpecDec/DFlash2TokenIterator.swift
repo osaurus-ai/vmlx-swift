@@ -603,10 +603,28 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil))
             if widths != [effectiveBlockSize] {
                 let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] == "1"
+                let sharedCosts = DFlash2WidthCostTable.shared(
+                    for: target as AnyObject, widths: widths, tracksClock: tracksClock)
+                let isTreeCapable = target is DFlash2TreeVerifyModel && drafter.supportsLattice
+                    && ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] != "0"
+                let smartInitial: Int? = {
+                    guard sharedCosts.isPrewarmed || isTreeCapable else { return nil }
+                    if widths.contains(12) {
+                        if let c12 = sharedCosts.cost(of: 12), let c8 = sharedCosts.cost(of: 8),
+                            c8 > 0, c12 > 1.35 * c8, widths.contains(8)
+                        {
+                            return 8
+                        }
+                        return 12
+                    }
+                    return widths.filter { $0 > 1 }.last
+                }()
                 self.widthChooser = DFlash2WidthChooser(
                     widths: widths,
-                    costs: DFlash2WidthCostTable.shared(
-                        for: target as AnyObject, widths: widths, tracksClock: tracksClock),
+                    costs: sharedCosts,
+                    initial: smartInitial,
+                    sharesAcceptance: input.cachePromptIntent != .auxiliary
+                        && ProcessInfo.processInfo.environment["VMLX_DFLASH2_SHARE_ACCEPT"] != "0",
                     boundsCostsByWiderRungs:
                         (target as? DFlash2WidthLadderPolicy)?.dflash2BoundsCostsByWiderRungs == true
                         && ProcessInfo.processInfo.environment["VMLX_DFLASH2_BOUND_COSTS"] != "0",
@@ -614,7 +632,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                         (target as? DFlash2WidthLadderPolicy)?.dflash2ProbesWhileEvidenceIsThin == true
                         && ProcessInfo.processInfo.environment["VMLX_DFLASH2_THIN_PROBES"] != "0",
                     rewardsWinningProbes:
-                        (target as? DFlash2WidthLadderPolicy)?.dflash2ProbesWhileEvidenceIsThin == true)
+                        (target as? DFlash2WidthLadderPolicy)?.dflash2ProbesWhileEvidenceIsThin == true,
+                    lazyExploration: sharedCosts.isPrewarmed,
+                    saturatesStepUp: isTreeCapable
+                        && ProcessInfo.processInfo.environment["VMLX_DFLASH2_SATURATES_STEP_UP"] != "0")
             }
         }
         self.arBurstSteps = Self.arBurstSteps(for: target)
@@ -636,7 +657,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         self.treeFilter = treeFilter
         self.contextHidden = MLXArray.zeros([1, 0, 1])
         self.compactConditioning = Self.compactConditioningEnabled
-        self.contextDType = target.embed(MLXArray([Int32(0)]).reshaped(1, 1)).dtype
+        self.contextDType = drafter.nativeComputeDType
         self.lastToken = 0
 
         // A hybrid target whose recurrent layers cannot record their
@@ -1029,16 +1050,34 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         } else {
             firstLogits = prefill.lastLogits
         }
-        let first = self.sampler.sample(logits: firstLogits)
-        MLX.eval(first)
+        let firstToken: Int
+        if self.isGreedy {
+            let first = argMax(firstLogits, axis: -1)
+            MLX.eval(first)
+            firstToken = first.reshaped(-1)[0].item(Int.self)
+        } else if let filter = self.treeFilter, effectiveParameters.minP <= 0 {
+            // Sample Token #1 with the fused 2-stage GPU top-K kernel (~0.06 ms) instead of
+            // building a cold full-vocabulary `TopPSampler` `mx.sort` / `cumsum` graph (~260 ms).
+            var firstFilter = filter
+            firstFilter.nucleusWithinTopK = false
+            let (ids, logprobs) = SpeculativeTopKAcceptance.topK(logits: firstLogits, filter: firstFilter)
+            MLX.eval(ids, logprobs)
+            let k = ids.dim(1)
+            let idSlice = ids.asArray(Int32.self)[0 ..< k]
+            let lpSlice = logprobs.asArray(Float.self)[0 ..< k]
+            let dist = SpeculativeTopKAcceptance.distribution(
+                ids: idSlice, logprobs: lpSlice, filter: firstFilter)
+            firstToken = self.treeRNG.sample(dist)
+        } else {
+            let first = self.sampler.sample(logits: firstLogits)
+            MLX.eval(first)
+            firstToken = first.reshaped(-1)[0].item(Int.self)
+        }
         if Self.traceEnabled {
-            let firstShape = first.shape
-            let firstDtype = first.dtype
-            let samplerKind = String(describing: type(of: self.sampler))
-            let line = "[DFlash2Init] first=\(firstShape) dtype=\(firstDtype) sampler=\(samplerKind)\n"
+            let samplerKind = self.isGreedy ? "greedy" : (self.treeFilter != nil ? "fastTopK" : String(describing: type(of: self.sampler)))
+            let line = "[DFlash2Init] firstToken=\(firstToken) logits=\(firstLogits.shape) dtype=\(firstLogits.dtype) sampler=\(samplerKind)\n"
             RuntimeDiagnostics.write(Data(line.utf8))
         }
-        let firstToken = first.reshaped(-1)[0].item(Int.self)
         self.recordPenaltyTokens([firstToken])
         if Self.promptLookupEnabled {
             self.promptLookup = DFlash2PromptLookup(
@@ -1869,7 +1908,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private mutating func dispatchLattice(rows: Int) -> DFlash2LatticeArrays? {
         let maxDraftRows = Self.treeDraftMaxOverride
             ?? (target as? DFlash2WidthLadderPolicy)?.dflash2TreeLatticeMaxBlockSize
-        let draftRows = maxDraftRows.map { Swift.min(rows, $0) } ?? rows
+        let minTreeRows = (treeMode == true) ? drafter.config.blockSize : 2
+        let draftRows = maxDraftRows.map { Swift.min(rows, $0) } ?? Swift.max(minTreeRows, rows)
         var blockIds = [Int32(lastToken)]
         blockIds.append(contentsOf: Array(repeating: Int32(maskTokenID), count: draftRows - 1))
         let block = MLXArray(blockIds).reshaped(1, draftRows)
@@ -1959,8 +1999,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         MLX.eval(latticeArrays.arrays)
         trimDraftCacheToCommitted()
         let lattice = latticeArrays.host()
-        let tree = DFlash2TreeSearch.bestFirst(
+        let rawTree = DFlash2TreeSearch.bestFirst(
             lattice: lattice, maxNodes: rows - 1, temperature: isGreedy ? 0 : temperature)
+        let tree = DFlash2TreeSearch.minConfidenceProb > 0
+            ? DFlash2TreeSearch.pruneByConfidence(
+                tokens: rawTree.tokens, parents: rawTree.parents, scores: rawTree.scores,
+                minProb: DFlash2TreeSearch.minConfidenceProb)
+            : rawTree
         guard !tree.tokens.isEmpty else { return nil }
         let finalTree: (tokens: [Int], parents: [Int])
         if let lookup = promptLookup {
@@ -2075,14 +2120,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         stats.verifiedEmittedTokens += emitted.count
         stats.treeCycles += 1
         if widthChooser != nil {
-            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: rows)
+            let verifiedRows = plan.rows
+            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: verifiedRows)
+            let leafHadChild = keptRows.last.map { !plan.children[$0].isEmpty } ?? true
             widthChooser!.observe(
                 verifyWidth: rows, tokens: emitted.count,
                 seconds: Date.timeIntervalSinceReferenceDate - cycleStart,
-                recordCost: contextRowsBefore <= rows && !wasColdWidth,
-                treeKeptRows: keptRows)
-            stats.widthCycles[rows, default: 0] += 1
-            traceWidthDecision(width: rows, tokens: emitted.count)
+                recordCost: verifiedRows == rows && contextRowsBefore <= rows && !wasColdWidth,
+                treeKeptRows: keptRows,
+                treeLeafHadChild: leafHadChild)
+            stats.widthCycles[verifiedRows, default: 0] += 1
+            traceWidthDecision(width: verifiedRows, tokens: emitted.count)
         }
         // Draft the NEXT lattice at the width the chooser now picks: the block-diffusion drafter
         // attends across its whole block, so drafting wider than needed changes (worsens) the
@@ -2253,6 +2301,15 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         learnedBlockLock.lock()
         defer { learnedBlockLock.unlock() }
         return warmedCostWidths.insert(key).inserted
+    }
+
+    static func markWidthsWarm(target: AnyObject, widths: [Int]) {
+        let prefix = "\(ObjectIdentifier(target))|"
+        learnedBlockLock.lock()
+        defer { learnedBlockLock.unlock() }
+        for w in widths {
+            warmedCostWidths.insert(prefix + String(w))
+        }
     }
 
     private static func rememberLearnedBlockSize(_ size: Int) {
