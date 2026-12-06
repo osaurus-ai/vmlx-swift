@@ -644,6 +644,10 @@ template <
   // HeadDim frags / columns owned by each of the WN simdgroups of a row group
   constexpr int TDh = TD / WN;
   constexpr int BDh = BD / WN;
+  // For 256-wide heads, each output group computes full-width Q@K.T directly,
+  // avoiding cross-simdgroup score exchange and preserving single-group order.
+  constexpr bool split_scores = BD != 256;
+  constexpr int TDK = split_scores ? TDh : TD;
 
   static_assert(TDh % 2 == 0, "P@V accumulates output fragments in pairs");
   static_assert(TK % 2 == 0, "S fragments are computed pair by pair");
@@ -656,8 +660,8 @@ template <
   Otile.clear();
 
   const short tm = kU * TQ * row_group;
-  Q += tm * int(params->Q_strides[2]) + d_group * BDh;
-  K += d_group * BDh;
+  Q += tm * int(params->Q_strides[2]) + (split_scores ? d_group * BDh : 0);
+  K += split_scores ? d_group * BDh : 0;
   V += d_group * BDh;
   O += tm * int(params->O_strides[2]) + d_group * BDh;
 
@@ -735,9 +739,9 @@ template <
 
   // Keep the simdgroup's Q slice resident in registers for the whole KV
   // loop: TDh fragments of T are cheap next to the accumulators.
-  NAXTile<T, 1, 1> Qtiles[TDh];
+  NAXTile<T, 1, 1> Qtiles[TDK];
   STEEL_PRAGMA_UNROLL
-  for (short id = 0; id < TDh; id++) {
+  for (short id = 0; id < TDK; id++) {
     const int Q_load_off = id * kU;
     if (!align_Q && is_last_q) {
       Qtiles[id].load_rows(
@@ -758,11 +762,11 @@ template <
     stile_t Stile;
     Stile.clear();
 
-    // S = Q @ K.T for this D slice.
+    // S = Q @ K.T (full head for BD == 256, D-slice otherwise).
     STEEL_PRAGMA_UNROLL
     for (short ik = 0; ik < TK; ik += 2) {
       STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TDh; id++) {
+      for (short id = 0; id < TDK; id++) {
         NAXTile<T, 2, 1> Ktile;
         const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
 
@@ -784,35 +788,37 @@ template <
       }
     }
 
-    // Exchange all partial scores and reduce them in a fixed order.
-    threadgroup AccumType* slot = s_xchg[row_group][d_group];
-    const short base = short(simd_lane_id) * (TK * kEPF);
-    STEEL_PRAGMA_UNROLL
-    for (short ik = 0; ik < TK; ik++) {
-      thread auto& s = Stile.frag_at(0, ik);
+    if constexpr (split_scores) {
+      // Exchange all partial scores and reduce them in a fixed order.
+      threadgroup AccumType* slot = s_xchg[row_group][d_group];
+      const short base = short(simd_lane_id) * (TK * kEPF);
       STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kEPF; i++) {
-        slot[base + ik * kEPF + i] = s[i];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    STEEL_PRAGMA_UNROLL
-    for (short ik = 0; ik < TK; ik++) {
-      thread auto& s = Stile.frag_at(0, ik);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kEPF; i++) {
-        s[i] = s_xchg[row_group][0][base + ik * kEPF + i];
-      }
-      STEEL_PRAGMA_UNROLL
-      for (short peer_group = 1; peer_group < WN; peer_group++) {
-        const threadgroup AccumType* peer = s_xchg[row_group][peer_group];
+      for (short ik = 0; ik < TK; ik++) {
+        thread auto& s = Stile.frag_at(0, ik);
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < kEPF; i++) {
-          s[i] += peer[base + ik * kEPF + i];
+          slot[base + ik * kEPF + i] = s[i];
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ik++) {
+        thread auto& s = Stile.frag_at(0, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; i++) {
+          s[i] = s_xchg[row_group][0][base + ik * kEPF + i];
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short peer_group = 1; peer_group < WN; peer_group++) {
+          const threadgroup AccumType* peer = s_xchg[row_group][peer_group];
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < kEPF; i++) {
+            s[i] += peer[base + ik * kEPF + i];
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Scale S
     STEEL_PRAGMA_UNROLL

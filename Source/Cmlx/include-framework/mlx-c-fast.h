@@ -106,6 +106,18 @@ int mlx_fast_gated_delta_update(
     const mlx_array initial_state /* may be null */,
     const mlx_array mask /* may be null */,
     const mlx_stream s);
+int mlx_fast_gated_delta_update_with_states(
+    mlx_vector_array* res,
+    const mlx_array queries,
+    const mlx_array keys,
+    const mlx_array values,
+    const mlx_array gates,
+    const mlx_array beta_,
+    const mlx_array initial_state /* may be null */,
+    const mlx_array mask /* may be null */,
+    int state_at /* <= 0 for final state only */,
+    bool intermediate_states,
+    const mlx_stream s);
 int mlx_fast_layer_norm(
     mlx_array* res,
     const mlx_array x,

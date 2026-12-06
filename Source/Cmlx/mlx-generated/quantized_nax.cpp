@@ -772,9 +772,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    // Bounds are (columns, rows), independent of the traversal direction.
-    // The packed column extent is group-aligned, so each thread's reads
-    // are either wholly inside the tile or wholly padding.
+    // Do not read columns past the tile, they can be past the buffer end.
     if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
@@ -785,6 +783,12 @@ struct QuantizedBlockLoader {
     T scale = *scales;
     T bias = *biases;
     for (int i = 0; i < n_reads; i++) {
+      if ((bj + i) * pack_factor >= src_tile_dim.x) {
+        for (int j = 0; j < pack_factor; j++) {
+          dst[i * pack_factor + j] = T(0);
+        }
+        continue;
+      }
       dequantize<T, pack_factor, bits>(
           (device uint8_t*)(src + i * bytes_per_pack),
           scale,
@@ -908,9 +912,7 @@ struct QuantizedBlockLoader<
       return;
     }
 
-    // Bounds are (columns, rows), independent of the traversal direction.
-    // The packed column extent is group-aligned, so each thread's reads
-    // are either wholly inside the tile or wholly padding.
+    // Do not read columns past the tile, they can be past the buffer end.
     if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
@@ -921,6 +923,12 @@ struct QuantizedBlockLoader<
     T scale = *scales;
     T bias = *biases;
     for (int i = 0; i < n_reads; i++) {
+      if ((bj + i) * pack_factor >= src_tile_dim.x) {
+        for (int j = 0; j < pack_factor; j++) {
+          dst[i * pack_factor + j] = T(0);
+        }
+        continue;
+      }
       dequantize<T, pack_factor, bits>(
           (device uint8_t*)(src + i * bytes_per_pack),
           scale,
@@ -2360,13 +2368,16 @@ template <typename T, int group_size, int bits>
     const float scale = amax / 127.0f;
     const int K_g = K / group_size;
     const int g = k / group_size;
-    xs += tid.y * 2 * static_cast<int64_t>(K_g);
+    xs += tid.y * 3 * static_cast<int64_t>(K_g);
     xs[g] = scale;
     const float sum = scale * qsum;
     const T sum_hi = static_cast<T>(sum);
     device T* xt = (device T*)(xs + K_g);
-    xt[g] = sum_hi;
-    xt[K_g + g] = static_cast<T>(sum - float(sum_hi));
+    const bool overflow = !isfinite(float(sum_hi));
+    xt[g] = overflow ? T(0) : sum_hi;
+    xt[K_g + g] = overflow ? T(0) : static_cast<T>(sum - float(sum_hi));
+    // Keep qsum separate from scale when scale*qsum overflows T or float.
+    xs[2 * K_g + g] = overflow ? float(qsum) : 0.0f;
   }
 }
 
@@ -2553,8 +2564,8 @@ METAL_FUNC void qmm_t_int_nax_staged_impl(
                             2 * fn);
   const device uint2* x1 = x0 + K;
   // g0: first group of the K range
-  const device float* xs_sg = xs + (y_row + sm) * 2 * static_cast<int64_t>(K_g);
-  xs = xs_sg + 2 * fm * K_g + g0;
+  const device float* xs_sg = xs + (y_row + sm) * 3 * static_cast<int64_t>(K_g);
+  xs = xs_sg + 3 * fm * K_g + g0;
 
   // 16 x 64 x 32 MMAs with x in registers and the weights in threadgroup
   // memory. A thread holds 8 values of K in each row of x: the low word in
@@ -2609,7 +2620,7 @@ METAL_FUNC void qmm_t_int_nax_staged_impl(
       for (short gi = 0; gi < GS; gi++) {
         const int g = (k + gi * GK) / group_size;
         xg[gi][0] = xs[g];
-        xg[gi][1] = xs[16 * K_g + g];
+        xg[gi][1] = xs[24 * K_g + g];
       }
       STEEL_PRAGMA_UNROLL
       for (short s = 0; s < TK; s++) {
@@ -2644,6 +2655,25 @@ METAL_FUNC void qmm_t_int_nax_staged_impl(
                   xg[gi][e / 4] * float(sw[n / 2][4 * (n % 2) + e % 4]);
               const float acc = Dtile.frag_at(0, n)[e];
               Dtile.frag_at(0, n)[e] = fma(float(ct_c[8 * n + e]), p, acc);
+            }
+          }
+          const int g = (k + 32 * s) / group_size;
+          const float overflow_sum[2] = {
+              xs[2 * K_g + g], xs[26 * K_g + g]};
+          if (overflow_sum[0] != 0.0f || overflow_sum[1] != 0.0f) {
+            STEEL_PRAGMA_UNROLL
+            for (short n = 0; n < BN / 16; n++) {
+              STEEL_PRAGMA_UNROLL
+              for (short e = 0; e < 8; e++) {
+                const int col = y_col + 16 * n + fn + e % 4;
+                const float scale = float(sw[n / 2][4 * (n % 2) + e % 4]);
+                const float center = fma(
+                    float(loader_w_t::offset), scale,
+                    float(biases[col * K_g + g]));
+                Dtile.frag_at(0, n)[e] = fma(
+                    overflow_sum[e / 4], xg[gi][e / 4] * center,
+                    Dtile.frag_at(0, n)[e]);
+              }
             }
           }
           STEEL_PRAGMA_UNROLL
@@ -2681,8 +2711,8 @@ METAL_FUNC void qmm_t_int_nax_staged_impl(
     const int groups = k_end / group_size;
     using tt = tensor<device T, dextents<int, 2>, tensor_inline>;
     device T* hi = (device T*)(xs_sg + K_g) + g0;
-    tt tHi(hi, dextents<int, 2>(groups, 16), array<int, 2>{1, 4 * K_g});
-    tt tLo(hi + K_g, dextents<int, 2>(groups, 16), array<int, 2>{1, 4 * K_g});
+    tt tHi(hi, dextents<int, 2>(groups, 16), array<int, 2>{1, 6 * K_g});
+    tt tLo(hi + K_g, dextents<int, 2>(groups, 16), array<int, 2>{1, 6 * K_g});
     tt tB(
         (device T*)biases + y_col * K_g,
         dextents<int, 2>(groups, BN),
