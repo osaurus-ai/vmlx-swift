@@ -98,55 +98,124 @@ func runSpeedProbe(modelPath: String) async throws {
             format: "[BENCH_SPEED] arm=%@ model=%@ load=%.1fs type=%@", arm,
             modelDir.lastPathComponent,
             CFAbsoluteTimeGetCurrent() - loadStart, String(describing: type(of: context.model))))
-    // BENCH_SPEED_MEMORY_LIMIT_GB / BENCH_SPEED_CACHE_LIMIT_GB: MLX allocator limits set after the load, to reproduce a
-    // host's policy (Osaurus caps the cache at 8 GiB; an explicit memory limit below the resident weights makes every
-    // allocation wait on in-flight work). Printed with the limits the load left in place.
+    // Osaurus app parity: cap MLX allocator cache at 8 GiB by default (matches Osaurus's
+    // `mlxCacheLimit()`), overridable via `BENCH_SPEED_CACHE_LIMIT_GB`.
     print("[BENCH_SPEED_LIMITS] after load: memoryLimit=\(MLX.Memory.memoryLimit) cacheLimit=\(MLX.Memory.cacheLimit)")
     if let gb = env["BENCH_SPEED_MEMORY_LIMIT_GB"].flatMap(Double.init) {
         MLX.Memory.memoryLimit = Int(gb * 1_073_741_824)
     }
     if let gb = env["BENCH_SPEED_CACHE_LIMIT_GB"].flatMap(Double.init) {
         MLX.Memory.cacheLimit = Int(gb * 1_073_741_824)
+    } else if env["BENCH_SPEED_UNBOUNDED_CACHE"] != "1" {
+        MLX.Memory.cacheLimit = min(MLX.Memory.cacheLimit, 8 * 1_073_741_824)
     }
     print("[BENCH_SPEED_LIMITS] in use: memoryLimit=\(MLX.Memory.memoryLimit) cacheLimit=\(MLX.Memory.cacheLimit)")
     nonisolated(unsafe) let ctx = context
-    // BENCH_SPEED_CACHE_DIR=<dir>: a disk-backed prefix cache (what the app runs), so multi-turn
-    // smokes exercise restore.
-    let coordinator: CacheCoordinator? = env["BENCH_SPEED_CACHE_DIR"].map { dir in
+    // Osaurus app parity: enable a disk-backed prefix CacheCoordinator by default so every
+    // model exercises checkpoint spilling, hybrid strip boundaries, and prefix restore exactly
+    // like the live Osaurus app. Opt out explicitly via `BENCH_SPEED_NO_CACHE=1`.
+    var ephemeralCacheDir: URL? = nil
+    let coordinator: CacheCoordinator? = {
+        if env["BENCH_SPEED_NO_CACHE"] == "1" { return nil }
+        let cacheURL: URL
+        if let dir = env["BENCH_SPEED_CACHE_DIR"] {
+            cacheURL = URL(fileURLWithPath: dir)
+        } else {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runbench-cache-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            ephemeralCacheDir = tmp
+            cacheURL = tmp
+        }
         var cfg = CacheCoordinatorConfig()
         cfg.usePagedCache = false
         cfg.enableDiskCache = true
-        cfg.diskCacheDir = URL(fileURLWithPath: dir)
+        cfg.diskCacheDir = cacheURL
         cfg.modelKey = modelDir.lastPathComponent
         let c = CacheCoordinator(config: cfg)
         c.setPagedIncompatible(true)
+        let probeCache = ctx.model.newCache(parameters: nil)
+        if probeCache.contains(where: { !$0.isTrimmable }) {
+            c.setHybrid(true)
+        }
         return c
+    }()
+    defer {
+        if let dir = ephemeralCacheDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
     let engine = BatchEngine(context: ctx, maxBatchSize: 1, cacheCoordinator: coordinator)
+    let bundleDefaults = ctx.configuration.generationDefaults
+    let samplingMode: String
+    if env["BENCH_SPEED_GREEDY"] == "1" {
+        samplingMode = "explicit_greedy"
+    } else if env["BENCH_SPEED_TEMP"] != nil {
+        samplingMode = "explicit_temp"
+    } else if env["BENCH_SPEED_SAMPLED"] == "1" {
+        samplingMode = "explicit_sampled"
+    } else {
+        samplingMode = bundleDefaults != nil ? "bundle_generation_config" : "default_fallback"
+    }
+    let thinkingSetting: Bool? = {
+        guard let raw = env["BENCH_SPEED_THINKING"] else { return nil }
+        return raw == "1" || raw.lowercased() == "true"
+    }()
+    let thinkingControlLabel: String = {
+        guard let t = thinkingSetting else { return "bundle_default" }
+        return t ? "explicit_on" : "explicit_off"
+    }()
+    print(
+        "[BENCH_SPEED_PARITY] mode=\(samplingMode) thinking=\(thinkingControlLabel)"
+            + " disk_cache=\(coordinator != nil) hybrid=\(coordinator?.isHybrid ?? false)"
+            + " bundle_presence_penalty=\(bundleDefaults?.presencePenalty.map { String($0) } ?? "none")"
+            + " bundle_temp=\(bundleDefaults?.temperature.map { String($0) } ?? "none")")
 
     func params(_ budget: Int) -> GenerateParameters {
-        var p = GenerateParameters(
-            maxTokens: budget, temperature: 0, topP: 1, topK: 0, minP: 0,
-            repetitionPenalty: nil)
-        // BENCH_SPEED_PREFILL_STEP=<n>: prefill chunk size (the app's per-request prefillStepSize).
+        let seed = UInt64(env["BENCH_SPEED_SEED"] ?? "1234") ?? 1234
+        var p: GenerateParameters
+        if env["BENCH_SPEED_GREEDY"] == "1" {
+            p = GenerateParameters(
+                maxTokens: budget, temperature: 0, topP: 1, topK: 0, minP: 0,
+                repetitionPenalty: nil)
+        } else {
+            let fallback = GenerateParameters(
+                maxTokens: budget, temperature: 0, topP: 1, topK: 0, minP: 0,
+                repetitionPenalty: nil)
+            p = GenerateParameters(generationConfig: bundleDefaults, fallback: fallback)
+            p.maxTokens = budget
+            p.randomSeed = seed
+            if env["BENCH_SPEED_NO_PENALTIES"] == "1" {
+                p.presencePenalty = nil
+                p.frequencyPenalty = nil
+                p.repetitionPenalty = nil
+            }
+        }
+        if let recStep = ctx.model.recommendedPrefillStepSize, recStep > 0 {
+            p.prefillStepSize = recStep
+        }
+        // BENCH_SPEED_PREFILL_STEP=<n>: explicit prefill chunk size override.
         if let step = env["BENCH_SPEED_PREFILL_STEP"].flatMap(Int.init), step > 0 {
             p.prefillStepSize = step
         }
-        // Explicit diagnostic sampler, not a claim about every bundle's defaults.
-        // BENCH_SPEED_SAMPLED=1 selects T1, top_p .95, top_k20, with a fixed seed.
+        // BENCH_SPEED_SAMPLED=1 selects T1, top_p .95, top_k 20, fixed seed (retaining bundle penalties).
         if env["BENCH_SPEED_SAMPLED"] == "1" {
             p.temperature = 1.0
             p.topP = 0.95
             p.topK = 20
-            p.randomSeed = UInt64(env["BENCH_SPEED_SEED"] ?? "1234") ?? 1234
+            p.randomSeed = seed
         }
-        // BENCH_SPEED_TEMP=<t>: plain temperature sampling at t (top_p 1, top_k 0, fixed seed), the shape Osaurus
-        // sends (e.g. 0.4); combine with BENCH_SPEED_THINKING=1 to reproduce an app thinking request.
+        // BENCH_SPEED_TEMP=<t>: plain temperature sampling at t (top_p 1, top_k 0, fixed seed).
         if let t = env["BENCH_SPEED_TEMP"].flatMap(Float.init) {
             p.temperature = t
             p.topP = 1
             p.topK = 0
-            p.randomSeed = UInt64(env["BENCH_SPEED_SEED"] ?? "1234") ?? 1234
+            p.randomSeed = seed
+            if t == 0 {
+                p.presencePenalty = nil
+                p.frequencyPenalty = nil
+                p.repetitionPenalty = nil
+            }
         }
         switch arm {
         case "default":
@@ -201,7 +270,9 @@ func runSpeedProbe(modelPath: String) async throws {
     }()
     func run(_ prompt: String, _ budget: Int, cat: String) async throws -> Row {
         var input = UserInput(prompt: filler + prompt)
-        input.additionalContext = ["enable_thinking": env["BENCH_SPEED_THINKING"] == "1"]
+        if let thinkingSetting {
+            input.additionalContext = ["enable_thinking": thinkingSetting]
+        }
         let startUnix = Date().timeIntervalSince1970
         let t0 = CFAbsoluteTimeGetCurrent()
         let prepared = try await ctx.processor.prepare(input: input)
@@ -424,6 +495,11 @@ func runSpeedProbe(modelPath: String) async throws {
             let r = try await run(prompt, maxTokens, cat: cat)
             summary[cat, default: []].append(r.decode)
             let preview = String(r.text.prefix(80)).replacingOccurrences(of: "\n", with: "\\n")
+            let memObs = ProcessMemoryObservation.read()
+            let physGiB = memObs.map { Double($0.footprintBytes) / 1_073_741_824 } ?? -1.0
+            let peakPhysGiB = memObs.map { Double($0.lifetimePeakFootprintBytes) / 1_073_741_824 } ?? -1.0
+            let leakMarkers = ["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>"]
+            let leaked = leakMarkers.filter { r.text.contains($0) }
             let record: [String: Any] = [
                 "cat": cat, "tokens": r.tokens, "decode_tok_s": r.decode,
                 "chunk_tok_s": r.chunkRate, "ttft": r.ttft, "prompt_tokens": r.promptTokens,
@@ -436,7 +512,11 @@ func runSpeedProbe(modelPath: String) async throws {
                 "start_unix": r.startUnix, "end_unix": r.endUnix,
                 "stop": r.stop, "unclosed_reasoning": r.unclosedReasoning,
                 "visible_chars": r.text.count, "reasoning_chars": r.reasoning.count,
-                "thinking_control": "explicit_off_diagnostic", "preview": preview,
+                "phys_footprint_gib": (physGiB * 100).rounded() / 100,
+                "peak_phys_footprint_gib": (peakPhysGiB * 100).rounded() / 100,
+                "protocol_leaks": leaked,
+                "sampling_mode": samplingMode,
+                "thinking_control": thinkingControlLabel, "preview": preview,
             ]
             let line = String(
                 decoding: try JSONSerialization.data(

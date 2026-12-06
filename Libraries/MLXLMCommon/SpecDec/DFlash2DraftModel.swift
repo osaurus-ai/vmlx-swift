@@ -1221,7 +1221,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         cache: [KVCache],
         embedder: any TokenEmbedderModel,
         useActiveVocabSubset: Bool = false,
-        contextPreprojected: Bool = false
+        contextPreprojected: Bool = false,
+        logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil
     ) -> DFlash2LatticeArrays? {
         guard let candidateSelector else { return nil }
         let hidden = hiddenStates(
@@ -1248,6 +1249,9 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             logits = computeLogits(
                 hidden, embedder: embedder, applySoftcap: applySoftcap)
         }
+        if let logitTransform {
+            logits = logitTransform(logits, activeSplit)
+        }
         return candidateSelector.lattice(
             hidden: hidden, logits: logits, anchorIds: inputs[0..., 0],
             activeVocabSplit: activeSplit)
@@ -1262,7 +1266,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         temperature: Float,
         logitsStart: Int = 1,
         useActiveVocabSubset: Bool = false,
-        contextPreprojected: Bool = false
+        contextPreprojected: Bool = false,
+        logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil
     ) -> DFlash2Proposal {
         if let markovHead {
             return proposeDSpark(
@@ -1305,6 +1310,9 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         }
         guard let candidateSelector else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
+        }
+        if let logitTransform {
+            logits = logitTransform(logits, activeSplit)
         }
         return candidateSelector.select(
             hidden: hidden, logits: logits, anchorIds: inputs[0..., 0],

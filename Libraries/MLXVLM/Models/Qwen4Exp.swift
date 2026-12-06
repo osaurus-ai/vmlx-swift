@@ -725,6 +725,7 @@ internal enum Qwen4ExpHCMegakernel {
           const short fm = (qid & 4) | ((lane >> 1) & 3);
           const short fn = ((qid & 2) | (lane & 1)) * 4;
           const int M = mbuf[0];
+          const bool need_hi = (M > 8);
           constexpr int W = HC * H;
           constexpr int KG = W / 64;
           constexpr int R_TILES = R / 16;
@@ -751,7 +752,8 @@ internal enum Qwen4ExpHCMegakernel {
           for (int g = g_begin; g < g_end; g++) {
             for (int m = 0; m < M; ++m) {
               const int off = m * W + g * 64 + int(lane) * 2;
-              const float ssum = simd_sum(float(X[off]) + float(X[off + 1]));
+              const bfloat2 xv = *(const device bfloat2*)(X + off);
+              const float ssum = simd_sum(float(xv.x) + float(xv.y));
               if (lane == 0u) xs_sg[sg][m] = ssum;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -772,12 +774,13 @@ internal enum Qwen4ExpHCMegakernel {
             auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
             op.run(a, b, P);
             const float xs0 = (fm < M) ? xs_sg[sg][fm] : 0.0f;
-            const float xs1 = (fm + 8 < M) ? xs_sg[sg][fm + 8] : 0.0f;
-            for (int r = 0; r < 2; ++r) {
-              const float xsv = r ? xs1 : xs0;
+            for (int j = 0; j < 4; ++j) {
+              C[j] = fma(sc[j], P[j], fma(bi[j], xs0, C[j]));
+            }
+            if (need_hi) {
+              const float xs1 = (fm + 8 < M) ? xs_sg[sg][fm + 8] : 0.0f;
               for (int j = 0; j < 4; ++j) {
-                const int idx = r * 4 + j;
-                C[idx] = fma(sc[j], P[idx], fma(bi[j], xsv, C[idx]));
+                C[4 + j] = fma(sc[j], P[4 + j], fma(bi[j], xs1, C[4 + j]));
               }
             }
           }
@@ -790,7 +793,8 @@ internal enum Qwen4ExpHCMegakernel {
             threadgroup_barrier(mem_flags::mem_threadgroup);
           }
           if (sg == 0) {
-            for (int r = 0; r < 2; r++) {
+            const int r_lim = need_hi ? 2 : 1;
+            for (int r = 0; r < r_lim; r++) {
               const int m = fm + 8 * r;
               const int col0 = n0 + fn;
               if (m < M) {
@@ -814,6 +818,7 @@ internal enum Qwen4ExpHCMegakernel {
           const ushort s = simdgroup_index_in_threadgroup;
           const ushort tid = s * 32u + lane;
           const int M = mbuf[0];
+          const bool need_hi = (M > 8);
           const int tg = threadgroup_position_in_grid.x;
           constexpr int H_TILES = H / 16;
           constexpr int R_KG = R / 64;
@@ -846,12 +851,13 @@ internal enum Qwen4ExpHCMegakernel {
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
           threadgroup float act_xs[16 * R_KG];
-          for (int idx = int(tid); idx < M * R_KG; idx += HC * 32) {
+          const int total_mg = M * R_KG;
+          for (int idx = int(s); idx < total_mg; idx += HC) {
             const int m = idx / R_KG;
             const int g = idx % R_KG;
-            float ssum = 0.0f;
-            for (int i = 0; i < 64; ++i) ssum += float(act_sh[m * R + g * 64 + i]);
-            act_xs[idx] = ssum;
+            const bfloat2 av = *(const threadgroup bfloat2*)(act_sh + m * R + g * 64 + int(lane) * 2);
+            const float ssum = simd_sum(float(av.x) + float(av.y));
+            if (lane == 0u) act_xs[idx] = ssum;
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -874,17 +880,19 @@ internal enum Qwen4ExpHCMegakernel {
             auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
             op.run(a, b, P);
             const float xs0 = (fm < M) ? act_xs[fm * R_KG + g] : 0.0f;
-            const float xs1 = (fm + 8 < M) ? act_xs[(fm + 8) * R_KG + g] : 0.0f;
-            for (int r = 0; r < 2; ++r) {
-              const float xsv = r ? xs1 : xs0;
+            for (int j = 0; j < 4; ++j) {
+              C[j] = fma(sc[j], P[j], fma(bi[j], xs0, C[j]));
+            }
+            if (need_hi) {
+              const float xs1 = (fm + 8 < M) ? act_xs[(fm + 8) * R_KG + g] : 0.0f;
               for (int j = 0; j < 4; ++j) {
-                const int idx = r * 4 + j;
-                C[idx] = fma(sc[j], P[idx], fma(bi[j], xsv, C[idx]));
+                C[4 + j] = fma(sc[j], P[4 + j], fma(bi[j], xs1, C[4 + j]));
               }
             }
           }
           threadgroup float sh[HC * 16 * 16];
-          for (int r = 0; r < 2; r++) {
+          const int r_lim = need_hi ? 2 : 1;
+          for (int r = 0; r < r_lim; r++) {
             const int m = fm + 8 * r;
             for (int j = 0; j < 4; j++) {
               const int c = fn + j;
@@ -899,7 +907,7 @@ internal enum Qwen4ExpHCMegakernel {
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if (s == 0) {
-            for (int r = 0; r < 2; r++) {
+            for (int r = 0; r < r_lim; r++) {
               const int m = fm + 8 * r;
               if (m < M) {
                 for (int j = 0; j < 4; j++) {
@@ -907,6 +915,125 @@ internal enum Qwen4ExpHCMegakernel {
                   float sum = 0.0f;
                   for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 16 + c];
                   Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
+                }
+              }
+            }
+          }
+        """#
+
+    /// Wide N=32 NAX Q8 upContract (`H % 32 == 0`, `HC <= 4`): halves TGs (and redundant ActPart
+    /// reductions), doubles NAX output width (`16x32x64`), and uses 32-lane `simd_sum` for `act_xs`.
+    private static let upContractQ8SplitK32Body = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int M = mbuf[0];
+          const bool need_hi = (M > 8);
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / 32;
+          constexpr int R_KG = R / 64;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            const int total_inj = M * HC;
+            for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+              const float v = sum * inv_hc;
+              Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          const short qid = lane >> 2;
+          const short fm = (qid & 4) | ((lane >> 1) & 3);
+          const short fn = ((qid & 2) | (lane & 1)) * 4;
+          const int col0 = tg * 32;
+
+          threadgroup bfloat act_sh[16 * R];
+          const int total_act = M * R;
+          for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
+            const float v = sum * inv_hc;
+            act_sh[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          threadgroup float act_xs[16 * R_KG];
+          const int total_mg = M * R_KG;
+          for (int idx = int(s); idx < total_mg; idx += HC) {
+            const int m = idx / R_KG;
+            const int g = idx % R_KG;
+            const bfloat2 av = *(const threadgroup bfloat2*)(act_sh + m * R + g * 64 + int(lane) * 2);
+            const float ssum = simd_sum(float(av.x) + float(av.y));
+            if (lane == 0u) act_xs[idx] = ssum;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+          matmul2d<desc, execution_simdgroup> op;
+          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(act_sh, dextents<int32_t, 2>(R, M));
+          tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> tB(
+              (device uint8_t*)Wup + (int64_t)(s * H + col0) * R, dextents<int32_t, 2>(R, 32));
+
+          float C[16];
+          for (int i = 0; i < 16; ++i) C[i] = 0.0f;
+          for (int g = 0; g < R_KG; ++g) {
+            auto a = tA.slice(g * 64, 0);
+            auto b = tB.slice(g * 64, 0);
+            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+            op.run(a, b, P);
+            const float xs0 = (fm < M) ? act_xs[fm * R_KG + g] : 0.0f;
+            const float xs1 = (need_hi && fm + 8 < M) ? act_xs[(fm + 8) * R_KG + g] : 0.0f;
+            for (int f = 0; f < 2; ++f) {
+              float sc[4], bi[4];
+              for (int j = 0; j < 4; ++j) {
+                const int64_t so = (int64_t)(s * H + col0 + f * 16 + fn + j) * R_KG + g;
+                sc[j] = float(Sup[so]);
+                bi[j] = float(Bup[so]);
+              }
+              for (int j = 0; j < 4; ++j) {
+                const int idx0 = f * 8 + j;
+                C[idx0] = fma(sc[j], P[idx0], fma(bi[j], xs0, C[idx0]));
+              }
+              if (need_hi) {
+                for (int j = 0; j < 4; ++j) {
+                  const int idx1 = f * 8 + 4 + j;
+                  C[idx1] = fma(sc[j], P[idx1], fma(bi[j], xs1, C[idx1]));
+                }
+              }
+            }
+          }
+          threadgroup float sh[HC * 16 * 32];
+          const int r_lim = need_hi ? 2 : 1;
+          for (int r = 0; r < r_lim; r++) {
+            const int m = fm + 8 * r;
+            for (int f = 0; f < 2; ++f) {
+              for (int j = 0; j < 4; j++) {
+                const int c = f * 16 + fn + j;
+                float v = 0.0f;
+                if (m < M) {
+                  const float sig = 1.0f / (1.0f + metal::exp(-C[f * 8 + r * 4 + j]));
+                  const float nv = float(Norm[(size_t)m * (HC * H) + (size_t)s * H + col0 + c]);
+                  v = sig * nv;
+                }
+                sh[(s * 16 + m) * 32 + c] = v;
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0) {
+            for (int r = 0; r < r_lim; r++) {
+              const int m = fm + 8 * r;
+              if (m < M) {
+                for (int f = 0; f < 2; ++f) {
+                  for (int j = 0; j < 4; j++) {
+                    const int c = f * 16 + fn + j;
+                    float sum = 0.0f;
+                    for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 32 + c];
+                    Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
+                  }
                 }
               }
             }
@@ -2289,18 +2416,21 @@ internal enum Qwen4ExpHCMegakernel {
             outputShapes: [[skGrid, m, r], [skGrid, m, hcCount]],
             outputDTypes: [.float32, .float32])
 
-        let hTiles = hiddenSize / 16
+        let useUp32 = RuntimeEnvironment.value("VMLX_HC_UP32") != "0"
+            && (hiddenSize % 32 == 0) && (hcCount <= 4) && (16 * r * 2 + hcCount * 16 * 32 * 4 <= 24_576)
+        let hTiles = useUp32 ? (hiddenSize / 32) : (hiddenSize / 16)
         let upTGs = combines ? (hTiles + 1) : hTiles
+        let upKind: UInt8 = useUp32 ? (combines ? 14 : 15) : (combines ? 12 : 13)
         let upK = kernel(
-            key: Key(kind: combines ? 12 : 13, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
-            name: "vmlx_qwen4_hc_q8usk_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+            key: Key(kind: upKind, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: sFlag),
+            name: "vmlx_qwen4_hc_q8usk\(useUp32 ? "32" : "")_\(combines ? "c" : "r")_\(sTag)_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
             inputs: ["ActPart", "InjPart", "Wup", "Sup", "Bup", "Norm", "mbuf"],
             outputs: ["Out", "Inj"],
             constants: [
                 ("HC", hcCount), ("H", hiddenSize), ("R", r),
                 ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
             ],
-            body: upContractQ8SplitKBody)
+            body: useUp32 ? upContractQ8SplitK32Body : upContractQ8SplitKBody)
         let upOuts = upK(
             [downOuts[0], downOuts[1], up.weight, up.scales, upBiases, x2, mb],
             grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
@@ -2971,6 +3101,31 @@ private final class Qwen4ExpPLE: Module {
             throw Qwen4ExpNGramTableError.invalidTensor(
                 "PLE", "table head dimension does not match config")
         }
+    }
+
+    /// Host-token variant of `prefetch` (zero GPU sync): hashes `prior + hostTokens` directly on
+    /// CPU and dispatches SSD row reads immediately so multi-chunk cold prefill can overlap chunk
+    /// `k+1`'s PLE SSD reads with chunk `k`'s GPU forward pass.
+    func prefetchHostChunk(
+        tokens: ArraySlice<Int64>, prior: [Int64], preferBFloat16: Bool = false
+    ) -> Prefetch {
+        guard let table else {
+            fatalError("qwen4_exp PLE table was not configured by VLMModelFactory")
+        }
+        let length = tokens.count
+        var fullHistory: [Int64] = []
+        fullHistory.reserveCapacity(prior.count + length)
+        fullHistory.append(contentsOf: prior)
+        fullHistory.append(contentsOf: tokens)
+        let history = [fullHistory]
+        let hashed = Qwen4ExpNGramHash.hashHistory(
+            history, multipliers: multipliers, headVocabSizes: sizes, headOffsets: offsets,
+            ngramSize: config.extras.ngramSize, headsPerNgram: config.extras.headsPerNgram,
+            eosTokenId: Int64(config.base.eosTokenId?.first ?? 248_044))
+        let rows = hashed.flatMap { Array($0.suffix(length)).flatMap { $0 } }
+        return Prefetch(
+            table: table, batch: 1, length: length, history: history, rows: rows,
+            preferBFloat16: preferBFloat16)
     }
 
     func prefetch(
@@ -4404,54 +4559,65 @@ private final class Qwen4ExpAttention: Module {
                     scale: scale, mask: .causal)
             }
         } else if let prefillState = chunkedPrefillState, let cache {
-            // Query-block-grouped O(budget) sparse QSA prefill (`BQ = 16`, ctx >= 16K up to 1M):
-            // updates KV cache once for all S rows, then attends 16 query rows at a time through
-            // `packActiveKernel` + `MultiRowDecodeAttention.attendSparseQSA` with ZERO `[1, S, N_blk]`
-            // score matrix, ZERO `[1, 1, S, keyLen]` boolean mask, and ZERO CPU readbacks.
+            // Macro-batched O(budget) sparse QSA prefill (`BQ = 16` tiles, `ctx >= 4K` up to 1M):
+            // updates KV cache once for all S rows, scores + compacts 16-row tiles in macro-batches
+            // sized to bound transient score RAM <= ~48 MB, and attends each macro-batch in a single
+            // `attendSparseQSAPrefill` launch (4-12 launches per 2048-token chunk vs 5,120).
             let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
             let ratio = indexer.extras.indexerCompressRatio
             let blockTopK = indexer.extras.indexerBudget / ratio
+            let gqa = text.attentionHeads / max(1, text.kvHeads)
+            let qHeadDim = query.dim(3)
+            let useFusedF16Score = LaneQMM.available()
+                && RuntimeEnvironment.value("VMLX_QSA_PREFILL_RADIX_TOPK") != "0"
+            let tileRows: Int = {
+                if let raw = RuntimeEnvironment.value("VMLX_QSA_PREFILL_TILE_ROWS"),
+                    let v = Int(raw), (1 ... 16).contains(v)
+                {
+                    return v
+                }
+                if LaneQMM.available() && qHeadDim == 256 && gqa >= 8 { return 4 }
+                if LaneQMM.available() && gqa >= 8 { return 8 }
+                return 16
+            }()
+            let maxBlocks = max(1, prefillState.total / ratio)
+            let hIdx = max(1, indexer.extras.indexerNHeads)
+            let rawMacro = useFusedF16Score
+                ? (12_582_912 / max(1, maxBlocks))
+                : (12_582_912 / max(1, maxBlocks * hIdx))
+            let maxMacro = useFusedF16Score ? 1024 : 512
+            let macroQ = max(tileRows, min(maxMacro, (rawMacro / tileRows) * tileRows))
             var chunks: [MLXArray] = []
-            chunks.reserveCapacity((S + 15) / 16)
-            for q0 in stride(from: 0, to: S, by: 16) {
-                let q1 = min(q0 + 16, S)
-                let subLen = q1 - q0
-                let subQ = query[0..., 0..., q0 ..< q1, 0...]
-                let subIdxQ = prefillState.queries[0..., 0..., q0 ..< q1, 0...]
-                let subSel = Qwen4ExpQSA.select(
+            chunks.reserveCapacity((S + macroQ - 1) / macroQ)
+            for m0 in stride(from: 0, to: S, by: macroQ) {
+                let m1 = min(m0 + macroQ, S)
+                let subQ = query[0..., 0..., m0 ..< m1, 0...]
+                let subIdxQ = prefillState.queries[0..., 0..., m0 ..< m1, 0...]
+                if let packed = Qwen4ExpQSA.selectPrefillMacroBatch(
                     query: subIdxQ,
                     pooledKeys: prefillState.pooled,
-                    pastLen: past + q0,
+                    pastLen: past + m0,
                     compressRatio: ratio,
                     blockTopK: blockTopK,
                     keyLen: prefillState.total,
-                    allowSparseBlocks: subLen >= 2)
-                if subLen >= 2,
-                    case .packedSparseBlocks(
-                        let activeBlocks, let activeVis, let tailVis, let activeCount,
-                        let tailStart, let r, let tailLen)? = subSel,
-                    MultiRowDecodeAttention.eligible(
-                        queries: subQ, keys: cachedKeys, values: cachedValues)
+                    tileRows: tileRows)
                 {
-                    chunks.append(MultiRowDecodeAttention.attendSparseQSA(
+                    chunks.append(MultiRowDecodeAttention.attendSparseQSAPrefill(
                         queries: subQ, keys: cachedKeys, values: cachedValues, scale: scale,
-                        activeBlocks: activeBlocks, activeVis: activeVis,
-                        tailVis: tailVis, activeCount: activeCount,
-                        tailStart: tailStart, compressRatio: r, tailLen: tailLen))
-                } else if subLen == 1, case .indices(let selectedIndices)? = subSel {
-                    let gK = cachedKeys[0..., 0..., selectedIndices, 0...]
-                    let gV = cachedValues[0..., 0..., selectedIndices, 0...]
-                    chunks.append(MLXFast.scaledDotProductAttention(
-                        queries: subQ, keys: gK, values: gV, scale: scale, mask: .none))
+                        activeBlocks: packed.activeBlocks, activeVis: packed.activeVis,
+                        tailVis: packed.tailVis, tileMeta: packed.tileMeta,
+                        activeCap: packed.activeCap, maxTailLen: packed.maxTailLen,
+                        compressRatio: packed.ratio, numTiles: packed.numTiles,
+                        tileRows: packed.tileRows))
                 } else {
-                    let visKeys = cachedKeys[0..., 0..., ..<(past + q1), 0...]
-                    let visVals = cachedValues[0..., 0..., ..<(past + q1), 0...]
+                    let visKeys = cachedKeys[0..., 0..., ..<(past + m1), 0...]
+                    let visVals = cachedValues[0..., 0..., ..<(past + m1), 0...]
                     chunks.append(MLXFast.scaledDotProductAttention(
                         queries: subQ, keys: visKeys, values: visVals,
-                        scale: scale, mask: subLen == 1 ? .none : .causal))
+                        scale: scale, mask: (m1 - m0) == 1 ? .none : .causal))
                 }
             }
-            attended = concatenated(chunks, axis: 2)
+            attended = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
         } else {
             let sparseMask: MLXArray? = {
                 if case .mask(let m)? = sparseSelection { return m }
@@ -5068,6 +5234,14 @@ private final class Qwen4ExpTextModel: Module {
     // Read once per instance, not from ProcessInfo on every layer/token.
     var earlySubmissionEnabled = Qwen4ExpEarlySubmission.parse(
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_EARLY_SUBMIT"))
+    private static let arFlushStride: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_AR_FLUSH_STRIDE"),
+            let v = Int(raw), v >= 1
+        {
+            return v
+        }
+        return 4
+    }()
     private var verifyEarlySubmissionEnabled =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_EARLY_SUBMIT") == "1"
     private static let verifyFlushStride =
@@ -5091,6 +5265,7 @@ private final class Qwen4ExpTextModel: Module {
 
     init(_ config: Qwen4ExpConfiguration,
          routedExperts: [Int: any WeightedRoutedExpertLayer] = [:]) {
+        PrefillQMMNAX.installQuantizedLinearHook()
         self.config = config
         let text = config.base.textConfiguration
         _embedding.wrappedValue = Embedding(
@@ -5105,6 +5280,7 @@ private final class Qwen4ExpTextModel: Module {
     func forward(
         _ inputIds: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
         pleEmbeddings: [Int: MLXArray]? = nil,
+        precomputedPLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]? = nil,
         recordPrefixCommitStates: Bool = false,
         positionIds: MLXArray? = nil,
         positionOffset: Int = 0,
@@ -5161,10 +5337,10 @@ private final class Qwen4ExpTextModel: Module {
         let stridedVerifyFlush = !earlySubmit && singleBatch && (2...16).contains(seqLen)
             && !recordPrefixCommitStates && pleEmbeddings == nil
             && !CompiledDecodeTrace.isActive && Self.verifyFlushStride > 0
-        var plePrefetches: [Int: Qwen4ExpPLE.Prefetch] = [:]
+        var plePrefetches: [Int: Qwen4ExpPLE.Prefetch] = precomputedPLEPrefetches ?? [:]
         if !deferPLEPrefetch {
             for (index, layer) in layers.enumerated() {
-                if pleEmbeddings?[index] == nil, let ple = layer.ple {
+                if plePrefetches[index] == nil, pleEmbeddings?[index] == nil, let ple = layer.ple {
                     plePrefetches[index] = ple.prefetch(
                         inputIds: inputIds, cache: cache?[index] as? MambaCache,
                         preferBFloat16: preferBFloat16PLE)
@@ -5225,9 +5401,16 @@ private final class Qwen4ExpTextModel: Module {
             }
             if Qwen4ExpRowExactCapture.enabled { Qwen4ExpRowExactCapture.layers.append(hidden) }
             if earlySubmit {
-                if let normalizedNext { asyncEval(hidden, normalizedNext) }
-                else { asyncEval(hidden) }
-                earlySubmissionCount += 1
+                let isAROnly = !verifyEarlySubmit && !dflashVerifyEarlySubmit
+                let shouldFlush = !isAROnly
+                    || Self.arFlushStride <= 1
+                    || index == 0
+                    || (index + 1) % Self.arFlushStride == 0
+                if shouldFlush {
+                    if let normalizedNext { asyncEval(hidden, normalizedNext) }
+                    else { asyncEval(hidden) }
+                    earlySubmissionCount += 1
+                }
             } else if deferPLEPrefetch, index == 0 {
                 if let normalizedNext { asyncEval(hidden, normalizedNext) }
                 else { asyncEval(hidden) }
@@ -5246,7 +5429,7 @@ private final class Qwen4ExpTextModel: Module {
             }
             if deferPLEPrefetch, index == 0 {
                 for pleIndex in 1 ..< layers.count {
-                    if pleEmbeddings?[pleIndex] == nil, let ple = layers[pleIndex].ple {
+                    if plePrefetches[pleIndex] == nil, pleEmbeddings?[pleIndex] == nil, let ple = layers[pleIndex].ple {
                         plePrefetches[pleIndex] = ple.prefetch(
                             inputIds: inputIds, cache: cache?[pleIndex] as? MambaCache,
                             preferBFloat16: preferBFloat16PLE)
@@ -5555,23 +5738,91 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             // Native-MTP prompt priming: the chunk's pre-mixer hidden is the MTP head's input, folded into the
             // head cache as the prefill produces it (see `NativeMTPPromptPrimer`).
             let primer = NativeMTPPromptPrimer.current
+            // Overlap chunk `k+1`'s PLE SSD row reads with chunk `k`'s GPU execution during multi-chunk
+            // cold prefill (zero GPU sync; exact `prior` history carried on host from chunk `k`).
+            let pleLayers: [(Int, Qwen4ExpPLE)] = textModel.layers.enumerated().compactMap { idx, l in
+                l.ple.map { (idx, $0) }
+            }
+            let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
+            let overlapPLE = step > 0 && count > step && tokens.dim(0) == 1 && !pleLayers.isEmpty
+            let hostTokens: [Int64] = overlapPLE ? tokens.asArray(Int32.self).map(Int64.init) : []
+            var plePriors: [Int: [Int64]] = [:]
+            if overlapPLE {
+                let eos = Int64(config.base.eosTokenId?.first ?? 248_044)
+                for (layerIdx, ple) in pleLayers {
+                    let mamba = cache[layerIdx] as? MambaCache
+                    if let mirrored = mamba?.pleHostHistory, mirrored.count == ple.contextLength {
+                        plePriors[layerIdx] = mirrored.map(Int64.init)
+                    } else if let gpuPrior = mamba?[2] {
+                        let host = gpuPrior.asArray(Int32.self)
+                        mamba?.pleHostHistory = host
+                        plePriors[layerIdx] = host.map(Int64.init)
+                    } else {
+                        plePriors[layerIdx] = [Int64](repeating: eos, count: ple.contextLength)
+                    }
+                }
+            }
+            func startPLEPrefetch(from startIdx: Int, end endIdx: Int, priors: [Int: [Int64]]) -> [Int: Qwen4ExpPLE.Prefetch] {
+                var out: [Int: Qwen4ExpPLE.Prefetch] = [:]
+                out.reserveCapacity(pleLayers.count)
+                let slice = hostTokens[startIdx ..< endIdx]
+                for (layerIdx, ple) in pleLayers {
+                    if let prior = priors[layerIdx] {
+                        out[layerIdx] = ple.prefetchHostChunk(
+                            tokens: slice, prior: prior, preferBFloat16: preferBFloat16PLE)
+                    }
+                }
+                return out
+            }
+            func advancePriors(_ priors: [Int: [Int64]], chunkStart: Int, chunkEnd: Int) -> [Int: [Int64]] {
+                var next: [Int: [Int64]] = [:]
+                next.reserveCapacity(pleLayers.count)
+                let slice = hostTokens[chunkStart ..< chunkEnd]
+                for (layerIdx, ple) in pleLayers {
+                    let prev = priors[layerIdx] ?? []
+                    if slice.count >= ple.contextLength {
+                        next[layerIdx] = Array(slice.suffix(ple.contextLength))
+                    } else {
+                        next[layerIdx] = Array((prev + slice).suffix(ple.contextLength))
+                    }
+                }
+                return next
+            }
+            var currentPLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]? = overlapPLE
+                ? startPLEPrefetch(from: 0, end: min(step, count), priors: plePriors)
+                : nil
             if step > 0 {
                 while count - offset > step {
                     try Task.checkCancellation()
                     try error.check()
-                    let chunk = tokens[0..., offset..<(offset + step)]
+                    let chunkEnd = offset + step
+                    let chunk = tokens[0..., offset..<chunkEnd]
+                    // Launch chunk `k+1`'s PLE SSD gather BEFORE running chunk `k`'s GPU forward + eval.
+                    var nextPLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]? = nil
+                    if overlapPLE {
+                        let nextPriors = advancePriors(plePriors, chunkStart: offset, chunkEnd: chunkEnd)
+                        let nextEnd = min(chunkEnd + step, count)
+                        nextPLEPrefetches = startPLEPrefetch(from: chunkEnd, end: nextEnd, priors: nextPriors)
+                        plePriors = nextPriors
+                    }
                     if let primer {
                         let forward = textModel.forward(
-                            chunk, cache: cache, positionOffset: ropeDelta(for: cache))
+                            chunk, cache: cache,
+                            precomputedPLEPrefetches: currentPLEPrefetches,
+                            positionOffset: ropeDelta(for: cache))
                         try error.check()
                         primer.fold(hidden: forward.preMixer, tokens: chunk)
                     } else {
-                        _ = textModel(chunk, cache: cache, positionOffset: ropeDelta(for: cache))
+                        _ = textModel.forward(
+                            chunk, cache: cache,
+                            precomputedPLEPrefetches: currentPLEPrefetches,
+                            positionOffset: ropeDelta(for: cache))
                     }
                     try error.check()
                     MLX.eval(cache)
                     try error.check()
-                    offset += step
+                    offset = chunkEnd
+                    currentPLEPrefetches = nextPLEPrefetches
                     CanonicalTextPrefillCheckpointReporter.reportQwen4ExpColdTextChunk(
                         input: input, cache: cache, chunkSize: step, completed: offset,
                         beganWithEmptyCache: beganWithEmptyCache)
@@ -5583,7 +5834,10 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             try Task.checkCancellation()
             try error.check()
             let tail = tokens[0..., offset...]
-            let forward = textModel.forward(tail, cache: cache, positionOffset: ropeDelta(for: cache))
+            let forward = textModel.forward(
+                tail, cache: cache,
+                precomputedPLEPrefetches: currentPLEPrefetches,
+                positionOffset: ropeDelta(for: cache))
             try error.check()
             if let primer {
                 primer.fold(hidden: forward.preMixer, tokens: tail)

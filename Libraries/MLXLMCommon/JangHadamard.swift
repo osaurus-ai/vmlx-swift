@@ -658,6 +658,12 @@ public final class HadamardProjectionGroup {
             } else {
                 combined = projectRows(rotated)
             }
+        } else if mode == .affine,
+            let fast = PrefillQMMNAX.matmul(
+                rotated, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            combined = fast
         } else {
             combined = quantizedMM(
                 rotated, weight, scales: scales, biases: biases,
