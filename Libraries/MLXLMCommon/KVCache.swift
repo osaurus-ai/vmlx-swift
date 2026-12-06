@@ -1297,6 +1297,68 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return result
     }
 
+    /// Zero-copy multi-row circular-ring update for consumers (such as ``DFlash2Attention``) that
+    /// attend directly over ``rawRingView()`` rather than expecting a temporally re-ordered return
+    /// tensor. Eliminates the per-cycle ``temporalOrder`` + ``concatenated`` full-window copies
+    /// triggered by ``update(keys:values:)`` whenever `S >= 2` (`10` full `2048`-row copies/cycle
+    /// across a 5-layer DFlash2 drafter once context exceeds the sliding window).
+    internal func updateRingInPlace(keys: MLXArray, values: MLXArray) {
+        let S = keys.dim(2)
+        guard S > 0 else { return }
+        let B = keys.dim(0)
+        let nKVHeads = keys.dim(1)
+        let kHeadDim = keys.dim(3)
+        let vHeadDim = values.dim(3)
+
+        if self.keys == nil, offset == 0, keep == 0, S <= maxCacheSize, maxCacheSize > 0 {
+            var newK = MLXArray.zeros([B, nKVHeads, maxCacheSize, kHeadDim], dtype: keys.dtype)
+            var newV = MLXArray.zeros([B, nKVHeads, maxCacheSize, vHeadDim], dtype: values.dtype)
+            newK[.ellipsis, 0 ..< S, 0...] = keys
+            newV[.ellipsis, 0 ..< S, 0...] = values
+            self.keys = newK
+            self.values = newV
+            self.offset = S
+            self.idx = S
+            return
+        }
+
+        if let kBuf = self.keys, let vBuf = self.values,
+            kBuf.dim(0) == B, vBuf.dim(0) == B,
+            kBuf.dim(2) == maxCacheSize, vBuf.dim(2) == maxCacheSize,
+            kBuf.dtype == keys.dtype, vBuf.dtype == values.dtype,
+            keep >= 0, keep < maxCacheSize,
+            S <= (maxCacheSize - keep),
+            keep <= idx, idx <= maxCacheSize,
+            offset >= maxCacheSize || (offset == idx && offset + S <= maxCacheSize)
+        {
+            if idx == maxCacheSize {
+                idx = keep
+            }
+            let first = Swift.min(S, maxCacheSize - idx)
+            if first == S {
+                self.keys![.ellipsis, idx ..< (idx + S), 0...] = keys
+                self.values![.ellipsis, idx ..< (idx + S), 0...] = values
+                offset += S
+                idx += S
+                if idx == maxCacheSize && offset > maxCacheSize {
+                    idx = keep
+                }
+            } else {
+                let rem = S - first
+                self.keys![.ellipsis, idx ..< maxCacheSize, 0...] = keys[.ellipsis, ..<first, 0...]
+                self.values![.ellipsis, idx ..< maxCacheSize, 0...] = values[.ellipsis, ..<first, 0...]
+                self.keys![.ellipsis, keep ..< (keep + rem), 0...] = keys[.ellipsis, first..., 0...]
+                self.values![.ellipsis, keep ..< (keep + rem), 0...] = values[.ellipsis, first..., 0...]
+                offset += S
+                idx = keep + rem
+            }
+            return
+        }
+
+        _ = updateConcat(keys: keys, values: values)
+        compactToWindow()
+    }
+
     public override var state: [MLXArray] {
         get {
             guard let keys = self.keys, let values = self.values else { return [] }

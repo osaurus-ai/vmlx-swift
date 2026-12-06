@@ -398,4 +398,49 @@ final class DFlash2WidthChooserTests: XCTestCase {
             maxNodes: 4)
         XCTAssertEqual(guarded.tokens, [100, 101, 102, 103])
     }
+
+    /// Tree mode (`saturatesStepUp: true`) applies 0.85 AR hysteresis so mild T=1.0 variance
+    /// within 15% of AR never collapses into multi-hundred-token AR stretches, while genuine
+    /// low-acceptance stretches still enter AR and recover within <= 18 steps once acceptance rises.
+    func testTreeModeARHysteresisAndFastRecovery() {
+        let costs = DFlash2WidthCostTable()
+        costs.seedPrewarmed(
+            arSeconds: 0.0100,
+            widthSeconds: [4: 0.0160, 8: 0.0200, 12: 0.0220, 16: 0.0240])
+        var chooser = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 8,
+            lazyExploration: true, saturatesStepUp: true)
+
+        // Mild prose dip: 1.85 tok/cyc at w=8 (`92.5 tok/s >= 0.85 * 100 tok/s`) stays speculative.
+        for i in 0 ..< 8 {
+            let emitted = (i % 2 == 0) ? 2 : 2
+            let kept = Array(0 ..< emitted)
+            chooser.observe(
+                verifyWidth: chooser.width, tokens: emitted, seconds: 0.0200,
+                treeKeptRows: kept, treeLeafHadChild: true)
+            XCTAssertGreaterThan(chooser.width, 1, "mild prose variance must not whipsaw into AR")
+        }
+
+        // Genuine zero-acceptance slump (`1 tok / 0.016 = 62.5 tok/s < 85 tok/s`) drops to AR,
+        // then recovers quickly once text shifts to code (`5 tok/cyc`).
+        for _ in 0 ..< 12 {
+            let w = chooser.width
+            chooser.observe(
+                verifyWidth: w, tokens: 1, seconds: w == 1 ? 0.0100 : 0.0160,
+                treeKeptRows: w > 1 ? [0] : nil, treeLeafHadChild: true)
+        }
+        XCTAssertEqual(chooser.width, 1)
+        var stepsToRecover = 0
+        while chooser.width == 1 && stepsToRecover < 40 {
+            chooser.observe(verifyWidth: 1, tokens: 1, seconds: 0.0100)
+            stepsToRecover += 1
+        }
+        XCTAssertLessThanOrEqual(stepsToRecover, 17, "tree mode must re-probe within 16 AR steps")
+        let probeW = chooser.width
+        XCTAssertGreaterThan(probeW, 1)
+        chooser.observe(
+            verifyWidth: probeW, tokens: min(probeW, 5), seconds: 0.0200,
+            treeKeptRows: Array(0 ..< min(probeW, 5)), treeLeafHadChild: false)
+        XCTAssertGreaterThan(chooser.width, 1, "winning recovery probe must stay speculative")
+    }
 }

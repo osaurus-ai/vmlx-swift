@@ -856,7 +856,457 @@ enum Qwen4ExpQSA {
             """,
         header: "#include <metal_atomic>\n",
         ensureRowContiguous: true)
+
+    /// Single-dispatch block mean-pool + RMSNorm + NeoX partial RoPE for QSA indexer keys
+    /// (`[1, numBlocks * ratio, D] -> [1, numBlocks, D]`), replacing ~18 MLX ops per QSA layer.
+    private static let poolNormRopeBlocksKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_pool_norm_rope_blocks",
+        inputNames: ["raw_slice", "norm_w", "inv_freq", "meta"],
+        outputNames: ["out"],
+        source: """
+            const uint d = thread_position_in_threadgroup.x;
+            const uint blk_local = threadgroup_position_in_grid.y;
+            const int start_blk = meta[0];
+            const int num_blk = meta[1];
+            const int ratio = meta[2];
+            const float eps = as_type<float>(uint(meta[3]));
+            if (d >= uint(D) || int(blk_local) >= num_blk) return;
+
+            const size_t base_tok = size_t(blk_local) * size_t(ratio);
+            float sum_v = 0.0f;
+            for (int j = 0; j < ratio; ++j) {
+                sum_v += float(raw_slice[(base_tok + size_t(j)) * uint(D) + d]);
+            }
+            const float mean_v = float(T(sum_v / float(ratio)));
+
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup float sg_sq[8];
+            threadgroup float sh_norm[256];
+
+            const float sq = simd_sum(mean_v * mean_v);
+            if (lane == 0u) sg_sq[sg] = sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float tot_sq = 0.0f;
+            constexpr uint NUM_SG = uint(D) / 32u;
+            for (uint s = 0u; s < NUM_SG; ++s) tot_sq += sg_sq[s];
+            const float inv_rms = metal::rsqrt(tot_sq / float(D) + eps);
+            const float normed = float(T(mean_v * inv_rms * float(norm_w[d])));
+            sh_norm[d] = normed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (d >= uint(ROTARY_D)) {
+                out[size_t(blk_local) * uint(D) + d] = T(normed);
+                return;
+            }
+            constexpr uint HALF = uint(ROTARY_D) / 2u;
+            const uint pair = (d < HALF) ? d : (d - HALF);
+            const float pos = float((start_blk + int(blk_local)) * ratio);
+            const float angle = pos * inv_freq[pair];
+            const float c = metal::cos(angle);
+            const float sn = metal::sin(angle);
+            const float x0 = sh_norm[pair];
+            const float x1 = sh_norm[pair + HALF];
+            const float y = (d < HALF) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+            out[size_t(blk_local) * uint(D) + d] = T(y);
+            """,
+        ensureRowContiguous: true)
+
+    /// Single-dispatch `q_layernorm` + transpose + per-node NeoX partial RoPE for QSA tree verify
+    /// (`qk: [1, W, totalCols] -> query: [1, H_idx, W, D]`), replacing ~18 MLX ops per QSA layer.
+    private static let qNormRopeTreeKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_tree_qnorm_rope",
+        inputNames: ["qk", "norm_w", "positions", "inv_freq", "meta"],
+        outputNames: ["out"],
+        source: """
+            const uint d = thread_position_in_threadgroup.x;
+            const uint h = threadgroup_position_in_grid.y;
+            const uint w = threadgroup_position_in_grid.z;
+            const uint total_cols = uint(meta[0]);
+            const uint H_idx = uint(meta[1]);
+            const uint W = uint(meta[2]);
+            const float eps = as_type<float>(uint(meta[3]));
+            if (d >= uint(D) || h >= H_idx || w >= W) return;
+
+            const float val = float(qk[(size_t(w) * size_t(total_cols)) + size_t(h) * uint(D) + d]);
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup float sg_sq[8];
+            threadgroup float sh_norm[256];
+
+            const float sq = simd_sum(val * val);
+            if (lane == 0u) sg_sq[sg] = sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float tot_sq = 0.0f;
+            constexpr uint NUM_SG = uint(D) / 32u;
+            for (uint s = 0u; s < NUM_SG; ++s) tot_sq += sg_sq[s];
+            const float inv_rms = metal::rsqrt(tot_sq / float(D) + eps);
+            const float normed = float(T(val * inv_rms * float(norm_w[d])));
+            sh_norm[d] = normed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const size_t dst = (size_t(h) * size_t(W) + size_t(w)) * uint(D) + d;
+            if (d >= uint(ROTARY_D)) {
+                out[dst] = T(normed);
+                return;
+            }
+            constexpr uint HALF = uint(ROTARY_D) / 2u;
+            const uint pair = (d < HALF) ? d : (d - HALF);
+            const float angle = float(positions[w]) * inv_freq[pair];
+            const float c = metal::cos(angle);
+            const float sn = metal::sin(angle);
+            const float x0 = sh_norm[pair];
+            const float x1 = sh_norm[pair + HALF];
+            const float y = (d < HALF) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+            out[dst] = T(y);
+            """,
+        ensureRowContiguous: true)
+
+    /// Single-threadgroup (`128` threads) branch-block gather + mean-pool + RMSNorm + NeoX partial
+    /// RoPE + `ReLU(Q @ K^T).sum(h) / sqrt(D)` + slot scatter for `selectTree` (`D == 128`),
+    /// replacing ~31 MLX ops per QSA layer with 1 tiny dispatch.
+    private static let treeBranchScoreKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_tree_branch_score_d128",
+        inputNames: [
+            "query", "all_keys", "norm_w", "inv_freq", "flat_tok", "blk_pos", "slot_map", "meta",
+        ],
+        outputNames: ["extra_scores"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const int W = meta[0];
+            const int H_idx = meta[1];
+            const int U = meta[2];
+            const int extra_max = meta[3];
+            const int ratio = meta[4];
+            const float eps = as_type<float>(uint(meta[5]));
+            const float inv_sqrt_d = as_type<float>(uint(meta[6]));
+
+            threadgroup float sg_sq[4];
+            threadgroup float sh_norm[128];
+            threadgroup float sh_k[128];
+            threadgroup float sh_scores[512];
+
+            const int wu = W * U;
+            for (int i = int(tid); i < wu; i += 128) {
+                sh_scores[i] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int u = 0; u < U; ++u) {
+                float sum_v = 0.0f;
+                const int tok_base = u * ratio;
+                for (int j = 0; j < ratio; ++j) {
+                    const int tok = flat_tok[tok_base + j];
+                    sum_v += float(all_keys[size_t(tok) * 128u + tid]);
+                }
+                const float mean_v = float(T(sum_v / float(ratio)));
+                const float sq = simd_sum(mean_v * mean_v);
+                if (lane == 0u) sg_sq[sg] = sq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+                const float inv_rms = metal::rsqrt(tot_sq * (1.0f / 128.0f) + eps);
+                const float normed = float(T(mean_v * inv_rms * float(norm_w[tid])));
+                sh_norm[tid] = normed;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float roped = normed;
+                if (tid < uint(ROTARY_D)) {
+                    constexpr uint HALF = uint(ROTARY_D) / 2u;
+                    const uint pair = (tid < HALF) ? tid : (tid - HALF);
+                    const float angle = float(blk_pos[u]) * inv_freq[pair];
+                    const float c = metal::cos(angle);
+                    const float sn = metal::sin(angle);
+                    const float x0 = sh_norm[pair];
+                    const float x1 = sh_norm[pair + HALF];
+                    roped = (tid < HALF) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+                }
+                sh_k[tid] = float(T(roped));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int w = int(sg); w < W; w += 4) {
+                    float acc_relu = 0.0f;
+                    for (int h = 0; h < H_idx; ++h) {
+                        const device T* qrow = query + (size_t(h) * size_t(W) + size_t(w)) * 128u;
+                        float dot = float(qrow[lane]) * sh_k[lane]
+                            + float(qrow[lane + 32u]) * sh_k[lane + 32u]
+                            + float(qrow[lane + 64u]) * sh_k[lane + 64u]
+                            + float(qrow[lane + 96u]) * sh_k[lane + 96u];
+                        dot = simd_sum(dot);
+                        if (dot > 0.0f) acc_relu += dot;
+                    }
+                    if (lane == 0u) {
+                        sh_scores[w * U + u] = acc_relu;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const int total_slots = W * extra_max;
+            for (int idx = int(tid); idx < total_slots; idx += 128) {
+                const int uid = slot_map[idx];
+                const int w = idx / extra_max;
+                extra_scores[idx] = (uid >= 0)
+                    ? (sh_scores[w * U + uid] * inv_sqrt_d)
+                    : -INFINITY;
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Exact 32-bit float 4-pass 8-bit MSD radix top-K selector over virtual `[base_scores, extra_scores]`
+    /// for QSA tree verify (`grid: (256, W, 1)`), eliminating `concatenated` + multi-pass `argPartition`.
+    private static let radixTopKTreeKernel = MLXFast.metalKernel(
+        name: "vmlx_qsa_tree_radix_topk_f32",
+        inputNames: ["base_scores", "extra_scores", "meta"],
+        outputNames: ["selected"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const int w = int(threadgroup_position_in_grid.y);
+            const int W = meta[0];
+            const int committed_blocks = meta[1];
+            const int extra_max = meta[2];
+            const int K = meta[3];
+            if (w >= W) return;
+
+            const int total_cols = committed_blocks + extra_max;
+            device int* out_row = selected + (size_t)w * (size_t)K;
+            if (total_cols <= K) {
+                for (int i = int(tid); i < K; i += 256) {
+                    out_row[i] = (i < total_cols) ? i : 0;
+                }
+                return;
+            }
+
+            threadgroup uint hist_raw[256];
+            threadgroup atomic_uint* hist = (threadgroup atomic_uint*)hist_raw;
+            threadgroup uint smeta[4];  // 0:prefix, 1:mask, 2:rem
+
+            if (tid == 0u) {
+                smeta[0] = 0u;
+                smeta[1] = 0u;
+                smeta[2] = uint(K);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint shift = uint(24 - pass * 8);
+                const uint cur_prefix = smeta[0];
+                const uint cur_mask = smeta[1];
+                hist_raw[tid] = 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int b = int(tid); b < total_cols; b += 256) {
+                    const float s = (b < committed_blocks)
+                        ? base_scores[size_t(w) * size_t(committed_blocks) + size_t(b)]
+                        : extra_scores[size_t(w) * size_t(extra_max) + size_t(b - committed_blocks)];
+                    const uint raw = as_type<uint>(s);
+                    uint key = 0u;
+                    if (raw == 0x80000000u) {
+                        key = 0x80000000u;
+                    } else if ((raw & 0x80000000u) == 0u && (raw & 0x7F800000u) != 0x7F800000u) {
+                        key = 0x80000000u | raw;
+                    }
+                    if ((key & cur_mask) == cur_prefix) {
+                        atomic_fetch_add_explicit(hist + ((key >> shift) & 0xFFu), 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    const uint rem_in = smeta[2];
+                    uint acc = 0u;
+                    uint chosen = 0u;
+                    uint above = 0u;
+                    for (int bin = 255; bin >= 0; --bin) {
+                        const uint c = hist_raw[bin];
+                        if (acc + c >= rem_in) {
+                            chosen = uint(bin);
+                            above = acc;
+                            break;
+                        }
+                        acc += c;
+                    }
+                    smeta[0] = cur_prefix | (chosen << shift);
+                    smeta[1] = cur_mask | (0xFFu << shift);
+                    smeta[2] = rem_in - above;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const uint T_key = smeta[0];
+            const uint ties_needed = smeta[2];
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            threadgroup uint sg_gt[8];
+            threadgroup uint sg_eq[8];
+            threadgroup uint sg_gt_off[8];
+            threadgroup uint sg_eq_off[8];
+            uint out_pos = 0u;
+            uint tie_used = 0u;
+
+            for (int base = 0; base < total_cols; base += 256) {
+                const int b = base + int(tid);
+                uint is_gt = 0u;
+                uint is_eq = 0u;
+                if (b < total_cols) {
+                    const float s = (b < committed_blocks)
+                        ? base_scores[size_t(w) * size_t(committed_blocks) + size_t(b)]
+                        : extra_scores[size_t(w) * size_t(extra_max) + size_t(b - committed_blocks)];
+                    const uint raw = as_type<uint>(s);
+                    uint key = 0u;
+                    if (raw == 0x80000000u) {
+                        key = 0x80000000u;
+                    } else if ((raw & 0x80000000u) == 0u && (raw & 0x7F800000u) != 0x7F800000u) {
+                        key = 0x80000000u | raw;
+                    }
+                    is_gt = (key > T_key) ? 1u : 0u;
+                    is_eq = (key == T_key) ? 1u : 0u;
+                }
+                const uint gt_in_sg = simd_prefix_exclusive_sum(is_gt);
+                const uint eq_in_sg = simd_prefix_exclusive_sum(is_eq);
+                const uint gt_sg_tot = simd_sum(is_gt);
+                const uint eq_sg_tot = simd_sum(is_eq);
+                if (lane == 0u) {
+                    sg_gt[sg] = gt_sg_tot;
+                    sg_eq[sg] = eq_sg_tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint ag = 0u;
+                    uint ae = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        sg_gt_off[s] = ag;
+                        ag += sg_gt[s];
+                        sg_eq_off[s] = ae;
+                        ae += sg_eq[s];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint chunk_gt = sg_gt_off[7] + sg_gt[7];
+                const uint chunk_eq = sg_eq_off[7] + sg_eq[7];
+                const uint ties_rem = (ties_needed > tie_used) ? (ties_needed - tie_used) : 0u;
+                const uint chunk_eq_take = min(chunk_eq, ties_rem);
+                if (is_gt != 0u) {
+                    const uint p = out_pos + sg_gt_off[sg] + gt_in_sg;
+                    if (p < uint(K)) out_row[p] = b;
+                } else if (is_eq != 0u) {
+                    const uint ti = sg_eq_off[sg] + eq_in_sg;
+                    if (ti < chunk_eq_take) {
+                        const uint p = out_pos + chunk_gt + ti;
+                        if (p < uint(K)) out_row[p] = b;
+                    }
+                }
+                out_pos += chunk_gt + chunk_eq_take;
+                tie_used += chunk_eq_take;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: "#include <metal_atomic>\n",
+        ensureRowContiguous: true)
     #endif
+
+    private static let invFreqLock = NSLock()
+    nonisolated(unsafe) private static var invFreqCache: [String: MLXArray] = [:]
+    private nonisolated(unsafe) static let dummyZeroF32 = MLXArray([Float(0)])
+
+    static func cachedInvFreq(rotaryDim: Int, ropeTheta: Float) -> MLXArray {
+        let key = "\(rotaryDim)|\(ropeTheta.bitPattern)"
+        invFreqLock.lock()
+        if let existing = invFreqCache[key] { invFreqLock.unlock(); return existing }
+        invFreqLock.unlock()
+        let half = max(1, rotaryDim / 2)
+        let theta = Double(ropeTheta)
+        let arr = MLXArray((0 ..< half).map { i in
+            Float(1.0 / pow(theta, Double(2 * i) / Double(rotaryDim)))
+        })
+        invFreqLock.lock()
+        if let existing = invFreqCache[key] { invFreqLock.unlock(); return existing }
+        invFreqCache[key] = arr
+        invFreqLock.unlock()
+        return arr
+    }
+
+    static func poolNormRopeBlocks(
+        allKeys: MLXArray,
+        range: Range<Int>,
+        compressRatio: Int,
+        normWeight: MLXArray,
+        eps: Float,
+        rotaryDim: Int,
+        ropeTheta: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        let D = allKeys.dim(2)
+        let numBlocks = range.count
+        guard !CompiledDecodeTrace.isActive,
+            RuntimeEnvironment.value("VMLX_QSA_TREE_FAST_INDEXER") != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            allKeys.dim(0) == 1, numBlocks > 0, compressRatio > 0,
+            (D == 64 || D == 128 || D == 256),
+            rotaryDim > 0, rotaryDim <= D, rotaryDim % 2 == 0,
+            (allKeys.dtype == .bfloat16 || allKeys.dtype == .float16),
+            (normWeight.dtype == .bfloat16 || normWeight.dtype == .float16 || normWeight.dtype == .float32)
+        else { return nil }
+        let rawSlice = allKeys[0..., (range.lowerBound * compressRatio) ..< (range.upperBound * compressRatio), 0...]
+        let invFreq = cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: ropeTheta)
+        let meta = MLXArray([
+            Int32(range.lowerBound), Int32(numBlocks), Int32(compressRatio),
+            Int32(bitPattern: eps.bitPattern),
+        ])
+        return poolNormRopeBlocksKernel(
+            [rawSlice, normWeight, invFreq, meta],
+            template: [("T", allKeys.dtype), ("D", D), ("ROTARY_D", rotaryDim)],
+            grid: (D, numBlocks, 1),
+            threadGroup: (D, 1, 1),
+            outputShapes: [[1, numBlocks, D]],
+            outputDTypes: [allKeys.dtype])[0]
+        #else
+        return nil
+        #endif
+    }
+
+    static func qNormRopeTree(
+        qk: MLXArray,
+        nHeads: Int,
+        headDim: Int,
+        normWeight: MLXArray,
+        eps: Float,
+        positions: MLXArray,
+        rotaryDim: Int,
+        ropeTheta: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        let W = qk.dim(1)
+        let totalCols = qk.dim(2)
+        guard !CompiledDecodeTrace.isActive,
+            RuntimeEnvironment.value("VMLX_QSA_TREE_FAST_INDEXER") != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            qk.dim(0) == 1, W >= 1, nHeads >= 1,
+            totalCols >= nHeads * headDim,
+            (headDim == 64 || headDim == 128 || headDim == 256),
+            rotaryDim > 0, rotaryDim <= headDim, rotaryDim % 2 == 0,
+            (qk.dtype == .bfloat16 || qk.dtype == .float16),
+            (normWeight.dtype == .bfloat16 || normWeight.dtype == .float16 || normWeight.dtype == .float32)
+        else { return nil }
+        let invFreq = cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: ropeTheta)
+        let meta = MLXArray([
+            Int32(totalCols), Int32(nHeads), Int32(W), Int32(bitPattern: eps.bitPattern),
+        ])
+        return qNormRopeTreeKernel(
+            [qk, normWeight, positions, invFreq, meta],
+            template: [("T", qk.dtype), ("D", headDim), ("ROTARY_D", rotaryDim)],
+            grid: (headDim, nHeads, W),
+            threadGroup: (headDim, 1, 1),
+            outputShapes: [[1, nHeads, W, headDim]],
+            outputDTypes: [qk.dtype])[0]
+        #else
+        return nil
+        #endif
+    }
 
     /// Fused QSA indexer scoring (`ReLU(q @ k^T).sum(axis: 1) / sqrt(D)` + optional causal mask).
     /// Dispatches the single-pass pure Metal 3 kernel for decode & multi-row verify (`1 <= S <= 32`)
@@ -1256,11 +1706,107 @@ enum Qwen4ExpQSA {
         let tokens: [Int32]
     }
 
+    /// Cached per-forward QSA tree metadata stored on `DFlash2TreeScope.qsaTreePlanCache` so all
+    /// 10 QSA layers share one CPU deduplication pass and one set of small device index buffers.
+    final class TreeQSAScopeCache {
+        let pastLen: Int
+        let compressRatio: Int
+        let committedBlocks: Int
+        let maxCompleteBlocks: Int
+        let extraMax: Int
+        let rowCompleteHost: [Int32]
+        let rowCompleteArray: MLXArray
+        let depthsArray: MLXArray
+        let qPositionsArray: MLXArray
+        let allRowsSparse: Bool
+        let uniqueCount: Int
+        let flatTokenIndicesArray: MLXArray?
+        let uniqueBlockPositionsArray: MLXArray?
+        let slotToUniqueArray: MLXArray?
+
+        init(plan: DFlash2TreePlan, pastLen: Int, compressRatio: Int, blockTopK: Int) {
+            let W = plan.rows
+            let maxDepth = plan.depths.max() ?? 0
+            self.pastLen = pastLen
+            self.compressRatio = compressRatio
+            self.committedBlocks = pastLen / compressRatio
+            self.maxCompleteBlocks = (pastLen + maxDepth + 1) / compressRatio
+            self.extraMax = self.maxCompleteBlocks - self.committedBlocks
+            let rcHost = (0 ..< W).map { Int32((pastLen + plan.paths[$0].count) / compressRatio) }
+            self.rowCompleteHost = rcHost
+            self.rowCompleteArray = MLXArray(rcHost)
+            self.depthsArray = MLXArray(plan.depths.map(Int32.init))
+            self.qPositionsArray = MLXArray(plan.depths.map { Int32(pastLen + $0) })
+            self.allRowsSparse = rcHost.allSatisfy { Int($0) > blockTopK }
+
+            if self.extraMax > 0 {
+                var uniqueMap: [BranchBlockKey: Int] = [:]
+                var flatTokenIndices: [Int32] = []
+                var uniqueBlockPositions: [Int32] = []
+                var slotToUnique = [Int32](repeating: -1, count: W * self.extraMax)
+
+                for r in 0 ..< W {
+                    let path = plan.paths[r]
+                    let completeR = Int(rcHost[r])
+                    guard completeR > self.committedBlocks else { continue }
+                    for b in self.committedBlocks ..< completeR {
+                        var tokens: [Int32] = []
+                        tokens.reserveCapacity(compressRatio)
+                        let blockStart = b * compressRatio
+                        for j in 0 ..< compressRatio {
+                            let pos = blockStart + j
+                            if pos < pastLen {
+                                tokens.append(Int32(pos))
+                            } else {
+                                tokens.append(Int32(pastLen + path[pos - pastLen]))
+                            }
+                        }
+                        let key = BranchBlockKey(blockIndex: b, tokens: tokens)
+                        let uid: Int
+                        if let existing = uniqueMap[key] {
+                            uid = existing
+                        } else {
+                            uid = uniqueBlockPositions.count
+                            uniqueMap[key] = uid
+                            flatTokenIndices.append(contentsOf: tokens)
+                            uniqueBlockPositions.append(Int32(blockStart))
+                        }
+                        slotToUnique[r * self.extraMax + (b - self.committedBlocks)] = Int32(uid)
+                    }
+                }
+                self.uniqueCount = uniqueBlockPositions.count
+                self.flatTokenIndicesArray = MLXArray(flatTokenIndices)
+                self.uniqueBlockPositionsArray = MLXArray(uniqueBlockPositions)
+                self.slotToUniqueArray = MLXArray(slotToUnique)
+            } else {
+                self.uniqueCount = 0
+                self.flatTokenIndicesArray = nil
+                self.uniqueBlockPositionsArray = nil
+                self.slotToUniqueArray = nil
+            }
+        }
+    }
+
+    static func scopeCache(
+        for scope: DFlash2TreeScope, pastLen: Int, compressRatio: Int, blockTopK: Int
+    ) -> TreeQSAScopeCache {
+        if let existing = scope.qsaTreePlanCache as? TreeQSAScopeCache,
+            existing.pastLen == pastLen,
+            existing.compressRatio == compressRatio
+        {
+            return existing
+        }
+        let built = TreeQSAScopeCache(
+            plan: scope.plan, pastLen: pastLen, compressRatio: compressRatio, blockTopK: blockTopK)
+        scope.qsaTreePlanCache = built
+        return built
+    }
+
     /// Exact sparse QSA selection for a DFlash2 draft tree above the QSA budget.
     /// Deduplicates newly completed branch blocks across all tree rows in one batched pass,
-    /// runs a single `argPartition`, and packs active committed blocks + exact tail/window
-    /// visibility in a single Metal dispatch so attention runs in O(budget) constant time from
-    /// 2K to 128K+ context for any `compressRatio` (including `ratio = 4`).
+    /// selects top-K blocks via single-TG radix histogram, and packs active committed blocks +
+    /// exact tail/window visibility in a single Metal dispatch so attention runs in O(budget)
+    /// constant time from 2K to 128K+ context for any `compressRatio` (including `ratio = 4`).
     static func selectTree(
         query: MLXArray,
         committedPooled: MLXArray,
@@ -1271,6 +1817,11 @@ enum Qwen4ExpQSA {
         plan: DFlash2TreePlan,
         windowBits: MLXArray,
         allowSparseBlocks: Bool,
+        scopeCache: TreeQSAScopeCache? = nil,
+        kNormWeight: MLXArray? = nil,
+        eps: Float = 1e-6,
+        rotaryDim: Int = 64,
+        ropeTheta: Float = 1_000_000,
         processBranchBlocks: (_ rawMeanBlocks: MLXArray, _ blockPositions: MLXArray) -> MLXArray
     ) -> Selection? {
         let W = plan.rows
@@ -1282,100 +1833,140 @@ enum Qwen4ExpQSA {
         let scale = sqrt(Float(query.dim(3)))
         let totalLen = pastLen + W
         let extraMax = maxCompleteBlocks - committedBlocks
-        let rowComplete = (0 ..< W).map { Int32((pastLen + plan.paths[$0].count) / compressRatio) }
+        let cached = scopeCache ?? TreeQSAScopeCache(
+            plan: plan, pastLen: pastLen, compressRatio: compressRatio, blockTopK: blockTopK)
+        let rowComplete = cached.rowCompleteHost
 
         let baseScores = committedBlocks > 0
             ? computeIndexerScores(query: query, pooledKeys: committedPooled)
             : nil
 
-        let fullScores: MLXArray
-        if extraMax == 0 {
-            fullScores = baseScores!
-        } else {
-            // Deduplicate every newly completed `compressRatio`-token block across all tree paths
-            // so all branch blocks are mean-pooled, normed, rotated, and scored in ONE batched GPU pass.
-            var uniqueMap: [BranchBlockKey: Int] = [:]
-            var flatTokenIndices: [Int32] = []
-            var uniqueBlockPositions: [Int32] = []
-            var slotToUnique = [Int32](repeating: -1, count: W * extraMax)
+        let useFastIndexer = !CompiledDecodeTrace.isActive
+            && RuntimeEnvironment.value("VMLX_QSA_TREE_FAST_INDEXER") != "0"
 
-            for r in 0 ..< W {
-                let path = plan.paths[r]
-                let completeR = Int(rowComplete[r])
-                guard completeR > committedBlocks else { continue }
-                for b in committedBlocks ..< completeR {
-                    var tokens: [Int32] = []
-                    tokens.reserveCapacity(compressRatio)
-                    let blockStart = b * compressRatio
-                    for j in 0 ..< compressRatio {
-                        let pos = blockStart + j
-                        if pos < pastLen {
-                            tokens.append(Int32(pos))
-                        } else {
-                            tokens.append(Int32(pastLen + path[pos - pastLen]))
-                        }
-                    }
-                    let key = BranchBlockKey(blockIndex: b, tokens: tokens)
-                    let uid: Int
-                    if let existing = uniqueMap[key] {
-                        uid = existing
-                    } else {
-                        uid = uniqueBlockPositions.count
-                        uniqueMap[key] = uid
-                        flatTokenIndices.append(contentsOf: tokens)
-                        uniqueBlockPositions.append(Int32(blockStart))
-                    }
-                    slotToUnique[r * extraMax + (b - committedBlocks)] = Int32(uid)
-                }
+        var extraScoresOpt: MLXArray? = nil
+        if extraMax > 0 {
+            let U = cached.uniqueCount
+            let flatTokArr = cached.flatTokenIndicesArray!
+            let blkPosArr = cached.uniqueBlockPositionsArray!
+            let slotArr = cached.slotToUniqueArray!
+
+            #if canImport(Metal)
+            if useFastIndexer,
+                let normW = kNormWeight,
+                Device.defaultDevice().deviceType == .gpu,
+                query.dim(3) == 128, allKeys.dim(2) == 128,
+                W >= 1, W <= 16, query.dim(1) >= 1, query.dim(1) <= 8,
+                U >= 1, U <= 32, extraMax >= 1, extraMax <= 16,
+                W * U <= 512,
+                rotaryDim > 0, rotaryDim <= 128, rotaryDim % 2 == 0,
+                query.dtype == allKeys.dtype,
+                (query.dtype == .bfloat16 || query.dtype == .float16)
+            {
+                let invSqrtD = 1.0 / scale
+                let invFreq = cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: ropeTheta)
+                let meta = MLXArray([
+                    Int32(W), Int32(query.dim(1)), Int32(U), Int32(extraMax), Int32(compressRatio),
+                    Int32(bitPattern: eps.bitPattern), Int32(bitPattern: invSqrtD.bitPattern),
+                ])
+                extraScoresOpt = treeBranchScoreKernel(
+                    [
+                        query,
+                        allKeys.reshaped(allKeys.dim(1), 128),
+                        normW,
+                        invFreq,
+                        flatTokArr,
+                        blkPosArr,
+                        slotArr,
+                        meta,
+                    ],
+                    template: [("T", query.dtype), ("ROTARY_D", rotaryDim)],
+                    grid: (128, 1, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [[1, W, extraMax]],
+                    outputDTypes: [.float32])[0]
             }
+            #endif
 
-            let U = uniqueBlockPositions.count
-            let gathered = take(allKeys, MLXArray(flatTokenIndices), axis: 1)
-                .reshaped(1, U, compressRatio, allKeys.dim(2))
-            let extraMean = gathered.asType(.float32).mean(axis: 2).asType(allKeys.dtype)
-            let extraPooled = expandedDimensions(
-                processBranchBlocks(extraMean, MLXArray(uniqueBlockPositions).reshaped(1, U)),
-                axis: 1)
-            let extraScoresAll = maximum(
-                matmul(query, extraPooled.transposed(0, 1, 3, 2)).asType(.float32),
-                MLXArray(Float(0))
-            ).sum(axis: 1) / scale  // [1, W, U]
+            if extraScoresOpt == nil {
+                let gathered = take(allKeys, flatTokArr, axis: 1)
+                    .reshaped(1, U, compressRatio, allKeys.dim(2))
+                let extraMean = gathered.asType(.float32).mean(axis: 2).asType(allKeys.dtype)
+                let extraPooled = expandedDimensions(
+                    processBranchBlocks(extraMean, blkPosArr.reshaped(1, U)),
+                    axis: 1)
+                let extraScoresAll = maximum(
+                    matmul(query, extraPooled.transposed(0, 1, 3, 2)).asType(.float32),
+                    MLXArray(Float(0))
+                ).sum(axis: 1) / scale  // [1, W, U]
 
-            let slotMap = MLXArray(slotToUnique).reshaped(W, extraMax)
-            let validSlot = MLX.greaterEqual(slotMap, MLXArray(Int32(0)))
-            let safeSlot = MLX.where(validSlot, slotMap, MLXArray(Int32(0)))
-            let rowOffsets = MLXArray((0 ..< W).map { Int32($0 * U) }).reshaped(W, 1)
-            let gatheredScores = take(
-                extraScoresAll.reshaped(W * U),
-                (rowOffsets + safeSlot).reshaped(-1),
-                axis: 0
-            ).reshaped(W, extraMax)
-            let extraScores = MLX.where(
-                validSlot, gatheredScores, MLXArray(-Float.infinity)
-            ).reshaped(1, W, extraMax)
-            fullScores = baseScores.map { concatenated([$0, extraScores], axis: 2) } ?? extraScores
+                let slotMap = slotArr.reshaped(W, extraMax)
+                let validSlot = MLX.greaterEqual(slotMap, MLXArray(Int32(0)))
+                let safeSlot = MLX.where(validSlot, slotMap, MLXArray(Int32(0)))
+                let rowOffsets = MLXArray((0 ..< W).map { Int32($0 * U) }).reshaped(W, 1)
+                let gatheredScores = take(
+                    extraScoresAll.reshaped(W * U),
+                    (rowOffsets + safeSlot).reshaped(-1),
+                    axis: 0
+                ).reshaped(W, extraMax)
+                extraScoresOpt = MLX.where(
+                    validSlot, gatheredScores, MLXArray(-Float.infinity)
+                ).reshaped(1, W, extraMax)
+            }
         }
 
-        // Valid scores are ReLU(...) >= 0.0, strictly above -inf padding for incomplete extra slots,
-        // so argPartition always selects only valid completed blocks for every sparse row.
-        let selected = argPartition(fullScores, kth: -blockTopK, axis: -1)[
-            .ellipsis, (-blockTopK)...]  // [1, W, blockTopK]
+        let selected: MLXArray
+        #if canImport(Metal)
+        if useFastIndexer,
+            W <= 32, Device.defaultDevice().deviceType == .gpu
+        {
+            let baseFlat = baseScores?.reshaped(W, committedBlocks) ?? dummyZeroF32
+            let extraFlat = extraScoresOpt?.reshaped(W, extraMax) ?? dummyZeroF32
+            let topkMeta = MLXArray([
+                Int32(W), Int32(committedBlocks), Int32(extraMax), Int32(blockTopK),
+            ])
+            selected = radixTopKTreeKernel(
+                [baseFlat, extraFlat, topkMeta],
+                grid: (256, W, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[1, W, blockTopK]],
+                outputDTypes: [.int32])[0]
+        } else {
+            let fullScores: MLXArray
+            if let extraScores = extraScoresOpt {
+                fullScores = baseScores.map { concatenated([$0, extraScores], axis: 2) } ?? extraScores
+            } else {
+                fullScores = baseScores!
+            }
+            selected = argPartition(fullScores, kth: -blockTopK, axis: -1)[
+                .ellipsis, (-blockTopK)...]
+        }
+        #else
+        let fullScores: MLXArray
+        if let extraScores = extraScoresOpt {
+            fullScores = baseScores.map { concatenated([$0, extraScores], axis: 2) } ?? extraScores
+        } else {
+            fullScores = baseScores!
+        }
+        selected = argPartition(fullScores, kth: -blockTopK, axis: -1)[
+            .ellipsis, (-blockTopK)...]
+        #endif
 
         let tailStart = committedBlocks * compressRatio
         let tailLen = totalLen - tailStart
 
         #if canImport(Metal)
         if W <= 32, Device.defaultDevice().deviceType == .gpu {
-            let allRowsSparse = rowComplete.allSatisfy { Int($0) > blockTopK }
+            let allRowsSparse = cached.allRowsSparse
             let activeCap = (allowSparseBlocks && allRowsSparse)
                 ? max(1, min(committedBlocks, W * blockTopK))
                 : max(1, committedBlocks)
             let packed = packActiveKernel(
                 [
                     selected.reshaped(W, blockTopK).asType(.int32),
-                    MLXArray(rowComplete),
+                    cached.rowCompleteArray,
                     windowBits,
-                    MLXArray(plan.depths.map(Int32.init)),
+                    cached.depthsArray,
                     MLXArray([
                         Int32(committedBlocks), Int32(maxCompleteBlocks), Int32(W),
                         Int32(blockTopK), Int32(pastLen), Int32(compressRatio), Int32(tailLen),

@@ -314,6 +314,18 @@ struct DFlash2WidthChooser {
     /// hits a childless tree leaf at high acceptance, and avoid premature 1-cycle AR whipsaws while
     /// speculative evidence is still thin.
     private let saturatesStepUp: Bool
+    /// Proactive per-cycle linearity-of-expectation tree width selection (`w* = argmax_w E[tok|w]/cost[w]`).
+    let proactiveTree: Bool
+    let speculativeWidths: [Int]
+    var maxSpeculativeWidth: Int { speculativeWidths.last ?? width }
+    private(set) var gamma: Double
+    private var calActual: Double
+    private var calPred: Double
+    private var proactiveBaseCost: [Int: Double] = [:]
+    private var proactiveScale: Double = 1.0
+    private var proactiveOutlierStreak: [Int: Int] = [:]
+    private var emaSpecRate: Double?
+    private var arTokensSinceProbe = 0
     /// The speculative width timed first when no speculative cost exists anywhere yet.
     private let initialSpeculative: Int
 
@@ -355,12 +367,26 @@ struct DFlash2WidthChooser {
         sharesAcceptance: Bool = false, boundsCostsByWiderRungs: Bool = false,
         probesWhileEvidenceIsThin: Bool = false, rewardsWinningProbes: Bool = false,
         decay: Double = DFlash2WidthChooser.decay, lazyExploration: Bool = false,
-        saturatesStepUp: Bool = false
+        saturatesStepUp: Bool = false, proactiveTree: Bool = false,
+        initialTemperature: Float = 0
     ) {
         self.decay = decay
         self.lazyExploration = lazyExploration
         self.saturatesStepUp = saturatesStepUp
-        self.widths = widths.sorted()
+        let sortedWidths = widths.sorted()
+        self.widths = sortedWidths
+        let specList = sortedWidths.filter { $0 > 1 }
+        self.speculativeWidths = specList
+        self.proactiveTree = proactiveTree && specList.count > 1
+        let initGamma = initialTemperature > 0 ? 0.85 : 0.92
+        self.gamma = initGamma
+        self.calActual = 2.5 * initGamma
+        self.calPred = 2.5
+        for w in specList {
+            if let seeded = costs.cost(of: w, bucket: 0), seeded > 0 {
+                self.proactiveBaseCost[w] = seeded
+            }
+        }
         self.width = initial.flatMap { w in widths.contains(w) ? w : nil }
             ?? self.widths.first(where: { $0 > 1 }) ?? self.widths[0]
         self.bonusTokens = bonusTokens
@@ -379,7 +405,49 @@ struct DFlash2WidthChooser {
         self.costs = costs
         self.initialSpeculative = initial.flatMap { w in widths.contains(w) && w > 1 ? w : nil }
             ?? self.widths.first(where: { $0 > 1 }) ?? self.widths[0]
-        if lazyExploration, let first = untimedWidth() { width = first }
+        if lazyExploration, !self.proactiveTree, let first = untimedWidth() { width = first }
+    }
+
+    private func effectiveProactiveCost(of w: Int) -> Double {
+        let rawBase: Double
+        if let direct = proactiveBaseCost[w], direct > 0 {
+            if boundsCostsByWiderRungs {
+                rawBase = speculativeWidths.filter { $0 > w }
+                    .compactMap { proactiveBaseCost[$0] }
+                    .reduce(direct, Swift.min)
+            } else {
+                rawBase = direct
+            }
+            return rawBase * proactiveScale
+        }
+        if let nearest = speculativeWidths
+            .filter({ proactiveBaseCost[$0] != nil })
+            .min(by: { abs($0 - w) < abs($1 - w) }),
+            let nearBase = proactiveBaseCost[nearest], nearBase > 0
+        {
+            return nearBase * ((14.5 + Double(w)) / (14.5 + Double(nearest))) * proactiveScale
+        }
+        return (0.0105 + 0.00072 * Double(w)) * proactiveScale
+    }
+
+    /// Selects the optimal speculative verify width `w* = argmax_w ((1 + gamma * E[drafts | w]) / cost[w])`
+    /// for the current cycle directly from the drafter's best-first tree probabilities.
+    mutating func selectProactiveWidth(expectedDraftsByWidth: [Int: Double]) -> Int {
+        guard proactiveTree, !speculativeWidths.isEmpty else { return width }
+        var bestW = width > 1 ? width : (speculativeWidths.first ?? width)
+        var bestRate = -1.0
+        for w in speculativeWidths {
+            guard let expD = expectedDraftsByWidth[w] else { continue }
+            let c = Swift.max(1e-6, effectiveProactiveCost(of: w))
+            let eTok = 1.0 + bonusTokens + gamma * expD
+            let r = eTok / c
+            if r > bestRate {
+                bestRate = r
+                bestW = w
+            }
+        }
+        width = bestW
+        return bestW
     }
 
     /// Cost the decision uses for width `w` in the current bucket.
@@ -406,7 +474,22 @@ struct DFlash2WidthChooser {
     }
 
     private func bestWidth() -> Int {
-        widths.filter { rate($0) != nil }.max { rate($0)! < rate($1)! } ?? width
+        let timed = widths.filter { rate($0) != nil }
+        guard !timed.isEmpty else { return width }
+        if saturatesStepUp,
+            ProcessInfo.processInfo.environment["VMLX_DFLASH2_AR_HYSTERESIS"] != "0",
+            let bestSpec = timed.filter({ $0 > 1 }).max(by: { rate($0)! < rate($1)! }),
+            let specRate = rate(bestSpec)
+        {
+            guard let arRate = rate(1), arRate > 0 else { return bestSpec }
+            // Require mature sample depth and a clear (>15%) deficit vs AR before dropping out
+            // of tree speculation so normal stochastic T=1.0 variance never whipsaws into AR.
+            if treeCycleCounter < 4 || specRate >= 0.85 * arRate {
+                return bestSpec
+            }
+            return 1
+        }
+        return timed.max { rate($0)! < rate($1)! } ?? width
     }
 
     func expectedTokens(_ w: Int) -> Double {
@@ -470,9 +553,46 @@ struct DFlash2WidthChooser {
     /// per-cycle width costs.
     mutating func observe(
         verifyWidth: Int, tokens: Int, seconds: Double, count: Int = 1, recordCost: Bool = true,
-        treeKeptRows: [Int]? = nil, treeLeafHadChild: Bool? = nil
+        treeKeptRows: [Int]? = nil, treeLeafHadChild: Bool? = nil,
+        predictedDrafts: Double? = nil
     ) {
         guard seconds > 0, widths.contains(verifyWidth) else { return }  // clipped final block
+        if proactiveTree {
+            if verifyWidth > 1 {
+                arTokensSinceProbe = 0
+                let obsRate = Double(tokens) / seconds
+                emaSpecRate = emaSpecRate.map { $0 + 0.18 * (obsRate - $0) } ?? obsRate
+                if let pred = predictedDrafts, pred >= 0 {
+                    let actualDrafts = Double(Swift.max(0, tokens - 1))
+                    calActual = 0.88 * calActual + 0.12 * actualDrafts
+                    calPred = 0.88 * calPred + 0.12 * pred
+                    gamma = Swift.min(1.40, Swift.max(0.45, calActual / Swift.max(0.25, calPred)))
+                }
+                if recordCost {
+                    if let base = proactiveBaseCost[verifyWidth], base > 0 {
+                        let expectedSec = base * proactiveScale
+                        if seconds < expectedSec {
+                            let ratio = Swift.max(0.5, seconds / expectedSec)
+                            proactiveScale *= 1.0 + 0.25 * (ratio - 1.0)
+                            proactiveBaseCost[verifyWidth] = base + 0.35 * (seconds / proactiveScale - base)
+                            proactiveOutlierStreak[verifyWidth] = 0
+                        } else if seconds <= 1.8 * expectedSec || (proactiveOutlierStreak[verifyWidth] ?? 0) >= 1 {
+                            let ratio = Swift.min(1.8, seconds / expectedSec)
+                            proactiveScale *= 1.0 + 0.15 * (ratio - 1.0)
+                            proactiveBaseCost[verifyWidth] = base + 0.25 * (seconds / proactiveScale - base)
+                            proactiveOutlierStreak[verifyWidth] = 0
+                        } else {
+                            proactiveOutlierStreak[verifyWidth, default: 0] += 1
+                        }
+                    } else {
+                        proactiveBaseCost[verifyWidth] = seconds / proactiveScale
+                        proactiveOutlierStreak[verifyWidth] = 0
+                    }
+                }
+            } else {
+                arTokensSinceProbe += count
+            }
+        }
         if let keptRows = treeKeptRows, verifyWidth > 1 {
             treeCycleCounter += 1
             // Best-first search emits nodes in pop order 0..<w, so for every narrower width
@@ -485,8 +605,21 @@ struct DFlash2WidthChooser {
                         if row < w { prefixCount += 1 } else { break }
                     }
                     let emittedAtW = Double(max(1, min(tokens, prefixCount)))
-                    treeTokenSum[w] = (treeTokenSum[w] ?? 0) * decay + emittedAtW
-                    treeTokenWeight[w] = (treeTokenWeight[w] ?? 0) * decay + 1.0
+                    if saturatesStepUp, probing?.from == 1,
+                        let prevSum = treeTokenSum[w], let prevWeight = treeTokenWeight[w],
+                        prevWeight > 0, emittedAtW > prevSum / prevWeight
+                    {
+                        // Fast recovery on a probe exiting AR so 1-2 good speculative cycles
+                        // immediately restore the width's token estimate instead of lagging
+                        // behind frozen pre-AR decay weights.
+                        let blendedMean = (prevSum / prevWeight) + 0.55 * (emittedAtW - prevSum / prevWeight)
+                        let newWeight = prevWeight * decay + 1.0
+                        treeTokenSum[w] = blendedMean * newWeight
+                        treeTokenWeight[w] = newWeight
+                    } else {
+                        treeTokenSum[w] = (treeTokenSum[w] ?? 0) * decay + emittedAtW
+                        treeTokenWeight[w] = (treeTokenWeight[w] ?? 0) * decay + 1.0
+                    }
                     treeLastCycle[w] = treeCycleCounter
                 } else if let prevSum = treeTokenSum[w], let prevWeight = treeTokenWeight[w] {
                     // Decay unobserved wider-width evidence so stale low-acceptance estimates from
@@ -533,6 +666,27 @@ struct DFlash2WidthChooser {
         }
         cycles += count
         guard widths.count > 1 else { return }
+        if proactiveTree {
+            if verifyWidth == 1 {
+                if arTokensSinceProbe >= 16 {
+                    arTokensSinceProbe = 0
+                    width = initialSpeculative
+                } else {
+                    width = 1
+                }
+                return
+            }
+            if widths.contains(1), treeCycleCounter >= 8,
+                let specR = emaSpecRate,
+                let arC = costOf(1), arC > 0,
+                specR < 0.85 * (1.0 / arC)
+            {
+                width = 1
+                return
+            }
+            width = verifyWidth > 1 ? verifyWidth : initialSpeculative
+            return
+        }
         if let unseen = untimedWidth() {
             width = unseen
             return
@@ -579,9 +733,14 @@ struct DFlash2WidthChooser {
             let won = best != probe.from
                 || (rewardsWinningProbes
                     && (rate(probe.from).map { realized / seconds > $0 } ?? false))
-            probeInterval = won ? Self.probeEvery : min(probeInterval * 2, Self.maxProbeInterval)
+            let maxBackoff = (saturatesStepUp && best == 1) ? 16 : Self.maxProbeInterval
+            let baseInterval = (saturatesStepUp && best == 1) ? 16 : Self.probeEvery
+            probeInterval = won ? baseInterval : min(probeInterval * 2, maxBackoff)
             probing = nil
             nextProbe = best == probe.from && won ? cycles : cycles + probeInterval
+        }
+        if saturatesStepUp, best == 1, probing == nil, nextProbe - cycles > 16 {
+            nextProbe = cycles + 16
         }
         if probing == nil, cycles >= nextProbe {
             let others = widths.filter { $0 != best }

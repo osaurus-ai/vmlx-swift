@@ -4706,7 +4706,7 @@ enum Qwen35Language {
                 gates = MLX.concatenated(
                     MLX.split(x, parts: x.dim(1), axis: 1).map { gate($0) }, axis: 1)
             } else {
-                gates = gate(x)
+                gates = PrefillQMMNAX.narrowLinear(gate, x)
             }
             if let fused = Qwen35RouterTail.call(gates, topK: topK, normalize: normTopkProb) {
                 return fused
