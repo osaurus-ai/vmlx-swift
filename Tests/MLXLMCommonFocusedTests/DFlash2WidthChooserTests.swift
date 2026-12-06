@@ -324,4 +324,78 @@ final class DFlash2WidthChooserTests: XCTestCase {
         XCTAssertEqual(DFlash2TokenIterator.arBurstSteps(for: Silent()), 3, "the env switch still overrides for A/B")
         XCTAssertEqual(DFlash2TokenIterator.arBurstSteps(for: Declares()), 3)
     }
+
+    /// Childless tree leaves must NOT record a fake miss at `accepted + 1`, and `saturatesStepUp`
+    /// steps immediately from `w = 8 -> 12 -> 16` when a prewarmed tree cycle saturates its branch.
+    func testPrewarmedTreeChildlessLeafAndSaturatesStepUp() {
+        let costs = DFlash2WidthCostTable()
+        costs.seedPrewarmed(
+            arSeconds: 0.0095,
+            widthSeconds: [4: 0.0155, 8: 0.0185, 12: 0.0210, 16: 0.0230])
+        XCTAssertTrue(costs.isPrewarmed)
+        XCTAssertEqual(costs.cost(of: 12)!, 0.0210, accuracy: 1e-6)
+
+        var withFix = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 8,
+            lazyExploration: true, saturatesStepUp: true)
+        var withoutFix = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 8,
+            lazyExploration: true, saturatesStepUp: false)
+
+        // Branch of depth 5 accepted all the way to a childless leaf inside an 8-row branching tree
+        // (`tokens = 6`, `accepted = 5`, `0.75 * 8 = 6`): position 6 was never drafted on that branch.
+        for _ in 0 ..< 4 {
+            withFix.observe(
+                verifyWidth: 8, tokens: 6, seconds: 0.0185,
+                treeKeptRows: [0, 1, 2, 3, 4, 5], treeLeafHadChild: false)
+            withoutFix.observe(
+                verifyWidth: 8, tokens: 6, seconds: 0.0185,
+                treeKeptRows: [0, 1, 2, 3, 4, 5], treeLeafHadChild: true)
+        }
+        XCTAssertGreaterThan(
+            withFix.expectedTokens(16), withoutFix.expectedTokens(16),
+            "childless leaf must not depress deeper p_k estimates")
+        XCTAssertEqual(withFix.width, 12, "saturating w=8 cycle must step immediately to w=12")
+
+        // Saturate w=12 (10 emitted tokens >= ceil(0.75 * 12) = 9) -> steps immediately to w=16.
+        withFix.observe(
+            verifyWidth: 12, tokens: 10, seconds: 0.0210,
+            treeKeptRows: Array(0 ..< 10), treeLeafHadChild: false)
+        XCTAssertEqual(withFix.width, 16, "saturating w=12 cycle must step immediately to w=16")
+
+        // Shallow uncertain prose leaf (`accepted = 1 < 4` inside an 8-row tree): must NOT leave
+        // deeper positions at `priorP = 0.7`, so chooser settles on narrow `w = 4` or `8` instead of `16`.
+        var proseChooser = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 8,
+            lazyExploration: true, saturatesStepUp: true)
+        for _ in 0 ..< 6 {
+            proseChooser.observe(
+                verifyWidth: proseChooser.width, tokens: 2, seconds: 0.0185,
+                treeKeptRows: [0, 1], treeLeafHadChild: false)
+        }
+        XCTAssertLessThanOrEqual(proseChooser.width, 8, "shallow prose leaves must not drift to w=12/16")
+    }
+
+    /// Confidence pruning keeps a connected topologically ordered tree >= `minNodes`, and
+    /// `mergeLookupChain` protects high-confidence neural chains from short 4-gram boilerplate.
+    func testTreeConfidencePruningAndLookupGuard() {
+        let pruned = DFlash2TreeSearch.pruneByConfidence(
+            tokens: [10, 11, 12, 13, 14, 15],
+            parents: [-1, 0, 1, 0, 3, 2],
+            scores: [-0.05, -0.15, -0.30, -3.50, -4.20, -4.80],
+            minProb: 0.10,
+            minNodes: 3)
+        XCTAssertEqual(pruned.tokens, [10, 11, 12])
+        XCTAssertEqual(pruned.parents, [-1, 0, 1])
+
+        // High-confidence 4-deep neural chain (`scores[3] = -0.25 > -0.65`) ignores 4-gram boilerplate.
+        let guarded = DFlash2TreeSearch.mergeLookupChain(
+            tokens: [100, 101, 102, 103],
+            parents: [-1, 0, 1, 2],
+            scores: [-0.05, -0.10, -0.18, -0.25],
+            chain: [999, 998, 997, 996],
+            matchLength: 4,
+            maxNodes: 4)
+        XCTAssertEqual(guarded.tokens, [100, 101, 102, 103])
+    }
 }

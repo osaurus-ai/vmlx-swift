@@ -295,4 +295,89 @@ struct Wave12DecodeRooflineKernelTests {
         }
         }
     }
+
+    @Test("Wave 13 unsplit 8-SG directMoEDedupVerify matches dequantized reference for cnt=1..11 in bf16 and f16")
+    func testWave13UnsplitDirectMoEDedupVerifyParity() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        try MLXMetalTestLock.withLock {
+            let inputDim = 1024
+            let expertDim = 512  // exercises K_STEPS == 1 register-hoisted down kernel when cnt > 4!
+            let numExperts = 8
+            let rows = 12
+            let routes = 2
+            for (idx, actDType) in [DType.bfloat16, DType.float16].enumerated() {
+                let gDense = (MLXRandom.normal([numExperts, expertDim, inputDim], key: MLXRandom.key(UInt64(3100 + idx))) * 0.08).asType(.float16)
+                let uDense = (MLXRandom.normal([numExperts, expertDim, inputDim], key: MLXRandom.key(UInt64(3200 + idx))) * 0.08).asType(.float16)
+                let dDense = (MLXRandom.normal([numExperts, inputDim, expertDim], key: MLXRandom.key(UInt64(3300 + idx))) * 0.08).asType(.float16)
+                let (gw, gs, gb) = quantized(gDense, groupSize: 64, bits: 4, mode: .affine)
+                let (uw, us, ub) = quantized(uDense, groupSize: 64, bits: 4, mode: .affine)
+                let (dw, ds, db) = quantized(dDense, groupSize: 64, bits: 4, mode: .affine)
+                let gate = QuantizedSwitchLinear(
+                    inputDims: inputDim, outputDims: expertDim, numExperts: numExperts,
+                    weight: gw, scales: gs, biases: gb, groupSize: 64, bits: 4, mode: .affine)
+                let up = QuantizedSwitchLinear(
+                    inputDims: inputDim, outputDims: expertDim, numExperts: numExperts,
+                    weight: uw, scales: us, biases: ub, groupSize: 64, bits: 4, mode: .affine)
+                let down = QuantizedSwitchLinear(
+                    inputDims: expertDim, outputDims: inputDim, numExperts: numExperts,
+                    weight: dw, scales: ds, biases: db, groupSize: 64, bits: 4, mode: .affine)
+
+                // Concentrate 9 slots on expert 2 (`cnt = 9 > 4`), 2 slots on expert 5 (`cnt = 2`),
+                // 1 slot on expert 0 (`cnt = 1`), and 4 slots on expert 7 (`cnt = 4`).
+                let rawInds: [UInt32] = [
+                    2, 5,  2, 7,  2, 0,  2, 7,  2, 5,  2, 7,
+                    2, 3,  2, 7,  2, 4,  6, 3,  6, 4,  6, 1,
+                ]
+                let inds = MLXArray(rawInds).reshaped(rows, routes)
+                let x = (MLXRandom.normal([1, rows, inputDim], key: MLXRandom.key(UInt64(3400 + idx))) * 0.5).asType(actDType)
+
+                let got = try #require(
+                    PrefillQMMNAX.directMoEDedupVerify(
+                        x: x, indices: inds, gate: gate, up: up, down: down))
+                let xExp = MLX.expandedDimensions(x, axes: [-2, -3])
+                let inds3D = inds.reshaped(1, rows, routes)
+                let gRef = gate(xExp, inds3D, sortedIndices: false).asType(.float32)
+                let uRef = up(xExp, inds3D, sortedIndices: false).asType(.float32)
+                let actRef = (silu(gRef) * uRef).asType(actDType)
+                let ref = down(actRef, inds3D, sortedIndices: false).reshaped(rows, routes, inputDim)
+                MLX.eval(got, ref)
+
+                let maxDiff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                let tol: Float = actDType == .bfloat16 ? 0.08 : 0.02
+                #expect(got.dtype == actDType)
+                #expect(got.shape == [rows, routes, inputDim])
+                #expect(maxDiff < tol, "actDType=\(actDType) maxDiff=\(maxDiff)")
+            }
+        }
+    }
+
+    @Test("Wave 13 LaneQuantizedLinear pre-cast BF16 scales/biases matches QuantizedLinear across M=1..32")
+    func testWave13LaneQMMPrecastBF16Parity() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        try MLXMetalTestLock.withLock {
+            PrefillQMMNAX.installQuantizedLinearHook()
+            let k = 512
+            let n = 384
+            let dense = (MLXRandom.normal([n, k], key: MLXRandom.key(4101)) * 0.05).asType(.float16)
+            let q = QuantizedLinear(Linear(weight: dense), groupSize: 64, bits: 8, mode: .affine)
+            let lane = LaneQuantizedLinear(
+                weight: q.weight, bias: nil, scales: q.scales, biases: q.biases!,
+                groupSize: 64, bits: 8, sbt: nil, tiled: false, laneGroup: 64, untiledMinRows: 4,
+                scalesBF16: q.scales.asType(.bfloat16),
+                biasesBF16: q.biases!.asType(.bfloat16))
+            for m in [1, 3, 5, 8, 12, 16, 32] {
+                let x = (MLXRandom.normal([1, m, k], key: MLXRandom.key(UInt64(4200 + m))) * 0.5).asType(.bfloat16)
+                let got = lane(x)
+                let ref = q(x)
+                MLX.eval(got, ref)
+                let maxDiff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                #expect(got.dtype == .bfloat16)
+                if PrefillQMMNAX.isEnabled && m >= 6 {
+                    #expect(maxDiff == 0, "m=\(m) pre-cast BF16 must be bit-identical to PrefillQMMNAX, got \(maxDiff)")
+                } else {
+                    #expect(maxDiff < 0.08, "m=\(m) maxDiff=\(maxDiff)")
+                }
+            }
+        }
+    }
 }

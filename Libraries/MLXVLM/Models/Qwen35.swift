@@ -2494,6 +2494,15 @@ enum Qwen35Language {
                 qProjOutput = parts[0]
                 keys = parts[1]
                 values = parts[2]
+            } else if L > 1,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
+                let (fk, fv) = LaneQMM.fusedDual(x, first: kProj, second: vProj)
+            {
+                qProjOutput = Qwen4ExpVerifyTile.padded(
+                    x, family: Qwen4ExpVerifyTile.Family.qwen35
+                ) { qwen4ExpProjection(qProj, $0) }
+                keys = fk
+                values = fv
             } else {
                 qProjOutput = Qwen4ExpVerifyTile.padded(
                     x, family: Qwen4ExpVerifyTile.Family.qwen35
@@ -7180,7 +7189,13 @@ extension Qwen35Language.Attention {
 
 // MARK: - DFlash 2 draft-tree verify (dense Qwen3.5 / Qwen3.8-27B)
 
-extension Qwen35: DFlash2TreeVerifyModel {
+extension Qwen35: DFlash2TreeVerifyModel, DFlash2WidthLadderPolicy {
+    public var dflash2WidthLadder: [Int] {
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" { return [5, 8] }
+        return LaneQMM.available() ? [4, 8, 12, 16] : [4, 8, 12]
+    }
+    public var dflash2BoundsCostsByWiderRungs: Bool { true }
+    public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
     public func dflash2TreeForward(
         _ inputs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>, scope: DFlash2TreeScope
     ) -> (MLXArray, [Int: MLXArray]) {

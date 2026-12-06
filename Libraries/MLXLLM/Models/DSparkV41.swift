@@ -441,7 +441,7 @@ final class DSparkV41Head: @unchecked Sendable {
         }
         let last = drafter.stages[drafter.stages.count - 1]
         let xc = DeepseekV4Math.hcCollapse(x, pre: preMix)  // [1, bs, d]
-        let logits = head(last.norm!(xc)).asType(.float32)[0]  // [bs, vocab]
+        let logits = head(last.norm!(xc))[0]  // [bs, vocab] in native half/bf16 for fused kernels
         let drafted = Self.markovChain(
             logits: logits, markovEmbed: markovEmbed, headT: markovHeadT, seed: seed, noise: noise,
             inverseTemperature: inverseTemperature)
@@ -494,10 +494,11 @@ final class DSparkV41Head: @unchecked Sendable {
         var tok = MLXArray([Int32(seed)])
         var toks: [MLXArray] = []
         let headDType = headT.dtype
+        let logitsF32 = logits.dtype == .float32 ? logits : logits.asType(.float32)
         for i in 0 ..< count {
             let me = take(markovEmbed, tok, axis: 0).asType(headDType)  // [1, rank]
             let bias = matmul(me, headT).asType(.float32)[0]
-            var score = logits[i] + bias
+            var score = logitsF32[i] + bias
             if let noise { score = score * inverseTemperature + noise[i] }
             tok = argMax(score, axis: -1, keepDims: true).asType(.int32)
             toks.append(tok)

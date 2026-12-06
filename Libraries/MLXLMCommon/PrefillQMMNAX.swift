@@ -33,7 +33,7 @@ public enum PrefillQMMNAX {
         RuntimeEnvironment.value("VMLX_Q8_MULTIROW_GEMV") != "0"
 
     public static let q8MultiRowMaxRows: Int =
-        RuntimeEnvironment.value("VMLX_Q8_MULTIROW_MAX_ROWS").flatMap(Int.init) ?? 4
+        RuntimeEnvironment.value("VMLX_Q8_MULTIROW_MAX_ROWS").flatMap(Int.init) ?? 5
 
     public static let q8SingleRowEnabled: Bool =
         RuntimeEnvironment.value("VMLX_Q8_SINGLE_ROW_GEMV") == "1"
@@ -90,7 +90,7 @@ public enum PrefillQMMNAX {
             for (uint base = 0u; base < uint(E_MAX); base += 256u) {
               const uint e = base + tid;
               const uint c = uint(tg_cnt[e]);
-              const uint nt = (c + 3u) >> 2u;
+              const uint nt = (c > 0u) ? 1u : 0u;
 
               const uint c_exc = simd_prefix_exclusive_sum(c);
               const uint t_exc = simd_prefix_exclusive_sum(nt);
@@ -135,14 +135,10 @@ public enum PrefillQMMNAX {
             for (uint e = tid; e < uint(E_MAX); e += 256u) {
               const uint c = uint(tg_cnt[e]);
               if (c > 0u) {
-                uint tb = uint(tg_tbase[e]);
-                uint ob = uint(tg_off[e]);
-                for (uint k = 0u; k < c; k += 4u) {
-                  tile_expert[tb] = e;
-                  tile_start[tb] = ob + k;
-                  tile_count[tb] = min(4u, c - k);
-                  tb++;
-                }
+                const uint tb = uint(tg_tbase[e]);
+                tile_expert[tb] = e;
+                tile_start[tb] = uint(tg_off[e]);
+                tile_count[tb] = c;
               }
             }
             """,
@@ -164,11 +160,12 @@ public enum PrefillQMMNAX {
             if (tile >= tile_total[0]) return;
             const ushort lane = thread_index_in_simdgroup;
             const ushort sg = simdgroup_index_in_threadgroup;
-            const int col0 = int(threadgroup_position_in_grid.x) * 8 + int(sg) * 2;
+            const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 2;
             const uint e = tile_expert[tile];
             const int r0 = int(tile_start[tile]);
             const int cnt = int(tile_count[tile]);
 
+            using tv4 = vec<T, 4>;
             constexpr int K_PACKED_2 = K / 16;
             constexpr int KSG = K / GS;
             constexpr int K_STEPS = K / 512;
@@ -181,14 +178,14 @@ public enum PrefillQMMNAX {
               const uint slot0 = sorted_slots[r0];
               const uint row0 = slot0 / uint(ROUTES);
               float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-              const device bfloat4* xp_base = (const device bfloat4*)(X + (size_t)row0 * K);
+              const device tv4* xp_base = (const device tv4*)(X + (size_t)row0 * K);
               for (int ks = 0; ks < K_STEPS; ++ks) {
                 const int w2_idx = ks * 32 + int(lane);
                 const int g_idx = (w2_idx * 16) / GS;
-                const bfloat4 a0 = xp_base[w2_idx * 4 + 0];
-                const bfloat4 a1 = xp_base[w2_idx * 4 + 1];
-                const bfloat4 a2 = xp_base[w2_idx * 4 + 2];
-                const bfloat4 a3 = xp_base[w2_idx * 4 + 3];
+                const tv4 a0 = xp_base[w2_idx * 4 + 0];
+                const tv4 a1 = xp_base[w2_idx * 4 + 1];
+                const tv4 a2 = xp_base[w2_idx * 4 + 2];
+                const tv4 a3 = xp_base[w2_idx * 4 + 3];
                 const float x0 = float(a0.x), x1 = float(a0.y), x2 = float(a0.z), x3 = float(a0.w);
                 const float x4 = float(a1.x), x5 = float(a1.y), x6 = float(a1.z), x7 = float(a1.w);
                 const float x8 = float(a2.x), x9 = float(a2.y), x10 = float(a2.z), x11 = float(a2.w);
@@ -254,10 +251,10 @@ public enum PrefillQMMNAX {
                   g1 = metal::min(g1, L); u1 = metal::clamp(u1, -L, L);
                 }
                 act[(size_t)slot0 * N + (size_t)col0] =
-                    static_cast<bfloat>((g0 / (1.0f + metal::fast::exp(-g0))) * u0);
+                    static_cast<T>((g0 / (1.0f + metal::fast::exp(-g0))) * u0);
                 if (col0 + 1 < N) {
                   act[(size_t)slot0 * N + (size_t)(col0 + 1)] =
-                      static_cast<bfloat>((g1 / (1.0f + metal::fast::exp(-g1))) * u1);
+                      static_cast<T>((g1 / (1.0f + metal::fast::exp(-g1))) * u1);
                 }
               }
               return;
@@ -273,11 +270,11 @@ public enum PrefillQMMNAX {
                 const int w2_idx = ks * 32 + int(lane);
                 const int k_base = w2_idx * 16;
                 const int g_idx = k_base / GS;
-                bfloat4 xa[2], xb[2], xc[2], xd[2];
+                tv4 xa[2], xb[2], xc[2], xd[2];
                 float xsum[2];
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < 2; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(X + (size_t)rows2[r] * K + (size_t)k_base);
+                  const device tv4* xp = (const device tv4*)(X + (size_t)rows2[r] * K + (size_t)k_base);
                   xa[r] = xp[0]; xb[r] = xp[1]; xc[r] = xp[2]; xd[r] = xp[3];
                   xsum[r] = ((float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
                            + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w)))
@@ -352,108 +349,110 @@ public enum PrefillQMMNAX {
                       uv = metal::clamp(uv, -L, L);
                     }
                     act[(size_t)slots2[r] * N + (size_t)col] =
-                        static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                        static_cast<T>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
                   }
                 }
               }
               return;
             }
 
-            float g_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-            float u_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-            const uint s0 = sorted_slots[r0];
-            const uint s1 = sorted_slots[r0 + 1];
-            const uint s2 = sorted_slots[r0 + 2];
-            const uint s3 = (cnt >= 4) ? sorted_slots[r0 + 3] : s2;
-            const uint rows4[4] = {
-              s0 / uint(ROUTES), s1 / uint(ROUTES), s2 / uint(ROUTES), s3 / uint(ROUTES)
-            };
+            for (int base = 0; base < cnt; base += 4) {
+              const int rem = metal::min(4, cnt - base);
+              float g_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+              float u_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+              const uint s0 = sorted_slots[r0 + base];
+              const uint s1 = (rem >= 2) ? sorted_slots[r0 + base + 1] : s0;
+              const uint s2 = (rem >= 3) ? sorted_slots[r0 + base + 2] : s1;
+              const uint s3 = (rem >= 4) ? sorted_slots[r0 + base + 3] : s2;
+              const uint rows4[4] = {
+                s0 / uint(ROUTES), s1 / uint(ROUTES), s2 / uint(ROUTES), s3 / uint(ROUTES)
+              };
 
-            for (int ks = 0; ks < K_STEPS; ++ks) {
-              const int w2_idx = ks * 32 + int(lane);
-              const int k_base = w2_idx * 16;
-              const int g_idx = k_base / GS;
+              for (int ks = 0; ks < K_STEPS; ++ks) {
+                const int w2_idx = ks * 32 + int(lane);
+                const int k_base = w2_idx * 16;
+                const int g_idx = k_base / GS;
 
-              uint2 gw_c[2], uw_c[2];
-              float gs_c[2], gb_c[2], us_c[2], ub_c[2];
-              #pragma clang loop unroll(full)
-              for (int c = 0; c < 2; ++c) {
-                if (col0 + c < N) {
-                  const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
-                  const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
-                  gw_c[c] = gw2[w_off]; uw_c[c] = uw2[w_off];
-                  gs_c[c] = float(gs[s_off]); gb_c[c] = float(gb[s_off]);
-                  us_c[c] = float(us[s_off]); ub_c[c] = float(ub[s_off]);
-                } else {
-                  gw_c[c] = uint2(0u); uw_c[c] = uint2(0u);
-                  gs_c[c] = 0.0f; gb_c[c] = 0.0f; us_c[c] = 0.0f; ub_c[c] = 0.0f;
-                }
-              }
-
-              // Two 8-value halves sharing hoisted scales & 64-bit weight loads (zero spill!)
-              #pragma clang loop unroll(full)
-              for (int half_idx = 0; half_idx < 2; ++half_idx) {
-                bfloat4 xa[4], xb[4];
-                float xsum[4];
-                #pragma clang loop unroll(full)
-                for (int r = 0; r < 4; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(X + (size_t)rows4[r] * K + (size_t)(k_base + half_idx * 8));
-                  xa[r] = xp[0]; xb[r] = xp[1];
-                  xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                          + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
-                }
+                uint2 gw_c[2], uw_c[2];
+                float gs_c[2], gb_c[2], us_c[2], ub_c[2];
                 #pragma clang loop unroll(full)
                 for (int c = 0; c < 2; ++c) {
                   if (col0 + c < N) {
-                    const uint32_t gww = (half_idx == 0) ? gw_c[c].x : gw_c[c].y;
-                    const float gw0 = float((gww >>  0u) & 15u), gw1 = float((gww >>  4u) & 15u);
-                    const float gw2 = float((gww >>  8u) & 15u), gw3 = float((gww >> 12u) & 15u);
-                    const float gw4 = float((gww >> 16u) & 15u), gw5 = float((gww >> 20u) & 15u);
-                    const float gw6 = float((gww >> 24u) & 15u), gw7 = float((gww >> 28u) & 15u);
-                    #pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; ++r) {
-                      const float dot = fma(gw0, float(xa[r].x), fma(gw1, float(xa[r].y),
-                                        fma(gw2, float(xa[r].z), fma(gw3, float(xa[r].w),
-                                        fma(gw4, float(xb[r].x), fma(gw5, float(xb[r].y),
-                                        fma(gw6, float(xb[r].z), gw7 * float(xb[r].w))))))));
-                      g_acc[c][r] = fma(gs_c[c], dot, fma(gb_c[c], xsum[r], g_acc[c][r]));
-                    }
-                    const uint32_t uww = (half_idx == 0) ? uw_c[c].x : uw_c[c].y;
-                    const float uw0 = float((uww >>  0u) & 15u), uw1 = float((uww >>  4u) & 15u);
-                    const float uw2 = float((uww >>  8u) & 15u), uw3 = float((uww >> 12u) & 15u);
-                    const float uw4 = float((uww >> 16u) & 15u), uw5 = float((uww >> 20u) & 15u);
-                    const float uw6 = float((uww >> 24u) & 15u), uw7 = float((uww >> 28u) & 15u);
-                    #pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; ++r) {
-                      const float dot = fma(uw0, float(xa[r].x), fma(uw1, float(xa[r].y),
-                                        fma(uw2, float(xa[r].z), fma(uw3, float(xa[r].w),
-                                        fma(uw4, float(xb[r].x), fma(uw5, float(xb[r].y),
-                                        fma(uw6, float(xb[r].z), uw7 * float(xb[r].w))))))));
-                      u_acc[c][r] = fma(us_c[c], dot, fma(ub_c[c], xsum[r], u_acc[c][r]));
+                    const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+                    const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+                    gw_c[c] = gw2[w_off]; uw_c[c] = uw2[w_off];
+                    gs_c[c] = float(gs[s_off]); gb_c[c] = float(gb[s_off]);
+                    us_c[c] = float(us[s_off]); ub_c[c] = float(ub[s_off]);
+                  } else {
+                    gw_c[c] = uint2(0u); uw_c[c] = uint2(0u);
+                    gs_c[c] = 0.0f; gb_c[c] = 0.0f; us_c[c] = 0.0f; ub_c[c] = 0.0f;
+                  }
+                }
+
+                #pragma clang loop unroll(full)
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                  tv4 xa[4], xb[4];
+                  float xsum[4];
+                  #pragma clang loop unroll(full)
+                  for (int r = 0; r < 4; ++r) {
+                    const device tv4* xp = (const device tv4*)(X + (size_t)rows4[r] * K + (size_t)(k_base + half_idx * 8));
+                    xa[r] = xp[0]; xb[r] = xp[1];
+                    xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
+                            + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
+                  }
+                  #pragma clang loop unroll(full)
+                  for (int c = 0; c < 2; ++c) {
+                    if (col0 + c < N) {
+                      const uint32_t gww = (half_idx == 0) ? gw_c[c].x : gw_c[c].y;
+                      const float gw0 = float((gww >>  0u) & 15u), gw1 = float((gww >>  4u) & 15u);
+                      const float gw2 = float((gww >>  8u) & 15u), gw3 = float((gww >> 12u) & 15u);
+                      const float gw4 = float((gww >> 16u) & 15u), gw5 = float((gww >> 20u) & 15u);
+                      const float gw6 = float((gww >> 24u) & 15u), gw7 = float((gww >> 28u) & 15u);
+                      #pragma clang loop unroll(full)
+                      for (int r = 0; r < 4; ++r) {
+                        const float dot = fma(gw0, float(xa[r].x), fma(gw1, float(xa[r].y),
+                                          fma(gw2, float(xa[r].z), fma(gw3, float(xa[r].w),
+                                          fma(gw4, float(xb[r].x), fma(gw5, float(xb[r].y),
+                                          fma(gw6, float(xb[r].z), gw7 * float(xb[r].w))))))));
+                        g_acc[c][r] = fma(gs_c[c], dot, fma(gb_c[c], xsum[r], g_acc[c][r]));
+                      }
+                      const uint32_t uww = (half_idx == 0) ? uw_c[c].x : uw_c[c].y;
+                      const float uw0 = float((uww >>  0u) & 15u), uw1 = float((uww >>  4u) & 15u);
+                      const float uw2 = float((uww >>  8u) & 15u), uw3 = float((uww >> 12u) & 15u);
+                      const float uw4 = float((uww >> 16u) & 15u), uw5 = float((uww >> 20u) & 15u);
+                      const float uw6 = float((uww >> 24u) & 15u), uw7 = float((uww >> 28u) & 15u);
+                      #pragma clang loop unroll(full)
+                      for (int r = 0; r < 4; ++r) {
+                        const float dot = fma(uw0, float(xa[r].x), fma(uw1, float(xa[r].y),
+                                          fma(uw2, float(xa[r].z), fma(uw3, float(xa[r].w),
+                                          fma(uw4, float(xb[r].x), fma(uw5, float(xb[r].y),
+                                          fma(uw6, float(xb[r].z), uw7 * float(xb[r].w))))))));
+                        u_acc[c][r] = fma(us_c[c], dot, fma(ub_c[c], xsum[r], u_acc[c][r]));
+                      }
                     }
                   }
                 }
               }
-            }
 
-            const uint slots4[4] = {s0, s1, s2, s3};
-            #pragma clang loop unroll(full)
-            for (int c = 0; c < 2; ++c) {
-              const int col = col0 + c;
-              if (col >= N) continue;
+              const uint slots4[4] = {s0, s1, s2, s3};
               #pragma clang loop unroll(full)
-              for (int r = 0; r < 4; ++r) {
-                if (r < cnt) {
-                  float gv = simd_sum(g_acc[c][r]);
-                  float uv = simd_sum(u_acc[c][r]);
-                  if (lane == 0u) {
-                    if (CLAMP) {
-                      const float L = lim[0];
-                      gv = metal::min(gv, L);
-                      uv = metal::clamp(uv, -L, L);
+              for (int c = 0; c < 2; ++c) {
+                const int col = col0 + c;
+                if (col >= N) continue;
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                  if (r < rem) {
+                    float gv = simd_sum(g_acc[c][r]);
+                    float uv = simd_sum(u_acc[c][r]);
+                    if (lane == 0u) {
+                      if (CLAMP) {
+                        const float L = lim[0];
+                        gv = metal::min(gv, L);
+                        uv = metal::clamp(uv, -L, L);
+                      }
+                      act[(size_t)slots4[r] * N + (size_t)col] =
+                          static_cast<T>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
                     }
-                    act[(size_t)slots4[r] * N + (size_t)col] =
-                        static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
                   }
                 }
               }
@@ -476,11 +475,12 @@ public enum PrefillQMMNAX {
             if (tile >= tile_total[0]) return;
             const ushort lane = thread_index_in_simdgroup;
             const ushort sg = simdgroup_index_in_threadgroup;
-            const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+            const int col0 = int(threadgroup_position_in_grid.x) * 32 + int(sg) * 4;
             const uint e = tile_expert[tile];
             const int r0 = int(tile_start[tile]);
             const int cnt = int(tile_count[tile]);
 
+            using tv4 = vec<T, 4>;
             constexpr int K_PACKED_2 = K / 16;
             constexpr int KSG = K / GS;
             constexpr int K_STEPS = K / 512;
@@ -491,14 +491,14 @@ public enum PrefillQMMNAX {
             if (cnt == 1) {
               const uint slot0 = sorted_slots[r0];
               float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-              const device bfloat4* xp_base = (const device bfloat4*)(act + (size_t)slot0 * K);
+              const device tv4* xp_base = (const device tv4*)(act + (size_t)slot0 * K);
               for (int ks = 0; ks < K_STEPS; ++ks) {
                 const int w2_idx = ks * 32 + int(lane);
                 const int g_idx = (w2_idx * 16) / GS;
-                const bfloat4 v0 = xp_base[w2_idx * 4 + 0];
-                const bfloat4 v1 = xp_base[w2_idx * 4 + 1];
-                const bfloat4 v2 = xp_base[w2_idx * 4 + 2];
-                const bfloat4 v3 = xp_base[w2_idx * 4 + 3];
+                const tv4 v0 = xp_base[w2_idx * 4 + 0];
+                const tv4 v1 = xp_base[w2_idx * 4 + 1];
+                const tv4 v2 = xp_base[w2_idx * 4 + 2];
+                const tv4 v3 = xp_base[w2_idx * 4 + 3];
                 const float x0 = float(v0.x), x1 = float(v0.y), x2 = float(v0.z), x3 = float(v0.w);
                 const float x4 = float(v1.x), x5 = float(v1.y), x6 = float(v1.z), x7 = float(v1.w);
                 const float x8 = float(v2.x), x9 = float(v2.y), x10 = float(v2.z), x11 = float(v2.w);
@@ -528,10 +528,15 @@ public enum PrefillQMMNAX {
               for (int c = 0; c < 4; ++c) vals[c] = simd_sum(vals[c]);
               if (lane == 0u) {
                 const size_t ob = (size_t)slot0 * N + (size_t)col0;
-                if (col0 + 0 < N) out[ob + 0] = static_cast<bfloat>(vals[0]);
-                if (col0 + 1 < N) out[ob + 1] = static_cast<bfloat>(vals[1]);
-                if (col0 + 2 < N) out[ob + 2] = static_cast<bfloat>(vals[2]);
-                if (col0 + 3 < N) out[ob + 3] = static_cast<bfloat>(vals[3]);
+                if (col0 + 3 < N) {
+                  *(device tv4*)(out + ob) = tv4(
+                      static_cast<T>(vals[0]), static_cast<T>(vals[1]),
+                      static_cast<T>(vals[2]), static_cast<T>(vals[3]));
+                } else {
+                  if (col0 + 0 < N) out[ob + 0] = static_cast<T>(vals[0]);
+                  if (col0 + 1 < N) out[ob + 1] = static_cast<T>(vals[1]);
+                  if (col0 + 2 < N) out[ob + 2] = static_cast<T>(vals[2]);
+                }
               }
               return;
             }
@@ -545,11 +550,11 @@ public enum PrefillQMMNAX {
                 const int w2_idx = ks * 32 + int(lane);
                 const int k_base = w2_idx * 16;
                 const int g_idx = k_base / GS;
-                bfloat4 xa[2], xb[2], xc[2], xd[2];
+                tv4 xa[2], xb[2], xc[2], xd[2];
                 float xsum[2];
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < 2; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(act + (size_t)slots2[r] * K + (size_t)k_base);
+                  const device tv4* xp = (const device tv4*)(act + (size_t)slots2[r] * K + (size_t)k_base);
                   xa[r] = xp[0]; xb[r] = xp[1]; xc[r] = xp[2]; xd[r] = xp[3];
                   xsum[r] = ((float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
                            + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w)))
@@ -587,35 +592,30 @@ public enum PrefillQMMNAX {
                 }
               }
               #pragma clang loop unroll(full)
-              for (int c = 0; c < 4; ++c) {
-                const int col = col0 + c;
-                if (col >= N) continue;
+              for (int r = 0; r < 2; ++r) {
+                float vals[4];
                 #pragma clang loop unroll(full)
-                for (int r = 0; r < 2; ++r) {
-                  const float v = simd_sum(acc[c][r]);
-                  if (lane == 0u) out[(size_t)slots2[r] * N + (size_t)col] = static_cast<bfloat>(v);
+                for (int c = 0; c < 4; ++c) vals[c] = simd_sum(acc[c][r]);
+                if (lane == 0u) {
+                  const size_t ob = (size_t)slots2[r] * N + (size_t)col0;
+                  if (col0 + 3 < N) {
+                    *(device tv4*)(out + ob) = tv4(
+                        static_cast<T>(vals[0]), static_cast<T>(vals[1]),
+                        static_cast<T>(vals[2]), static_cast<T>(vals[3]));
+                  } else {
+                    if (col0 + 0 < N) out[ob + 0] = static_cast<T>(vals[0]);
+                    if (col0 + 1 < N) out[ob + 1] = static_cast<T>(vals[1]);
+                    if (col0 + 2 < N) out[ob + 2] = static_cast<T>(vals[2]);
+                  }
                 }
               }
               return;
             }
 
-            float acc[4][4];
-            #pragma clang loop unroll(full)
-            for (int c = 0; c < 4; ++c) {
-              #pragma clang loop unroll(full)
-              for (int r = 0; r < 4; ++r) acc[c][r] = 0.0f;
-            }
-            const uint s0 = sorted_slots[r0];
-            const uint s1 = sorted_slots[r0 + 1];
-            const uint s2 = sorted_slots[r0 + 2];
-            const uint s3 = (cnt >= 4) ? sorted_slots[r0 + 3] : s2;
-            const uint slots4[4] = {s0, s1, s2, s3};
-
-            for (int ks = 0; ks < K_STEPS; ++ks) {
-              const int w2_idx = ks * 32 + int(lane);
+            if (K_STEPS == 1 && cnt > 4) {
+              const int w2_idx = int(lane);
               const int k_base = w2_idx * 16;
               const int g_idx = k_base / GS;
-
               uint2 dw_c[4];
               float ds_c[4], db_c[4];
               #pragma clang loop unroll(full)
@@ -630,49 +630,151 @@ public enum PrefillQMMNAX {
                   dw_c[c] = uint2(0u); ds_c[c] = 0.0f; db_c[c] = 0.0f;
                 }
               }
-
-              #pragma clang loop unroll(full)
-              for (int half_idx = 0; half_idx < 2; ++half_idx) {
-                bfloat4 xa[4], xb[4];
-                float xsum[4];
+              for (int base = 0; base < cnt; base += 4) {
+                const int rem = metal::min(4, cnt - base);
+                float acc[4][4] = {{0.0f,0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f,0.0f}};
+                const uint s0 = sorted_slots[r0 + base];
+                const uint s1 = (rem >= 2) ? sorted_slots[r0 + base + 1] : s0;
+                const uint s2 = (rem >= 3) ? sorted_slots[r0 + base + 2] : s1;
+                const uint s3 = (rem >= 4) ? sorted_slots[r0 + base + 3] : s2;
+                const uint slots4[4] = {s0, s1, s2, s3};
                 #pragma clang loop unroll(full)
-                for (int r = 0; r < 4; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(act + (size_t)slots4[r] * K + (size_t)(k_base + half_idx * 8));
-                  xa[r] = xp[0]; xb[r] = xp[1];
-                  xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                          + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                  tv4 xa[4], xb[4];
+                  float xsum[4];
+                  #pragma clang loop unroll(full)
+                  for (int r = 0; r < 4; ++r) {
+                    const device tv4* xp = (const device tv4*)(act + (size_t)slots4[r] * K + (size_t)(k_base + half_idx * 8));
+                    xa[r] = xp[0]; xb[r] = xp[1];
+                    xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
+                            + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
+                  }
+                  #pragma clang loop unroll(full)
+                  for (int c = 0; c < 4; ++c) {
+                    if (col0 + c < N) {
+                      const uint32_t dww = (half_idx == 0) ? dw_c[c].x : dw_c[c].y;
+                      const float dw0 = float((dww >>  0u) & 15u), dw1 = float((dww >>  4u) & 15u);
+                      const float dw2 = float((dww >>  8u) & 15u), dw3 = float((dww >> 12u) & 15u);
+                      const float dw4 = float((dww >> 16u) & 15u), dw5 = float((dww >> 20u) & 15u);
+                      const float dw6 = float((dww >> 24u) & 15u), dw7 = float((dww >> 28u) & 15u);
+                      #pragma clang loop unroll(full)
+                      for (int r = 0; r < 4; ++r) {
+                        const float dot = fma(dw0, float(xa[r].x), fma(dw1, float(xa[r].y),
+                                          fma(dw2, float(xa[r].z), fma(dw3, float(xa[r].w),
+                                          fma(dw4, float(xb[r].x), fma(dw5, float(xb[r].y),
+                                          fma(dw6, float(xb[r].z), dw7 * float(xb[r].w))))))));
+                        acc[c][r] = fma(ds_c[c], dot, fma(db_c[c], xsum[r], acc[c][r]));
+                      }
+                    }
+                  }
                 }
                 #pragma clang loop unroll(full)
-                for (int c = 0; c < 4; ++c) {
-                  if (col0 + c < N) {
-                    const uint32_t dww = (half_idx == 0) ? dw_c[c].x : dw_c[c].y;
-                    const float dw0 = float((dww >>  0u) & 15u), dw1 = float((dww >>  4u) & 15u);
-                    const float dw2 = float((dww >>  8u) & 15u), dw3 = float((dww >> 12u) & 15u);
-                    const float dw4 = float((dww >> 16u) & 15u), dw5 = float((dww >> 20u) & 15u);
-                    const float dw6 = float((dww >> 24u) & 15u), dw7 = float((dww >> 28u) & 15u);
+                for (int r = 0; r < 4; ++r) {
+                  if (r < rem) {
+                    float vals[4];
                     #pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; ++r) {
-                      const float dot = fma(dw0, float(xa[r].x), fma(dw1, float(xa[r].y),
-                                        fma(dw2, float(xa[r].z), fma(dw3, float(xa[r].w),
-                                        fma(dw4, float(xb[r].x), fma(dw5, float(xb[r].y),
-                                        fma(dw6, float(xb[r].z), dw7 * float(xb[r].w))))))));
-                      acc[c][r] = fma(ds_c[c], dot, fma(db_c[c], xsum[r], acc[c][r]));
+                    for (int c = 0; c < 4; ++c) vals[c] = simd_sum(acc[c][r]);
+                    if (lane == 0u) {
+                      const size_t ob = (size_t)slots4[r] * N + (size_t)col0;
+                      if (col0 + 3 < N) {
+                        *(device tv4*)(out + ob) = tv4(
+                            static_cast<T>(vals[0]), static_cast<T>(vals[1]),
+                            static_cast<T>(vals[2]), static_cast<T>(vals[3]));
+                      } else {
+                        if (col0 + 0 < N) out[ob + 0] = static_cast<T>(vals[0]);
+                        if (col0 + 1 < N) out[ob + 1] = static_cast<T>(vals[1]);
+                        if (col0 + 2 < N) out[ob + 2] = static_cast<T>(vals[2]);
+                      }
                     }
                   }
                 }
               }
+              return;
             }
 
-            #pragma clang loop unroll(full)
-            for (int c = 0; c < 4; ++c) {
-              const int col = col0 + c;
-              if (col >= N) continue;
+            for (int base = 0; base < cnt; base += 4) {
+              const int rem = metal::min(4, cnt - base);
+              float acc[4][4];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 4; ++c) {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) acc[c][r] = 0.0f;
+              }
+              const uint s0 = sorted_slots[r0 + base];
+              const uint s1 = (rem >= 2) ? sorted_slots[r0 + base + 1] : s0;
+              const uint s2 = (rem >= 3) ? sorted_slots[r0 + base + 2] : s1;
+              const uint s3 = (rem >= 4) ? sorted_slots[r0 + base + 3] : s2;
+              const uint slots4[4] = {s0, s1, s2, s3};
+
+              for (int ks = 0; ks < K_STEPS; ++ks) {
+                const int w2_idx = ks * 32 + int(lane);
+                const int k_base = w2_idx * 16;
+                const int g_idx = k_base / GS;
+
+                uint2 dw_c[4];
+                float ds_c[4], db_c[4];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                  if (col0 + c < N) {
+                    const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+                    const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+                    dw_c[c] = dw2[w_off];
+                    ds_c[c] = float(ds[s_off]);
+                    db_c[c] = float(db[s_off]);
+                  } else {
+                    dw_c[c] = uint2(0u); ds_c[c] = 0.0f; db_c[c] = 0.0f;
+                  }
+                }
+
+                #pragma clang loop unroll(full)
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                  tv4 xa[4], xb[4];
+                  float xsum[4];
+                  #pragma clang loop unroll(full)
+                  for (int r = 0; r < 4; ++r) {
+                    const device tv4* xp = (const device tv4*)(act + (size_t)slots4[r] * K + (size_t)(k_base + half_idx * 8));
+                    xa[r] = xp[0]; xb[r] = xp[1];
+                    xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
+                            + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
+                  }
+                  #pragma clang loop unroll(full)
+                  for (int c = 0; c < 4; ++c) {
+                    if (col0 + c < N) {
+                      const uint32_t dww = (half_idx == 0) ? dw_c[c].x : dw_c[c].y;
+                      const float dw0 = float((dww >>  0u) & 15u), dw1 = float((dww >>  4u) & 15u);
+                      const float dw2 = float((dww >>  8u) & 15u), dw3 = float((dww >> 12u) & 15u);
+                      const float dw4 = float((dww >> 16u) & 15u), dw5 = float((dww >> 20u) & 15u);
+                      const float dw6 = float((dww >> 24u) & 15u), dw7 = float((dww >> 28u) & 15u);
+                      #pragma clang loop unroll(full)
+                      for (int r = 0; r < 4; ++r) {
+                        const float dot = fma(dw0, float(xa[r].x), fma(dw1, float(xa[r].y),
+                                          fma(dw2, float(xa[r].z), fma(dw3, float(xa[r].w),
+                                          fma(dw4, float(xb[r].x), fma(dw5, float(xb[r].y),
+                                          fma(dw6, float(xb[r].z), dw7 * float(xb[r].w))))))));
+                        acc[c][r] = fma(ds_c[c], dot, fma(db_c[c], xsum[r], acc[c][r]));
+                      }
+                    }
+                  }
+                }
+              }
+
               #pragma clang loop unroll(full)
               for (int r = 0; r < 4; ++r) {
-                if (r < cnt) {
-                  const float v = simd_sum(acc[c][r]);
+                if (r < rem) {
+                  float vals[4];
+                  #pragma clang loop unroll(full)
+                  for (int c = 0; c < 4; ++c) vals[c] = simd_sum(acc[c][r]);
                   if (lane == 0u) {
-                    out[(size_t)slots4[r] * N + (size_t)col] = static_cast<bfloat>(v);
+                    const size_t ob = (size_t)slots4[r] * N + (size_t)col0;
+                    if (col0 + 3 < N) {
+                      *(device tv4*)(out + ob) = tv4(
+                          static_cast<T>(vals[0]), static_cast<T>(vals[1]),
+                          static_cast<T>(vals[2]), static_cast<T>(vals[3]));
+                    } else {
+                      if (col0 + 0 < N) out[ob + 0] = static_cast<T>(vals[0]);
+                      if (col0 + 1 < N) out[ob + 1] = static_cast<T>(vals[1]);
+                      if (col0 + 2 < N) out[ob + 2] = static_cast<T>(vals[2]);
+                    }
                   }
                 }
               }
@@ -1973,7 +2075,7 @@ public enum PrefillQMMNAX {
         guard isEnabled, dedupMoEVerifyEnabled, directDedupMoEVerifyEnabled,
             !CompiledDecodeTrace.isActive,
             Device.defaultDevice().deviceType == .gpu,
-            x.dtype == .bfloat16,
+            (x.dtype == .bfloat16 || x.dtype == .float16),
             (indices.dtype == .uint32 || indices.dtype == .int32),
             gate.mode == .affine, up.mode == .affine, down.mode == .affine,
             gate.bias == nil, up.bias == nil, down.bias == nil,
@@ -2004,48 +2106,51 @@ public enum PrefillQMMNAX {
         let x2 = x.reshaped(rows, inputDim)
         let indsFlat = indices.reshaped(nTok)
         let eMax = numExperts <= 256 ? 256 : 512
+        let maxTiles = Swift.min(nTok, numExperts)
         let plan = directMoEBuildPlanKernel(
             [indsFlat],
             template: [("E_MAX", eMax)],
             grid: (256, 1, 1),
             threadGroup: (256, 1, 1),
-            outputShapes: [[nTok], [nTok], [nTok], [1], [nTok]],
+            outputShapes: [[maxTiles], [maxTiles], [maxTiles], [1], [nTok]],
             outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
 
         let lim = swigluLimit.map { MLXArray([$0]).asType(.float32) } ?? zeroLimitF32
-        let pairGridX = ((expertDim + 7) / 8) * 128
+        let pairGridX = ((expertDim + 15) / 16) * 256
         let act = dedupPairSwiGLUQ4V3Kernel(
             [
                 x2, gate.weight, gate.scales, gb, up.weight, up.scales, ub,
                 plan[0], plan[1], plan[2], plan[3], plan[4], lim,
             ],
             template: [
+                ("T", x.dtype),
                 ("K", inputDim),
                 ("N", expertDim),
                 ("GS", gate.groupSize),
                 ("ROUTES", routes),
                 ("CLAMP", swigluLimit != nil ? 1 : 0),
             ],
-            grid: (pairGridX, nTok, 1),
-            threadGroup: (128, 1, 1),
+            grid: (pairGridX, maxTiles, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[nTok, expertDim]],
-            outputDTypes: [.bfloat16])[0]
+            outputDTypes: [x.dtype])[0]
 
-        let downGridX = ((inputDim + 15) / 16) * 128
+        let downGridX = ((inputDim + 31) / 32) * 256
         let downSlots = dedupDownQ4V3Kernel(
             [
                 act, down.weight, down.scales, db,
                 plan[0], plan[1], plan[2], plan[3], plan[4],
             ],
             template: [
+                ("T", x.dtype),
                 ("K", expertDim),
                 ("N", inputDim),
                 ("GS", down.groupSize),
             ],
-            grid: (downGridX, nTok, 1),
-            threadGroup: (128, 1, 1),
+            grid: (downGridX, maxTiles, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[nTok, inputDim]],
-            outputDTypes: [.bfloat16])[0]
+            outputDTypes: [x.dtype])[0]
         return downSlots.reshaped(rows, routes, inputDim)
         #else
         return nil
@@ -2160,7 +2265,9 @@ public enum PrefillQMMNAX {
         biases: MLXArray,
         groupSize: Int,
         bits: Int,
-        minRows: Int? = nil
+        minRows: Int? = nil,
+        precastScalesBF16: MLXArray? = nil,
+        precastBiasesBF16: MLXArray? = nil
     ) -> MLXArray? {
         guard isEnabled,
             !CompiledDecodeTrace.isActive,
@@ -2186,8 +2293,8 @@ public enum PrefillQMMNAX {
         }
         return quantizedMM(
             x, weight,
-            scales: scales.asType(.bfloat16),
-            biases: biases.asType(.bfloat16),
+            scales: precastScalesBF16 ?? scales.asType(.bfloat16),
+            biases: precastBiasesBF16 ?? biases.asType(.bfloat16),
             transpose: true,
             groupSize: groupSize,
             bits: bits,

@@ -597,6 +597,11 @@ public func loadModel(
     loadTiming.mark("factory_load")
 
     context.residencyLease = residency.lease
+    DFlash2Warmup.prewarmAtLoadIfEligible(
+        model: context.model,
+        modelDirectory: loadDirectory,
+        loadConfiguration: loadConfiguration,
+        facts: facts)
     loadTiming.mark("runtime_activation")
     return context
 }

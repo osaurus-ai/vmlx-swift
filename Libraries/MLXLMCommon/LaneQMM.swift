@@ -782,16 +782,6 @@ extension LaneQMM {
             }
             let group = laneGroup(for: q)!
             let repeats = q.groupSize / group
-            // Packed SBt = a (K/GS, N, 2) bf16 COPY of the module's scales and biases, kept next to the
-            // originals (+1.6 GB on Qwen3.8-27B JANG_4D). Without it the kernels read scales in place
-            // (`directScales`, bit-identical, ~2x slower per verify matmul). Per-target choice, see
-            // `LaneQMMTargetPolicy.laneQMMPackedScales`.
-            let sbt: MLXArray? =
-                !packedScales ? nil
-                : repeats == 1
-                    ? packScales(q.scales, qb)
-                    : packScales(
-                        repeated(q.scales, count: repeats, axis: 1), repeated(qb, count: repeats, axis: 1))
             var w = q.weight
             var isTiled = false
             if tile, tileFilter(path), w.dim(0) % nt == 0, WeightBacking.copyWouldReplace([w]) {
@@ -799,16 +789,39 @@ extension LaneQMM {
                 isTiled = true
                 report.tiled += 1
             }
+            // For untiled Q8/f16-scale projections on M5+ NAX (`PrefillQMMNAX.isEnabled`), store
+            // contiguous BF16 `(scales, biases)` INSTEAD of `sbt` (exact `0 B` net RAM delta vs
+            // `sbt`!). `M == 1` uses `mixed_bf16_f16_qmv`, `M == 2..5` uses 1-launch `q8MultiRow*`,
+            // and `M >= 6` (verify `M = 6..16` + prefill `M >= 17`) dispatches 1-launch native
+            // `qmv_nax` / `qmm_t_nax` with ZERO `xsum` launches and ZERO dynamic `asType` launches
+            // (`-526` Metal launches per verify cycle on 35B-A3B!).
+            let usePrecastBF16 = packedScales && !isTiled && q.bits == 8 && repeats == 1
+                && PrefillQMMNAX.isEnabled && q.scales.dtype == .float16 && qb.dtype == .float16
+                && ProcessInfo.processInfo.environment["VMLX_LANE_QMM_PRECAST_BF16"] != "0"
+            let sbt: MLXArray? =
+                (!packedScales || usePrecastBF16) ? nil
+                : repeats == 1
+                    ? packScales(q.scales, qb)
+                    : packScales(
+                        repeated(q.scales, count: repeats, axis: 1), repeated(qb, count: repeats, axis: 1))
+            let scalesBF16: MLXArray? = usePrecastBF16 ? q.scales.asType(.bfloat16) : nil
+            let biasesBF16: MLXArray? = usePrecastBF16 ? qb.asType(.bfloat16) : nil
             let lane = LaneQuantizedLinear(
                 weight: w, bias: q.bias, scales: q.scales, biases: qb,
                 groupSize: q.groupSize, bits: q.bits, sbt: sbt, tiled: isTiled, laneGroup: group,
-                untiledMinRows: untiledMinRows)
+                untiledMinRows: untiledMinRows,
+                scalesBF16: scalesBF16, biasesBF16: biasesBF16)
             updates.append((path, lane))
             pending.append(w)
             pendingBytes += 2 * w.nbytes
             if let sbt {
                 pending.append(sbt)
                 pendingBytes += sbt.nbytes
+            }
+            if let scalesBF16, let biasesBF16 {
+                pending.append(scalesBF16)
+                pending.append(biasesBF16)
+                pendingBytes += scalesBF16.nbytes + biasesBF16.nbytes
             }
             report.lane += 1
             if pendingBytes >= evaluationBatchBytes {
@@ -840,7 +853,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
         ProcessInfo.processInfo.environment["VMLX_QUANTIZED_OUTPUT_PROMOTE"] == "1"
 
     /// Packed (K/group, N, 2) scales, or nil (default): the kernels read `scales`/`biases` in place.
-    let laneSBT: MLXArray?
+    public let laneSBT: MLXArray?
+    /// Pre-cast contiguous BF16 `(scales, biases)` stored in place of `laneSBT` on untiled Q8/f16-scale
+    /// NAX modules (`0 B` net RAM delta vs `laneSBT`, `-526` `asType` launches per verify cycle).
+    let laneScalesBF16: MLXArray?
+    let laneBiasesBF16: MLXArray?
     public let laneTiled: Bool
     /// Group size of `laneSBT` and of the tiled layout (``LaneQMM/laneGroup(for:)``); the module's own
     /// `groupSize`/`scales` stay the bundle's, for MLX's matmul on wide calls.
@@ -857,9 +874,12 @@ public final class LaneQuantizedLinear: QuantizedLinear {
     init(
         weight: MLXArray, bias: MLXArray?, scales: MLXArray, biases: MLXArray, groupSize: Int,
         bits: Int,
-        sbt: MLXArray?, tiled: Bool, laneGroup: Int? = nil, untiledMinRows: Int = LaneQMM.minRows
+        sbt: MLXArray?, tiled: Bool, laneGroup: Int? = nil, untiledMinRows: Int = LaneQMM.minRows,
+        scalesBF16: MLXArray? = nil, biasesBF16: MLXArray? = nil
     ) {
         self.laneSBT = sbt
+        self.laneScalesBF16 = scalesBF16
+        self.laneBiasesBF16 = biasesBF16
         self.laneTiled = tiled
         let resolvedGroup = laneGroup ?? groupSize
         self.laneGroup = resolvedGroup
@@ -882,6 +902,9 @@ public final class LaneQuantizedLinear: QuantizedLinear {
     /// Execute using a precomputed `SharedXSum` to skip redundant `xsum` launches across sibling
     /// projections that share the exact same activation tensor `x` (e.g. QSA `idx/q/k/v`).
     public func callWithSharedXSum(_ shared: LaneQMM.SharedXSum) -> MLXArray? {
+        if laneScalesBF16 != nil && laneBiasesBF16 != nil && !Self.propagatePromotedOutput {
+            return nil
+        }
         let effectiveMaxRows =
             (!laneTiled && !Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
                 && scales.dtype == .float16 && biases?.dtype == .float16)
@@ -957,7 +980,9 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             scales.dtype == .float16, let bSlice,
             let fast = PrefillQMMNAX.matmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice,
-                groupSize: groupSize, bits: bits)
+                groupSize: groupSize, bits: bits,
+                precastScalesBF16: laneScalesBF16.map { $0[lo ..< hi] },
+                precastBiasesBF16: laneBiasesBF16.map { $0[lo ..< hi] })
         {
             // Axis-0 slices of weight/scales/biases are 100% contiguous (zero copy), whereas
             // slicing `laneSBT[0..., lo..<hi, 0...]` copies ~19 MB per draft on 248K-vocab heads.
@@ -994,7 +1019,9 @@ public final class LaneQuantizedLinear: QuantizedLinear {
         } else if !Self.propagatePromotedOutput, let bSlice,
             let fast = PrefillQMMNAX.matmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice,
-                groupSize: groupSize, bits: bits)
+                groupSize: groupSize, bits: bits,
+                precastScalesBF16: laneScalesBF16.map { $0[lo ..< hi] },
+                precastBiasesBF16: laneBiasesBF16.map { $0[lo ..< hi] })
         {
             y = fast
         } else {
@@ -1019,11 +1046,17 @@ public final class LaneQuantizedLinear: QuantizedLinear {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         var rows = 1
         for d in x.shape.dropLast() { rows *= d }
-        let effectiveMaxRows =
-            (!laneTiled && !Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
-                && scales.dtype == .float16 && biases?.dtype == .float16)
-            ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
-            : LaneQMM.maxRows
+        let hasPrecastBF16 = laneScalesBF16 != nil && laneBiasesBF16 != nil && !Self.propagatePromotedOutput
+        let effectiveMaxRows: Int
+        if hasPrecastBF16 {
+            effectiveMaxRows = 0
+        } else if !laneTiled && !Self.propagatePromotedOutput && PrefillQMMNAX.isEnabled
+            && scales.dtype == .float16 && biases?.dtype == .float16
+        {
+            effectiveMaxRows = Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
+        } else {
+            effectiveMaxRows = LaneQMM.maxRows
+        }
         var y: MLXArray
         if !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
             let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
@@ -1048,7 +1081,9 @@ public final class LaneQuantizedLinear: QuantizedLinear {
         } else if !laneTiled, !Self.propagatePromotedOutput, let biases,
             let fast = PrefillQMMNAX.matmul(
                 x, weight: weight, scales: scales, biases: biases,
-                groupSize: groupSize, bits: bits)
+                groupSize: groupSize, bits: bits,
+                precastScalesBF16: laneScalesBF16,
+                precastBiasesBF16: laneBiasesBF16)
         {
             y = fast
         } else {

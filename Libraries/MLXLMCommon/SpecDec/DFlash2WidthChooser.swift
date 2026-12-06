@@ -29,6 +29,7 @@ final class DFlash2WidthCostTable: @unchecked Sendable {
     private let lock = NSLock()
     private var cost: [Key: Double] = [:]
     private var warm: Set<Int> = []
+    private var prewarmed = false
 
     /// Clock-tracking mode (Uno). The M5 GPU clock drifts by 2x within one response (1.5 GHz to
     /// ~600 MHz under sustained load), and each width's cost was refreshed only when that width ran,
@@ -87,12 +88,35 @@ final class DFlash2WidthCostTable: @unchecked Sendable {
         return warmupSteps.insert(step).inserted
     }
 
-    /// Widths whose kernels are already compiled (`UnoDecoder.prewarm` at model load): their
+    /// Widths whose kernels are already compiled (`UnoDecoder.prewarm` / `DFlash2Warmup.prepare` at model load): their
     /// first timing is kept instead of discarded.
     func markWarm(_ widths: [Int]) {
         lock.lock()
         defer { lock.unlock() }
         warm.formUnion(widths)
+    }
+
+    var isPrewarmed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return prewarmed
+    }
+
+    /// Seed measured load-time costs so Request #1 starts with known per-width cost priors and zero
+    /// cold-width discards.
+    func seedPrewarmed(arSeconds: Double?, widthSeconds: [Int: Double], bucket: Int = 0) {
+        lock.lock()
+        defer { lock.unlock() }
+        let divisor = tracksClock ? scale : 1.0
+        if let arSeconds, arSeconds > 0 {
+            warm.insert(1)
+            cost[Key(width: 1, bucket: bucket)] = arSeconds / divisor
+        }
+        for (w, sec) in widthSeconds where w > 1 && sec > 0 {
+            warm.insert(w)
+            cost[Key(width: w, bucket: bucket)] = sec / divisor
+        }
+        prewarmed = true
     }
 
     func isMeasured(width: Int, bucket: Int) -> Bool {
@@ -286,6 +310,10 @@ struct DFlash2WidthChooser {
     /// bucket costs nothing over ordinary decoding (before: one cycle per width per bucket, plus a
     /// discarded warm-up cycle per width).
     private let lazyExploration: Bool
+    /// Immediately step up to the next wider rung when a speculative cycle saturates its window or
+    /// hits a childless tree leaf at high acceptance, and avoid premature 1-cycle AR whipsaws while
+    /// speculative evidence is still thin.
+    private let saturatesStepUp: Bool
     /// The speculative width timed first when no speculative cost exists anywhere yet.
     private let initialSpeculative: Int
 
@@ -326,10 +354,12 @@ struct DFlash2WidthChooser {
         widths: [Int], costs: DFlash2WidthCostTable, bonusTokens: Double = 0, initial: Int? = nil,
         sharesAcceptance: Bool = false, boundsCostsByWiderRungs: Bool = false,
         probesWhileEvidenceIsThin: Bool = false, rewardsWinningProbes: Bool = false,
-        decay: Double = DFlash2WidthChooser.decay, lazyExploration: Bool = false
+        decay: Double = DFlash2WidthChooser.decay, lazyExploration: Bool = false,
+        saturatesStepUp: Bool = false
     ) {
         self.decay = decay
         self.lazyExploration = lazyExploration
+        self.saturatesStepUp = saturatesStepUp
         self.widths = widths.sorted()
         self.width = initial.flatMap { w in widths.contains(w) ? w : nil }
             ?? self.widths.first(where: { $0 > 1 }) ?? self.widths[0]
@@ -440,7 +470,7 @@ struct DFlash2WidthChooser {
     /// per-cycle width costs.
     mutating func observe(
         verifyWidth: Int, tokens: Int, seconds: Double, count: Int = 1, recordCost: Bool = true,
-        treeKeptRows: [Int]? = nil
+        treeKeptRows: [Int]? = nil, treeLeafHadChild: Bool? = nil
     ) {
         guard seconds > 0, widths.contains(verifyWidth) else { return }  // clipped final block
         if let keptRows = treeKeptRows, verifyWidth > 1 {
@@ -467,7 +497,18 @@ struct DFlash2WidthChooser {
             }
         }
         let accepted = tokens - 1
-        let lastVerified = min(accepted + 1, verifyWidth - 1)
+        // When an accepted deep tree path (`accepted >= max(3, verifyWidth / 2)`) reaches a
+        // childless leaf (`treeLeafHadChild == false`), position `accepted + 1` was never drafted
+        // on that saturated branch; recording it as a miss artificially depressed deeper `p_k`
+        // estimates and locked out wider rungs (`w = 12, 16`). Shallow leaves (`accepted <= 2`)
+        // occur only when best-first spent the budget on shallow alternatives (uncertain prose),
+        // where `accepted + 1` remains genuine evidence against extrapolating `priorP = 0.7` to w=16.
+        let lastVerified: Int
+        if treeKeptRows != nil && treeLeafHadChild == false && accepted >= Swift.max(3, verifyWidth / 2) {
+            lastVerified = min(accepted, verifyWidth - 1)
+        } else {
+            lastVerified = min(accepted + 1, verifyWidth - 1)
+        }
         // Decay ages evidence by the cycles that produced new evidence. An AR cycle (width 1)
         // verifies no draft position; decaying on it erased what was learned and pulled the
         // estimate back to the 0.7 prior after ~15 AR steps, so a low-acceptance drafter was
@@ -496,11 +537,26 @@ struct DFlash2WidthChooser {
             width = unseen
             return
         }
+        if saturatesStepUp, verifyWidth > 1, probing == nil,
+            let nextWider = widths.first(where: { $0 > verifyWidth }),
+            (tokens >= Int((0.75 * Double(verifyWidth)).rounded(.up))
+                || (treeLeafHadChild == false && accepted >= 2
+                    && Double(tokens) >= 0.65 * Double(verifyWidth)))
+        {
+            width = nextWider
+            return
+        }
         let best = bestWidth()
         if provisionalProbe, let probe = probing, probe.width == verifyWidth {
             // Its outcome is already in the evidence; the regular re-time schedule is untouched.
             provisionalProbe = false
             probing = nil
+        }
+        if saturatesStepUp, best == 1, probing == nil, trials.count > 1, trials[1] < 3.5,
+            let bestSpec = widths.filter({ $0 > 1 && rate($0) != nil }).max(by: { rate($0)! < rate($1)! })
+        {
+            width = bestSpec
+            return
         }
         if probesWhileEvidenceIsThin, best == 1, probing == nil, trials.count > 1,
             trials[1] < Self.thinEvidenceTrials,

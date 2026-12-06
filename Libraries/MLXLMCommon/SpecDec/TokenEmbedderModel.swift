@@ -19,6 +19,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 
 /// Language-model extension exposing the target's token embedding and
 /// LM head so the DFlash drafter can share both with its target.
@@ -59,6 +60,16 @@ public protocol TokenEmbedderModel: LanguageModel {
     func projectToDraftSubsetLogits(
         _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray?
+
+    /// Project drafter hidden states to draft-only vocabulary logits.
+    /// Defaults to a cached proposal-only Q4 copy when the target carries a large 8-bit `lm_head`
+    /// on >= 32 GiB Macs (or `projectToLogits(hidden)` otherwise); target verification always calls
+    /// `projectToLogits(_:)` so speculative decoding stays 100% lossless.
+    func projectToDraftLogits(_ hidden: MLXArray) -> MLXArray
+
+    /// True when `projectToDraftLogits(_:)` routes through a dedicated compact proposal head
+    /// (so two-slice `projectToDraftSubsetLogits` concatenation is unnecessary).
+    var hasDedicatedDraftProposalHead: Bool { get }
 }
 
 extension TokenEmbedderModel {
@@ -67,6 +78,115 @@ extension TokenEmbedderModel {
     public func projectToDraftSubsetLogits(
         _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray? { nil }
+    public func projectToDraftLogits(_ hidden: MLXArray) -> MLXArray {
+        DFlash2ProposalHeadCache.project(hidden: hidden, target: self) ?? projectToLogits(hidden)
+    }
+    public var hasDedicatedDraftProposalHead: Bool {
+        DFlash2ProposalHeadCache.hasProposalHead(for: self)
+    }
+}
+
+/// Process-wide weak-target-keyed cache of proposal-only Q4/g64 `lm_head` copies for DFlash2 and
+/// DSpark targets whose checkpoint `lm_head` is 8-bit affine with `vocab >= 100,000` (e.g.
+/// Qwen3.8-27B's 1.27 GB Q8 head -> 635 MB Q4 draft head, saving ~1.3 ms/cycle across M1-M5).
+/// Skips constrained Macs (< 32 GiB) and large models (>= 50% of physical RAM) so `phys_footprint`
+/// stays well within envelope. Target verification never reads this head (100% lossless).
+public enum DFlash2ProposalHeadCache {
+    private final class Entry {
+        weak var owner: AnyObject?
+        let head: QuantizedLinear?
+        init(owner: AnyObject, head: QuantizedLinear?) {
+            self.owner = owner
+            self.head = head
+        }
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [ObjectIdentifier: Entry] = [:]
+
+    public static var isEnabled: Bool {
+        RuntimeEnvironment.value("VMLX_DFLASH2_Q4_DRAFT_HEAD") != "0"
+    }
+
+    private static func findQuantizedHead(in module: Module) -> QuantizedLinear? {
+        for (path, leaf) in module.leafModules().flattened() {
+            if (path == "lm_head" || path == "head" || path.hasSuffix(".lm_head")),
+                let q = leaf as? QuantizedLinear,
+                q.mode == .affine, q.bits >= 8, q.bias == nil,
+                q.weight.ndim == 2, q.weight.dim(0) >= 100_000,
+                (q.groupSize == 64 || q.groupSize == 128)
+            {
+                return q
+            }
+        }
+        return nil
+    }
+
+    public static func resolve(for target: AnyObject, activationDType: DType = .bfloat16) -> QuantizedLinear? {
+        guard isEnabled,
+            ProcessInfo.processInfo.physicalMemory >= 32 * 1024 * 1024 * 1024,
+            let module = target as? Module
+        else { return nil }
+
+        let id = ObjectIdentifier(target)
+        lock.lock()
+        cache = cache.filter { $0.value.owner != nil }
+        if let existing = cache[id], existing.owner === target {
+            let h = existing.head
+            lock.unlock()
+            return h
+        }
+        lock.unlock()
+
+        // Guard RAM envelope: only materialize an in-memory Q4 copy when total target parameter
+        // storage is comfortably below 50% of physical memory.
+        var totalBytes = 0
+        for (_, arr) in module.parameters().flattened() {
+            totalBytes += arr.nbytes
+        }
+        guard UInt64(totalBytes) * 2 < ProcessInfo.processInfo.physicalMemory,
+            let src = findQuantizedHead(in: module)
+        else {
+            lock.lock()
+            cache[id] = Entry(owner: target, head: nil)
+            lock.unlock()
+            return nil
+        }
+
+        let targetScaleDType: DType =
+            (activationDType == .float16 || activationDType == .bfloat16)
+            ? activationDType : .bfloat16
+        let w = (src as? LaneQuantizedLinear).map {
+            $0.laneTiled ? LaneQMM.untileWeight($0.weight, bits: $0.bits, group: $0.groupSize) : $0.weight
+        } ?? src.weight
+        let dense = dequantized(
+            w, scales: src.scales, biases: src.biases,
+            groupSize: src.groupSize, bits: src.bits, mode: src.mode, dtype: targetScaleDType)
+        let built = QuantizedLinear(
+            weight: dense, bias: nil, groupSize: src.groupSize, bits: 4, mode: .affine)
+        eval(built.weight, built.scales, built.biases ?? built.scales)
+        Memory.clearCache()
+
+        lock.lock()
+        cache[id] = Entry(owner: target, head: built)
+        lock.unlock()
+        return built
+    }
+
+    public static func hasProposalHead(for target: Any) -> Bool {
+        let obj = target as AnyObject
+        return resolve(for: obj) != nil
+    }
+
+    public static func project(hidden: MLXArray, target: Any) -> MLXArray? {
+        let obj = target as AnyObject
+        let computeDType = (hidden.dtype == .float16 || hidden.dtype == .bfloat16)
+            ? hidden.dtype : .bfloat16
+        guard let q4 = resolve(for: obj, activationDType: computeDType) else { return nil }
+        let x = hidden.dtype == q4.scales.dtype ? hidden : hidden.asType(q4.scales.dtype)
+        let y = q4(x)
+        return y.dtype == hidden.dtype ? y : y.asType(hidden.dtype)
+    }
 }
 
 /// Task-local scope signaling to `NativeMTPModel.nativeMTPForward` that greedy MTP drafting may

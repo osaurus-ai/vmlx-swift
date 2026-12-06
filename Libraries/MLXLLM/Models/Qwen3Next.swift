@@ -173,6 +173,9 @@ final class Qwen3NextMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) {
+            return downProj(fused)
+        }
         // Fuses silu(gate) * up into 1 Metal dispatch instead of 2.
         let activated = _compiledSwiGLU(gateProj(x), upProj(x))
         return downProj(activated)

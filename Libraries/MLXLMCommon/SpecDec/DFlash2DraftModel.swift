@@ -285,6 +285,8 @@ final class GroupedDynamicCausalConv: Module {
 
     @ParameterInfo(key: "base_kernel") var baseKernel: MLXArray
     @ModuleInfo(key: "kernel_projection") var kernelProjection: Linear
+    private var cachedBase0: MLXArray?
+    private var cachedBase1: MLXArray?
 
     init(hiddenSize: Int, kernelSize: Int, groupSize: Int) {
         self.kernelSize = kernelSize
@@ -294,6 +296,15 @@ final class GroupedDynamicCausalConv: Module {
         self._kernelProjection.wrappedValue = Linear(
             hiddenSize, 2 * kernelSize * groups, bias: false)
         super.init()
+    }
+
+    func prepareCachedKernels(dtype: DType) {
+        guard baseKernel.ndim == 3, baseKernel.dim(0) >= 2 else { return }
+        let bk = baseKernel.dtype == dtype ? baseKernel : baseKernel.asType(dtype)
+        let b0 = contiguous(bk[0])
+        let b1 = contiguous(bk[1])
+        cachedBase0 = b0
+        cachedBase1 = b1
     }
 
     /// `(B, L, hidden)` → convolved input for the sublayer, plus the
@@ -311,17 +322,19 @@ final class GroupedDynamicCausalConv: Module {
         // A failed projection/reshape degrades to a husk (#123); slicing
         // it with five axes is a host precondition crash. Propagate.
         guard dynamic.ndim == 5 else { return (dynamic, dynamic) }
+        let base0 = (cachedBase0?.dtype == hidden.dtype ? cachedBase0 : nil) ?? baseKernel[0]
         let convolved = Self.convolve(
             hidden: hidden,
             dynamic: dynamic[0..., 0..., 0, 0..., 0...],
-            base: baseKernel[0],
+            base: base0,
             groupSize: groupSize)
         return (convolved, dynamic[0..., 0..., 1, 0..., 0...])
     }
 
     func finish(_ hidden: MLXArray, dynamic: MLXArray) -> MLXArray {
-        Self.convolve(
-            hidden: hidden, dynamic: dynamic, base: baseKernel[1], groupSize: groupSize)
+        let base1 = (cachedBase1?.dtype == hidden.dtype ? cachedBase1 : nil) ?? baseKernel[1]
+        return Self.convolve(
+            hidden: hidden, dynamic: dynamic, base: base1, groupSize: groupSize)
     }
 
     /// `_grouped_dynamic_convolve`. `base` is `(kernel_size, hidden)`,
@@ -460,10 +473,11 @@ final class DFlash2Attention: Module {
         var queries = wq(x).reshaped(b, l, numHeads, headDim)
         queries = qNorm(queries).transposed(0, 2, 1, 3)
 
-        var ctxKeys: MLXArray
-        let ctxValues: MLXArray
+        let offset = cache.offset
         var propKeys: MLXArray
         let propValues: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
         if s > 0 {
             let kvInput = concatenated([xCtx, x], axis: 1)
             let rawK: MLXArray
@@ -479,28 +493,46 @@ final class DFlash2Attention: Module {
                 .transposed(0, 2, 1, 3)
             let allValues = rawV.reshaped(b, s + l, numKVHeads, headDim)
                 .transposed(0, 2, 1, 3)
-            ctxKeys = allKeys[0..., 0..., ..<s, 0...]
+            var ctxKeys = allKeys[0..., 0..., ..<s, 0...]
             propKeys = allKeys[0..., 0..., s..., 0...]
-            ctxValues = allValues[0..., 0..., ..<s, 0...]
+            let ctxValues = allValues[0..., 0..., ..<s, 0...]
             propValues = allValues[0..., 0..., s..., 0...]
+            if usesRope {
+                queries = rope(queries, offset: offset + s)
+                ctxKeys = rope(ctxKeys, offset: offset)
+                propKeys = rope(propKeys, offset: offset + s)
+            }
+            (keys, values) = cache.update(keys: ctxKeys, values: ctxValues)
         } else {
-            ctxKeys = wk(xCtx).reshaped(b, s, numKVHeads, headDim)
-            ctxKeys = kNorm(ctxKeys).transposed(0, 2, 1, 3)
-            ctxValues = wv(xCtx).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
-
-            propKeys = wk(x).reshaped(b, l, numKVHeads, headDim)
-            propKeys = kNorm(propKeys).transposed(0, 2, 1, 3)
-            propValues = wv(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+            // Zero new context rows (e.g. prefetched lattice after context ingestion): fuse
+            // proposal K/V and read cached context directly without calling `cache.update`
+            // (which would run `RotatingKVCache.updateConcat` and copy the full KV buffer).
+            let rawK: MLXArray
+            let rawV: MLXArray
+            if let (fk, fv) = LaneQMM.fusedDual(x, first: wk, second: wv) {
+                rawK = fk
+                rawV = fv
+            } else {
+                rawK = wk(x)
+                rawV = wv(x)
+            }
+            propKeys = kNorm(rawK.reshaped(b, l, numKVHeads, headDim))
+                .transposed(0, 2, 1, 3)
+            propValues = rawV.reshaped(b, l, numKVHeads, headDim)
+                .transposed(0, 2, 1, 3)
+            if usesRope {
+                queries = rope(queries, offset: offset)
+                propKeys = rope(propKeys, offset: offset)
+            }
+            let st = cache.state
+            if st.count == 2 {
+                keys = st[0]
+                values = st[1]
+            } else {
+                keys = MLXArray.zeros([b, numKVHeads, 0, headDim], dtype: propKeys.dtype)
+                values = MLXArray.zeros([b, numKVHeads, 0, headDim], dtype: propValues.dtype)
+            }
         }
-
-        let offset = cache.offset
-        if usesRope {
-            queries = rope(queries, offset: offset + s)
-            ctxKeys = rope(ctxKeys, offset: offset)
-            propKeys = rope(propKeys, offset: offset + s)
-        }
-
-        var (keys, values) = cache.update(keys: ctxKeys, values: ctxValues)
         let activeWindow = isSliding ? slidingWindow : nil
         let attnOut: MLXArray
         if let rotating = cache as? RotatingKVCache, let view = rotating.rawRingView(),
@@ -1026,6 +1058,46 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
     /// Whether this drafter can produce a draft-tree lattice (needs the DFlash 2 candidate selector).
     public var supportsLattice: Bool { candidateSelector != nil }
 
+    /// Native floating-point compute dtype of the drafter (`hidden_norm.weight.dtype`, reflecting
+    /// the drafter's true training dynamic range even when quantized scales were stored in float16).
+    public var nativeComputeDType: DType {
+        let dt = hiddenNorm.weight.dtype
+        if dt == .bfloat16 || dt == .float16 || dt == .float32 { return dt }
+        return .bfloat16
+    }
+
+    /// Aligns any float16 quantized scales/biases on a bfloat16-trained drafter to bfloat16 (0 B
+    /// net RAM change; eliminates `float16 + bfloat16 -> float32` cascades across all drafter
+    /// layers) and pre-slices contiguous dynamic-conv `base_kernel[0/1]`.
+    public func alignQuantizedMetadataAndConvolutions() {
+        let dt = nativeComputeDType
+        if dt == .bfloat16 {
+            var updates: [(String, Module)] = []
+            for (path, leaf) in leafModules().flattened() {
+                if let q = leaf as? QuantizedLinear, !(q is LaneQuantizedLinear),
+                    q.scales.dtype == .float16
+                {
+                    let replacement = QuantizedLinear(
+                        weight: q.weight,
+                        bias: q.bias?.dtype == .float16 ? q.bias?.asType(.bfloat16) : q.bias,
+                        scales: q.scales.asType(.bfloat16),
+                        biases: q.biases?.dtype == .float16 ? q.biases?.asType(.bfloat16) : q.biases,
+                        groupSize: q.groupSize,
+                        bits: q.bits,
+                        mode: q.mode)
+                    updates.append((path, replacement))
+                }
+            }
+            if !updates.isEmpty {
+                update(modules: ModuleChildren.unflattened(updates))
+            }
+        }
+        for layer in layers {
+            layer.attentionConv?.prepareCachedKernels(dtype: dt)
+            layer.mlpConv?.prepareCachedKernels(dtype: dt)
+        }
+    }
+
     public init(_ config: DFlash2Configuration) {
         self.config = config
         self.layers = (0 ..< config.numHiddenLayers).map {
@@ -1079,13 +1151,13 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
     /// (typically 5×, e.g. 210 MB → 42 MB at 4096 rows on 27B) and avoiding repeated `fc` matmuls
     /// after warm disk restores.
     public func projectContext(_ targetHidden: MLXArray, dtype: DType? = nil) -> MLXArray {
-        let input: MLXArray
-        if let dtype, targetHidden.dtype != dtype {
-            input = targetHidden.asType(dtype)
-        } else {
-            input = targetHidden
+        let desired = nativeComputeDType
+        let input = targetHidden.dtype == desired ? targetHidden : targetHidden.asType(desired)
+        let out = hiddenNorm(fc(input))
+        if let dtype, out.dtype != dtype {
+            return out.asType(dtype)
         }
-        return hiddenNorm(fc(input))
+        return out
     }
 
     /// Run the drafter backbone.
@@ -1109,7 +1181,11 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         logitsStart: Int = 0,
         contextPreprojected: Bool = false
     ) -> MLXArray {
+        let desired = nativeComputeDType
         var h = embedder.embed(inputs)
+        if h.dtype != desired {
+            h = h.asType(desired)
+        }
         if config.dflash.inputEmbeddingScale != 1.0 {
             h = h * config.dflash.inputEmbeddingScale
         }
@@ -1117,7 +1193,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         if contextPreprojected {
             context = targetHidden.dtype == h.dtype ? targetHidden : targetHidden.asType(h.dtype)
         } else {
-            context = hiddenNorm(fc(targetHidden.asType(h.dtype)))
+            let alignedTarget = targetHidden.dtype == h.dtype ? targetHidden : targetHidden.asType(h.dtype)
+            context = hiddenNorm(fc(alignedTarget))
         }
         for (layer, c) in zip(layers, cache) {
             h = layer(h, context: context, rope: rope, cache: c)
@@ -1131,11 +1208,11 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         return norm(h)
     }
 
-    /// Project drafter hidden states through the target's LM head.
+    /// Project drafter hidden states through the target's draft/proposal LM head.
     public func computeLogits(
         _ hidden: MLXArray, embedder: any TokenEmbedderModel, applySoftcap: Bool = true
     ) -> MLXArray {
-        var logits = embedder.projectToLogits(hidden)
+        var logits = embedder.projectToDraftLogits(hidden)
         if config.dflash.outputMultiplier != 1.0 {
             logits = logits * config.dflash.outputMultiplier
         }
@@ -1233,6 +1310,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
         if useActiveVocabSubset,
+            !embedder.hasDedicatedDraftProposalHead,
             let split = embedder.draftActiveVocabSplit,
             let subset = embedder.projectToDraftSubsetLogits(
                 hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
@@ -1291,6 +1369,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
         if useActiveVocabSubset,
+            !embedder.hasDedicatedDraftProposalHead,
             let split = embedder.draftActiveVocabSplit,
             let subset = embedder.projectToDraftSubsetLogits(
                 hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
@@ -1343,6 +1422,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
         if useActiveVocabSubset,
+            !embedder.hasDedicatedDraftProposalHead,
             let split = embedder.draftActiveVocabSplit,
             markovHead.supportsActiveVocabSlice(prefixCount: split.prefixCount, suffixStart: split.suffixStart),
             let subset = embedder.projectToDraftSubsetLogits(

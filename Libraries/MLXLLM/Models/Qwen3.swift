@@ -25,6 +25,7 @@ class Qwen3Attention: Module {
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
     let rope: RoPE
+    let ropeScale: Float
 
     public init(_ args: Qwen3Configuration) {
         self.args = args
@@ -57,6 +58,7 @@ class Qwen3Attention: Module {
             ropeScale = 1
         }
 
+        self.ropeScale = ropeScale
         self.rope = RoPE(
             dimensions: headDim, traditional: false, base: args.ropeTheta,
             scale: ropeScale)
@@ -65,11 +67,21 @@ class Qwen3Attention: Module {
     public func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
+        if let scope = DFlash2TreeScope.current, let cache, x.dim(0) == 1 {
+            return treeAttention(x, cache: cache, scope: scope)
+        }
         let (B, L) = (x.dim(0), x.dim(1))
 
         var queries = wq(x)
-        var keys = wk(x)
-        var values = wv(x)
+        var keys: MLXArray
+        var values: MLXArray
+        if let (fk, fv) = LaneQMM.fusedDual(x, first: wk, second: wv) {
+            keys = fk
+            values = fv
+        } else {
+            keys = wk(x)
+            values = wv(x)
+        }
 
         // prepare the queries, keys and values for the attention computation
         queries = qNorm(queries.reshaped(B, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
@@ -108,10 +120,10 @@ class Qwen3MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let g = silu(gate(x))
-        let u = up(x)
-        let product = g * u
-        return down(product)
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) {
+            return down(fused)
+        }
+        return down(silu(gate(x)) * up(x))
     }
 }
 
@@ -271,6 +283,88 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, HiddenState
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
+    }
+}
+
+extension Qwen3Attention {
+    func treeAttention(_ x: MLXArray, cache: KVCache, scope: DFlash2TreeScope) -> MLXArray {
+        let L = x.dim(1)
+        let prefix = cache.offset
+        var q = qNorm(wq(x).reshaped(1, L, args.attentionHeads, -1)).transposed(0, 2, 1, 3)
+        let rawK: MLXArray
+        let rawV: MLXArray
+        if let (fk, fv) = LaneQMM.fusedDual(x, first: wk, second: wv) {
+            rawK = fk
+            rawV = fv
+        } else {
+            rawK = wk(x)
+            rawV = wv(x)
+        }
+        var k = kNorm(rawK.reshaped(1, L, args.kvHeads, -1)).transposed(0, 2, 1, 3)
+        let v = rawV.reshaped(1, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
+        let positions = MLXArray(scope.plan.depths.map { Int32(prefix + scope.positionDelta + $0) })
+        func rotate(_ t: MLXArray) -> MLXArray {
+            let rows = t.transposed(2, 1, 0, 3)
+            let rotated = MLXFast.RoPE(
+                rows, dimensions: args.headDim, traditional: false,
+                base: args.ropeTheta, scale: ropeScale, offset: positions)
+            return rotated.transposed(2, 1, 0, 3)
+        }
+        q = rotate(q)
+        k = rotate(k)
+        let (keys, values) = cache.update(keys: k, values: v)
+        let o: MLXArray
+        if L <= 16, MultiRowDecodeAttention.eligible(queries: q, keys: keys, values: values) {
+            o = MultiRowDecodeAttention.attend(
+                queries: q, keys: keys, values: values, scale: scale,
+                windowBits: scope.multiRowWindowBits)
+        } else {
+            o = MLXFast.scaledDotProductAttention(
+                queries: q, keys: keys, values: values, scale: scale,
+                mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
+        }
+        return wo(o.transposed(0, 2, 1, 3).reshaped(1, L, -1))
+    }
+}
+
+extension Qwen3Model: DFlash2TreeVerifyModel, DFlash2WidthLadderPolicy {
+    public var dflash2WidthLadder: [Int] {
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" { return [5, 8] }
+        return LaneQMM.available() ? [4, 8, 12, 16] : [4, 8, 12]
+    }
+    public var dflash2BoundsCostsByWiderRungs: Bool { true }
+    public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
+
+    public func dflash2TreeForward(
+        _ inputs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>, scope: DFlash2TreeScope
+    ) -> (MLXArray, [Int: MLXArray]) {
+        DFlash2TreeScope.with(scope) {
+            let (h, captured) = model.callAsFunctionCapturing(
+                inputs, cache: cache, captureLayerIDs: captureLayerIDs)
+            return (projectToLogits(h), captured)
+        }
+    }
+
+    public func dflash2CommitTree(cache: [KVCache], scope: DFlash2TreeScope, keptRows: [Int]) -> Bool {
+        let window = scope.plan.rows
+        for layer in cache {
+            if let kv = layer as? KVCacheSimple {
+                guard kv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else if let qkv = layer as? QuantizedKVCache {
+                guard qkv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else if let tq = layer as? TurboQuantKVCache {
+                guard tq.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func dflash2SupportsTree(cache: [KVCache]) -> Bool {
+        !cache.isEmpty && cache.allSatisfy {
+            type(of: $0) == KVCacheSimple.self || $0 is QuantizedKVCache || $0 is TurboQuantKVCache
+        }
     }
 }
 

@@ -459,8 +459,19 @@ final class Qwen35GatedDeltaNet: Module {
         // Decode-only fused input projections (see `fusedDecodeInputs`);
         // prefill and any non-token step keep the original four calls.
         let projected = S == 1 ? fusedDecodeInputs(inputs) : nil
-        var qkv = projected?[0] ?? inProjQKV(inputs)
-        let z = (projected?[1] ?? inProjZ(inputs)).reshaped(B, S, numVHeads, headVDim)
+        var qkv: MLXArray
+        let zRaw: MLXArray
+        if let projected {
+            qkv = projected[0]
+            zRaw = projected[1]
+        } else if S > 1, let (dqkv, dz) = LaneQMM.fusedDual(inputs, first: inProjQKV, second: inProjZ) {
+            qkv = dqkv
+            zRaw = dz
+        } else {
+            qkv = inProjQKV(inputs)
+            zRaw = inProjZ(inputs)
+        }
+        let z = zRaw.reshaped(B, S, numVHeads, headVDim)
         let b = projected?[2] ?? inProjB(inputs)
         let a = projected?[3] ?? inProjA(inputs)
 
@@ -839,8 +850,15 @@ final class Qwen35Attention: Module {
         var queries = qSplit[0]
         let gate = qSplit[1].reshaped(B, L, -1)
 
-        var keys = kProj(x)
-        var values = vProj(x)
+        var keys: MLXArray
+        var values: MLXArray
+        if let (fk, fv) = LaneQMM.fusedDual(x, first: kProj, second: vProj) {
+            keys = fk
+            values = fv
+        } else {
+            keys = kProj(x)
+            values = vProj(x)
+        }
 
         queries = qNorm(queries).transposed(0, 2, 1, 3)
         keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
@@ -1806,6 +1824,15 @@ extension Qwen35Model: JangHadamardRuntimeModel {
                 "Hadamard Qwen3.5 requires an untied dense model without MTP")
         }
     }
+}
+
+extension Qwen35Model: DFlash2WidthLadderPolicy {
+    public var dflash2WidthLadder: [Int] {
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" { return [5, 8] }
+        return LaneQMM.available() ? [4, 8, 12, 16] : [4, 8, 12]
+    }
+    public var dflash2BoundsCostsByWiderRungs: Bool { true }
+    public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
 }
 
 extension Qwen35Model: PrefixCacheInvariantModel {
