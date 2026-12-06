@@ -1101,7 +1101,38 @@ METAL_FUNC void qmv_impl(
     x += tid.x * in_vec_size + simd_lid * values_per_thread;
     y += tid.x * out_vec_size + used_out_row;
 
+    constexpr int unroll = values_per_thread <= 8 ? 4 : 2;
+    constexpr int weight_step = block_size * bytes_per_pack / pack_factor;
+    constexpr int scale_step = block_size / group_size;
+    thread U xv[unroll][values_per_thread];
+    thread U xsum[unroll];
+
     int k = 0;
+    for (; k + unroll * block_size <= in_vec_size; k += unroll * block_size) {
+      for (int u = 0; u < unroll; u++) {
+        xsum[u] = load_vector<T, U, values_per_thread, bits>(
+            x + u * block_size, xv[u]);
+      }
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device T* sl = scales + row * in_vec_size_g;
+        const device T* bl = biases + row * in_vec_size_g;
+        for (int u = 0; u < unroll; u++) {
+          result[row] += qdot<U, values_per_thread, bits>(
+              wl + u * weight_step,
+              xv[u],
+              static_cast<U>(sl[u * scale_step]),
+              static_cast<U>(bl[u * scale_step]),
+              xsum[u]);
+        }
+      }
+
+      ws += unroll * weight_step;
+      scales += unroll * scale_step;
+      biases += unroll * scale_step;
+      x += unroll * block_size;
+    }
     for (; k < in_vec_size - block_size; k += block_size) {
       U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
 
@@ -1116,9 +1147,9 @@ METAL_FUNC void qmv_impl(
             qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
       }
 
-      ws += block_size * bytes_per_pack / pack_factor;
-      scales += block_size / group_size;
-      biases += block_size / group_size;
+      ws += weight_step;
+      scales += scale_step;
+      biases += scale_step;
       x += block_size;
     }
     const int remaining = clamp(

@@ -65,6 +65,7 @@ for x in \
     dtype.h \
     event.h \
     small_vector.h \
+    small_unordered_set.h \
     types/complex.h \
     types/half_types.h \
     types/bf16.h \

@@ -270,7 +270,9 @@ Simd<T, 1> recip(Simd<T, 1> in) {
 template <typename T>
 Simd<bool, 1> signbit(Simd<T, 1> in) {
   if constexpr (std::is_same_v<T, float16_t> || std::is_same_v<T, bfloat16_t>) {
-    return std::signbit(static_cast<float>(in.value));
+    uint16_t bits;
+    std::memcpy(&bits, &in.value, sizeof(bits));
+    return (bits & uint16_t{0x8000}) != 0;
   } else {
     return std::signbit(in.value);
   }
