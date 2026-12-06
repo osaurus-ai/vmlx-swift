@@ -61,46 +61,25 @@ public enum RowExactAffineQMV {
           U sum = 0;
           if (bits == 2) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 4.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
               x_thread[i + 3] = x[i + 3] / 64.0f;
             }
           }
-          else if (bits == 4 && WIDEN) {
-            for (int i = 0; i < values_per_thread; i += 4) {
-              U x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-              sum += x0 + x1 + x2 + x3;
-              x_thread[i] = x0;
-              x_thread[i + 1] = x1 / 16.0f;
-              x_thread[i + 2] = x2 / 256.0f;
-              x_thread[i + 3] = x3 / 4096.0f;
-            }
-          }
           else if (bits == 4) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 16.0f;
               x_thread[i + 2] = x[i + 2] / 256.0f;
               x_thread[i + 3] = x[i + 3] / 4096.0f;
             }
           }
-          else if (bits == 6 && WIDEN) {
-            // The fork's mixed BF16-input / F16-metadata q6 branch of qmv_fast_impl (widen, then sum).
-            for (int i = 0; i < values_per_thread; i += 4) {
-              U x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-              sum += x0 + x1 + x2 + x3;
-              x_thread[i] = x0;
-              x_thread[i + 1] = x1 / 64.0f;
-              x_thread[i + 2] = x2 / 16.0f;
-              x_thread[i + 3] = x3 / 4.0f;
-            }
-          }
           else if (bits == 6) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 64.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -538,7 +517,7 @@ public enum RowExactGatherQMV {
           U sum = 0;
           if (bits == 4) {
             for (int i = 0; i < N; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 16.0f;
               x_thread[i + 2] = x[i + 2] / 256.0f;

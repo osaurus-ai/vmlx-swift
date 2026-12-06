@@ -1755,6 +1755,36 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         return trimmed
     }
 
+    /// DFlash 2 tree commit for quantized KV caches (`.mxfp8` FP8 / `.affine`): keep only
+    /// `keptRows` (window-relative, root first) from the last `window` rows and drop the rest.
+    public func compactTreeWindow(window: Int, keptRows: [Int]) -> Bool {
+        guard var currentKeys = self.keys, var currentValues = self.values,
+            offset >= window, keptRows.count <= window
+        else { return false }
+        let start = offset - window
+        let keep = keptRows.count
+        if keptRows != Array(0 ..< keep) {
+            let index = MLXArray(keptRows.map { Int32(start + $0) })
+            func compactTuple(_ t: inout (MLXArray, MLXArray, MLXArray?)) {
+                let m0 = take(t.0[.ellipsis, ..<offset, 0...], index, axis: 2)
+                let m1 = take(t.1[.ellipsis, ..<offset, 0...], index, axis: 2)
+                t.0[.ellipsis, start ..< (start + keep), 0...] = m0
+                t.1[.ellipsis, start ..< (start + keep), 0...] = m1
+                if var b = t.2 {
+                    let m2 = take(b[.ellipsis, ..<offset, 0...], index, axis: 2)
+                    b[.ellipsis, start ..< (start + keep), 0...] = m2
+                    t.2 = b
+                }
+            }
+            compactTuple(&currentKeys)
+            compactTuple(&currentValues)
+            self.keys = currentKeys
+            self.values = currentValues
+        }
+        offset = start + keep
+        return true
+    }
+
     public override func copy() -> any KVCache {
         let new = QuantizedKVCache(groupSize: groupSize, bits: bits, mode: mode)
         let s = self.state

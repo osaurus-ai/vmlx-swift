@@ -372,6 +372,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private var nextMain: MLXArray?
     private var drafts: [MLXArray] = []
     private var draftProbabilities: [MLXArray] = []
+    /// Compact top-K draft distributions (`[1, K]` ids + probs) for sampled top-K cycles,
+    /// avoiding 248K-element `zeros`/`putAlong`/`categorical` work per draft step.
+    private var draftSparseTopK: [SpeculativeSamplingController.SparseTopKSample] = []
     /// Optional active-vocabulary split for greedy MTP drafting (cuts LM-head projection ~39%
     /// on Qwen4 while target verification always scores the full vocabulary).
     private let draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)?
@@ -1252,6 +1255,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             drafts = []
             draftsAreCopy = false
             draftProbabilities = []
+            draftSparseTopK = []
             headChainPairs = 0
             self.mtpDraftTime += NativeMTPClock.now() - draftStart
         } else {
@@ -1270,10 +1274,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 sampler: sampler,
                 speculativeSampler: speculativeSampler,
                 processor: processor,
+                preferSparseTopK: self.prefersSparseTopKDrafts,
                 activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
             drafts = draftBatch.tokens
             draftsAreCopy = false
             draftProbabilities = draftBatch.probabilities
+            draftSparseTopK = draftBatch.sparseTopK
             // Keep the confirmed bridge; deeper head rows are speculative.
             headChainPairs = canAlignHeadCache
                 ? Swift.max(0, draftBatch.tokens.count - 1) : 0
@@ -1497,7 +1503,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 let tCopy = Date()
                 let requiresDiskBackedRestore =
                     cacheRequiresDiskBackedCoordinatorRestore(cacheSnapshot)
-                let perLayerData = requiresDiskBackedRestore
+                let perLayerData = (!coordinator.usesPagedTier || requiresDiskBackedRestore)
                     ? []
                     : extractLayerData(from: cacheSnapshot)
                 let ssmCapture: [MLXArray]? = {
@@ -2789,6 +2795,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
+            draftSparseTopK.removeAll(keepingCapacity: true)
             return
         }
         if draftsAreCopy {
@@ -2824,6 +2831,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let dtype = nextToken.dtype
             drafts = copyWindow.map { MLXArray([Int32($0)]).asType(dtype) }
             draftProbabilities = []
+            draftSparseTopK = []
             draftsAreCopy = true
             headChainPairs = 0
             mtpForwardCount += 1
@@ -2839,9 +2847,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 sampler: sampler,
                 speculativeSampler: speculativeSampler,
                 processor: processor,
+                preferSparseTopK: prefersSparseTopKDrafts,
                 activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
             drafts = draftBatch.tokens
             draftProbabilities = draftBatch.probabilities
+            draftSparseTopK = draftBatch.sparseTopK
             draftsAreCopy = false
             // Levels beyond the first append speculative rows to the head
             // cache; record how many so the next cycle trims them before
@@ -3270,6 +3280,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts.removeAll(keepingCapacity: true)
         draftsAreCopy = false
         draftProbabilities.removeAll(keepingCapacity: true)
+        draftSparseTopK.removeAll(keepingCapacity: true)
         RuntimeDiagnostics.write(Data("[NativeMTP] ar_safety paused: \(reason)\n".utf8))
     }
 
@@ -3400,10 +3411,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             sampler: sampler,
             speculativeSampler: speculativeSampler,
             processor: processor,
+            preferSparseTopK: prefersSparseTopKDrafts,
             activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
+        draftSparseTopK = draftBatch.sparseTopK
         headChainPairs = canAlignHeadCache
             ? Swift.max(0, draftBatch.tokens.count - 1) : 0
         mtpForwardCount += draftBatch.forwardCount
@@ -3766,6 +3779,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts.removeAll(keepingCapacity: true)
         draftsAreCopy = false
         draftProbabilities.removeAll(keepingCapacity: true)
+        draftSparseTopK.removeAll(keepingCapacity: true)
         mtpCache = model.makeNativeMTPCache()
         mtpCacheRefreshCount += 1
     }
@@ -3853,6 +3867,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts.removeAll(keepingCapacity: true)
         draftsAreCopy = false
         draftProbabilities.removeAll(keepingCapacity: true)
+        draftSparseTopK.removeAll(keepingCapacity: true)
         // Cost the AR token like an MTP window: wall clock per emitted token, consumer included. The
         // in-step time alone excludes the consumer's per-token work (detokenize / stream / UI, ~5 ms a
         // token in Osaurus) and, with the lookahead, most of the GPU time that overlaps it, so it read
@@ -4059,6 +4074,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
+            draftSparseTopK.removeAll(keepingCapacity: true)
             return
         }
         if let split = draftActiveVocabSplit, draftActiveVocabInRange {
@@ -4078,10 +4094,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             sampler: sampler,
             speculativeSampler: speculativeSampler,
             processor: processor,
+            preferSparseTopK: prefersSparseTopKDrafts,
             activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
+        draftSparseTopK = draftBatch.sparseTopK
         headChainPairs = alignHeadHistory
             ? Swift.max(0, draftBatch.tokens.count - 1) : 0
         mtpForwardCount += draftBatch.forwardCount
@@ -4101,8 +4119,30 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private struct DraftBatch {
         let tokens: [MLXArray]
         let probabilities: [MLXArray]
+        let sparseTopK: [SpeculativeSamplingController.SparseTopKSample]
         let forwardCount: Int
         let materializeSyncTime: TimeInterval
+    }
+
+    private var prefersSparseTopKDrafts: Bool {
+        guard !speculativeSampler.isGreedy, processor == nil, topKAcceptance != nil,
+            SpeculativeSamplingController.topKFastPathEnabled
+        else {
+            return false
+        }
+        let usesHybridMambaCache = cache.contains { $0 is MambaCache }
+        let explicitHybridMode = Self.nativeMTPHybridVerifySetting(verifierModeSetting)
+        let stagedCapable = usesHybridMambaCache
+            && Self.sampledStagedVerifyEnabled
+            && model is DFlash2StagedVerifyRollbackModel
+        let stagedVerify = stagedCapable
+            && (explicitHybridMode == nil
+                || NativeMTPVerifierStatePolicy.mode(for: explicitHybridMode) == .inputCaptureStaged)
+        if stagedVerify {
+            return true
+        }
+        return !Self.requiresSequentialVerifierRepair(
+            cache, speculativeSampler: speculativeSampler, verifierMode: verifierModeSetting)
     }
 
     static var sampledStagedVerifyEnabled: Bool {
@@ -4116,15 +4156,22 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         requestedInputArray: MLXArray,
         requestedInputIds: inout [Int32]?
     ) -> VerifyDecision? {
+        let hasSparseDrafts = !draftsAreCopy && !drafts.isEmpty && draftSparseTopK.count == drafts.count
+        let hasDenseDrafts = !draftsAreCopy && !drafts.isEmpty && draftProbabilities.count == drafts.count
         guard !speculativeSampler.isGreedy, processor == nil, let filter = topKAcceptance,
-            draftsAreCopy || draftProbabilities.count == drafts.count
+            draftsAreCopy || drafts.isEmpty || hasSparseDrafts || hasDenseDrafts
         else { return nil }
         let rows = drafts.count + 1
         let (ids, logprobs) = SpeculativeTopKAcceptance.topK(
             logits: logits[0..., 0 ..< rows, 0...], filter: filter)
+        var qSparseIds: MLXArray? = nil
+        var qSparseProbs: MLXArray? = nil
         var qKept: MLXArray? = nil
         var qDraft: MLXArray? = nil
-        if !draftsAreCopy, !drafts.isEmpty {
+        if hasSparseDrafts {
+            qSparseIds = concatenated(draftSparseTopK.map { $0.topKIDs }, axis: 0)          // [D, K]
+            qSparseProbs = concatenated(draftSparseTopK.map { $0.topKProbabilities }, axis: 0)  // [D, K]
+        } else if hasDenseDrafts {
             let q = concatenated(
                 draftProbabilities.map { $0.reshaped(1, -1) }, axis: 0)  // [D, V]
             qKept = takeAlong(q, ids[0 ..< drafts.count, 0...], axis: -1)
@@ -4138,6 +4185,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
         let syncStart = NativeMTPClock.now()
         var toEval: [MLXArray] = [ids, logprobs]
+        if let qSparseIds { toEval.append(qSparseIds) }
+        if let qSparseProbs { toEval.append(qSparseProbs) }
         if let qKept { toEval.append(qKept) }
         if let qDraft { toEval.append(qDraft) }
         if requestedInputIds == nil { toEval.append(requestedInputArray) }
@@ -4148,6 +4197,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let draftTokenIds = (requestedInputIds ?? []).dropFirst().map(Int.init)
         let idRows = ids.asArray(Int32.self)
         let lpRows = logprobs.asArray(Float.self)
+        let qSparseIdsHost = qSparseIds?.asArray(Int32.self)
+        let qSparseProbsHost = qSparseProbs?.asArray(Float.self)
+        let qSparseK = qSparseIds?.dim(1) ?? 0
         let qKeptHost = qKept?.asType(.float32).asArray(Float.self)
         let qDraftHost = qDraft?.asType(.float32).asArray(Float.self)
         let syncTime = NativeMTPClock.now() - syncStart
@@ -4161,7 +4213,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 ids: idRows[lo ..< lo + k], logprobs: lpRows[lo ..< lo + k], filter: filter)
             p.append(dist)
             guard r < drafts.count else { continue }
-            if let qKeptHost, let qDraftHost {
+            if let qSparseIdsHost, let qSparseProbsHost, qSparseK > 0 {
+                let qLo = r * qSparseK
+                var byID: [Int: Double] = [:]
+                byID.reserveCapacity(qSparseK)
+                for j in 0 ..< qSparseK {
+                    byID[Int(qSparseIdsHost[qLo + j])] = Double(qSparseProbsHost[qLo + j])
+                }
+                qAtKept.append(dist.map { byID[$0.id] ?? 0 })
+                qAtDraft.append(byID[draftTokenIds[r]] ?? 0)
+            } else if let qKeptHost, let qDraftHost {
                 // qKept is aligned with the UNSORTED top-k ids; map by id.
                 var byID: [Int: Double] = [:]
                 for j in 0 ..< k { byID[Int(idRows[lo + j])] = Double(qKeptHost[lo + j]) }
@@ -4406,6 +4467,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         sampler: LogitSampler,
         speculativeSampler: SpeculativeSamplingController,
         processor: LogitProcessor?,
+        preferSparseTopK: Bool = false,
         activeVocabSplit: (prefixCount: Int, suffixStart: Int)? = nil
     ) -> DraftBatch {
         // Block drafters (LiLiCorr) propose the whole path in one call. The
@@ -4430,13 +4492,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             return DraftBatch(
                 tokens: tokens,
                 probabilities: probabilities,
+                sparseTopK: [],
                 forwardCount: 1,
                 materializeSyncTime: NativeMTPClock.now() - syncStart)
         }
         var tokens: [MLXArray] = []
         tokens.reserveCapacity(depth)
         var probabilities: [MLXArray] = []
-        probabilities.reserveCapacity(speculativeSampler.isGreedy ? 0 : depth)
+        probabilities.reserveCapacity((speculativeSampler.isGreedy || preferSparseTopK) ? 0 : depth)
+        var sparseTopK: [SpeculativeSamplingController.SparseTopKSample] = []
+        sparseTopK.reserveCapacity(preferSparseTopK ? depth : 0)
         var forwardCount = 0
         var materializeSyncTime: TimeInterval = 0
 
@@ -4446,7 +4511,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         for _ in 0 ..< depth {
             let out: NativeMTPForwardResult
             let usedSubsetSplit: (prefixCount: Int, suffixStart: Int)?
-            if let split = activeVocabSplit, speculativeSampler.isGreedy, draftProcessor == nil {
+            let allowSubset =
+                draftProcessor == nil
+                && (speculativeSampler.isGreedy
+                    || (preferSparseTopK
+                        && (activeVocabSplit.map {
+                            speculativeSampler.supportsSparseTopK(vocabularySize: $0.prefixCount)
+                        } ?? false)))
+            if let split = activeVocabSplit, allowSubset {
                 let scope = NativeMTPDraftVocabScope.Scope(
                     prefixCount: split.prefixCount, suffixStart: split.suffixStart)
                 out = NativeMTPDraftVocabScope.with(scope) {
@@ -4464,6 +4536,35 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 usedSubsetSplit = nil
             }
             forwardCount += 1
+            if preferSparseTopK, draftProcessor == nil,
+                let sparse = speculativeSampler.sampleSparseTopK(logits: out.logits[0..., -1, 0...])
+            {
+                let draftToken: MLXArray
+                let remappedIDs: MLXArray
+                if let split = usedSubsetSplit {
+                    let prefix = Int32(split.prefixCount)
+                    let gap = Int32(split.suffixStart - split.prefixCount)
+                    let t32 = sparse.token.asType(.int32)
+                    draftToken = MLX.where(t32 .>= prefix, t32 + gap, t32).asType(sparse.token.dtype)
+                    remappedIDs = MLX.where(
+                        sparse.topKIDs .>= prefix, sparse.topKIDs + gap, sparse.topKIDs)
+                } else {
+                    draftToken = sparse.token
+                    remappedIDs = sparse.topKIDs
+                }
+                let syncStart = NativeMTPClock.now()
+                asyncEval(draftToken, remappedIDs, sparse.topKProbabilities, out.hiddenStates)
+                materializeSyncTime += NativeMTPClock.now() - syncStart
+                tokens.append(draftToken)
+                sparseTopK.append(
+                    SpeculativeSamplingController.SparseTopKSample(
+                        token: draftToken,
+                        topKIDs: remappedIDs,
+                        topKProbabilities: sparse.topKProbabilities))
+                hidden = Self.lastHidden(out.hiddenStates)
+                token = draftToken
+                continue
+            }
             let draft = Self.sampleLast(
                 logits: out.logits,
                 sampler: sampler,
@@ -4496,6 +4597,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         return DraftBatch(
             tokens: tokens,
             probabilities: probabilities,
+            sparseTopK: sparseTopK,
             forwardCount: forwardCount,
             materializeSyncTime: materializeSyncTime)
     }

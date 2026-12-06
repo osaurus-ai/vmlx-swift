@@ -2499,8 +2499,12 @@ enum Qwen35Language {
             }
             let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: resolvedPos)
             keys = applyMultimodalRotaryPosEmb(q: keys, k: keys, cos: cosValues, sin: sinValues).1
-            let lastCos = cosValues[0..., 0..., (L - 1) ..< L, 0...]
-            let lastSin = sinValues[0..., 0..., (L - 1) ..< L, 0...]
+            let lastCos = cosValues.ndim == 4
+                ? cosValues[0..., 0..., (L - 1) ..< L, 0...]
+                : cosValues[0..., (L - 1) ..< L, 0...]
+            let lastSin = sinValues.ndim == 4
+                ? sinValues[0..., 0..., (L - 1) ..< L, 0...]
+                : sinValues[0..., (L - 1) ..< L, 0...]
             queries = applyMultimodalRotaryPosEmb(
                 q: queries, k: queries, cos: lastCos, sin: lastSin).0
 
@@ -6847,9 +6851,15 @@ extension Qwen35: DFlash2TreeVerifyModel {
                     gdn.commitTree(cache: mamba, scope: scope, keptRows: keptRows)
                 else { return false }
             } else {
-                guard let kv = cache[index] as? KVCacheSimple,
-                    kv.compactTreeWindow(window: window, keptRows: keptRows)
-                else { return false }
+                if let kv = cache[index] as? KVCacheSimple {
+                    guard kv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+                } else if let qkv = cache[index] as? QuantizedKVCache {
+                    guard qkv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+                } else if let tq = cache[index] as? TurboQuantKVCache {
+                    guard tq.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+                } else {
+                    return false
+                }
             }
         }
         return true
@@ -6864,8 +6874,12 @@ extension Qwen35: DFlash2TreeVerifyModel {
                     gdn.headKDim % 32 == 0
                 else { return false }
             } else {
-                // Exact type: subclasses (compilable / quantized / rotating) store rows differently.
-                guard type(of: cache[index]) == KVCacheSimple.self else { return false }
+                // Support plain KVCacheSimple, FP8/QKV QuantizedKVCache, and Direct TurboQuantKVCache.
+                let layerCache = cache[index]
+                let supported = type(of: layerCache) == KVCacheSimple.self
+                    || layerCache is QuantizedKVCache
+                    || layerCache is TurboQuantKVCache
+                guard supported else { return false }
             }
         }
         return true

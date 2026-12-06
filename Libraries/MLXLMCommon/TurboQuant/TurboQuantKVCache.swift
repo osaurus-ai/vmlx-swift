@@ -786,6 +786,59 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
 
     public override var isTrimmable: Bool { true }
 
+    /// DFlash 2 tree commit for TurboQuant KV caches: keep only `keptRows` (window-relative,
+    /// root first) from the last `window` rows inside the active float decode window (or fill
+    /// buffer) and rewind `windowOffset`/`offset` in O(1) for pure-prefix accepts.
+    public func compactTreeWindow(window: Int, keptRows: [Int]) -> Bool {
+        guard offset >= window, keptRows.count <= window else { return false }
+        let keep = keptRows.count
+        switch phase {
+        case .fill:
+            guard var fk = floatKeys, var fv = floatValues else { return false }
+            let start = offset - window
+            if keptRows != Array(0 ..< keep) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let mk = take(fk[.ellipsis, ..<offset, 0...], index, axis: 2)
+                let mv = take(fv[.ellipsis, ..<offset, 0...], index, axis: 2)
+                fk[.ellipsis, start ..< (start + keep), 0...] = mk
+                fv[.ellipsis, start ..< (start + keep), 0...] = mv
+                floatKeys = fk
+                floatValues = fv
+            }
+            offset = start + keep
+            return true
+
+        case .compressed:
+            guard windowOffset >= window else { return false }
+            let wStart = windowOffset - window
+            if keptRows != Array(0 ..< keep) {
+                if var wk = windowKeys, var wv = windowValues {
+                    let index = MLXArray(keptRows.map { Int32(wStart + $0) })
+                    let mk = take(wk[.ellipsis, ..<windowOffset, 0...], index, axis: 2)
+                    let mv = take(wv[.ellipsis, ..<windowOffset, 0...], index, axis: 2)
+                    wk[.ellipsis, wStart ..< (wStart + keep), 0...] = mk
+                    wv[.ellipsis, wStart ..< (wStart + keep), 0...] = mv
+                    windowKeys = wk
+                    windowValues = wv
+                } else if var uk = unifiedKeys, var uv = unifiedValues {
+                    let uStart = prefixTokenCount + wStart
+                    let index = MLXArray(keptRows.map { Int32(uStart + $0) })
+                    let mk = take(uk[.ellipsis, ..<offset, 0...], index, axis: 2)
+                    let mv = take(uv[.ellipsis, ..<offset, 0...], index, axis: 2)
+                    uk[.ellipsis, uStart ..< (uStart + keep), 0...] = mk
+                    uv[.ellipsis, uStart ..< (uStart + keep), 0...] = mv
+                    unifiedKeys = uk
+                    unifiedValues = uv
+                } else {
+                    return false
+                }
+            }
+            windowOffset = wStart + keep
+            offset = prefixTokenCount + windowOffset
+            return true
+        }
+    }
+
     @discardableResult
     public override func trim(_ n: Int) -> Int {
         let trimmed = min(offset, n)

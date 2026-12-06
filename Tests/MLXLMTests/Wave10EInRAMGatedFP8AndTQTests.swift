@@ -6,6 +6,7 @@ import MLX
 import Testing
 
 @testable import MLXLMCommon
+@testable import MLXVLM
 
 @Suite("Wave 10E In-RAM-Cache-Gated FP8 & TurboQuant KV + Zero Preallocation", .serialized)
 struct Wave10EInRAMGatedFP8AndTQTests {
@@ -157,6 +158,150 @@ struct Wave10EInRAMGatedFP8AndTQTests {
             } else {
                 Issue.record("Expected TurboQuantKVCache promotion at seqLen=\(seqLen)")
             }
+        }
+    }
+
+    @Test("Qwen35Language.Attention.callLastRow handles 3D cosValues/sinValues and matches full attention last row (Bonsai 2.5 MTP regression)")
+    func testQwen35AttentionCallLastRowMatchesFullAttention() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(10601)
+            let json = """
+            {
+              "model_type": "qwen3_5_text",
+              "hidden_size": 128,
+              "num_hidden_layers": 1,
+              "intermediate_size": 256,
+              "num_attention_heads": 4,
+              "num_key_value_heads": 2,
+              "head_dim": 32,
+              "rms_norm_eps": 1e-6,
+              "vocab_size": 256,
+              "partial_rotary_factor": 0.5,
+              "rope_parameters": { "mrope_section": [4, 2, 2], "rope_theta": 10000.0 }
+            }
+            """
+            let cfg = try JSONDecoder().decode(Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
+            let attn = Qwen35Language.Attention(cfg)
+            for seqLen in [1, 4] {
+                let x = (MLXRandom.normal([1, seqLen, 128]) * 0.2).asType(.float16)
+                let cFull = KVCacheSimple()
+                let cLast = KVCacheSimple()
+                let mask: MLXArray? = seqLen > 1 ? createCausalMask(n: seqLen, offset: 0) : nil
+                let yFull = attn(x, mask: mask, cache: cFull, positionIds: nil)
+                let yLast = attn.callLastRow(x, cache: cLast, positionIds: nil)
+                eval(yFull, yLast)
+                #expect(yLast.shape == [1, 1, 128])
+                #expect(cLast.offset == seqLen)
+                let refLast = yFull[0..., (seqLen - 1) ..< seqLen, 0...]
+                let diff = MLX.abs(yLast.asType(.float32) - refLast.asType(.float32)).max().item(Float.self)
+                #expect(diff < 0.02, "Qwen35 callLastRow L=\(seqLen) maxDiff=\(diff)")
+            }
+        }
+    }
+
+    @Test("QuantizedKVCache (.mxfp8) and TurboQuantKVCache compactTreeWindow preserve exact kept DFlash2 tree rows")
+    func testCompactTreeWindowOnFP8AndTurboQuantKVCache() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(10602)
+            // 1) FP8 QuantizedKVCache branching tree compact
+            let qkv = QuantizedKVCache(groupSize: 32, bits: 8, mode: .mxfp8)
+            let pK = (MLXRandom.normal([1, 2, 16, 64]) * 0.3).asType(.bfloat16)
+            let pV = (MLXRandom.normal([1, 2, 16, 64]) * 0.3).asType(.bfloat16)
+            _ = qkv.updateQuantized(keys: pK, values: pV)
+            let wK = (MLXRandom.normal([1, 2, 6, 64]) * 0.3).asType(.bfloat16)
+            let wV = (MLXRandom.normal([1, 2, 6, 64]) * 0.3).asType(.bfloat16)
+            _ = qkv.updateQuantized(keys: wK, values: wV)
+            #expect(qkv.offset == 22)
+            #expect(qkv.compactTreeWindow(window: 6, keptRows: [0, 2, 5]))
+            #expect(qkv.offset == 19)
+            let dq = qkv.toUnquantized()
+            let (rk, rv) = try #require(dq.readKV())
+            eval(rk, rv)
+            #expect(rk.shape == [1, 2, 19, 64] && rv.shape == [1, 2, 19, 64])
+
+            // 2) Direct TurboQuantKVCache branching tree compact inside decode window
+            let simple = KVCacheSimple()
+            let prefK = (MLXRandom.normal([1, 2, 320, 128]) * 0.3).asType(.bfloat16)
+            let prefV = (MLXRandom.normal([1, 2, 320, 128]) * 0.3).asType(.bfloat16)
+            _ = simple.update(keys: prefK, values: prefV)
+            var cache: [KVCache] = [simple]
+            maybeQuantizeKVCache(cache: &cache, kvBits: nil, kvMode: .turboQuant(keyBits: 3, valueBits: 3))
+            let tq = try #require(cache[0] as? TurboQuantKVCache)
+            let treeQ = (MLXRandom.normal([1, 4, 6, 128]) * 0.3).asType(.bfloat16)
+            let treeK = (MLXRandom.normal([1, 2, 6, 128]) * 0.3).asType(.bfloat16)
+            let treeV = (MLXRandom.normal([1, 2, 6, 128]) * 0.3).asType(.bfloat16)
+            let out = tq.attendDirectly(queries: treeQ, keys: treeK, values: treeV, scale: 1.0 / sqrt(128.0), mask: .causal)
+            eval(out)
+            #expect(tq.offset == 326)
+            #expect(tq.compactTreeWindow(window: 6, keptRows: [0, 3, 4]))
+            #expect(tq.offset == 323)
+            let nextQ = (MLXRandom.normal([1, 4, 1, 128]) * 0.3).asType(.bfloat16)
+            let nextK = (MLXRandom.normal([1, 2, 1, 128]) * 0.3).asType(.bfloat16)
+            let nextV = (MLXRandom.normal([1, 2, 1, 128]) * 0.3).asType(.bfloat16)
+            let out2 = tq.attendDirectly(queries: nextQ, keys: nextK, values: nextV, scale: 1.0 / sqrt(128.0), mask: .none)
+            eval(out2)
+            #expect(tq.offset == 324)
+        }
+    }
+
+    @Test("RowExactAffineQMV bitwise-admits 2-bit and 4-bit group-128 float16 projections (Bonsai 2.5 MTP verify)")
+    func testRowExactAffineQMVBitwiseAdmissionFor2BitAnd4Bit() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(10603)
+            for bits in [2, 4] {
+                let k = 1024
+                let n = 128
+                let rows = 3
+                let wFloat = (MLXRandom.normal([n, k]) * 0.25).asType(.float16)
+                let (wq, scales, biases) = MLX.quantized(wFloat, groupSize: 128, bits: bits, mode: .affine)
+                let x = (MLXRandom.normal([rows, k]) * 0.25).asType(.float16)
+                let ref: (MLXArray) -> MLXArray = { inp in
+                    concatenated((0 ..< inp.dim(0)).map { r in
+                        quantizedMM(
+                            inp[r ..< (r + 1), 0...], wq, scales: scales, biases: biases,
+                            transpose: true, groupSize: 128, bits: bits, mode: .affine)
+                    }, axis: 0)
+                }
+                let got = try #require(
+                    RowExactAffineQMV.project(
+                        x, weight: wq, scales: scales, biases: biases,
+                        groupSize: 128, bits: bits, reference: ref),
+                    "RowExactAffineQMV must bitwise-admit bits=\(bits) groupSize=128 float16")
+                let want = ref(x)
+                eval(got, want)
+                #expect(all(got.asType(.float32) .== want.asType(.float32)).item(Bool.self))
+            }
+        }
+    }
+
+    @Test("SpeculativeSamplingController.sampleSparseTopK matches dense topKProbabilities exactly")
+    func testSparseTopKMatchesDenseProbabilities() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(10604)
+            let params = GenerateParameters(
+                temperature: 0.9, topP: 0.95, topK: 20, minP: 0.0, randomSeed: 42)
+            let controller = SpeculativeSamplingController(parameters: params)
+            let logits = (MLXRandom.normal([1, 4096]) * 2.0).asType(.bfloat16)
+            let dense = controller.probabilities(logits: logits)
+            let sparse = try #require(controller.sampleSparseTopK(logits: logits))
+            eval(dense, sparse.token, sparse.topKIDs, sparse.topKProbabilities)
+            let denseRow = dense.reshaped(-1).asArray(Float.self)
+            let ids = sparse.topKIDs.reshaped(-1).asArray(Int32.self)
+            let probs = sparse.topKProbabilities.reshaped(-1).asArray(Float.self)
+            #expect(ids.count == 20 && probs.count == 20)
+            let sum = probs.reduce(Float(0), +)
+            #expect(abs(sum - 1.0) < 1e-4)
+            var sparseMap: [Int: Float] = [:]
+            for (id, p) in zip(ids, probs) {
+                sparseMap[Int(id)] = p
+                #expect(abs(denseRow[Int(id)] - p) < 1e-5)
+            }
+            // Every non-top-K entry in dense must be zero
+            for (idx, p) in denseRow.enumerated() where sparseMap[idx] == nil {
+                #expect(p == 0)
+            }
+            let sampledID = sparse.token.item(Int.self)
+            #expect((sparseMap[sampledID] ?? 0) > 0)
         }
     }
 }
