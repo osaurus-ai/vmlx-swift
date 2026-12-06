@@ -991,7 +991,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // Append-only caches keep the prompt rows untouched through decode (verify appends past them, rollbacks trim
         // back to them), so the end-of-turn store takes views of the finished cache instead of a copy held through
         // the whole decode (5 GB at 15.5k tokens on Ripple). Same rule as `TokenIterator.deferredPromptSnapshotRows`.
-        if storesPromptBoundary, hybridStripBoundary == nil, TokenIterator.promptSnapshotViewsEnabled,
+        let requestsCompressedKV = effectiveParameters.kvMode != .none || effectiveParameters.kvBits != nil
+        if storesPromptBoundary, hybridStripBoundary == nil, !requestsCompressedKV,
+            TokenIterator.promptSnapshotViewsEnabled,
             cacheBoundaryLeafOffsets(self.cache).allSatisfy({ $0 == promptTokenIds.count }),
             cacheSupportsPrefixViews(self.cache, rows: promptTokenIds.count)
         {
@@ -1053,6 +1055,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         self.pendingIndex = 0
         self.stats.emittedTokens = 1
         spillHybridStripBoundaryAfterPrefill()
+        if effectiveParameters.kvMode != .none || effectiveParameters.kvBits != nil {
+            maybeQuantizeKVCache(
+                cache: &self.cache,
+                kvBits: effectiveParameters.kvBits,
+                kvGroupSize: effectiveParameters.kvGroupSize,
+                quantizedKVStart: effectiveParameters.quantizedKVStart,
+                kvMode: effectiveParameters.kvMode)
+        }
         self.promptPrefillTime = Date.timeIntervalSinceReferenceDate - prefillStart
 
         // MARK: compiled verify promotion
@@ -1082,6 +1092,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             self.useStagedVerify = true
         }
         if useStagedVerify, !hasActivePenalties, HardwareInfo.isCompiledDecodeSupported,
+            effectiveParameters.kvMode == .none, effectiveParameters.kvBits == nil,
             ProcessInfo.processInfo.environment["VMLX_DFLASH2_COMPILED_VERIFY"] == "1"
         {
             let promptOffset = self.cache.map(\.offset).max() ?? self.promptTokenIds.count
@@ -2441,7 +2452,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 snapshot, tokens: Array(promptTokenIds.prefix(stripAt)),
                 coordinator: coordinator, mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
                 chainId: cacheInitParameters.cacheChainId,
-                kvMode: .none, kvGroupSize: 64, quantizedKVStart: 0,
+                kvBits: cacheInitParameters.kvBits,
+                kvMode: selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot, requested: cacheInitParameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
+                kvGroupSize: cacheInitParameters.kvGroupSize,
+                quantizedKVStart: cacheInitParameters.quantizedKVStart,
                 dflash2Context: hybridStripConditioningContext)
         else { return }
         hybridStripSnapshot = nil
@@ -2488,11 +2504,20 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 snapshot.allSatisfy({ $0.offset == stripAt })
             {
                 let needsPaged = coordinator.usesPagedTier
+                let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot, requested: cacheInitParameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
+                let diskCache = makeDiskStoreCache(
+                    fromPromptBoundary: snapshot,
+                    kvBits: cacheInitParameters.kvBits,
+                    kvGroupSize: cacheInitParameters.kvGroupSize,
+                    quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                    kvMode: diskKVMode)
                 coordinator.storeAfterGeneration(
                     promptTokens: Array(promptTokenIds.prefix(stripAt)),
                     perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
                     ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
-                    cache: snapshot,
+                    cache: diskCache,
                     mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
                     chainId: cacheInitParameters.cacheChainId,
                     isResumeBoundary: true,
@@ -2533,11 +2558,20 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             snapshot.allSatisfy({ $0.offset == promptTokenIds.count })
         {
             let needsPaged = coordinator.usesPagedTier
+            let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                cache: snapshot, requested: cacheInitParameters.kvMode,
+                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
+            let diskCache = makeDiskStoreCache(
+                fromPromptBoundary: snapshot,
+                kvBits: cacheInitParameters.kvBits,
+                kvGroupSize: cacheInitParameters.kvGroupSize,
+                quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                kvMode: diskKVMode)
             coordinator.storeAfterGeneration(
                 promptTokens: promptTokenIds,
                 perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
                 ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
-                cache: snapshot,
+                cache: diskCache,
                 mediaSalt: mediaSalt,
                 chainId: cacheInitParameters.cacheChainId,
                 dflash2Context: promptConditioningContext)
@@ -2565,11 +2599,21 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     hidden: promptContext.hidden[0..., ..<rows, 0...], end: boundary,
                     layerIDs: orderedLayerIDs, isProjected: promptContext.isProjected)?
                     .trailing(drafterContextLimit) : nil
+            let needsPaged = coordinator.usesPagedTier
+            let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                cache: views, requested: cacheInitParameters.kvMode,
+                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
+            let diskCache = makeDiskStoreCache(
+                fromPromptBoundary: views,
+                kvBits: cacheInitParameters.kvBits,
+                kvGroupSize: cacheInitParameters.kvGroupSize,
+                quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                kvMode: diskKVMode)
             coordinator.storeAfterGeneration(
                 promptTokens: tokens,
-                perLayerData: extractLayerData(from: views),
+                perLayerData: needsPaged ? extractLayerData(from: views) : [],
                 ssmStates: nil,
-                cache: views,
+                cache: diskCache,
                 mediaSalt: cacheSaltPlan.salt(forBoundary: boundary),
                 chainId: cacheInitParameters.cacheChainId,
                 isStableRoot: true,

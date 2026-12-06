@@ -818,6 +818,14 @@ public struct SpeculativeSamplingController {
         public let probabilities: MLXArray
     }
 
+    public struct SparseTopKSample {
+        public let token: MLXArray
+        /// Sorted top-K vocabulary token IDs (`[1, K]`, int32).
+        public let topKIDs: MLXArray
+        /// Normalized probabilities aligned with `topKIDs` (`[1, K]`, float32).
+        public let topKProbabilities: MLXArray
+    }
+
     public struct AcceptanceDecision {
         public let accepted: Bool
         public let acceptanceProbability: Float
@@ -890,7 +898,7 @@ public struct SpeculativeSamplingController {
     /// the K largest log-probabilities (token i survives top-p iff the mass of strictly larger
     /// tokens is < topP, and all of those are inside the top K) — but without the 248k-wide
     /// argSort the top-p filter needs. Runs once per native-MTP draft step and fallback sample.
-    private func topKProbabilities(_ logits: MLXArray, vocabularySize: Int) -> MLXArray {
+    private func topKSparseDistribution(_ logits: MLXArray) -> (sortedIDs: MLXArray, kept: MLXArray) {
         let x = logits.asType(.float32) * (1 / MLXArray(temperature))
         let lse = logSumExp(x, axis: -1, keepDims: true)
         let ids = argPartition(-x, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
@@ -908,9 +916,41 @@ public struct SpeculativeSamplingController {
             keep = logicalAnd(keep, greaterEqual(logprobs, threshold))
         }
         let kept = softmax(MLX.where(keep, logprobs, negInf), axis: -1, precise: true)
+        return (sortedIDs, kept)
+    }
+
+    private func topKProbabilities(_ logits: MLXArray, vocabularySize: Int) -> MLXArray {
+        let (sortedIDs, kept) = topKSparseDistribution(logits)
         return putAlong(
             MLXArray.zeros(logits.shape, type: Float.self), sortedIDs, values: kept,
             axis: -1)
+    }
+
+    public func supportsSparseTopK(vocabularySize: Int) -> Bool {
+        !isGreedy && Self.topKFastPathEnabled && topK > 0 && topK <= 256 && topK < vocabularySize
+    }
+
+    /// Sample from the top-K (+ optional top-P / min-P) distribution without
+    /// scattering or running `categorical` across the full vocabulary.
+    /// Returns `nil` when the top-K fast path does not apply.
+    public func sampleSparseTopK(logits: MLXArray) -> SparseTopKSample? {
+        guard !isGreedy, Self.topKFastPathEnabled else { return nil }
+        var row = normalizedRow(logits)
+        if row.dtype == .bfloat16 {
+            row = row.asType(.float32)
+        }
+        guard supportsSparseTopK(vocabularySize: row.dim(-1)), row.dim(0) == 1 else {
+            return nil
+        }
+        let (sortedIDs, kept) = topKSparseDistribution(row)
+        let sampledIndex = sample(probabilities: kept, state: sampleState)
+        let sampledToken = takeAlong(
+            sortedIDs, sampledIndex.reshaped(1, 1), axis: -1
+        ).reshaped(1)
+        return SparseTopKSample(
+            token: sampledToken,
+            topKIDs: sortedIDs.asType(.int32),
+            topKProbabilities: kept.asType(.float32))
     }
 
     public func sample(logits: MLXArray) -> Sample {

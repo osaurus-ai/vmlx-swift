@@ -6616,7 +6616,7 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
         }
         let hasNAX = LaneQMM.available()
         guard usesResidentNativeAffineRoutedExperts else {
-            return hasNAX ? [16] : [4, 8, 12, 16]
+            return [4, 8, 12, 16]
         }
         let bits = (textModel.layers.first?.mlp.switchMLP as? Module)?
             .leafModules().flattened()
