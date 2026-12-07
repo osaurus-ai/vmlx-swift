@@ -4676,7 +4676,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                         beganWithEmptyCache: beganWithEmptyCache)
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(offset)
-                    MLX.Memory.clearCache()
+                    if MLX.Memory.cacheMemory > 4 * 1024 * 1024 * 1024 {
+                        MLX.Memory.clearCache()
+                    }
                 }
             }
             try Task.checkCancellation()
@@ -4803,7 +4805,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 lastHeadInput = headInput[0..., (end - offset - 1)..., 0...]
             } else {
                 MLX.eval(cache)
-                MLX.Memory.clearCache()
+                if MLX.Memory.cacheMemory > 4 * 1024 * 1024 * 1024 {
+                    MLX.Memory.clearCache()
+                }
             }
             offset = end
             PrefillProgressReporter.reportCompletedUnits(offset)
@@ -5041,7 +5045,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 lastLogits = projectToLogits(forward.mixed[0..., (end - offset - 1)..., 0...])
             } else {
                 MLX.eval(cache)
-                MLX.Memory.clearCache()
+                if MLX.Memory.cacheMemory > 4 * 1024 * 1024 * 1024 {
+                    MLX.Memory.clearCache()
+                }
             }
             offset = end
             PrefillProgressReporter.reportCompletedUnits(offset)
@@ -5234,7 +5240,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
 
     public func excludeFromGenericSafetensorsLoad(key: String) -> Bool {
         customRoutedTensorNames.contains(key)
-            || key.contains("ngram_embedding.shards")
+            || key.contains("ngram_embedding.")
             || key.contains("ngram_heads_")
             || key.contains("layer_multipliers")
     }
@@ -5255,6 +5261,12 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 || key.hasPrefix("model.visual.")
             {
                 key.removeFirst("model.".count)
+            } else if key.hasPrefix("vision_tower.") {
+                key = "visual." + key.dropFirst("vision_tower.".count)
+            } else if key.hasPrefix("model.layers.") || key.hasPrefix("model.embed_tokens.")
+                || key.hasPrefix("model.hyper_connection_mixer.")
+            {
+                key = "language_model." + key.dropFirst("model.".count)
             } else if key.hasPrefix("language_model.model.") {
                 key.removeFirst("language_model.model.".count)
                 key = "language_model." + key
@@ -5262,7 +5274,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 key.removeFirst("language_model.".count)
             }
             if (key.hasPrefix("mtp.") && mtp == nil)
-                || key.contains("ngram_embedding.shards")
+                || key.contains("ngram_embedding.")
                 || key.contains("ngram_heads_") || key.contains("layer_multipliers")
             { continue }
             // No tower to receive them. A multimodal bundle loaded text-only still SHIPS its
@@ -5270,7 +5282,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             // destination. Dropping them is what every other converted family does here, and it
             // mirrors the `mtp.` guard directly above — same idea, different lane.
             // The MODULE: a video-only instance HAS the tower and must keep its weights.
-            if !plan.builds(.visionTower), key.hasPrefix("visual.") { continue }
+            if !plan.builds(.visionTower), (key.hasPrefix("visual.") || key.hasPrefix("vision_tower.")) { continue }
             if key.hasPrefix("mtp."),
                 key.contains(".mlp.experts.gate_up_proj.")
             {

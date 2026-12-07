@@ -1202,7 +1202,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 try Task.checkCancellation()
                 MLX.eval(cache)
                 if let retained { MLX.eval(retained) }
-                Memory.clearCache()
+                if Memory.cacheMemory > 4 * 1024 * 1024 * 1024 {
+                    Memory.clearCache()
+                }
                 progressHandler?(end)
             }
             start = end
@@ -1257,7 +1259,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let token = pendingTokens[pendingIndex]
         pendingIndex += 1
         tokenCount += 1
-        if tokenCount % 256 == 0 {
+        if tokenCount % 256 == 0, Memory.cacheMemory > 4 * 1024 * 1024 * 1024 {
             Memory.clearCache()
         }
         return token
@@ -1845,7 +1847,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         guard drafter.supportsLattice else { return false }
         guard let treeTarget = target as? DFlash2TreeVerifyModel,
             treeTarget.dflash2SupportsTree(cache: cache),
-            isGreedy || treeFilter != nil
+            isGreedy || treeFilter != nil || (temperature > 0 && FastGPUSampler.isEnabled)
         else { return false }
         return true
     }
@@ -1968,8 +1970,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             MLX.eval(ids, newHidden)
             let argmax = ids.reshaped(-1).asArray(Int32.self).map(Int.init)
             (keptRows, bonus) = DFlash2TreeAcceptance.greedyPath(plan: plan, argmax: argmax)
-        } else {
-            let filter = treeFilter!
+        } else if let filter = treeFilter {
             let (ids, logprobs) = SpeculativeTopKAcceptance.topK(logits: logits, filter: filter)
             MLX.eval(ids, logprobs, newHidden)
             let k = ids.dim(1)
@@ -1983,6 +1984,27 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let path = DFlash2TreeAcceptance.sampledPath(
                 plan: plan, distributions: distributions, rng: &treeRNG)
             (keptRows, bonus) = (path.rows, path.bonus)
+        } else {
+            // Lossless direct Gumbel-max tree verification for unbounded top_k == 0 sampled requests.
+            let seedWords = sampledCycleRandomState?.next()
+                ?? MLXArray([
+                    UInt32.random(in: 0 ... UInt32.max),
+                    UInt32.random(in: 0 ... UInt32.max),
+                ])
+            let sampledIds = FastGPUSampler.sampleUnified(
+                logits: logits,
+                temperature: temperature,
+                topP: topP,
+                topK: topK,
+                minP: 0.0,
+                seedWords: seedWords,
+                scaleBeforeFilter: true
+            ) ?? DFlash2Sampling.sample(
+                probabilities: DFlash2Sampling.probabilities(
+                    logits, temperature: temperature, topP: topP, topK: topK))
+            MLX.eval(sampledIds, newHidden)
+            let sampled = sampledIds.reshaped(-1).asArray(Int32.self).map(Int.init)
+            (keptRows, bonus) = DFlash2TreeAcceptance.greedyPath(plan: plan, argmax: sampled)
         }
         var hitTurnStop = false
         if let stopModel = target as? ToolCallTurnStopTokenModel {

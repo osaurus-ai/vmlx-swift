@@ -73,7 +73,13 @@ final class DFlash2WidthCostTable: @unchecked Sendable {
         if let c = cost[key] {
             cost[key] = c + 0.25 * (seconds - c)
         } else {
-            cost[key] = seconds
+            let siblingCosts = cost.compactMap { k, v -> Double? in
+                (k.bucket == bucket && k.width != width && v > 0) ? v : nil
+            }
+            let isCompileSpike = siblingCosts.max().map { seconds > 3.0 * $0 } ?? false
+            if !isCompileSpike {
+                cost[key] = seconds
+            }
         }
     }
 

@@ -559,7 +559,18 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         var commonDimensions: Int?
 
         for shardIndex in 0 ..< (declared == nil ? shardCount : 1) {
-            let base = "language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)"
+            let candidates = [
+                "language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
+                "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shard_\(shardIndex)",
+                "model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.\(shardIndex)",
+                "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.\(shardIndex)",
+            ]
+            if declared == nil, shardIndex > 0,
+                candidates.allSatisfy({ index.weightMap[$0 + ".weight"] == nil })
+            {
+                break
+            }
+            let base = candidates.first(where: { index.weightMap[$0 + ".weight"] != nil }) ?? candidates[0]
             func name(_ suffix: String) -> String { declared == nil ? base + "." + suffix : suffix }
             let weightName = name("weight")
             guard let filename = index.weightMap[weightName] else {
@@ -1402,24 +1413,49 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
     ) throws -> [Int: AffineSpec] {
         let configURL = modelDirectory.appendingPathComponent("config.json")
         let data = try Data(contentsOf: configURL)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let jang = root["jang_config"] as? [String: Any],
-            let bitMap = jang["bit_map"] as? [String: Any]
-        else { return [:] }
-
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
         var result: [Int: AffineSpec] = [:]
-        for (key, value) in bitMap {
-            guard key.contains("ple.ngram_embedding.shards."), key.hasSuffix(".weight"),
-                let dict = value as? [String: Any],
-                let bits = (dict["bits"] as? NSNumber)?.intValue,
-                let groupSize = (dict["group_size"] as? NSNumber)?.intValue
-            else { continue }
-            let components = key.split(separator: ".")
-            guard let marker = components.firstIndex(of: "shards"), marker + 1 < components.count,
-                let shard = Int(components[marker + 1])
-            else { continue }
-            if key.contains("layers.*") || key.contains("layers.\(layerIndex)") {
-                result[shard] = AffineSpec(bits: bits, groupSize: groupSize)
+        if let jang = root["jang_config"] as? [String: Any],
+            let bitMap = jang["bit_map"] as? [String: Any]
+        {
+            for (key, value) in bitMap {
+                guard key.hasSuffix(".weight"),
+                    let dict = value as? [String: Any],
+                    let bits = (dict["bits"] as? NSNumber)?.intValue,
+                    let groupSize = (dict["group_size"] as? NSNumber)?.intValue
+                else { continue }
+                if key.contains("ple.ngram_embedding.shards.") {
+                    let components = key.split(separator: ".")
+                    guard let marker = components.firstIndex(of: "shards"), marker + 1 < components.count,
+                        let shard = Int(components[marker + 1])
+                    else { continue }
+                    if key.contains("layers.*") || key.contains("layers.\(layerIndex)") {
+                        result[shard] = AffineSpec(bits: bits, groupSize: groupSize)
+                    }
+                }
+            }
+        }
+        if result.isEmpty {
+            let jangURL = modelDirectory.appendingPathComponent("jang_config.json")
+            if let jData = try? Data(contentsOf: jangURL),
+                let jRoot = try? JSONSerialization.jsonObject(with: jData) as? [String: Any]
+            {
+                let pleBits = (jRoot["ple_bits"] as? NSNumber)?.intValue ?? 4
+                let pleGs = (jRoot["ple_group_size"] as? NSNumber)?.intValue ?? 32
+                for s in 0 ..< 256 {
+                    result[s] = AffineSpec(bits: pleBits, groupSize: pleGs)
+                }
+            }
+        }
+        if result.isEmpty,
+            let q = root["quantization"] as? [String: Any],
+            let bits = (q["bits"] as? NSNumber)?.intValue,
+            let groupSize = (q["group_size"] as? NSNumber)?.intValue
+        {
+            for s in 0 ..< 256 {
+                result[s] = AffineSpec(bits: bits, groupSize: groupSize)
             }
         }
         return result

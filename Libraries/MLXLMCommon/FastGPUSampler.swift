@@ -127,6 +127,21 @@ enum FastGPUSampler {
             return outShape.isEmpty ? drawn.reshaped() : drawn.reshaped(outShape)
         }
 
+        // Fast sorting-free pivot Gumbel-max path for top_k == 0 (unbounded nucleus / min_p):
+        // 1 Metal dispatch, zero chunk sorting, zero multi-MB scratch buffer.
+        if effectiveTopK == 0 {
+            return sampleUnified(
+                logits: flatLogits,
+                outShape: outShape,
+                temperature: temperature,
+                topP: effectiveTopP,
+                topK: 0,
+                minP: effectiveMinP,
+                seedWords: seedWords,
+                basePosition: basePosition,
+                scaleBeforeFilter: true)
+        }
+
         let chunks = (vocab + chunkSize - 1) / chunkSize
         let topPCut: Float = effectiveTopP < 1.0 ? max(0.0, 1.0 - effectiveTopP) : 0.0
 
@@ -945,6 +960,272 @@ enum FastGPUSampler {
               }
               int fallback = (top_i[0] < vocab) ? int(top_i[0]) : 0;
               tokens[row] = (best_id >= 0) ? best_id : fallback;
+            }
+            """,
+        header: sharedHeader,
+        ensureRowContiguous: true)
+
+    /// Single-kernel sorting-free pivot Gumbel-max rejection sampler.
+    /// Handles arbitrary `topK` (including `topK == 0`), `topP`, and `minP` in one
+    /// 1024-thread Metal dispatch per row with zero vocab sorting and zero scratch.
+    static func sampleUnified(
+        logits: MLXArray,
+        outShape: [Int]? = nil,
+        temperature: Float,
+        topP: Float = 1.0,
+        topK: Int = 0,
+        minP: Float = 0.0,
+        seedWords: MLXArray,
+        basePosition: UInt64 = 0,
+        scaleBeforeFilter: Bool = true
+    ) -> MLXArray? {
+        guard isEnabled,
+            Device.defaultDevice() == .gpu,
+            temperature > 0, temperature.isFinite,
+            logits.ndim >= 1
+        else { return nil }
+        let dtype = logits.dtype
+        guard dtype == .float32 || dtype == .float16 || dtype == .bfloat16 else {
+            return nil
+        }
+        let vocab = logits.dim(-1)
+        guard vocab > 0 else { return nil }
+        let shapeOut = outShape ?? Array(logits.shape.dropLast())
+        let rows = shapeOut.reduce(1, *)
+        guard rows > 0 else { return nil }
+
+        let flatLogits = contiguous(logits.reshaped(rows, vocab))
+        let effK: UInt32 = (topK > 0 && topK < vocab) ? UInt32(topK) : 0
+        let effP: Float = (topP > 0 && topP < 1) ? topP : 1.0
+        let effM: Float = (minP > 0 && minP < 1 && minP.isFinite) ? minP : 0.0
+        let logMinP: Float = effM > 0 ? log(effM) : -Float.infinity
+
+        let paramsU = MLXArray([
+            UInt32(vocab),
+            effK,
+            UInt32(truncatingIfNeeded: basePosition),
+            UInt32(truncatingIfNeeded: basePosition >> 32),
+            scaleBeforeFilter ? UInt32(1) : UInt32(0),
+        ])
+        let paramsF = MLXArray([
+            Float(1.0 / temperature),
+            effP,
+            logMinP,
+        ])
+        let drawn = unifiedPivotKernel(
+            [flatLogits, seedWords, paramsU, paramsF],
+            template: [("T", dtype)],
+            grid: (1024, rows, 1),
+            threadGroup: (1024, 1, 1),
+            outputShapes: [[rows]],
+            outputDTypes: [.int32]
+        )[0]
+        return shapeOut.isEmpty ? drawn.reshaped() : drawn.reshaped(shapeOut)
+    }
+
+    private static let unifiedPivotKernel = MLXFast.metalKernel(
+        name: "vmlx_sample_unified_pivot",
+        inputNames: ["logits", "seed_words", "params_u", "params_f"],
+        outputNames: ["tokens"],
+        source: """
+            constexpr uint TG = 1024u;
+            constexpr uint NSIMDS = 32u;
+            constexpr uint MAX_ITERS = 64u;
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sgi = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+
+            const uint vocab = params_u[0];
+            const uint top_k = params_u[1];
+            const ulong base_pos = ulong(params_u[2]) | (ulong(params_u[3]) << 32);
+            const bool scale_before = (params_u[4] != 0u);
+            const float inv_temp = params_f[0];
+            const float top_p = params_f[1];
+            const float log_min_p = params_f[2];
+            const bool has_k = (top_k > 0u && top_k < vocab);
+            const bool has_p = (top_p > 0.0f && top_p < 1.0f);
+            const bool has_m = metal::isfinite(log_min_p);
+
+            const uint2 seed = uint2(seed_words[0], seed_words[1]);
+            const ulong position = base_pos + ulong(row);
+            const size_t row_base = size_t(row) * size_t(vocab);
+
+            threadgroup float s_f[NSIMDS];
+            threadgroup uint  s_u[NSIMDS];
+
+            float t_max = -INFINITY;
+            float t_norm = 0.0f;
+            float t_gval = -INFINITY;
+            int   t_gidx = 0;
+
+            for (uint idx = tid; idx < vocab; idx += TG) {
+              float v = float(logits[row_base + idx]);
+              if (metal::isnan(v)) v = -INFINITY;
+              float fv = (scale_before && v != -INFINITY) ? (v * inv_temp) : v;
+              if (has_p && fv != -INFINITY) {
+                float nm = metal::max(t_max, fv);
+                t_norm = t_norm * metal::exp(t_max - nm) + metal::exp(fv - nm);
+                t_max = nm;
+              } else if (has_m) {
+                t_max = metal::max(t_max, fv);
+              }
+              float sv = scale_before ? fv : ((v == -INFINITY) ? -INFINITY : (v * inv_temp));
+              float gv = (sv == -INFINITY) ? -INFINITY : (sv + vmlx_gumbel(seed, position, idx));
+              if (vmlx_sample_better(gv, int(idx), t_gval, t_gidx)) {
+                t_gval = gv;
+                t_gidx = int(idx);
+              }
+            }
+
+            float g_max = -INFINITY;
+            if (has_p || has_m) {
+              float sm = simd_max(t_max);
+              if (lane == 0u) s_f[sgi] = sm;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float bm = (tid < NSIMDS) ? s_f[tid] : -INFINITY;
+              if (sgi == 0u) {
+                float gm = simd_max(bm);
+                if (lane == 0u) s_f[0] = gm;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              g_max = s_f[0];
+            }
+
+            float g_norm = 1.0f;
+            if (has_p) {
+              float tn = (t_norm != 0.0f) ? (t_norm * metal::exp(t_max - g_max)) : 0.0f;
+              float ss = simd_sum(tn);
+              if (lane == 0u) s_f[sgi] = ss;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float bs = (tid < NSIMDS) ? s_f[tid] : 0.0f;
+              if (sgi == 0u) {
+                float gs = simd_sum(bs);
+                if (lane == 0u) s_f[0] = gs;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              g_norm = metal::max(s_f[0], 1e-30f);
+            }
+
+            {
+              float vb = t_gval;
+              int   ib = t_gidx;
+              for (ushort off = 16u; off > 0u; off >>= 1u) {
+                float ov = simd_shuffle_down(vb, off);
+                int   oi = simd_shuffle_down(ib, off);
+                if (vmlx_sample_better(ov, oi, vb, ib)) { vb = ov; ib = oi; }
+              }
+              if (lane == 0u) { s_f[sgi] = vb; s_u[sgi] = uint(ib); }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sgi == 0u) {
+                float bv = (lane < NSIMDS) ? s_f[lane] : -INFINITY;
+                int   bi = (lane < NSIMDS) ? int(s_u[lane]) : 0;
+                for (ushort off = 16u; off > 0u; off >>= 1u) {
+                  float ov = simd_shuffle_down(bv, off);
+                  int   oi = simd_shuffle_down(bi, off);
+                  if (vmlx_sample_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0u) { s_f[0] = bv; s_u[0] = uint(bi); }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            int cand_idx = int(s_u[0]);
+
+            if (!has_k && !has_p && !has_m) {
+              if (tid == 0u) tokens[row] = cand_idx;
+              return;
+            }
+
+            for (uint iter = 0u; iter < MAX_ITERS; ++iter) {
+              float craw = float(logits[row_base + uint(cand_idx)]);
+              if (metal::isnan(craw)) craw = -INFINITY;
+              float cand_v = (scale_before && craw != -INFINITY) ? (craw * inv_temp) : craw;
+
+              uint  t_cnt = 0u;
+              float t_mass = 0.0f;
+              float n_gval = -INFINITY;
+              int   n_gidx = cand_idx;
+
+              for (uint idx = tid; idx < vocab; idx += TG) {
+                float v = float(logits[row_base + idx]);
+                if (metal::isnan(v)) v = -INFINITY;
+                float fv = (scale_before && v != -INFINITY) ? (v * inv_temp) : v;
+                if (vmlx_sample_better(fv, int(idx), cand_v, cand_idx)) {
+                  if (has_k) t_cnt += 1u;
+                  if (has_p && fv != -INFINITY) {
+                    t_mass += metal::exp(fv - g_max) / g_norm;
+                  }
+                  float sv = scale_before ? fv : ((v == -INFINITY) ? -INFINITY : (v * inv_temp));
+                  float gv = (sv == -INFINITY) ? -INFINITY : (sv + vmlx_gumbel(seed, position, idx));
+                  if (vmlx_sample_better(gv, int(idx), n_gval, n_gidx)) {
+                    n_gval = gv;
+                    n_gidx = int(idx);
+                  }
+                }
+              }
+
+              uint g_cnt = 0u;
+              if (has_k) {
+                uint sc = simd_sum(t_cnt);
+                if (lane == 0u) s_u[sgi] = sc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint bc = (tid < NSIMDS) ? s_u[tid] : 0u;
+                if (sgi == 0u) {
+                  uint gc = simd_sum(bc);
+                  if (lane == 0u) s_u[0] = gc;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                g_cnt = s_u[0];
+              }
+
+              float g_mass = 0.0f;
+              if (has_p) {
+                float sm = simd_sum(t_mass);
+                if (lane == 0u) s_f[sgi] = sm;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float bm = (tid < NSIMDS) ? s_f[tid] : 0.0f;
+                if (sgi == 0u) {
+                  float gm = simd_sum(bm);
+                  if (lane == 0u) s_f[0] = gm;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                g_mass = s_f[0];
+              }
+
+              bool passed = true;
+              if (has_k && g_cnt >= top_k) passed = false;
+              if (has_p && g_mass >= top_p) passed = false;
+              if (has_m && cand_v < g_max + log_min_p) passed = false;
+
+              if (passed || iter == MAX_ITERS - 1u) {
+                if (tid == 0u) tokens[row] = cand_idx;
+                return;
+              }
+
+              {
+                float vb = n_gval;
+                int   ib = n_gidx;
+                for (ushort off = 16u; off > 0u; off >>= 1u) {
+                  float ov = simd_shuffle_down(vb, off);
+                  int   oi = simd_shuffle_down(ib, off);
+                  if (vmlx_sample_better(ov, oi, vb, ib)) { vb = ov; ib = oi; }
+                }
+                if (lane == 0u) { s_f[sgi] = vb; s_u[sgi] = uint(ib); }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sgi == 0u) {
+                  float bv = (lane < NSIMDS) ? s_f[lane] : -INFINITY;
+                  int   bi = (lane < NSIMDS) ? int(s_u[lane]) : cand_idx;
+                  for (ushort off = 16u; off > 0u; off >>= 1u) {
+                    float ov = simd_shuffle_down(bv, off);
+                    int   oi = simd_shuffle_down(bi, off);
+                    if (vmlx_sample_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+                  }
+                  if (lane == 0u) { s_f[0] = bv; s_u[0] = uint(bi); }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              cand_idx = int(s_u[0]);
             }
             """,
         header: sharedHeader,
