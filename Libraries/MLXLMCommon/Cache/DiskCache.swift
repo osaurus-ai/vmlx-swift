@@ -1318,7 +1318,7 @@ public final class DiskCache: @unchecked Sendable {
         lock.lock()
         if let blockPlan {
             _unpinInFlightBlocksLocked(blockPlan.allBlockHashes)
-            if outcome != "ok" {
+            if outcome != "stored" {
                 // Clean up any newly written orphan blocks if publish was aborted/cleared.
                 for spec in blockPlan.missingBlocks where (inFlightReferencedBlockHashes[spec.hash] ?? 0) == 0 {
                     var isIndexed = false

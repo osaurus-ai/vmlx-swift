@@ -338,7 +338,9 @@ public class NemotronHOmni: Module, VLMModel, KVCacheDimensionProvider, LoRAMode
         if let raw = ProcessInfo.processInfo.environment["VMLX_NEMOTRON_PREFILL_STEP"], let n = Int(raw), n > 0 {
             return n
         }
-        guard let requested, requested != 512 else { return 2048 }
+        guard let requested, requested != 512 else {
+            return HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+        }
         return requested
     }
 

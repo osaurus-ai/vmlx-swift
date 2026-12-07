@@ -43,7 +43,7 @@ import MLXRandom
 
 /// The `dflash_config` object inside a DFlash 2 `config.json`.
 public struct DFlash2InnerConfig: Codable, Sendable {
-    public let blockSize: Int
+    public fileprivate(set) var blockSize: Int
     public let maskTokenId: Int
     public let targetLayerIds: [Int]
     public let convKernelSize: Int
@@ -241,25 +241,9 @@ public struct DFlash2Configuration: Sendable {
 
 extension DFlash2InnerConfig {
     fileprivate func replacingBlockSize(_ newValue: Int) -> DFlash2InnerConfig {
-        // Codable-only struct: rebuild through JSON so the single
-        // memberwise path stays the decoder.
-        var dict: [String: Any] = [
-            "block_size": newValue,
-            "mask_token_id": maskTokenId,
-            "target_layer_ids": targetLayerIds,
-            "conv_kernel_size": convKernelSize,
-            "conv_group_size": convGroupSize,
-            "selector_rank": selectorRank,
-            "selector_top_k": selectorTopK,
-            "input_embedding_scale": inputEmbeddingScale,
-            "output_multiplier": outputMultiplier,
-            "selector_softcap_mode": selectorSoftcapMode,
-        ]
-        if let finalLogitSoftcapping {
-            dict["final_logit_softcapping"] = finalLogitSoftcapping
-        }
-        let data = try! JSONSerialization.data(withJSONObject: dict)
-        return try! JSONDecoder().decode(DFlash2InnerConfig.self, from: data)
+        var copy = self
+        copy.blockSize = newValue
+        return copy
     }
 }
 

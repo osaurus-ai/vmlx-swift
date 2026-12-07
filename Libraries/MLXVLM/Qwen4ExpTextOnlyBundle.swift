@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 
 /// Text-only Qwen3.8-Flash-Next (qwen4_exp) bundles: no `vision_config`, no `visual.*` tensors, and no
 /// image/video preprocessor files (the Qwen3.8-Flash-Next JANGHT bundle, 2026-10-16, ships none of them).
@@ -51,7 +52,7 @@ enum Qwen4ExpTextOnlyBundle {
         else { return configData }
         root.removeValue(forKey: "vision_config")
         guard let scrubbed = try? JSONSerialization.data(withJSONObject: root) else { return configData }
-        FileHandle.standardError.write(Data(
+        RuntimeDiagnostics.write(Data(
             ("[Qwen4Exp] \(modelDirectory.lastPathComponent) declares a vision tower but ships no "
                 + "preprocessor_config.json: loaded text-only, image and video input refused\n").utf8))
         return scrubbed

@@ -1879,14 +1879,14 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         var cache =
             (0 ..< slots).map { slot -> KVCache in
                 let layer = args.sourceLayer(ofSlot: slot)
-                guard windowed, args.isSliding(layer) else { return KVCacheSimple() }
+                guard windowed, args.isSliding(layer) else { return NonQuantizableKVCacheSimple() }
                 let h = args.heads(layer)
                 return TemporalWindowKVCache(window: args.slidingWindowSize, heads: h.kv, headDim: h.dim)
             }
             + (0 ..< slots).map { _ in MambaCache(slots: 1) as KVCache }
         if parameters?.draftStrategy?.usesDSpark == true, dsparkAvailable, let d = drafter {
             // dSpark: the drafter's context KV per draft layer + the last row's target features.
-            cache += (0 ..< d.cfg.layers).map { _ in KVCacheSimple() as KVCache }
+            cache += (0 ..< d.cfg.layers).map { _ in NonQuantizableKVCacheSimple() as KVCache }
             cache.append(MambaCache(slots: 1))
         }
         return cache

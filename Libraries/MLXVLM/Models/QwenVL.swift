@@ -13,6 +13,7 @@ import MLXNN
 public struct QwenVL {
     /// Rotates half the hidden dims of the input
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
+        guard x.isValid, x.ndim >= 1, x.dim(-1) >= 2 else { return x }
         let index = x.dim(-1) / 2
         let x1 = x[.ellipsis, 0 ..< index]
         let x2 = x[.ellipsis, index...]

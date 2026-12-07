@@ -333,7 +333,7 @@ enum Ernie55Kernels {
             const uint sg = simdgroup_index_in_threadgroup;
             threadgroup float tot[MIX + 1];
             threadgroup float t_pre[HC];
-            threadgroup float t_sums[32];
+            threadgroup float t_sums[8];
             threadgroup float t_inv[1];
 
             if (lid <= uint(MIX)) {
@@ -381,36 +381,34 @@ enum Ernie55Kernels {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Collapse 4 streams with t_pre and apply RMSNorm across D = 4096 (1024 threads x 4).
+            // Collapse 4 streams with t_pre and apply RMSNorm across D = 4096 (256 threads, stride 256).
             const device T* xr = x + size_t(r) * N;
             float p0 = t_pre[0], p1 = t_pre[1], p2 = t_pre[2], p3 = t_pre[3];
-            T yv[4];
             float acc = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; i++) {
-              const int d = int(lid) * 4 + i;
+            for (int d = int(lid); d < D; d += 256) {
               float val = p0 * float(xr[d]) + p1 * float(xr[D + d])
                         + p2 * float(xr[2 * D + d]) + p3 * float(xr[3 * D + d]);
               T y = static_cast<T>(val);
-              yv[i] = y;
               float fy = float(y);
               acc += fy * fy;
             }
             acc = simd_sum(acc);
-            if (sg == 0) t_sums[lane] = 0.0f;
+            if (sg == 0 && lane < 8u) t_sums[lane] = 0.0f;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane == 0) t_sums[sg] = acc;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0) {
-              acc = simd_sum(t_sums[lane]);
+              float v = lane < 8u ? t_sums[lane] : 0.0f;
+              acc = simd_sum(v);
               if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / float(D) + reps[0]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float inv = t_inv[0];
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; i++) {
-              const int d = int(lid) * 4 + i;
-              normed[size_t(r) * D + d] = w[d] * static_cast<T>(float(yv[i]) * inv);
+            for (int d = int(lid); d < D; d += 256) {
+              float val = p0 * float(xr[d]) + p1 * float(xr[D + d])
+                        + p2 * float(xr[2 * D + d]) + p3 * float(xr[3 * D + d]);
+              T y = static_cast<T>(val);
+              normed[size_t(r) * D + d] = w[d] * static_cast<T>(float(y) * inv);
             }
             """)
     #endif
@@ -454,8 +452,8 @@ enum Ernie55Kernels {
              scalar(rmsEpsilon), scalar(Float(1.0 / Double(hc * d))), scalar(normEpsilon),
              scale, base, scalar(mixingEpsilon)],
             template: [("T", h.dtype), ("HC", hc), ("D", d), ("SLICES", slices), ("ITERS", iterations)],
-            grid: (1024, rows, 1),
-            threadGroup: (1024, 1, 1),
+            grid: (256, rows, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[1, rows, d], [1, rows, hc], [1, rows, hc, hc]],
             outputDTypes: [h.dtype, .float32, .float32])
         return FusedHCOutput(normed: outs[0], post: outs[1], comb: outs[2], stream: stream)
@@ -483,30 +481,29 @@ enum Ernie55Kernels {
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             threadgroup float t_pre[HC];
-            threadgroup float t_sums[32];
+            threadgroup float t_sums[8];
             threadgroup float t_inv[1];
 
-            // Load all 4 streams x 4 cols per thread (16 elements/thread x 1024 = 16384) once.
+            // Stream 4 streams across D = 4096 with 256 threads (keeps per-thread register usage < 24
+            // so Apple7/Apple8 M1/M2 PSO maxTotalThreadsPerThreadgroup is never exceeded; row stays L1-hot).
             const device T* xr = x + size_t(r) * N;
-            float s0[4], s1[4], s2[4], s3[4];
             float sq = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {
-                const int d = int(lid) * 4 + i;
-                s0[i] = float(xr[d]);
-                s1[i] = float(xr[D + d]);
-                s2[i] = float(xr[2 * D + d]);
-                s3[i] = float(xr[3 * D + d]);
-                sq += s0[i] * s0[i] + s1[i] * s1[i] + s2[i] * s2[i] + s3[i] * s3[i];
+            for (int d = int(lid); d < D; d += 256) {
+                float s0 = float(xr[d]);
+                float s1 = float(xr[D + d]);
+                float s2 = float(xr[2 * D + d]);
+                float s3 = float(xr[3 * D + d]);
+                sq += s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3;
             }
             sq = simd_sum(sq);
-            if (sg == 0) t_sums[lane] = 0.0f;
+            if (sg == 0 && lane < 8u) t_sums[lane] = 0.0f;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane == 0) t_sums[sg] = sq;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (sg == 0) {
-                const float tot_sq = simd_sum(t_sums[lane]);
+                const float sv = lane < 8u ? t_sums[lane] : 0.0f;
+                const float tot_sq = simd_sum(sv);
                 const float inv_rms = 1.0f / (metal::precise::sqrt(tot_sq * invn[0]) + neps[0]);
                 const float epsv = static_cast<float>(eps[0]);
                 const float sc0 = static_cast<float>(scale[0]);
@@ -545,30 +542,31 @@ enum Ernie55Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const float p0 = t_pre[0], p1 = t_pre[1], p2 = t_pre[2], p3 = t_pre[3];
-            T yv[4];
             float acc = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {
-                T y = static_cast<T>(p0 * s0[i] + p1 * s1[i] + p2 * s2[i] + p3 * s3[i]);
-                yv[i] = y;
+            for (int d = int(lid); d < D; d += 256) {
+                T y = static_cast<T>(
+                    p0 * float(xr[d]) + p1 * float(xr[D + d])
+                    + p2 * float(xr[2 * D + d]) + p3 * float(xr[3 * D + d]));
                 float fy = float(y);
                 acc += fy * fy;
             }
             acc = simd_sum(acc);
-            if (sg == 0) t_sums[lane] = 0.0f;
+            if (sg == 0 && lane < 8u) t_sums[lane] = 0.0f;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane == 0) t_sums[sg] = acc;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0) {
-                acc = simd_sum(t_sums[lane]);
+                float av = lane < 8u ? t_sums[lane] : 0.0f;
+                acc = simd_sum(av);
                 if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / float(D) + reps[0]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float inv = t_inv[0];
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {
-                const int d = int(lid) * 4 + i;
-                normed[size_t(r) * D + d] = w[d] * static_cast<T>(float(yv[i]) * inv);
+            for (int d = int(lid); d < D; d += 256) {
+                T y = static_cast<T>(
+                    p0 * float(xr[d]) + p1 * float(xr[D + d])
+                    + p2 * float(xr[2 * D + d]) + p3 * float(xr[3 * D + d]));
+                normed[size_t(r) * D + d] = w[d] * static_cast<T>(float(y) * inv);
             }
             """)
     #endif
@@ -594,8 +592,8 @@ enum Ernie55Kernels {
              scalar(rmsEpsilon), scalar(Float(1.0 / Double(hc * d))), scalar(normEpsilon),
              scale, base, scalar(mixingEpsilon)],
             template: [("T", h.dtype), ("HC", hc), ("D", d), ("ITERS", iterations)],
-            grid: (1024, rows, 1),
-            threadGroup: (1024, 1, 1),
+            grid: (256, rows, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[1, rows, d], [1, rows, hc], [1, rows, hc, hc]],
             outputDTypes: [h.dtype, .float32, .float32])
         return (outs[0], outs[1], outs[2])

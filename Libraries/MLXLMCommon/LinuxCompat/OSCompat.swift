@@ -100,7 +100,7 @@
 
         private func emit(_ level: String, _ message: OSLogMessage, always: Bool) {
             guard always || Self.verbose else { return }
-            FileHandle.standardError.write(Data("[\(level)] \(label): \(message.text)\n".utf8))
+            try? FileHandle.standardError.write(contentsOf: Data("[\(level)] \(label): \(message.text)\n".utf8))
         }
 
         package func trace(_ message: OSLogMessage) { emit("trace", message, always: false) }

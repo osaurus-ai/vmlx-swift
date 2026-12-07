@@ -991,6 +991,12 @@ enum MiniMaxM3MSA {
     /// with a partial last block and causal rows inside it (checked once per process, on the GPU). The case is the
     /// Python runtime's, from the same MLX random keys.
     static func matrixUnitsAvailable() -> Bool {
+        guard DeepseekV41MPPIndexScores.hardwareSupported() else {
+            lock.lock()
+            matrixUnitsChecked = false
+            lock.unlock()
+            return false
+        }
         lock.lock()
         if let checked = matrixUnitsChecked {
             lock.unlock()

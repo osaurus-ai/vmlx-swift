@@ -34,7 +34,7 @@ private let _compiledComputeG: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXAr
 func computeGatedDeltaG(_ aLog: MLXArray, _ a: MLXArray, _ dtBias: MLXArray) -> MLXArray {
     // Plain body inside the outer compiled-decode trace — nested compile is
     // illegal (see `safeGeluApproximate` in SwitchLayers).
-    CompiledDecodeTrace.isActive
+    (!HardwareInfo.isCompiledDecodeSupported || CompiledDecodeTrace.isActive)
         ? _computeGBody(aLog, a, dtBias)
         : _compiledComputeG(aLog, a, dtBias)
 }

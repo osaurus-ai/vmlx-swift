@@ -34,8 +34,14 @@ extension Inkling2LoopModel {
     var draftSlotCount: Int { (drafter?.cfg.layers ?? 0) + 1 }
 
     func cacheHasDraftState(_ cache: [KVCache]?) -> Bool {
-        guard let cache, drafter != nil else { return false }
-        return cache.count == 2 * args.numCacheSlots + draftSlotCount
+        guard let cache, let d = drafter,
+            cache.count == 2 * args.numCacheSlots + draftSlotCount
+        else { return false }
+        let slots = 2 * args.numCacheSlots
+        guard (0 ..< d.cfg.layers).allSatisfy({ cache[slots + $0] is KVCacheSimple }),
+            cache[slots + d.cfg.layers] is MambaCache
+        else { return false }
+        return true
     }
 
     /// The trunk over a cache that may carry draft state: plain forward, or capture + draft-context
@@ -47,8 +53,10 @@ extension Inkling2LoopModel {
         d.prepare(lmHeadWeight: denseUnembedWeight())
         let slots = 2 * args.numCacheSlots
         let target = Array(cache[0 ..< slots])
-        let ctx = (0 ..< d.cfg.layers).map { cache[slots + $0] as! KVCacheSimple }
-        let feat = cache[slots + d.cfg.layers] as! MambaCache
+        let ctx = (0 ..< d.cfg.layers).compactMap { cache[slots + $0] as? KVCacheSimple }
+        guard ctx.count == d.cfg.layers, let feat = cache[slots + d.cfg.layers] as? MambaCache else {
+            return model.forward(ids, cache: target, capture: nil, recorder: nil, embeddings: embeddings)
+        }
         let cap = Inkling2Capture(ids: d.cfg.targetLayerIds)
         let pending = pendingVerify
         let hidden = model.forward(
@@ -91,15 +99,19 @@ final class Inkling2DSparkDraftSession: DSparkDraftSession, @unchecked Sendable 
     var vocabularySize: Int? { model.drafter?.cfg.unpaddedVocab }
     var commitsAnyPrefix: Bool { true }
 
-    private func block(seed: Int, cache: [KVCache]) -> (MLXArray, MLXArray) {
-        let d = model.drafter!
+    private func block(seed: Int, cache: [KVCache]) -> (MLXArray, MLXArray)? {
+        guard let d = model.drafter else { return nil }
         let slots = 2 * model.args.numCacheSlots
-        let ctx = (0 ..< d.cfg.layers).map { cache[slots + $0] as! KVCacheSimple }
-        let feat = cache[slots + d.cfg.layers] as! MambaCache
+        guard cache.count > slots + d.cfg.layers else { return nil }
+        let ctx = (0 ..< d.cfg.layers).compactMap { cache[slots + $0] as? KVCacheSimple }
+        guard ctx.count == d.cfg.layers,
+            let feat = cache[slots + d.cfg.layers] as? MambaCache,
+            let featRow = feat[0]
+        else { return nil }
         let P = ctx[0].offset
         let anchorEmb = model.model.embed(MLXArray([Int32(seed)]).reshaped([1, 1])).reshaped([-1])
         let h = d.blockHidden(anchorEmbedding: anchorEmb, P: P, caches: ctx)
-        let fRnn = d.fRnn(feat[0]!.reshaped([-1, d.cfg.hidden]).asType(.bfloat16))
+        let fRnn = d.fRnn(featRow.reshaped([-1, d.cfg.hidden]).asType(.bfloat16))
         return (h, fRnn)
     }
 
@@ -108,8 +120,7 @@ final class Inkling2DSparkDraftSession: DSparkDraftSession, @unchecked Sendable 
     }
 
     func draft(seed: Int, cache: [KVCache], count: Int) -> [Int] {
-        let (h, fRnn) = block(seed: seed, cache: cache)
-        let d = model.drafter!
+        guard let (h, fRnn) = block(seed: seed, cache: cache), let d = model.drafter else { return [] }
         return Array(
             d.walk(
                 h: h, unembed: { model.lmHead($0) }, anchor: seed, fRnn: fRnn,
@@ -125,8 +136,7 @@ final class Inkling2DSparkDraftSession: DSparkDraftSession, @unchecked Sendable 
     func draft(seed: Int, cache: [KVCache], count: Int, noise: MLXArray, inverseTemperature: Float)
         -> [Int]
     {
-        let (h, fRnn) = block(seed: seed, cache: cache)
-        let d = model.drafter!
+        guard let (h, fRnn) = block(seed: seed, cache: cache), let d = model.drafter else { return [] }
         return d.walk(
             h: h, unembed: { model.lmHead($0) }, anchor: seed, fRnn: fRnn,
             steps: min(count, d.cfg.blockSize - 1), noise: noise,

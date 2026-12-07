@@ -192,14 +192,19 @@ private final class NemotronHLayerProfiler: @unchecked Sendable {
 
 // MARK: - Activations
 
-private nonisolated(unsafe) let compiledRelu2: (MLXArray) -> MLXArray = compile(shapeless: true) { x in
+private let _relu2Body: @Sendable (MLXArray) -> MLXArray = { x in
     let y = MLX.maximum(x, MLXArray(0, dtype: x.dtype))
     return y * y
 }
 
+private nonisolated(unsafe) let compiledRelu2: (MLXArray) -> MLXArray = compile(
+    shapeless: true, _relu2Body)
+
 /// Squared ReLU activation: relu(x)^2 (fused into a single Metal dispatch).
 internal func relu2(_ x: MLXArray) -> MLXArray {
-    compiledRelu2(x)
+    (!HardwareInfo.isCompiledDecodeSupported || CompiledDecodeTrace.isActive)
+        ? _relu2Body(x)
+        : compiledRelu2(x)
 }
 
 // MARK: - MambaRMSNormGated

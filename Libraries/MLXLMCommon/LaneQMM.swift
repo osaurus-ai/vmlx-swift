@@ -138,7 +138,19 @@ extension LaneQMM {
     /// Set `VMLX_EMULATE_NO_NAX=1` to force the Metal 3 (`M1`–`M4`) non-NAX path on M5+ hardware
     /// for emulation testing and regression verification.
     public static func available() -> Bool {
-        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
+        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1"
+            || RuntimeEnvironment.value("VMLX_LANE_QMM") == "0"
+        {
+            return false
+        }
+        // Require real M5+ NAX hardware (`g17+` on macOS 26.2+): on M1-M4 (`g13`-`g16`),
+        // Metal 4 MPP software-emulates `matmul2d`, which would false-positive this check
+        // and route non-NAX GPUs onto M5 cooperative-tensor kernels; on macOS 15 Sequoia,
+        // compiling MetalPerformancePrimitives fails outright.
+        guard JANGHPrefillKernel.nativeBackend == .nax else {
+            lock.lock()
+            availability = false
+            lock.unlock()
             return false
         }
         lock.lock()
@@ -148,17 +160,28 @@ extension LaneQMM {
         }
         lock.unlock()
         let ok: Bool = {
-            let w = (MLXRandom.normal([64, 128]) * 0.05).asType(.bfloat16)
-            let (q, s, b) = MLX.quantized(w, groupSize: 64, bits: 4)
-            guard let b else { return false }
-            let x = MLXRandom.normal([3, 128]).asType(.bfloat16)
-            let y = laneMatmul(
-                x, weight: q, sbt: packScales(s.asType(.bfloat16), b.asType(.bfloat16)),
-                bits: 4, group: 64, tiled: false)
-            let ref = matmul(
-                x.asType(.float32),
-                dequantized(q, scales: s, biases: b, groupSize: 64, bits: 4).asType(.float32).T)
-            return allClose(y.asType(.float32), ref, rtol: 0.05, atol: 0.25).item(Bool.self)
+            do {
+                return try withError { error in
+                    try Device.withDefaultDevice(.gpu) {
+                        let w = (MLXRandom.normal([64, 128]) * 0.05).asType(.bfloat16)
+                        let (q, s, b) = MLX.quantized(w, groupSize: 64, bits: 4)
+                        guard let b else { return false }
+                        let x = MLXRandom.normal([3, 128]).asType(.bfloat16)
+                        let y = laneMatmul(
+                            x, weight: q, sbt: packScales(s.asType(.bfloat16), b.asType(.bfloat16)),
+                            bits: 4, group: 64, tiled: false)
+                        let ref = matmul(
+                            x.asType(.float32),
+                            dequantized(q, scales: s, biases: b, groupSize: 64, bits: 4).asType(.float32).T)
+                        let close = allClose(y.asType(.float32), ref, rtol: 0.05, atol: 0.25)
+                        eval(close)
+                        try error.check()
+                        return close.item(Bool.self)
+                    }
+                }
+            } catch {
+                return false
+            }
         }()
         lock.lock()
         availability = ok

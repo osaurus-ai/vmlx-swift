@@ -2537,7 +2537,8 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             let cap = max(1, env["VMLX_DSV41_DSPARK_PREFILL_STEP"].flatMap(Int.init) ?? 1024)
             return (min(requestedStep, cap), cap)
         }
-        return (requestedStep, max(requestedStep, 2048))
+        let defaultOuter = HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+        return (requestedStep, max(requestedStep, defaultOuter))
     }
 
     /// DeepSeek-V4.1 image prefill (engine `SingleBatchGenerator._prefill` + `_model_call`): the

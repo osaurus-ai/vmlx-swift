@@ -78,12 +78,15 @@ final class MiniMaxM3FusedAttention: @unchecked Sendable {
     }
 
     /// (output rows, input dims) of a quantized linear.
-    private static func outIn(_ m: Linear) -> (Int, Int) {
-        let q = m as! QuantizedLinear
+    private static func outIn(_ m: Linear) -> (Int, Int)? {
+        guard let q = m as? QuantizedLinear else { return nil }
         return (q.weight.dim(0), q.weight.dim(1) * 32 / q.bits)
     }
 
     static func buildPlan(_ layer: MiniMaxM3DecoderLayer) -> Result<Plan, PlanError> {
+        guard #available(macOS 15.0, *) else {
+            return .failure(PlanError(description: "requires Metal 3.2 (macOS 15+)"))
+        }
         let attn = layer.selfAttn
         guard let ix = attn.indexer else { return .failure(PlanError(description: "no sparse attention (indexer)")) }
         var p = Plan()
@@ -116,8 +119,10 @@ final class MiniMaxM3FusedAttention: @unchecked Sendable {
             ("v", attn.wv, (p.KVH * p.D, p.hidden)), ("iq", ix.queryProjection, (p.GI * p.D, p.hidden)),
             ("ik", ix.keyProjection, (p.D, p.hidden)), ("o", attn.wo, (p.hidden, p.H * p.D)),
         ]
-        for (name, m, want) in shapes where outIn(m) != want {
-            return .failure(PlanError(description: "\(name) shape \(outIn(m)) != \(want)"))
+        for (name, m, want) in shapes {
+            guard let got = outIn(m), got == want else {
+                return .failure(PlanError(description: "\(name) shape \(String(describing: outIn(m))) != \(want)"))
+            }
         }
         let blkA = p.bitsA == 4 ? 512 : 256
         let blkB = (p.fmtB == 1 || p.bitsB == 4) ? 512 : 256

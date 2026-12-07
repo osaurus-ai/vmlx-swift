@@ -35,12 +35,14 @@ import MLXNN
 
 // MARK: - Errors
 
-enum EngramError: Error, CustomStringConvertible {
+enum EngramError: Error, LocalizedError, CustomStringConvertible {
     case missingFile(URL)
     case malformed(URL, String)
     case missingTensor(String)
     case mismatch(String)
     case openFailed(URL, Int32)
+
+    var errorDescription: String? { description }
 
     var description: String {
         switch self {

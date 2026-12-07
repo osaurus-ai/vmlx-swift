@@ -641,6 +641,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
 enum Qwen3VLVision {
 
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
+        guard x.isValid, x.ndim >= 1, x.dim(-1) >= 2 else { return x }
         let half = x.dim(-1) / 2
         let first = x[.ellipsis, 0 ..< half]
         let second = x[.ellipsis, half...]

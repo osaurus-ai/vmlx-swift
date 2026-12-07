@@ -29,6 +29,27 @@ private let mlxSwiftCompileHardDisabled: Bool = {
     return disabled
 }()
 
+/// Apple7/Apple8 (M1/M2, `g13`/`g14`) have a macOS Tahoe Metal JIT bug on
+/// `compile(shapeless: true)` where `Compiled::eval_gpu` can return empty
+/// outputs (`[]`). Gate shapeless compiled closures to `g15+` (M3+) unless
+/// explicitly forced via `VMLX_FORCE_SHAPELESS_COMPILE=1`.
+private let mlxSwiftShapelessMetalSafe: Bool = {
+    if ProcessInfo.processInfo.environment["VMLX_FORCE_SHAPELESS_COMPILE"] == "1" {
+        return true
+    }
+    #if canImport(Metal) && !os(Linux)
+        let arch = GPU.deviceInfo().architecture
+        guard let kind = arch.last, "gspd".contains(kind) else { return true }
+        let stem = arch.dropLast()
+        guard let marker = stem.lastIndex(of: "g"),
+            let generation = Int(stem[stem.index(after: marker)...])
+        else { return true }
+        return generation >= 15
+    #else
+        return true
+    #endif
+}()
+
 // Note: this is all immutable state -- the `id` property is only set at init time
 final class CompiledFunction: @unchecked (Sendable) {
 
@@ -94,7 +115,10 @@ final class CompiledFunction: @unchecked (Sendable) {
         // Never call `mlx_disable_compile()` per call here: it mutates the
         // backend compile mode *globally*, which would degrade every trusted
         // compiled closure in the process to eager at apply time.
-        if mlxSwiftCompileHardDisabled || (!trusted && !mlxSwiftCompileAllowed) {
+        if mlxSwiftCompileHardDisabled
+            || (!trusted && !mlxSwiftCompileAllowed)
+            || (shapeless && !mlxSwiftShapelessMetalSafe)
+        {
             return f(arguments)
         }
 
@@ -195,7 +219,7 @@ final class CompiledFunction: @unchecked (Sendable) {
         // will compile the function (if needed) and evaluate the
         // compiled graph
         var resultVector = mlx_vector_array_new()
-        mlx_closure_apply(&resultVector, compiled, innerInputsVector)
+        let rc = mlx_closure_apply(&resultVector, compiled, innerInputsVector)
         defer { mlx_vector_array_free(resultVector) }
 
         let resultsPlusStateOutput = mlx_vector_array_values(resultVector)
@@ -208,11 +232,16 @@ final class CompiledFunction: @unchecked (Sendable) {
         }
 
         // A failed `mlx_closure_apply` (error recorded via the withError
-        // handler) leaves `resultVector` empty. Clamp so `prefix` doesn't trap
-        // on a negative length — the caller sees an empty result and the
-        // recorded error surfaces when the enclosing error scope exits.
+        // handler) or Tahoe Metal JIT empty-output bug leaves `resultVector`
+        // empty. For state-free functions, running `f(arguments)` either
+        // computes the eager fallback on valid inputs or propagates invalid
+        // error husks with the exact output arity so `results[0]` never traps
+        // with Index out of range before `withError` checks the error.
         let resultLength = max(0, resultsPlusStateOutput.count - stateOutput.count)
         let results = Array(resultsPlusStateOutput.prefix(resultLength))
+        if stateFree && (rc != 0 || results.isEmpty) {
+            return f(arguments)
+        }
         return results
     }
 }

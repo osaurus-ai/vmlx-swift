@@ -204,9 +204,11 @@ extension MLXArray {
     /// Copy the realized backing into a contiguous Swift array. Only valid
     /// inside ``withEvaluatedHostAccess(_:)`` when `realized` is true.
     private func copyRealizedHostBytes<T: HasDType>() -> [T] {
-        [T](unsafeUninitializedCapacity: self.size) { destination, initializedCount in
-            let source = UnsafeRawBufferPointer(
-                start: mlx_array_data_uint8(self.ctx), count: physicalSize * itemSize)
+        guard self.size > 0, let base = mlx_array_data_uint8(self.ctx) else {
+            return Self.zeroFilled(count: self.size)
+        }
+        return [T](unsafeUninitializedCapacity: self.size) { destination, initializedCount in
+            let source = UnsafeRawBufferPointer(start: base, count: physicalSize * itemSize)
             copy(from: source, toContiguous: UnsafeMutableRawBufferPointer(destination))
             initializedCount = self.size
         }
@@ -360,6 +362,10 @@ extension MLXArray {
         // buffer while it is being read.
         evalLock.lock()
         defer { evalLock.unlock() }
+        guard isValid else {
+            reportInvalidArrayUse("MLXArray.asData")
+            return MLXArrayData(data: Data(), shape: [], strides: [], dType: .float32)
+        }
         // Same realization gate as `asArray`: a failed eval leaves no
         // `array::Data`, and every branch below reads `mlx_array_data_uint8`.
         guard realizedForHostRead() else {

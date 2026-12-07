@@ -1255,12 +1255,21 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// chunk. Opt-in (DeepSeek-V4.1); a no-op unless the buffers are in temporal
     /// order and longer than the window.
     public func compactToWindow() {
-        guard keep == 0, let keys, let values else { return }
+        guard keep >= 0, keep < maxCacheSize, let keys, let values else { return }
         let rows = keys.dim(2)
         guard rows > maxCacheSize, idx == rows, values.dim(2) == rows else { return }
-        let tail = MLXArray(Int32(rows - maxCacheSize) ..< Int32(rows))
-        self.keys = take(keys, tail, axis: 2)
-        self.values = take(values, tail, axis: 2)
+        if keep == 0 {
+            let tail = MLXArray(Int32(rows - maxCacheSize) ..< Int32(rows))
+            self.keys = take(keys, tail, axis: 2)
+            self.values = take(values, tail, axis: 2)
+        } else {
+            let tailCount = maxCacheSize - keep
+            let indices = MLXArray(
+                Array(Int32(0) ..< Int32(keep))
+                    + Array(Int32(rows - tailCount) ..< Int32(rows)))
+            self.keys = take(keys, indices, axis: 2)
+            self.values = take(values, indices, axis: 2)
+        }
         idx = maxCacheSize
     }
 
@@ -1419,7 +1428,8 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        let trimmed = min(offset, n)
+        guard isTrimmable, n > 0 else { return 0 }
+        let trimmed = Swift.min(n, Swift.min(offset, idx))
         offset -= trimmed
         idx -= trimmed
         return trimmed

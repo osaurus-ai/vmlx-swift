@@ -1104,7 +1104,9 @@ public final class MiniMaxM3Model: Module, LLMModel, KVCacheDimensionProvider, S
     /// chunks run the routed experts at a quarter of the rows per expert). Osaurus applies it when neither the request
     /// nor a per-model tuning record picks a step; without it the library default 512 ran its 35k-token turns. It is
     /// also the aligned-prefill chunk C of vMLX Python's M3 runtime.
-    public var recommendedPrefillStepSize: Int? { 2048 }
+    public var recommendedPrefillStepSize: Int? {
+        HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+    }
 
     // MARK: Prefill levers (each A/B switch restores the previous behaviour; every default is bit-identical to it)
 
@@ -1130,7 +1132,8 @@ public final class MiniMaxM3Model: Module, LLMModel, KVCacheDimensionProvider, S
     /// `VMLX_M3_PREFILL_CLEAR_EACH_CHUNK` (default off): release MLX's buffer cache after every prefill chunk (before
     /// 2026-10-29) instead of once at the end of the prefill.
     static var prefillClearEachChunk: Bool {
-        prefillClearEachChunkOverride ?? flag("VMLX_M3_PREFILL_CLEAR_EACH_CHUNK", default: false)
+        prefillClearEachChunkOverride
+            ?? flag("VMLX_M3_PREFILL_CLEAR_EACH_CHUNK", default: (HostPhysicalMemory.bytes >> 30) <= 32)
     }
     /// `VMLX_M3_PREFILL_SORTED` (default on; `=0` = the stock 128-row rule): the JANGT routed experts of every non-final piece of an
     /// aligned prefill with at least `prefillSortedMinPairs` (row, slot) pairs (18 rows at top-4, vMLX Python's rule) run

@@ -316,7 +316,10 @@ internal final class LagunaAttention: Module {
     let partial: Float
     let ropeDim: Int
 
-    @ModuleInfo(key: "qkv_proj") var wqkv: Linear
+    @ModuleInfo(key: "qkv_proj") var wqkv: Linear?
+    @ModuleInfo(key: "q_proj") var wq: Linear?
+    @ModuleInfo(key: "k_proj") var wk: Linear?
+    @ModuleInfo(key: "v_proj") var wv: Linear?
     @ModuleInfo(key: "o_proj") var wo: Linear
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
@@ -332,7 +335,7 @@ internal final class LagunaAttention: Module {
     // rope_parameters entry is `rope_type: "default"`.
     let rope: RoPELayer
 
-    init(_ cfg: LagunaConfiguration, layerIndex: Int) {
+    init(_ cfg: LagunaConfiguration, layerIndex: Int, unfusedQKV: Bool = false) {
         self.layerIndex = layerIndex
         self.nHeads = cfg.numAttentionHeadsPerLayer[layerIndex]
         self.nKVHeads = cfg.numKeyValueHeads
@@ -346,8 +349,14 @@ internal final class LagunaAttention: Module {
         self.ropeDim = Int(Float(headDim) * partial)
 
         let h = cfg.hiddenSize
-        self._wqkv.wrappedValue = Linear(
-            h, (nHeads + 2 * nKVHeads) * headDim, bias: cfg.attentionBias)
+        if unfusedQKV {
+            self._wq.wrappedValue = Linear(h, nHeads * headDim, bias: cfg.attentionBias)
+            self._wk.wrappedValue = Linear(h, nKVHeads * headDim, bias: cfg.attentionBias)
+            self._wv.wrappedValue = Linear(h, nKVHeads * headDim, bias: cfg.attentionBias)
+        } else {
+            self._wqkv.wrappedValue = Linear(
+                h, (nHeads + 2 * nKVHeads) * headDim, bias: cfg.attentionBias)
+        }
         self._wo.wrappedValue = Linear(nHeads * headDim, h, bias: cfg.attentionBias)
         self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: cfg.rmsNormEps)
         self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: cfg.rmsNormEps)
@@ -405,13 +414,22 @@ internal final class LagunaAttention: Module {
         let (B, T, _) = (x.dim(0), x.dim(1), x.dim(2))
         let qOutDim = nHeads * headDim
         let kvOutDim = nKVHeads * headDim
-        let qkv = wqkv(x)
-        var q = qkv[.ellipsis, 0 ..< qOutDim]
-            .reshaped(B, T, nHeads, headDim).transposed(0, 2, 1, 3)
-        var k = qkv[.ellipsis, qOutDim ..< (qOutDim + kvOutDim)]
-            .reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
-        let v = qkv[.ellipsis, (qOutDim + kvOutDim) ..< (qOutDim + 2 * kvOutDim)]
-            .reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        var q: MLXArray
+        var k: MLXArray
+        let v: MLXArray
+        if let wqkv {
+            let qkv = wqkv(x)
+            q = qkv[.ellipsis, 0 ..< qOutDim]
+                .reshaped(B, T, nHeads, headDim).transposed(0, 2, 1, 3)
+            k = qkv[.ellipsis, qOutDim ..< (qOutDim + kvOutDim)]
+                .reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
+            v = qkv[.ellipsis, (qOutDim + kvOutDim) ..< (qOutDim + 2 * kvOutDim)]
+                .reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        } else {
+            q = wq!(x).reshaped(B, T, nHeads, headDim).transposed(0, 2, 1, 3)
+            k = wk!(x).reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
+            v = wv!(x).reshaped(B, T, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        }
         // Per-head q_norm / k_norm AFTER projection, BEFORE rope (matches reference)
         q = qNorm(q)
         k = kNorm(k)
@@ -888,14 +906,13 @@ public class LagunaModel: Module, LLMModel, KVCacheDimensionProvider {
             let kPacked = kW.dim(kW.ndim - 1)
             let vPacked = vW.dim(vW.ndim - 1)
             if qPacked != kPacked || kPacked != vPacked {
-                fatalError(
-                    """
-                    [Laguna sanitize] layer \(layer) self_attn has mismatched \
-                    bit widths across q/k/v projections (q packed_in=\(qPacked), \
-                    k=\(kPacked), v=\(vPacked)). QKV fusion requires identical \
-                    bit widths.
-                    """
-                )
+                // Mixed-bit Q/K/V checkpoint (e.g. 5-bit Q with 6-bit K/V):
+                // replace self_attn via Module.update(modules:) with unfused projections.
+                layers[layer].update(
+                    modules: ModuleChildren(values: [
+                        "self_attn": .value(LagunaAttention(cfg, layerIndex: layer, unfusedQKV: true))
+                    ]))
+                continue
             }
 
             out["\(fusedKey).weight"] = concatenated([qW, kW, vW], axis: 0)

@@ -136,7 +136,7 @@ public enum MHCFusedDecode {
         let rows = streams.dim(1), h = 4, d = streams.dim(3)
         let mixSize = (2 + h) * h, features = h * d
         guard fn.shape == [mixSize, features], base.shape == [mixSize], scale.shape == [3] else { return nil }
-        let threads = 1024
+        let threads = 512
         let mix = projection(
             [streams, fn, MLXArray([normEps])],
             template: [("FEATURES", features), ("MIX_SIZE", mixSize), ("ROWS", rows),

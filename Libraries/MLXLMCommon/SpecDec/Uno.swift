@@ -422,8 +422,15 @@ struct UnoDecoder {
     var chooser: DFlash2WidthChooser?
     var stats = UnoGenerationStats()
 
-    /// Whether the next step should be ordinary decoding (the chooser's width-1 option).
-    var wantsAR: Bool { chooser?.width == 1 }
+    /// Whether the next step should be ordinary decoding (the chooser's width-1 option,
+    /// or a sliding `RotatingKVCache` near/past wrap where rejected rows cannot be trimmed).
+    func wantsAR(cache: [KVCache]) -> Bool {
+        if chooser?.width == 1 { return true }
+        return cache.contains { layer in
+            guard let rot = layer as? RotatingKVCache else { return false }
+            return rot.offset + 2 * blockSize >= rot.maxCacheSize
+        }
+    }
 
     /// Pick the cost bucket for a cycle starting with `keys` cached tokens.
     mutating func prepare(keys: Int) {
@@ -468,7 +475,7 @@ struct UnoDecoder {
             }.logits[0].asType(.float32)
             mask.rows = nil
             eval(draft)
-            for layer in cache { _ = layer.trim(L) }
+            for layer in cache where layer.isTrimmable { _ = layer.trim(L) }
             let verify = MultiRowDecodeAttention.withSpeculativeBlock {
                 model(LMInput.Text(tokens: tokens), cache: cache, state: nil)
             }.logits[0].asType(.float32)
@@ -477,7 +484,7 @@ struct UnoDecoder {
             } else {
                 eval(argMax(verify, axis: -1))
             }
-            for layer in cache { _ = layer.trim(L) }
+            for layer in cache where layer.isTrimmable { _ = layer.trim(L) }
         }
         Memory.clearCache()
     }
@@ -530,7 +537,7 @@ struct UnoDecoder {
         asyncEval(proposal)
         // Discard the noise rows; the seed row stays. (Offsets only: the dispatched draft graph
         // already holds the cache arrays it reads.)
-        for layer in cache { _ = layer.trim(rows) }
+        for layer in cache where layer.isTrimmable { _ = layer.trim(rows) }
         stats.draftSeconds += Date.timeIntervalSinceReferenceDate - draftStart
 
         // Verify with base weights, on-graph from the proposal.
@@ -579,14 +586,14 @@ struct UnoDecoder {
         }
         committed.append(finals[accepted])
         // The verify forward appended [clean, p_1 … p_{L-1}]; keep clean and the accepted proposals.
-        for layer in cache { _ = layer.trim(rows - accepted) }
+        for layer in cache where layer.isTrimmable { _ = layer.trim(rows - accepted) }
 
         // A stop token ends the response: nothing after it may stay in the cache.
         if let stop = committed.firstIndex(where: { stopTokenIDs.contains($0) }),
             stop < committed.count - 1
         {
             let drop = committed.count - 1 - stop
-            for layer in cache { _ = layer.trim(drop) }
+            for layer in cache where layer.isTrimmable { _ = layer.trim(drop) }
             committed.removeLast(drop)
         }
         stats.verifySeconds += Date.timeIntervalSinceReferenceDate - verifyStart

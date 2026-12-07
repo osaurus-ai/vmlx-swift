@@ -83,7 +83,11 @@ private let kHadamardMultiblockSource = """
     // approach) — they similarly never need >8192 floats since they
     // fuse Hadamard+gather and shmem only holds the current block's
     // post-rotation values.
-    threadgroup float shmem[8192];
+    // Cap in-threadgroup butterfly scratch at 4096 floats (16 KB = 50% of
+    // Apple Silicon's 32,768 B threadgroup ceiling, leaving ample driver/barrier
+    // scratch margin and capping tgSize at 512 on Apple7/Apple8 GPUs). Blocks
+    // > 4096 (e.g. 8192) split via `hadamardBlockRecursive` H_{2n} recursion.
+    threadgroup float shmem[4096];
 
     uint cum_offset = 0;
     for (uint b = 0; b < n_blocks; b++) {
@@ -1257,11 +1261,11 @@ public enum JANGTQKernels {
             return rot
         }
 
-        if maxBlock <= 8192 {
-            // Fast path: every block fits in shmem — single kernel
+        if maxBlock <= 4096 {
+            // Fast path: every block fits in shmem (16 KB) — single kernel
             // dispatch processes all blocks back-to-back.
             let meta = makeHadamardMeta(totalDim: dim)
-            let tgSize = min(1024, max(32, maxBlock))
+            let tgSize = min(512, max(32, maxBlock))
             let outArrs = JANGTQKernelLibrary.hadamardMultiblock(
                 [xFlat, signs, meta],
                 template: nil,
@@ -1302,10 +1306,10 @@ public enum JANGTQKernels {
     private static func hadamardBlockRecursive(
         _ x: MLXArray, signs: MLXArray, d_b: Int
     ) -> MLXArray {
-        if d_b <= 8192 {
+        if d_b <= 4096 {
             // Use the multi-block kernel with n_blocks=1.
             let meta = makeHadamardMeta(totalDim: d_b)
-            let tgSize = min(1024, max(32, d_b))
+            let tgSize = min(512, max(32, d_b))
             let outArrs = JANGTQKernelLibrary.hadamardMultiblock(
                 [x, signs, meta],
                 template: nil,
