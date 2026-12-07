@@ -7,6 +7,23 @@ import MLX
 /// Learned attention sinks require the floating SDPA path.
 public protocol NonQuantizableKVCache: KVCache {}
 
+/// Full-attention `KVCacheSimple` whose consumer relies on exact float storage
+/// or direct `update(keys:values:)` layout (e.g. learned sinks / custom split-K
+/// attention / DSpark drafter context) and must not be promoted by
+/// `maybeQuantizeKVCache`.
+public final class NonQuantizableKVCacheSimple: KVCacheSimple, NonQuantizableKVCache {
+    public override init() {
+        super.init()
+    }
+
+    public override func copy() -> any KVCache {
+        let copy = NonQuantizableKVCacheSimple()
+        copy.step = step
+        if !state.isEmpty { copy.state = state.map(ownedStateCopy) }
+        return copy
+    }
+}
+
 /// Full-attention cache for architectures with learned sinks. Uses ordinary KV
 /// buffers, but preserves its contract across copies and disk restore.
 public final class AttentionSinkKVCache: KVCacheSimple, NonQuantizableKVCache, DiskCacheStateProviding {

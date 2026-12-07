@@ -3479,9 +3479,10 @@ public actor BatchEngine {
             }
             guard allCompressed else { return }
 
-            let promoted: [KVCache] = slot.cache.map { layer in
-                CompilableTurboQuantKVCache(from: layer as! TurboQuantKVCache) as KVCache
+            let promoted: [KVCache] = slot.cache.compactMap { layer in
+                (layer as? TurboQuantKVCache).map { CompilableTurboQuantKVCache(from: $0) as KVCache }
             }
+            guard promoted.count == slot.cache.count else { return }
             MLX.eval(promoted)
             slot.cache = promoted
             slot.compiledForward = BatchCompile.compileForward(
@@ -3506,9 +3507,10 @@ public actor BatchEngine {
                 return
             }
 
-            let promoted: [KVCache] = slot.cache.map { layer in
-                CompilableRotatingKVCache(from: layer as! RotatingKVCache) as KVCache
+            let promoted: [KVCache] = slot.cache.compactMap { layer in
+                (layer as? RotatingKVCache).map { CompilableRotatingKVCache(from: $0) as KVCache }
             }
+            guard promoted.count == slot.cache.count else { return }
             MLX.eval(promoted)
             slot.cache = promoted
             slot.compiledForward = BatchCompile.compileForward(

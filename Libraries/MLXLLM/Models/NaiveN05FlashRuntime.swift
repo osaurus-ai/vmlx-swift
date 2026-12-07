@@ -96,7 +96,9 @@ extension NaiveN05FlashModel: LLMModel {
         if let raw = ProcessInfo.processInfo.environment["VMLX_NAIVE_PREFILL_STEP"], let n = Int(raw), n > 0 {
             return n
         }
-        guard let requested, requested != 512 else { return 4096 }
+        guard let requested, requested != 512 else {
+            return HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 4096)
+        }
         return requested
     }
 

@@ -39,7 +39,7 @@ public enum DFlash2Warmup {
         // on tight-RAM systems or when target weights already consume >= 50% of physical RAM.
         let physical = facts.physicalMemory
         guard physical >= (32 << 30),
-            facts.gpuResidentWeightBytes == 0 || facts.gpuResidentWeightBytes * 2 < physical
+            facts.gpuResidentWeightBytes > 0 && facts.gpuResidentWeightBytes * 2 < physical
         else { return }
 
         let configData = try? Data(contentsOf: modelDirectory.appendingPathComponent("config.json"))

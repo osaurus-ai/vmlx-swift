@@ -523,7 +523,9 @@ final class Ernie55Model: Module, LLMModel, ModalityBearing, SafetensorsLoadKeyE
     var cacheComputationIdentity: String? { "ernie55-hca-mla-dsa-v5" }
     var supportsWholeForwardCompilation: Bool { false }
     var maximumSupportedDecodeBatchSize: Int? { 1 }
-    var recommendedPrefillStepSize: Int? { 2048 }
+    var recommendedPrefillStepSize: Int? {
+        HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+    }
     var requiresResidentSafetensorsWeights: Bool { true }
 
     init(_ args: Ernie55Configuration, routed: [Int: any Ernie55RoutedExperts], excluded: Set<String>) {
@@ -556,7 +558,8 @@ final class Ernie55Model: Module, LLMModel, ModalityBearing, SafetensorsLoadKeyE
             // Default GenerateParameters.prefillStepSize is 512; promote default/unspecified to
             // ERNIE's 2048-token chunk (exact multiple of HCA ratio 128) so 512-expert NAX tiles
             // stay well-populated without misaligning HCA compressor windows.
-            let stepSize = (windowSize == nil || windowSize == 512) ? 2048 : max(windowSize!, 1)
+            let defaultStep = HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+            let stepSize = (windowSize == nil || windowSize == 512) ? defaultStep : max(windowSize!, 1)
             var flatTokens = input.text.tokens.reshaped([-1])
             let totalTokens = flatTokens.size
             guard totalTokens > 0 else { return .tokens(input.text) }
@@ -568,6 +571,7 @@ final class Ernie55Model: Module, LLMModel, ModalityBearing, SafetensorsLoadKeyE
                 _ = model(chunkTokens, cache: cache)
                 MLX.eval(cache)
                 try error.check()
+                Memory.clearCache()
                 flatTokens = flatTokens[step...]
                 PrefillProgressReporter.reportCompletedUnits(totalTokens - flatTokens.size)
             }

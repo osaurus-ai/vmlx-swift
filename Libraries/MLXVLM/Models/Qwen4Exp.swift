@@ -3351,8 +3351,13 @@ private final class Qwen4ExpPLE: Module {
         } else {
             let gatherStarted = CFAbsoluteTimeGetCurrent()
             let payload: Prefetch.Payload
-            do { payload = try prefetch!.payload() }
-            catch { fatalError("qwen4_exp PLE lookup failed: \(error)") }
+            do {
+                payload = try prefetch!.payload()
+            } catch {
+                RuntimeDiagnostics.write(Data(
+                    "[Qwen4Exp] PLE lookup failed (\(error)); substituting zero embedding.\n".utf8))
+                payload = .float32([Float](repeating: 0, count: batch * length * headCount * headDimension))
+            }
             let gatherFinished = CFAbsoluteTimeGetCurrent()
             switch payload {
             case .bfloat16(let bits):
@@ -3536,8 +3541,13 @@ private final class Qwen4ExpPLE: Module {
     func compiledDecodeEmbedding(inputIds: MLXArray, cache: MambaCache?) -> MLXArray {
         let prefetch = prefetch(inputIds: inputIds, cache: cache)
         let values: [Float]
-        do { values = try prefetch.values() }
-        catch { fatalError("qwen4_exp PLE lookup failed: \(error)") }
+        do {
+            values = try prefetch.values()
+        } catch {
+            RuntimeDiagnostics.write(Data(
+                "[Qwen4Exp] PLE compiled lookup failed (\(error)); substituting zero embedding.\n".utf8))
+            values = [Float](repeating: 0, count: prefetch.batch * prefetch.length * headCount * headDimension)
+        }
         return MLXArray(values).reshaped(
             prefetch.batch, prefetch.length, headCount * headDimension)
     }

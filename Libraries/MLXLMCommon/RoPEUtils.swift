@@ -278,6 +278,9 @@ public class ProportionalRoPE: Module, OffsetLayer, ArrayOffsetLayer {
         freqs: MLXArray,
         applyRoPE: (MLXArray, Int, MLXArray) -> MLXArray
     ) -> MLXArray {
+        guard x.isValid, !x.shape.isEmpty else {
+            return x
+        }
         let actualDimensions = x.shape.last ?? dimensions
         let effectiveDimensions = min(dimensions, actualDimensions)
         let evenDimensions = effectiveDimensions - (effectiveDimensions % 2)
@@ -288,14 +291,11 @@ public class ProportionalRoPE: Module, OffsetLayer, ArrayOffsetLayer {
             return x
         }
 
-        precondition(!x.shape.isEmpty, "ProportionalRoPE requires a ranked input tensor, got shape \(x.shape)")
-
         func sliceLastAxis(_ array: MLXArray, from start: Int, to end: Int) -> MLXArray {
             let arrayRank = array.shape.count
-            precondition(arrayRank > 0, "ProportionalRoPE requires a ranked intermediate tensor, got shape \(array.shape)")
-            precondition(
-                start <= end,
-                "Invalid ProportionalRoPE last-axis slice \(start)..<\(end) for shape \(array.shape)")
+            guard array.isValid, arrayRank > 0, start <= end else {
+                return array
+            }
             var indices: [any MLXArrayIndex] = Array(repeating: MLXSlice(), count: arrayRank)
             indices[arrayRank - 1] = MLXSlice(start: Int32(start), end: Int32(end), stride: 1)
             return array[indices]

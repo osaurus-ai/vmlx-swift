@@ -43,17 +43,17 @@ public final class BatchCacheList: CacheList {
         self.slotCacheLists = slotCacheLists
         self.batchSize = slotCacheLists.count
 
-        // Determine number of sub-caches by checking the first CacheList.
-        // CacheList stores caches privately but we can probe via subscript.
-        // We try indices 0, 1, ... until we've covered all sub-caches.
-        // FalconH1 uses 2 (Mamba + KV), BaichuanM1 uses 2 (Mamba + KV).
+        let subCount = slotCacheLists[0].count
+        precondition(
+            slotCacheLists.allSatisfy { $0.count == subCount },
+            "BatchCacheList requires all slot CacheLists to have the same sub-cache count")
         var batched = [KVCache]()
-        for subIdx in 0 ..< 2 {  // CacheLists in practice have 2 sub-caches
+        for subIdx in 0 ..< subCount {
             let subCaches = slotCacheLists.map { $0[subIdx] }
 
-            if let _ = subCaches[0] as? ArraysCache {
+            if subCaches.allSatisfy({ $0 is ArraysCache }) {
                 // SSM sub-cache — merge as BatchArraysCache
-                let arrCaches = subCaches.map { $0 as! ArraysCache }
+                let arrCaches = subCaches.compactMap { $0 as? ArraysCache }
                 batched.append(BatchArraysCache(slotCaches: arrCaches))
             } else {
                 // KV sub-cache — merge as BatchKVCache

@@ -148,10 +148,20 @@ extension MLXFast {
             defer { mlx_vector_array_free(inputs) }
 
             var result = mlx_vector_array_new()
-            mlx_fast_metal_kernel_apply(&result, kernel, inputs, config, stream.ctx)
+            let rc = mlx_fast_metal_kernel_apply(&result, kernel, inputs, config, stream.ctx)
             defer { mlx_vector_array_free(result) }
 
-            return mlx_vector_array_values(result)
+            var values = mlx_vector_array_values(result)
+            if rc != 0 || values.count < outputNames.count {
+                // Cmlx already dispatched the underlying error through `mlx_error`.
+                // Pad to the declared output arity with invalid husks (matching single-output
+                // Cmlx ops) so `kernel(...)[0]` / `outs[1]` never trap with Index out of range
+                // before an enclosing `withError` scope can catch the MLXError.
+                while values.count < outputNames.count {
+                    values.append(.mlxNone)
+                }
+            }
+            return values
         }
     }
 

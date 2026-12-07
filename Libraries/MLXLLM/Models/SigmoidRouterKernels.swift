@@ -87,7 +87,7 @@ public enum SigmoidRouterKernels {
         let floats: [DType] = [.bfloat16, .float16, .float32]
         guard enabled, weight.ndim == 2, weight.dim(1) == d, d % 128 == 0,
             floats.contains(x.dtype), floats.contains(weight.dtype), rows >= 1, rows <= 64,
-            experts % 32 == 0, experts <= 1024, topK >= 1, topK <= 32, correctionBias.size == experts
+            experts % 32 == 0, experts <= 512, topK >= 1, topK <= 32, correctionBias.size == experts
         else { return nil }
         let flat = x.reshaped(rows, d)
         let logits = logitsKernel(

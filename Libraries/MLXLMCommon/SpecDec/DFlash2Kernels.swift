@@ -2448,12 +2448,12 @@ public enum DFlash2Kernels {
         presencePenalty: Float,
         repetitionPenalty: Float
     ) -> MLXArray {
-        let hasPresence = presencePenalty != 0 && presenceMask != nil
+        let hasPresence = presencePenalty != 0 && (presenceMask?.size ?? 0) >= logits.dim(-1)
         let hasRep = repetitionPenalty > 0 && repetitionPenalty != 1.0 && repWindowCapacity > 0
         guard hasPresence || hasRep, logits.ndim == 3, logits.dim(0) == 1 else { return logits }
         let w = logits.dim(1)
         let v = logits.dim(2)
-        guard w >= 1, w <= 32, parents.count == w, repWindowCapacity <= 256 else { return logits }
+        guard w >= 1, w <= 32, v >= 1, parents.count == w, repWindowCapacity <= 256 else { return logits }
 
         #if canImport(Metal)
         if Device.defaultDevice().deviceType == .gpu,
@@ -2591,13 +2591,13 @@ public enum DFlash2Kernels {
         presencePenalty: Float,
         repetitionPenalty: Float
     ) -> MLXArray {
-        let hasPresence = presencePenalty != 0 && presenceMask != nil
+        let hasPresence = presencePenalty != 0 && (presenceMask?.size ?? 0) >= logits.dim(-1)
         let hasRep = repetitionPenalty > 0 && repetitionPenalty != 1.0 && repWindowCapacity > 0
         guard hasPresence || hasRep, logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) == 1 else {
             return logits
         }
         let v = logits.dim(2)
-        guard extraCount >= 0, extraCount <= 32, repWindowCapacity <= 256 else { return logits }
+        guard v >= 1, extraCount >= 0, extraCount <= 32, repWindowCapacity <= 256 else { return logits }
 
         #if canImport(Metal)
         if Device.defaultDevice().deviceType == .gpu,

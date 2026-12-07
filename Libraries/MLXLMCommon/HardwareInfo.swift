@@ -64,6 +64,19 @@ public enum HardwareInfo {
         return raw == "1" || raw.lowercased() == "true"
     }
 
+    /// Scale a model's ideal large-host prefill chunk (`2048` / `4096`) down on
+    /// memory-constrained / lower-core-count Macs (`<= 36 GiB`) so single-chunk
+    /// transient activations and Metal command-buffer wall times stay well below
+    /// macOS Jetsam and IOGPU watchdog limits. Preserves `idealMax` unchanged on
+    /// `>= 48 GiB` M-Pro / M-Max / M-Ultra systems.
+    public static func hardwareBoundedPrefillStepSize(idealMax: Int) -> Int {
+        let gib = HostPhysicalMemory.bytes >> 30
+        if gib <= 16 { return Swift.min(idealMax, 256) }
+        if gib <= 24 { return Swift.min(idealMax, 512) }
+        if gib <= 36 { return Swift.min(idealMax, 1024) }
+        return idealMax
+    }
+
     /// Returns `true` if running on Apple Silicon hardware.
     private static var isAppleSilicon: Bool {
         #if os(macOS) && arch(arm64)

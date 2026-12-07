@@ -754,7 +754,9 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
     public var cacheComputationIdentity: String? { "hy4-flash-mla-indexpool-engram-v1" }
     public var supportsWholeForwardCompilation: Bool { false }
     public var maximumSupportedDecodeBatchSize: Int? { 1 }
-    public var recommendedPrefillStepSize: Int? { 2048 }
+    public var recommendedPrefillStepSize: Int? {
+        HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+    }
     public var requiresResidentSafetensorsWeights: Bool { true }
 
     init(

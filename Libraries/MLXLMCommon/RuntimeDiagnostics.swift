@@ -45,7 +45,7 @@ public enum RuntimeDiagnostics {
             }
         #else
             observerForTesting?(data)
-            FileHandle.standardError.write(data)
+            try? FileHandle.standardError.write(contentsOf: data)
         #endif
     }
 }

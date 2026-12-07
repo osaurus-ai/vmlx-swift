@@ -372,7 +372,7 @@ public final class RicursiveModelInner: Module {
         if Self.traceEnabled {
             let key = "rows=\(inputs.dim(-1)) caches=\(Set((cache ?? []).map { String(describing: type(of: $0)) }).sorted())"
             if Self.traced.insert(key).inserted {
-                FileHandle.standardError.write(Data("[ricursive] forward \(key)\n".utf8))
+                RuntimeDiagnostics.write(Data("[ricursive] forward \(key)\n".utf8))
             }
         }
         var h = embed(inputs)

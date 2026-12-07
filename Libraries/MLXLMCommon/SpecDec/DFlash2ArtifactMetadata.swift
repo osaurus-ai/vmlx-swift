@@ -84,7 +84,9 @@ public enum DFlash2ArtifactMetadata {
         do {
             let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
             let expected = try requiredShapes(configData: data)
-            let root = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return "Invalid config.json root"
+            }
             let quant = root["quantization"] as? [String: Any]
             var tensors: [String: (shape: [Int], dtype: String)] = [:]
             guard

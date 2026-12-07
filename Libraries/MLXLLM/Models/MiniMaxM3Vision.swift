@@ -595,16 +595,21 @@ enum MiniMaxM3VisionMath {
     /// sin / cos then flip bfloat16 roundings of ~0.4 % of the features); measured 2026-10-29: this kernel == Python on
     /// every frequency of axis dims 4 / 26 / 78.
     static let preciseKernel = MLXFast.metalKernel(
-        name: "vmlx_m3_vision_precise_pow", inputNames: ["base", "exponents"], outputNames: ["out"],
+        name: "vmlx_m3_vision_precise_pow", inputNames: ["base", "exponents", "count"], outputNames: ["out"],
         source: """
             uint i = thread_position_in_grid.x;
+            if (i >= count[0]) return;
             out[i] = metal::precise::pow(base[0], exponents[i]);
             """)
 
     static func precisePower(_ base: Float, _ exponents: MLXArray) -> MLXArray {
         let n = exponents.size
+        guard n > 0 else { return exponents.asType(.float32) }
+        let tg = Swift.min(256, n)
+        let gridX = ((n + tg - 1) / tg) * tg
         return preciseKernel(
-            [MLXArray([base]), exponents.asType(.float32)], grid: (n, 1, 1), threadGroup: (n, 1, 1),
+            [MLXArray([base]), exponents.asType(.float32), MLXArray([UInt32(n)])],
+            grid: (gridX, 1, 1), threadGroup: (tg, 1, 1),
             outputShapes: [[n]], outputDTypes: [.float32])[0]
     }
 

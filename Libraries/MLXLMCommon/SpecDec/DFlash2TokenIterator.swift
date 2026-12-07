@@ -1375,8 +1375,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             }
             return steps > 0
         }
-        if bs <= 1 || drafterDisabled {
-            // No speculation possible (budget or disabled drafter): pipeline as far as the budget allows.
+        let rotatingNearWrap = cache.contains { layer in
+            guard let rot = layer as? RotatingKVCache else { return false }
+            return rot.offset + bs >= rot.maxCacheSize
+        }
+        if bs <= 1 || drafterDisabled || rotatingNearWrap {
+            // No speculation possible (budget, disabled drafter, or a sliding
+            // RotatingKVCache that has reached/wrapped its window and cannot
+            // trim rejected speculative rows): pipeline as far as budget allows.
             return runAutoregressiveBurst(
                 steps: Swift.min(arBurstSteps ?? Self.maxAdaptiveARStretch, budget)) > 0
         }

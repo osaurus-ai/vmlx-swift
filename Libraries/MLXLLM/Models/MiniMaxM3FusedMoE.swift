@@ -45,6 +45,11 @@ final class MiniMaxM3FusedMoE: @unchecked Sendable {
     private var compiledSwiGLU: [String: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 
     func swiglu(up: MLXArray, gate: MLXArray, alpha: Float, limit: Float) -> MLXArray {
+        if !HardwareInfo.isCompiledDecodeSupported || CompiledDecodeTrace.isActive {
+            let glu = minimum(gate, limit)
+            let lin = clip(up, min: -limit, max: limit)
+            return (glu * sigmoid(alpha * glu)) * (lin + 1)
+        }
         let key = "\(alpha.bitPattern)/\(limit.bitPattern)"
         let f: @Sendable ([MLXArray]) -> [MLXArray]
         if let cached = lock.withLock({ compiledSwiGLU[key] }) {

@@ -161,7 +161,15 @@ public final class CompilableRotatingKVCache: RotatingKVCache, @unchecked Sendab
     public override func update(
         keys newKeys: MLXArray, values newValues: MLXArray
     ) -> (MLXArray, MLXArray) {
+        guard newKeys.isValid, newValues.isValid,
+            newKeys.ndim == 4, newValues.ndim == 4
+        else {
+            return (keys ?? newKeys, values ?? newValues)
+        }
         let nTokens = newKeys.dim(2)
+        guard nTokens > 0 else {
+            return (keys ?? newKeys, values ?? newValues)
+        }
 
         // Lazy-allocate the unified buffer if empty (first-call init).
         if keys == nil {
@@ -173,13 +181,54 @@ public final class CompilableRotatingKVCache: RotatingKVCache, @unchecked Sendab
             values = MLXArray.zeros([B, H, maxCacheSize, vD], dtype: newValues.dtype)
         }
 
+        // If a multi-token prefill/continuation arrives on an already-promoted
+        // cache outside a compile trace and exceeds `maxCacheSize` (or would
+        // cross the ring wrap boundary where `dynamicSliceUpdate` clamps
+        // instead of wrapping), fold it cleanly on the eager ring path and
+        // re-sync `idxArray` / `offsetArray`.
+        if !CompiledDecodeTrace.isActive && nTokens > 1 {
+            let curIdx = Int(idxArray.item(Int32.self))
+            let curOffset = Int(offsetArray.item(Int32.self))
+            if nTokens > maxCacheSize || curIdx + nTokens > maxCacheSize {
+                self.idx = curIdx
+                self.offset = curOffset
+                _ = super.update(keys: newKeys, values: newValues)
+                if let srcK = self.keys, let srcV = self.values, srcK.dim(2) != maxCacheSize {
+                    if srcK.dim(2) < maxCacheSize {
+                        let padLen = maxCacheSize - srcK.dim(2)
+                        let padK = MLXArray.zeros(
+                            [srcK.dim(0), srcK.dim(1), padLen, srcK.dim(3)], dtype: srcK.dtype)
+                        let padV = MLXArray.zeros(
+                            [srcV.dim(0), srcV.dim(1), padLen, srcV.dim(3)], dtype: srcV.dtype)
+                        self.keys = concatenated([srcK, padK], axis: 2)
+                        self.values = concatenated([srcV, padV], axis: 2)
+                    } else if let ordered = temporallyOrderedKV() {
+                        let tailStart = ordered.keys.dim(2) - (maxCacheSize - keep)
+                        self.keys = concatenated(
+                            [ordered.keys[.ellipsis, ..<keep, 0...],
+                             ordered.keys[.ellipsis, tailStart..., 0...]], axis: 2)
+                        self.values = concatenated(
+                            [ordered.values[.ellipsis, ..<keep, 0...],
+                             ordered.values[.ellipsis, tailStart..., 0...]], axis: 2)
+                        self.idx = keep
+                    }
+                }
+                if self.idx >= maxCacheSize { self.idx = keep }
+                self.idxArray._updateInternal(MLXArray([Int32(self.idx)]))
+                self.offsetArray._updateInternal(MLXArray([Int32(self.offset)]))
+                return (self.keys!, self.values!)
+            }
+        }
+
         // Write new tokens at idxArray position. For n=1 in a non-wrapping
         // scenario, this is a straight linear write. The trace handles
         // per-step advancement through `_updateInternal` + MLXArray math.
+        let alignedK = newKeys.dtype == keys!.dtype ? newKeys : newKeys.asType(keys!.dtype)
+        let alignedV = newValues.dtype == values!.dtype ? newValues : newValues.asType(values!.dtype)
         keys!._updateInternal(
-            dynamicSliceUpdate(keys!, update: newKeys, start: idxArray, axes: [2]))
+            dynamicSliceUpdate(keys!, update: alignedK, start: idxArray, axes: [2]))
         values!._updateInternal(
-            dynamicSliceUpdate(values!, update: newValues, start: idxArray, axes: [2]))
+            dynamicSliceUpdate(values!, update: alignedV, start: idxArray, axes: [2]))
 
         // Advance counters. Wrap arithmetic on idxArray:
         //   newIdx = advance < maxCacheSize ? advance : keep + (advance - keep) % (maxCacheSize - keep)

@@ -769,11 +769,13 @@ public class TurboQuantKVCache: BaseKVCache, @unchecked Sendable {
             arrays.append(ek.residualNorms)
             arrays.append(ek.vectorNorms)
             if let sink = ek.sinkData { arrays.append(sink) }
+            if let tail = ek.tailData { arrays.append(tail) }
         }
         if let ev = compressedValues {
             arrays.append(ev.indicesPacked)
             arrays.append(ev.vectorNorms)
             if let sink = ev.sinkData { arrays.append(sink) }
+            if let tail = ev.tailData { arrays.append(tail) }
         }
         if let uk = unifiedKeys { arrays.append(uk) }
         if let uv = unifiedValues { arrays.append(uv) }

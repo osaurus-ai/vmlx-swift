@@ -31,7 +31,7 @@ public func dynamicSlice(
     var result = mlx_array_new()
     var axesInt = axes.map { Int32($0) }
     var sizes = sliceSize.map { Int32($0) }
-    let rc = mlx_slice_dynamic(
+    _ = mlx_slice_dynamic(
         &result,
         src.ctx,
         start.ctx,
@@ -40,9 +40,9 @@ public func dynamicSlice(
         &sizes,
         sizes.count,
         stream.ctx)
-    if rc != 0 {
-        fatalError("[dynamicSlice] mlx_slice_dynamic failed with rc=\(rc)")
-    }
+    // On failure, Cmlx already records the exception via `mlx_error(...)` and
+    // leaves `result` as a null husk so enclosing `withError` scopes catch it
+    // cleanly without aborting the host process.
     return MLXArray(result)
 }
 
@@ -56,7 +56,7 @@ public func dynamicSliceUpdate(
 ) -> MLXArray {
     var result = mlx_array_new()
     var axesInt = axes.map { Int32($0) }
-    let rc = mlx_slice_update_dynamic(
+    _ = mlx_slice_update_dynamic(
         &result,
         src.ctx,
         update.ctx,
@@ -64,8 +64,5 @@ public func dynamicSliceUpdate(
         &axesInt,
         axesInt.count,
         stream.ctx)
-    if rc != 0 {
-        fatalError("[dynamicSliceUpdate] mlx_slice_update_dynamic failed with rc=\(rc)")
-    }
     return MLXArray(result)
 }

@@ -123,8 +123,9 @@ public enum DFlash2ProposalHeadCache {
     }
 
     public static func resolve(for target: AnyObject, activationDType: DType = .bfloat16) -> QuantizedLinear? {
+        let physical = HostPhysicalMemory.bytes
         guard isEnabled,
-            ProcessInfo.processInfo.physicalMemory >= 32 * 1024 * 1024 * 1024,
+            physical >= 32 * 1024 * 1024 * 1024,
             let module = target as? Module
         else { return nil }
 
@@ -144,7 +145,7 @@ public enum DFlash2ProposalHeadCache {
         for (_, arr) in module.parameters().flattened() {
             totalBytes += arr.nbytes
         }
-        guard UInt64(totalBytes) * 2 < ProcessInfo.processInfo.physicalMemory,
+        guard UInt64(totalBytes) * 2 < physical,
             let src = findQuantizedHead(in: module)
         else {
             lock.lock()
@@ -159,12 +160,44 @@ public enum DFlash2ProposalHeadCache {
         let w = (src as? LaneQuantizedLinear).map {
             $0.laneTiled ? LaneQMM.untileWeight($0.weight, bits: $0.bits, group: $0.groupSize) : $0.weight
         } ?? src.weight
-        let dense = dequantized(
-            w, scales: src.scales, biases: src.biases,
-            groupSize: src.groupSize, bits: src.bits, mode: src.mode, dtype: targetScaleDType)
+        // Dequantize + re-quantize in 16,384-row slices (~168 MB scratch instead of a
+        // full-vocab 2.54 GB BF16 spike) while producing bit-identical per-row Q4 groups.
+        let vocab = w.dim(0)
+        let chunkRows = 16_384
+        var wChunks: [MLXArray] = []
+        var sChunks: [MLXArray] = []
+        var bChunks: [MLXArray] = []
+        for r0 in stride(from: 0, to: vocab, by: chunkRows) {
+            let r1 = Swift.min(r0 + chunkRows, vocab)
+            let wSlice = w[r0 ..< r1]
+            let sSlice = src.scales[r0 ..< r1]
+            let bSlice = src.biases.map { $0[r0 ..< r1] }
+            let denseChunk = dequantized(
+                wSlice, scales: sSlice, biases: bSlice,
+                groupSize: src.groupSize, bits: src.bits, mode: src.mode, dtype: targetScaleDType)
+            let (qw, qs, qb) = MLX.quantized(
+                denseChunk, groupSize: src.groupSize, bits: 4, mode: .affine)
+            if let qb {
+                eval(qw, qs, qb)
+                bChunks.append(qb)
+            } else {
+                eval(qw, qs)
+            }
+            wChunks.append(qw)
+            sChunks.append(qs)
+        }
+        let fullQW = wChunks.count == 1 ? wChunks[0] : concatenated(wChunks, axis: 0)
+        let fullQS = sChunks.count == 1 ? sChunks[0] : concatenated(sChunks, axis: 0)
+        let fullQB: MLXArray? = bChunks.isEmpty
+            ? nil : (bChunks.count == 1 ? bChunks[0] : concatenated(bChunks, axis: 0))
         let built = QuantizedLinear(
-            weight: dense, bias: nil, groupSize: src.groupSize, bits: 4, mode: .affine)
+            weight: fullQW, bias: nil, scales: fullQS, biases: fullQB,
+            groupSize: src.groupSize, bits: 4, mode: .affine)
+        built.freeze()
         eval(built.weight, built.scales, built.biases ?? built.scales)
+        wChunks.removeAll()
+        sChunks.removeAll()
+        bChunks.removeAll()
         Memory.clearCache()
 
         lock.lock()

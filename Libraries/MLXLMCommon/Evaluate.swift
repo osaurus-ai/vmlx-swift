@@ -2989,7 +2989,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
         guard remaining >= 4, !decoder.stopTokenIDs.contains(seed) else { return nil }
         decoder.prepare(keys: cache.first?.offset ?? 0)
-        if decoder.wantsAR {
+        if decoder.wantsAR(cache: cache) {
             // This call's ordinary step is the stretch's first. Never past the budget's end: the
             // stretch must close (and be timed) inside this request.
             let steps = Swift.max(1, Swift.min(unoARStretchLength, remaining - 1))
@@ -3599,6 +3599,16 @@ public struct TokenIterator: TokenIteratorProtocol {
     }
 
     mutating func convertToToken(logits: MLXArray) -> MLXArray {
+        guard logits.isValid, logits.ndim >= 2, logits.size > 0,
+            logits.dim(0) > 0, logits.dim(1) > 0, logits.dim(-1) > 0
+        else {
+            if self.generationFailure == nil {
+                self.generationFailure = GenerationFailure(
+                    stage: .decoding,
+                    cause: MLXErrorMonitor.lastMessage ?? "model forward produced an empty logits tensor")
+            }
+            return MLXArray(Int32(0))
+        }
         var logits = logits[0..., -1, 0...]
         // Diagnostic only (`VMLX_LOGITS_NAN_TRACE=1`): keep the raw model
         // row so the probe below reports what the model produced, before

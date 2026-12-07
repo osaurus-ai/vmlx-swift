@@ -8,7 +8,7 @@
 import Foundation
 import MLXLMCommon
 
-enum Qwen4ExpNGramTableError: Error, CustomStringConvertible {
+enum Qwen4ExpNGramTableError: Error, LocalizedError, CustomStringConvertible {
     case missingIndex(URL)
     case missingTensor(String)
     case missingBitSpec(Int)
@@ -20,6 +20,8 @@ enum Qwen4ExpNGramTableError: Error, CustomStringConvertible {
     case readFailed(URL, Int32)
     case truncatedHeader(URL)
     case malformedHeader(URL, String)
+
+    var errorDescription: String? { description }
 
     var description: String {
         switch self {
@@ -167,6 +169,7 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
                 fd, destination.advanced(by: completed), count - completed,
                 off_t(offset) + off_t(completed))
             #endif
+            if amount < 0 && errno == EINTR { continue }
             guard amount > 0 else {
                 throw Qwen4ExpNGramTableError.readFailed(
                     url, amount == 0 ? EIO : errno)
@@ -200,6 +203,7 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
                     off_t(range.lowerBound) + off_t(completed))
                 #endif
             }
+            if amount < 0 && errno == EINTR { continue }
             guard amount > 0 else {
                 throw Qwen4ExpNGramTableError.readFailed(
                     url, amount == 0 ? EIO : errno)

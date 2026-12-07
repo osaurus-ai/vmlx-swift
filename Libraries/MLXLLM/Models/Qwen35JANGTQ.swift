@@ -79,9 +79,16 @@ private func qwen35JANGTQCompiledRouter(numExperts: Int, k: Int, renorm: Bool)
     }
     // shapeless: false — output shape depends on k which is captured.
     // The graph is otherwise fixed for this (numExperts, k) tuple.
+    guard HardwareInfo.isCompiledDecodeSupported else {
+        _qwen35JANGTQRouterCache[key] = body
+        return body
+    }
     let compiled = compile(body)
-    _qwen35JANGTQRouterCache[key] = compiled
-    return compiled
+    let wrapped: ([MLXArray]) -> [MLXArray] = { args in
+        CompiledDecodeTrace.isActive ? body(args) : compiled(args)
+    }
+    _qwen35JANGTQRouterCache[key] = wrapped
+    return wrapped
 }
 
 

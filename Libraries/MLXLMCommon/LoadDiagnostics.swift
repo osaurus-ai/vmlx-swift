@@ -26,7 +26,7 @@ enum LoadDiagnostics {
             logger.info("\(String(decoding: data, as: UTF8.self), privacy: .public)")
         #else
             // Preserve the existing non-Darwin diagnostic behavior.
-            FileHandle.standardError.write(data)
+            try? FileHandle.standardError.write(contentsOf: data)
         #endif
     }
 }

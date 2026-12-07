@@ -1237,7 +1237,7 @@ private func restoreFromV2Arrays(
             // SLIDING-1 (2026-04-15): closes the central skip in
             // CacheCoordinator.swift that previously dropped Gemma4 SWA,
             // Mistral4-with-maxKVSize, MiMoV2Flash, BaichuanM1.
-            restoreRotatingLayer(comp, into: cache[i])
+            guard restoreRotatingLayer(comp, into: cache[i]) else { return 0 }
             if totalTokens == 0 {
                 totalTokens = comp.offset
             }
@@ -1309,7 +1309,7 @@ private func restoreFromV2Arrays(
                     if totalTokens == 0 { totalTokens = comp.offset }
 
                 case .rotating(let comp):
-                    restoreRotatingLayer(comp, into: list[subIndex])
+                    guard restoreRotatingLayer(comp, into: list[subIndex]) else { return 0 }
                     if totalTokens == 0 {
                         totalTokens = comp.offset
                     }
@@ -1673,11 +1673,23 @@ private func makeTurboQuantLayer(
 /// via `metaState = [keep, maxSize, step, offset, idx]` so generation
 /// continues at exactly the same idx pointer. Silently no-ops on type
 /// mismatch — caller falls back to re-prefill on this layer.
+@discardableResult
 private func restoreRotatingLayer(
     _ comp: TQDiskSerializer.RotatingLayerComponents,
     into layer: any KVCache
-) {
-    func apply(_ rot: RotatingKVCache) {
+) -> Bool {
+    func apply(_ rot: RotatingKVCache) -> Bool {
+        guard comp.keys.ndim == 4, comp.values.ndim == 4,
+            comp.keys.dim(0) == comp.values.dim(0),
+            comp.keys.dim(1) == comp.values.dim(1),
+            comp.keys.dim(2) == comp.values.dim(2),
+            comp.maxSize > 0, comp.maxSize == rot.maxCacheSize,
+            comp.step > 0,
+            comp.keep >= 0, comp.keep < comp.maxSize,
+            comp.offset > 0,
+            comp.idx >= 0, comp.idx <= comp.keys.dim(2),
+            comp.offset < comp.keys.dim(2) ? comp.idx == comp.offset : (comp.idx >= comp.keep || comp.idx == 0)
+        else { return false }
         // Isolate mutable wrappers; slices retain copy-on-write storage.
         rot.state = [comp.keys[0...], comp.values[0...]]
         rot.metaState = [
@@ -1687,30 +1699,28 @@ private func restoreRotatingLayer(
             String(comp.offset),
             String(comp.idx),
         ]
+        return true
     }
     if let rot = layer as? RotatingKVCache {
-        apply(rot)
-        return
+        return apply(rot)
     }
     // Composite cache that wraps a RotatingKVCache (e.g. DeepseekV4Cache).
     // Restores the inner rotating state; the wrapper's ephemeral buffer
     // state is cleared and will be repopulated on the next prefill.
     if let wrapper = layer as? RotatingKVCacheWrapper {
-        apply(wrapper.rotating)
-        return
+        return apply(wrapper.rotating)
     }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let rot = cacheList[i] as? RotatingKVCache {
-                apply(rot)
-                return
+                return apply(rot)
             }
             if let wrapper = cacheList[i] as? RotatingKVCacheWrapper {
-                apply(wrapper.rotating)
-                return
+                return apply(wrapper.rotating)
             }
         }
     }
+    return false
 }
 
 /// 2026-05-04 (DSV4 SWA/CSA/HSA correctness pass):
