@@ -35,6 +35,15 @@ public enum PrefillQMMNAX {
     public static let q8MultiRowMaxRows: Int =
         RuntimeEnvironment.value("VMLX_Q8_MULTIROW_MAX_ROWS").flatMap(Int.init) ?? 5
 
+    public static let q8SmallShapeMaxRows: Int =
+        RuntimeEnvironment.value("VMLX_Q8_SMALL_MAX_ROWS").flatMap(Int.init) ?? 5
+
+    public static let q8DualMaxRows: Int =
+        RuntimeEnvironment.value("VMLX_Q8_DUAL_MAX_ROWS").flatMap(Int.init) ?? 5
+
+    public static let q8GateUpMaxRows: Int =
+        RuntimeEnvironment.value("VMLX_Q8_GATEUP_MAX_ROWS").flatMap(Int.init) ?? 16
+
     public static let q8SingleRowEnabled: Bool =
         RuntimeEnvironment.value("VMLX_Q8_SINGLE_ROW_GEMV") == "1"
 
@@ -350,6 +359,115 @@ public enum PrefillQMMNAX {
                     }
                     act[(size_t)slots2[r] * N + (size_t)col] =
                         static_cast<T>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                  }
+                }
+              }
+              return;
+            }
+
+            if (cnt <= 8 && cnt > 4) {
+              float g_acc[2][8];
+              float u_acc[2][8];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 2; ++c) {
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 8; ++r) { g_acc[c][r] = 0.0f; u_acc[c][r] = 0.0f; }
+              }
+              const uint slots8[8] = {
+                sorted_slots[r0 + 0], sorted_slots[r0 + 1], sorted_slots[r0 + 2], sorted_slots[r0 + 3],
+                sorted_slots[r0 + 4],
+                (cnt >= 6) ? sorted_slots[r0 + 5] : sorted_slots[r0 + 4],
+                (cnt >= 7) ? sorted_slots[r0 + 6] : sorted_slots[r0 + 4],
+                (cnt >= 8) ? sorted_slots[r0 + 7] : sorted_slots[r0 + 4],
+              };
+              const uint rows8[8] = {
+                slots8[0] / uint(ROUTES), slots8[1] / uint(ROUTES), slots8[2] / uint(ROUTES), slots8[3] / uint(ROUTES),
+                slots8[4] / uint(ROUTES), slots8[5] / uint(ROUTES), slots8[6] / uint(ROUTES), slots8[7] / uint(ROUTES),
+              };
+              for (int ks = 0; ks < K_STEPS; ++ks) {
+                const int w2_idx = ks * 32 + int(lane);
+                const int k_base = w2_idx * 16;
+                const int g_idx = k_base / GS;
+                uint2 gw_c[2], uw_c[2];
+                float gs_c[2], gb_c[2], us_c[2], ub_c[2];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 2; ++c) {
+                  if (col0 + c < N) {
+                    const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+                    const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+                    gw_c[c] = gw2[w_off]; uw_c[c] = uw2[w_off];
+                    gs_c[c] = float(gs[s_off]); gb_c[c] = float(gb[s_off]);
+                    us_c[c] = float(us[s_off]); ub_c[c] = float(ub[s_off]);
+                  } else {
+                    gw_c[c] = uint2(0u); uw_c[c] = uint2(0u);
+                    gs_c[c] = 0.0f; gb_c[c] = 0.0f; us_c[c] = 0.0f; ub_c[c] = 0.0f;
+                  }
+                }
+                #pragma clang loop unroll(full)
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                  #pragma clang loop unroll(full)
+                  for (int grp = 0; grp < 2; ++grp) {
+                    tv4 xa[4], xb[4];
+                    float xsum[4];
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; ++r) {
+                      const device tv4* xp = (const device tv4*)(X + (size_t)rows8[grp * 4 + r] * K + (size_t)(k_base + half_idx * 8));
+                      xa[r] = xp[0]; xb[r] = xp[1];
+                      xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
+                              + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int c = 0; c < 2; ++c) {
+                      if (col0 + c < N) {
+                        const uint32_t gww = (half_idx == 0) ? gw_c[c].x : gw_c[c].y;
+                        const float gw0 = float((gww >>  0u) & 15u), gw1 = float((gww >>  4u) & 15u);
+                        const float gw2 = float((gww >>  8u) & 15u), gw3 = float((gww >> 12u) & 15u);
+                        const float gw4 = float((gww >> 16u) & 15u), gw5 = float((gww >> 20u) & 15u);
+                        const float gw6 = float((gww >> 24u) & 15u), gw7 = float((gww >> 28u) & 15u);
+                        #pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                          const float dot = fma(gw0, float(xa[r].x), fma(gw1, float(xa[r].y),
+                                            fma(gw2, float(xa[r].z), fma(gw3, float(xa[r].w),
+                                            fma(gw4, float(xb[r].x), fma(gw5, float(xb[r].y),
+                                            fma(gw6, float(xb[r].z), gw7 * float(xb[r].w))))))));
+                          g_acc[c][grp * 4 + r] = fma(gs_c[c], dot, fma(gb_c[c], xsum[r], g_acc[c][grp * 4 + r]));
+                        }
+                        const uint32_t uww = (half_idx == 0) ? uw_c[c].x : uw_c[c].y;
+                        const float uw0 = float((uww >>  0u) & 15u), uw1 = float((uww >>  4u) & 15u);
+                        const float uw2 = float((uww >>  8u) & 15u), uw3 = float((uww >> 12u) & 15u);
+                        const float uw4 = float((uww >> 16u) & 15u), uw5 = float((uww >> 20u) & 15u);
+                        const float uw6 = float((uww >> 24u) & 15u), uw7 = float((uww >> 28u) & 15u);
+                        #pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                          const float dot = fma(uw0, float(xa[r].x), fma(uw1, float(xa[r].y),
+                                            fma(uw2, float(xa[r].z), fma(uw3, float(xa[r].w),
+                                            fma(uw4, float(xb[r].x), fma(uw5, float(xb[r].y),
+                                            fma(uw6, float(xb[r].z), uw7 * float(xb[r].w))))))));
+                          u_acc[c][grp * 4 + r] = fma(us_c[c], dot, fma(ub_c[c], xsum[r], u_acc[c][grp * 4 + r]));
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 2; ++c) {
+                const int col = col0 + c;
+                if (col >= N) continue;
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 8; ++r) {
+                  if (r < cnt) {
+                    float gv = simd_sum(g_acc[c][r]);
+                    float uv = simd_sum(u_acc[c][r]);
+                    if (lane == 0u) {
+                      if (CLAMP) {
+                        const float L = lim[0];
+                        gv = metal::min(gv, L);
+                        uv = metal::clamp(uv, -L, L);
+                      }
+                      act[(size_t)slots8[r] * N + (size_t)col] =
+                          static_cast<T>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                    }
                   }
                 }
               }
@@ -1652,8 +1770,9 @@ public enum PrefillQMMNAX {
             """,
         ensureRowContiguous: true)
 
-    /// Zero-barrier fused `silu(gate(x)) * up(x)` 8-bit affine GEMV (`2 <= M <= 8`, M1-M5),
-    /// 4 SGs/TG x 1 col/SG = 4 cols/TG (zero register spills across 8 rows, zero `xsum`, zero `SBt`).
+    /// Zero-barrier fused `silu(gate(x)) * up(x)` 8-bit affine GEMV (`1 <= M <= 16`, M1-M5),
+    /// 4 SGs/TG x 1 col/SG = 4 cols/TG, `grid.y` row-tiled in 8-row strips (zero register spills,
+    /// full L2 weight reuse across strips, zero `xsum`, zero `SBt`).
     private static let q8MultiRowGateUpSwiGLUKernel = MLXFast.metalKernel(
         name: "vmlx_q8_multirow_guswiglu_v1",
         inputNames: ["X", "Wg", "Sg", "Bg", "Wu", "Su", "Bu"],
@@ -1663,7 +1782,12 @@ public enum PrefillQMMNAX {
             const ushort sg = simdgroup_index_in_threadgroup;
             const int col = int(threadgroup_position_in_grid.x) * 4 + int(sg);
             if (col >= N) return;
-            const int M = int(X_shape[0]);
+            const int m0 = int(threadgroup_position_in_grid.y) * 8;
+            const int totalM = int(X_shape[0]);
+            if (m0 >= totalM) return;
+            const int M = min(8, totalM - m0);
+            const device bfloat* Xb = X + (size_t)m0 * K;
+            device bfloat* Yb = Y + (size_t)m0 * N;
 
             constexpr int K_PACKED_2 = K / 8;
             constexpr int KSG = K / GS;
@@ -1679,7 +1803,7 @@ public enum PrefillQMMNAX {
                 const int w2_idx = ks * 32 + int(lane);
                 const int k_base = w2_idx * 8;
                 const int g_idx = k_base / GS;
-                const device bfloat4* xp0 = (const device bfloat4*)(X + (size_t)k_base);
+                const device bfloat4* xp0 = (const device bfloat4*)(Xb + (size_t)k_base);
                 const bfloat4 xa0 = xp0[0], xb0 = xp0[1];
                 const float x0 = float(xa0.x), x1 = float(xa0.y), x2 = float(xa0.z), x3 = float(xa0.w);
                 const float x4 = float(xb0.x), x5 = float(xb0.y), x6 = float(xb0.z), x7 = float(xb0.w);
@@ -1704,7 +1828,7 @@ public enum PrefillQMMNAX {
               const float gv = simd_sum(g_acc);
               const float uv = simd_sum(u_acc);
               if (lane == 0u) {
-                Y[(size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                Yb[(size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
               }
               return;
             }
@@ -1715,8 +1839,8 @@ public enum PrefillQMMNAX {
                 const int w2_idx = ks * 32 + int(lane);
                 const int k_base = w2_idx * 8;
                 const int g_idx = k_base / GS;
-                const device bfloat4* xp0 = (const device bfloat4*)(X + (size_t)k_base);
-                const device bfloat4* xp1 = (const device bfloat4*)(X + (size_t)K + (size_t)k_base);
+                const device bfloat4* xp0 = (const device bfloat4*)(Xb + (size_t)k_base);
+                const device bfloat4* xp1 = (const device bfloat4*)(Xb + (size_t)K + (size_t)k_base);
                 const bfloat4 xa0 = xp0[0], xb0 = xp0[1];
                 const bfloat4 xa1 = xp1[0], xb1 = xp1[1];
                 const float xs0 = (float(xa0.x) + float(xa0.y) + float(xa0.z) + float(xa0.w))
@@ -1755,8 +1879,8 @@ public enum PrefillQMMNAX {
               const float gv0 = simd_sum(g0), uv0 = simd_sum(u0);
               const float gv1 = simd_sum(g1), uv1 = simd_sum(u1);
               if (lane == 0u) {
-                Y[(size_t)col] = static_cast<bfloat>((gv0 / (1.0f + metal::fast::exp(-gv0))) * uv0);
-                Y[(size_t)N + (size_t)col] = static_cast<bfloat>((gv1 / (1.0f + metal::fast::exp(-gv1))) * uv1);
+                Yb[(size_t)col] = static_cast<bfloat>((gv0 / (1.0f + metal::fast::exp(-gv0))) * uv0);
+                Yb[(size_t)N + (size_t)col] = static_cast<bfloat>((gv1 / (1.0f + metal::fast::exp(-gv1))) * uv1);
               }
               return;
             }
@@ -1773,7 +1897,7 @@ public enum PrefillQMMNAX {
                 float xsum[4];
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(X + (size_t)r_ids[r] * K + (size_t)k_base);
+                  const device bfloat4* xp = (const device bfloat4*)(Xb + (size_t)r_ids[r] * K + (size_t)k_base);
                   xa[r] = xp[0]; xb[r] = xp[1];
                   xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
                           + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
@@ -1817,7 +1941,7 @@ public enum PrefillQMMNAX {
                   const float gv = simd_sum(g_acc[r]);
                   const float uv = simd_sum(u_acc[r]);
                   if (lane == 0u) {
-                    Y[(size_t)r * N + (size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                    Yb[(size_t)r * N + (size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
                   }
                 }
               }
@@ -1847,7 +1971,7 @@ public enum PrefillQMMNAX {
                 float xsum[4];
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(X + (size_t)r * K + (size_t)k_base);
+                  const device bfloat4* xp = (const device bfloat4*)(Xb + (size_t)r * K + (size_t)k_base);
                   xa[r] = xp[0]; xb[r] = xp[1];
                   xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
                           + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
@@ -1871,7 +1995,7 @@ public enum PrefillQMMNAX {
                 float xsum[4];
                 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                  const device bfloat4* xp = (const device bfloat4*)(X + (size_t)r_hi[r] * K + (size_t)k_base);
+                  const device bfloat4* xp = (const device bfloat4*)(Xb + (size_t)r_hi[r] * K + (size_t)k_base);
                   xa[r] = xp[0]; xb[r] = xp[1];
                   xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
                           + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
@@ -1897,7 +2021,7 @@ public enum PrefillQMMNAX {
                 const float gv = simd_sum(g_acc[r]);
                 const float uv = simd_sum(u_acc[r]);
                 if (lane == 0u) {
-                  Y[(size_t)r * N + (size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
+                  Yb[(size_t)r * N + (size_t)col] = static_cast<bfloat>((gv / (1.0f + metal::fast::exp(-gv))) * uv);
                 }
               }
             }
@@ -1911,7 +2035,7 @@ public enum PrefillQMMNAX {
         #if canImport(Metal)
         let minM = q8SingleRowEnabled ? 1 : 2
         guard isEnabled, q8MultiRowEnabled,
-            rows >= minM, rows <= Swift.min(8, q8MultiRowMaxRows),
+            rows >= minM,
             !CompiledDecodeTrace.isActive,
             Device.defaultDevice().deviceType == .gpu,
             let q = projection as? QuantizedLinear,
@@ -1923,7 +2047,12 @@ public enum PrefillQMMNAX {
             let b = q.biases, b.dtype == q.scales.dtype
         else { return false }
         let k = q.weight.dim(1) * 4
-        return k % 256 == 0
+        let n = q.weight.dim(0)
+        guard k % 256 == 0 else { return false }
+        let maxM = (k < 1024 || n <= 2048)
+            ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
+            : Swift.min(8, q8MultiRowMaxRows)
+        return rows <= maxM
         #else
         return false
         #endif
@@ -1948,7 +2077,10 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        guard m >= minM, m <= Swift.min(8, q8MultiRowMaxRows) else { return nil }
+        let maxM = (k < 1024 || n <= 2048)
+            ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
+            : Swift.min(8, q8MultiRowMaxRows)
+        guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 7) / 8) * 128
@@ -1995,7 +2127,8 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        guard m >= minM, m <= Swift.min(8, q8MultiRowMaxRows) else { return nil }
+        let maxM = Swift.min(8, Swift.max(q8MultiRowMaxRows, q8DualMaxRows))
+        guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let tiles = (n0 + 7) / 8 + (n1 + 7) / 8
@@ -2041,14 +2174,16 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        guard m >= minM, m <= Swift.min(8, q8MultiRowMaxRows) else { return nil }
+        let maxM = Swift.min(16, Swift.max(q8MultiRowMaxRows, q8GateUpMaxRows))
+        guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128
+        let gridY = (m + 7) / 8
         let y = q8MultiRowGateUpSwiGLUKernel(
             [x2, g.weight, g.scales, gB, u.weight, u.scales, uB],
             template: [("K", k), ("N", n), ("GS", g.groupSize)],
-            grid: (gridX, 1, 1),
+            grid: (gridX, gridY, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [.bfloat16])[0]
@@ -2301,8 +2436,15 @@ public enum PrefillQMMNAX {
             mode: .affine)
     }
 
-    public static let narrowLinearSplitEnabled =
-        ProcessInfo.processInfo.environment["VMLX_NARROW_LINEAR_SPLIT"] != "0"
+    /// On Metal 3 (M1-M4), splitting `16 <= rows <= 24`, `1 <= N <= 512` dense projections into
+    /// two halves avoids low-occupancy `BN = 64` tiled GEMM; on M5+ Metal 4 NAX, single-launch
+    /// NAX GEMM is ~1.7x faster (`router40` at R=16: 0.90 ms vs 1.54 ms).
+    public static var narrowLinearSplitEnabled: Bool {
+        if let v = RuntimeEnvironment.value("VMLX_NARROW_LINEAR_SPLIT") {
+            return v != "0"
+        }
+        return !LaneQMM.available()
+    }
 
     /// Evaluates dense `Linear` projections (`16 <= rows <= 24`, `1 <= N <= 512`, `K >= 1024`)
     /// by splitting into two `<= 12`-row halves so MLX stays on its full-occupancy split-K GEMV

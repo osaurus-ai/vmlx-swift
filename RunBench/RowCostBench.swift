@@ -34,9 +34,12 @@ func runRowCostBench(modelPath: String) async throws {
         LaneQMM.installForDFlash2Target(model)
     }
     if env["BENCH_PARTS"] == "1" {
-        for line in Qwen35DFlash2PartsProbe.run(
-            model: model, rowsList: rowsList, reps: Int(env["BENCH_PARTS_REPS"] ?? "15") ?? 15)
-        {
+        let lines = (model is Qwen4Exp)
+            ? Qwen4ExpPartsProbe.run(
+                model: model, rowsList: rowsList, reps: Int(env["BENCH_PARTS_REPS"] ?? "7") ?? 7)
+            : Qwen35DFlash2PartsProbe.run(
+                model: model, rowsList: rowsList, reps: Int(env["BENCH_PARTS_REPS"] ?? "15") ?? 15)
+        for line in lines {
             print(line)
         }
         return

@@ -1114,13 +1114,30 @@ internal enum Qwen4ExpHCMegakernel {
           const int col0 = tg * 4;
           const size_t base_row = (size_t)s * H + col0;
           float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          for (int k = int(lane) * 2; k < R; k += 64) {
-            const float a0 = act_f32[k];
-            const float a1 = act_f32[k + 1];
-            for (int r = 0; r < 4; ++r) {
-              const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
-              acc[r] = fma(a0, float(wv.x), acc[r]);
-              acc[r] = fma(a1, float(wv.y), acc[r]);
+          if (R % 128 == 0) {
+            for (int k = int(lane) * 4; k < R; k += 128) {
+              const float a0 = act_f32[k];
+              const float a1 = act_f32[k + 1];
+              const float a2 = act_f32[k + 2];
+              const float a3 = act_f32[k + 3];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                const bfloat4 wv = *(const device bfloat4*)(Wup + (base_row + r) * R + k);
+                acc[r] = fma(a0, float(wv.x), acc[r]);
+                acc[r] = fma(a1, float(wv.y), acc[r]);
+                acc[r] = fma(a2, float(wv.z), acc[r]);
+                acc[r] = fma(a3, float(wv.w), acc[r]);
+              }
+            }
+          } else {
+            for (int k = int(lane) * 2; k < R; k += 64) {
+              const float a0 = act_f32[k];
+              const float a1 = act_f32[k + 1];
+              for (int r = 0; r < 4; ++r) {
+                const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
+                acc[r] = fma(a0, float(wv.x), acc[r]);
+                acc[r] = fma(a1, float(wv.y), acc[r]);
+              }
             }
           }
           threadgroup float sh[HC][4];
@@ -1340,16 +1357,36 @@ internal enum Qwen4ExpHCMegakernel {
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RN; ++r) acc[m][r] = 0.0f;
           }
-          for (int k = int(lane) * 2; k < R; k += 64) {
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < RN; ++r) {
-              const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
-              const float w0 = float(wv.x), w1 = float(wv.y);
+          if (R % 128 == 0) {
+            for (int k = int(lane) * 4; k < R; k += 128) {
               _Pragma("clang loop unroll(full)")
-              for (int m = 0; m < BM; ++m) {
-                if (m < M) {
-                  acc[m][r] = fma(float(act_bf16[m * R + k]), w0, acc[m][r]);
-                  acc[m][r] = fma(float(act_bf16[m * R + k + 1]), w1, acc[m][r]);
+              for (int r = 0; r < RN; ++r) {
+                const bfloat4 wv = *(const device bfloat4*)(Wup + (base_row + r) * R + k);
+                const float w0 = float(wv.x), w1 = float(wv.y), w2 = float(wv.z), w3 = float(wv.w);
+                _Pragma("clang loop unroll(full)")
+                for (int m = 0; m < BM; ++m) {
+                  if (m < M) {
+                    const bfloat4 av = *(const threadgroup bfloat4*)(act_bf16 + m * R + k);
+                    acc[m][r] = fma(float(av.x), w0, acc[m][r]);
+                    acc[m][r] = fma(float(av.y), w1, acc[m][r]);
+                    acc[m][r] = fma(float(av.z), w2, acc[m][r]);
+                    acc[m][r] = fma(float(av.w), w3, acc[m][r]);
+                  }
+                }
+              }
+            }
+          } else {
+            for (int k = int(lane) * 2; k < R; k += 64) {
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RN; ++r) {
+                const bfloat2 wv = *(const device bfloat2*)(Wup + (base_row + r) * R + k);
+                const float w0 = float(wv.x), w1 = float(wv.y);
+                _Pragma("clang loop unroll(full)")
+                for (int m = 0; m < BM; ++m) {
+                  if (m < M) {
+                    acc[m][r] = fma(float(act_bf16[m * R + k]), w0, acc[m][r]);
+                    acc[m][r] = fma(float(act_bf16[m * R + k + 1]), w1, acc[m][r]);
+                  }
                 }
               }
             }
@@ -1736,19 +1773,21 @@ internal enum Qwen4ExpHCMegakernel {
           const int g_begin = (sg * KG) / SK;
           const int g_end = ((sg + 1) * KG) / SK;
 
-          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
           matmul2d<desc, execution_simdgroup> op;
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X, dextents<int32_t, 2>(W, M));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
               (device bfloat*)(is_inj ? Winj : Wdown), dextents<int32_t, 2>(W, curN));
 
-          float C[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          auto a0 = tA.slice(0, 0);
+          auto b0 = tB.slice(0, n0);
+          auto C = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+          #pragma clang loop unroll(full)
+          for (int i = 0; i < 8; i++) C[i] = 0.0f;
           for (int g = g_begin; g < g_end; g++) {
             auto a = tA.slice(g * 64, 0);
             auto b = tB.slice(g * 64, n0);
-            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-            op.run(a, b, P);
-            for (int i = 0; i < 8; i++) C[i] += P[i];
+            op.run(a, b, C);
           }
           threadgroup float part[(SK > 1 ? SK - 1 : 1) * 8 * 32];
           if (SK > 1) {
@@ -1855,19 +1894,21 @@ internal enum Qwen4ExpHCMegakernel {
           const int g_begin = (g_sg * KG) / total_sg;
           const int g_end = ((g_sg + 1) * KG) / total_sg;
 
-          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+          constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
           matmul2d<desc, execution_simdgroup> op;
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X, dextents<int32_t, 2>(W, M));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
               (device bfloat*)(is_inj ? Winj : Wdown), dextents<int32_t, 2>(W, curN));
 
-          float C[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          auto a0 = tA.slice(0, 0);
+          auto b0 = tB.slice(0, n0);
+          auto C = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+          #pragma clang loop unroll(full)
+          for (int i = 0; i < 8; i++) C[i] = 0.0f;
           for (int g = g_begin; g < g_end; g++) {
             auto a = tA.slice(g * 64, 0);
             auto b = tB.slice(g * 64, n0);
-            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-            op.run(a, b, P);
-            for (int i = 0; i < 8; i++) C[i] += P[i];
+            op.run(a, b, C);
           }
           threadgroup float part[(SK_SG > 1 ? SK_SG - 1 : 1) * 8 * 32];
           if (SK_SG > 1) {
@@ -1923,32 +1964,39 @@ internal enum Qwen4ExpHCMegakernel {
           const short fn = ((qid & 2) | (lane & 1)) * 4;
           const int col0 = tg * 32;
 
-          threadgroup bfloat act_sh[16 * R];
+          // Alias `act_sh` (16 * R * 2B = 8 KB at R=256) and `sh` (HC * 16 * 32 * 4B = 8 KB) via
+          // union so total TG SRAM stays 8 KB instead of 16 KB (2x concurrent TG residency/core).
+          threadgroup union {
+            bfloat act[16 * R];
+            float out_sh[HC * 16 * 32];
+          } tg_buf;
           const int total_act = M * R;
           for (int idx = int(tid); idx < total_act; idx += HC * 32) {
             float sum = 0.0f;
             for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
             const float v = sum * inv_hc;
-            act_sh[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+            tg_buf.act[idx] = static_cast<bfloat>(v / (1.0f + metal::fast::exp(-v)));
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
-          constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+          constexpr int KSTEP = (R % 64 == 0) ? 64 : 32;
+          constexpr auto desc = matmul2d_descriptor(16, 32, KSTEP, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
           matmul2d<desc, execution_simdgroup> op;
-          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(act_sh, dextents<int32_t, 2>(R, M));
+          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(tg_buf.act, dextents<int32_t, 2>(R, M));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
               (device bfloat*)Wup + (int64_t)(s * H + col0) * R, dextents<int32_t, 2>(R, 32));
 
-          float C[16];
+          auto a0 = tA.slice(0, 0);
+          auto b0 = tB.slice(0, 0);
+          auto C = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+          #pragma clang loop unroll(full)
           for (int i = 0; i < 16; ++i) C[i] = 0.0f;
-          for (int k0 = 0; k0 < R; k0 += 32) {
+          for (int k0 = 0; k0 < R; k0 += KSTEP) {
             auto a = tA.slice(k0, 0);
             auto b = tB.slice(k0, 0);
-            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-            op.run(a, b, P);
-            for (int i = 0; i < 16; ++i) C[i] += P[i];
+            op.run(a, b, C);
           }
-          threadgroup float sh[HC * 16 * 32];
+          threadgroup_barrier(mem_flags::mem_threadgroup);
           const int r_lim = need_hi ? 2 : 1;
           for (int r = 0; r < r_lim; r++) {
             const int m = fm + 8 * r;
@@ -1957,11 +2005,11 @@ internal enum Qwen4ExpHCMegakernel {
                 const int c = f * 16 + fn + j;
                 float v = 0.0f;
                 if (m < M) {
-                  const float sig = 1.0f / (1.0f + metal::exp(-C[f * 8 + r * 4 + j]));
+                  const float sig = 1.0f / (1.0f + metal::fast::exp(-C[f * 8 + r * 4 + j]));
                   const float nv = float(Norm[(size_t)m * (HC * H) + (size_t)s * H + col0 + c]);
                   v = sig * nv;
                 }
-                sh[(s * 16 + m) * 32 + c] = v;
+                tg_buf.out_sh[(s * 16 + m) * 32 + c] = v;
               }
             }
           }
@@ -1974,7 +2022,7 @@ internal enum Qwen4ExpHCMegakernel {
                   for (int j = 0; j < 4; j++) {
                     const int c = f * 16 + fn + j;
                     float sum = 0.0f;
-                    for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 32 + c];
+                    for (int st = 0; st < HC; st++) sum += tg_buf.out_sh[(st * 16 + m) * 32 + c];
                     Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
                   }
                 }
@@ -2006,55 +2054,63 @@ internal enum Qwen4ExpHCMegakernel {
           const short qid = lane >> 2;
           const short fm = (qid & 4) | ((lane >> 1) & 3);
           const short fn = ((qid & 2) | (lane & 1)) * 4;
+          const bool need_hi = (M > 8);
           const int col0 = tg * 16;
 
-          threadgroup bfloat act_sh[16 * R];
+          threadgroup union {
+            bfloat act[16 * R];
+            float out_sh[HC * 16 * 16];
+          } tg_buf;
           const int total_act = M * R;
           for (int idx = int(tid); idx < total_act; idx += HC * 32) {
             float sum = 0.0f;
             for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
             const float v = sum * inv_hc;
-            act_sh[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+            tg_buf.act[idx] = static_cast<bfloat>(v / (1.0f + metal::fast::exp(-v)));
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
 
-          constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+          constexpr int KSTEP = (R % 64 == 0) ? 64 : 32;
+          constexpr auto desc = matmul2d_descriptor(16, 16, KSTEP, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
           matmul2d<desc, execution_simdgroup> op;
-          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(act_sh, dextents<int32_t, 2>(R, M));
+          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(tg_buf.act, dextents<int32_t, 2>(R, M));
           tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
               (device bfloat*)Wup + (int64_t)(s * H + col0) * R, dextents<int32_t, 2>(R, 16));
 
-          float C[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-          for (int k0 = 0; k0 < R; k0 += 32) {
+          auto a0 = tA.slice(0, 0);
+          auto b0 = tB.slice(0, 0);
+          auto C = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+          #pragma clang loop unroll(full)
+          for (int i = 0; i < 8; i++) C[i] = 0.0f;
+          for (int k0 = 0; k0 < R; k0 += KSTEP) {
             auto a = tA.slice(k0, 0);
             auto b = tB.slice(k0, 0);
-            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-            op.run(a, b, P);
-            for (int i = 0; i < 8; i++) C[i] += P[i];
+            op.run(a, b, C);
           }
-          threadgroup float sh[HC * 16 * 16];
-          for (int r = 0; r < 2; r++) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          const int r_lim = need_hi ? 2 : 1;
+          for (int r = 0; r < r_lim; r++) {
             const int m = fm + 8 * r;
             for (int j = 0; j < 4; j++) {
               const int c = fn + j;
               float v = 0.0f;
               if (m < M) {
-                const float sig = 1.0f / (1.0f + metal::exp(-C[r * 4 + j]));
+                const float sig = 1.0f / (1.0f + metal::fast::exp(-C[r * 4 + j]));
                 const float nv = float(Norm[(size_t)m * (HC * H) + (size_t)s * H + col0 + c]);
                 v = sig * nv;
               }
-              sh[(s * 16 + m) * 16 + c] = v;
+              tg_buf.out_sh[(s * 16 + m) * 16 + c] = v;
             }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if (s == 0) {
-            for (int r = 0; r < 2; r++) {
+            for (int r = 0; r < r_lim; r++) {
               const int m = fm + 8 * r;
               if (m < M) {
                 for (int j = 0; j < 4; j++) {
                   const int c = fn + j;
                   float sum = 0.0f;
-                  for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 16 + c];
+                  for (int st = 0; st < HC; st++) sum += tg_buf.out_sh[(st * 16 + m) * 16 + c];
                   Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
                 }
               }
@@ -2113,7 +2169,7 @@ internal enum Qwen4ExpHCMegakernel {
         let mb = mBuf(m)
 
         if !LaneQMM.available() {
-            // Metal 3 (M1-M4) 2-launch BF16 megakernel: pure SIMD QMV at M=1, simdgroup_half8x8 MMA at M=2..16.
+            // Metal 3 (M1-M4) 2-launch BF16 megakernel: pure SIMD QMV at M=1..8, simdgroup_half8x8 MMA at M=9..16.
             guard r <= 512, (w / 64) >= 16 else { return nil }
             let skGrid = 4
             if m == 1, hcCount <= 4 {
@@ -2258,7 +2314,7 @@ internal enum Qwen4ExpHCMegakernel {
             let injPart = downOuts[1]
 
             let useWide32 = hiddenSize % 32 == 0 && hcCount <= 4
-                && RuntimeEnvironment.value("VMLX_QWEN4_HC_WIDE32") != "0"
+                && RuntimeEnvironment.value("VMLX_QWEN4_HC_WIDE32") == "1"
             let hTiles = useWide32 ? (hiddenSize / 32) : (hiddenSize / 16)
             let upTGs = combines ? (hTiles + 1) : hTiles
             let upK = kernel(
@@ -4497,14 +4553,14 @@ private final class Qwen4ExpAttention: Module {
             (type(of: $0) == QSAKVCache.self || type(of: $0) == KVCacheSimple.self)
                 && ($0.state.first?.dtype ?? x.dtype) == .bfloat16
         } ?? false
-        let allowMultiRowTree = ProcessInfo.processInfo.environment["VMLX_MULTIROW_ATTENTION"] != "0"
+        let allowMultiRowTree = RuntimeEnvironment.value("VMLX_MULTIROW_ATTENTION") != "0"
             && cacheKVIsBF16
             && B == 1 && S >= 2 && S <= 16 && x.dtype == .bfloat16
             && (headDim == 128 || headDim == 256)
             && text.kvHeads > 0 && text.attentionHeads % text.kvHeads == 0
             && (text.attentionHeads / text.kvHeads) * S <= 256
         let useChunkedSparsePrefill = Qwen4ExpQSA.sparsePrefillEnabled
-            && ProcessInfo.processInfo.environment["VMLX_MULTIROW_ATTENTION"] != "0"
+            && RuntimeEnvironment.value("VMLX_MULTIROW_ATTENTION") != "0"
             && cache != nil && cacheKVIsBF16
             && B == 1 && S > 16 && (past + S) >= Qwen4ExpQSA.sparsePrefillMinCtx
             && DFlash2TreeScope.current == nil
@@ -4543,22 +4599,31 @@ private final class Qwen4ExpAttention: Module {
         var query = qNorm(qg[0]).transposed(0, 2, 1, 3)
         let gate = qg[1].reshaped(B, S, -1)
         let rawKey: MLXArray
-        if let sharedXSum, let lane = kProj as? LaneQuantizedLinear,
-            let fast = lane.callWithSharedXSum(sharedXSum)
+        let rawValue: MLXArray
+        if sharedXSum == nil,
+            !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa"),
+            !CompiledDecodeTrace.isActive,
+            let (fk, fv) = LaneQMM.fusedDual(x, first: kProj, second: vProj)
         {
-            rawKey = fast
+            rawKey = fk
+            rawValue = fv
         } else {
-            rawKey = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(kProj, $0) }
+            if let sharedXSum, let lane = kProj as? LaneQuantizedLinear,
+                let fast = lane.callWithSharedXSum(sharedXSum)
+            {
+                rawKey = fast
+            } else {
+                rawKey = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(kProj, $0) }
+            }
+            if let sharedXSum, let lane = vProj as? LaneQuantizedLinear,
+                let fast = lane.callWithSharedXSum(sharedXSum)
+            {
+                rawValue = fast
+            } else {
+                rawValue = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(vProj, $0) }
+            }
         }
         var key = kNorm(rawKey.reshaped(B, S, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
-        let rawValue: MLXArray
-        if let sharedXSum, let lane = vProj as? LaneQuantizedLinear,
-            let fast = lane.callWithSharedXSum(sharedXSum)
-        {
-            rawValue = fast
-        } else {
-            rawValue = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(vProj, $0) }
-        }
         let value = rawValue.reshaped(B, S, text.kvHeads, headDim).transposed(0, 2, 1, 3)
         let captureLayer = Qwen4ExpRowExactCapture.currentLayer
         Qwen4ExpRowExactCapture.part(captureLayer, "attn.q_gate_raw", rawQueryGate)
@@ -4642,7 +4707,7 @@ private final class Qwen4ExpAttention: Module {
         // this segment (S=69 produced a bogus [69,138] mask).
         let attended: MLXArray
         if let treeScope, let cache {
-            let allowMultiRow = ProcessInfo.processInfo.environment["VMLX_MULTIROW_ATTENTION"] != "0"
+            let allowMultiRow = RuntimeEnvironment.value("VMLX_MULTIROW_ATTENTION") != "0"
             if case .packedSparseBlocks(
                 let activeBlocks, let activeVis, let tailVis, let activeCount,
                 let tailStart, let ratio, let tailLen)? = sparseSelection
@@ -7098,4 +7163,169 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
+}
+
+public enum Qwen4ExpPartsProbe {
+    public static func run(model: Any, rowsList: [Int], reps: Int) -> [String] {
+        guard let m = model as? Qwen4Exp else { return ["[PARTS] not a Qwen4Exp model"] }
+        return m.runPartsProbe(rowsList: rowsList, reps: reps)
+    }
+}
+
+extension Qwen4Exp {
+    func runPartsProbe(rowsList: [Int], reps: Int) -> [String] {
+        let m = self
+        let layers = m.textModel.layers
+        let text = m.textModel.config.base.textConfiguration
+        let hidden = text.hiddenSize
+        let hcCount = m.textModel.config.extras.hcCount
+        let fullW = hcCount * hidden
+        let gdnLayers = layers.filter { $0.isLinear }
+        let qsaLayers = layers.filter { !$0.isLinear }
+        var lines: [String] = []
+        func time(_ body: () -> [MLXArray]) -> Double {
+            var samples: [Double] = []
+            for rep in 0 ..< (reps + 2) {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                MLX.eval(body())
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                if rep >= 2 { samples.append(ms) }
+            }
+            samples.sort()
+            return samples[samples.count / 2]
+        }
+        for rows in rowsList {
+            let x = (MLXRandom.normal([1, rows, hidden]) * 0.05).asType(.bfloat16)
+            let hyper = (MLXRandom.normal([1, rows, fullW]) * 0.05).asType(.bfloat16)
+            let inj = (MLXRandom.normal([1, rows, hcCount]) * 0.05).asType(.bfloat16)
+            let plan = DFlash2TreePlan(tokens: Array(0 ..< rows), parents: Array(-1 ..< (rows - 1)))
+            let scope = DFlash2TreeScope(plan: plan)
+            let gdnCaches = gdnLayers.map { _ in MambaCache() }
+            let qsaCaches = qsaLayers.map { _ in QSAKVCache() }
+            // Seed realistic 504-tok QSA cache + GDN state
+            let seedX = (MLXRandom.normal([1, 256, hidden]) * 0.05).asType(.bfloat16)
+            for (l, c) in zip(gdnLayers, gdnCaches) {
+                _ = l.linearAttention!(seedX[0..., ..<8, 0...], cache: c, fuseQKNormalization: true)
+            }
+            for (l, c) in zip(qsaLayers, qsaCaches) {
+                _ = l.attention!(seedX, cache: c)
+            }
+            MLX.eval(x, hyper, inj)
+            MLX.eval(gdnCaches)
+            MLX.eval(qsaCaches)
+
+            var parts: [(String, Double)] = []
+            // 1. All 81 mHC mixers (real distinct weights across all 40 layers + final mixer, pre-normalized like real forward)
+            parts.append(("hc_mix81", time {
+                DFlash2TreeScope.with(scope) {
+                    var outs: [MLXArray] = []
+                    outs.reserveCapacity(layers.count * 2 + 1)
+                    for l in layers {
+                        let (a, _) = l.attentionResidual.mix(hyper, normalizedInput: hyper)
+                        let (b, _) = l.mlpResidual.mix(hyper, normalizedInput: hyper)
+                        outs.append(a)
+                        outs.append(b)
+                    }
+                    let (f, _) = m.textModel.mixer.mix(hyper, normalizedInput: hyper)
+                    outs.append(f)
+                    return outs
+                }
+            }))
+            // 2. All 80 mHC combineAndNormalize
+            parts.append(("hc_comb80", time {
+                var h = hyper
+                for l in layers {
+                    if let p = l.mlpResidual.combineAndNormalize(h, block: x, injection: inj) {
+                        h = p.residual
+                    }
+                    if let p = l.attentionResidual.combineAndNormalize(h, block: x, injection: inj) {
+                        h = p.residual
+                    }
+                }
+                return [h]
+            }))
+            // 3. All 30 GDN layers (tree forward)
+            parts.append(("gdn30", time {
+                DFlash2TreeScope.with(scope) {
+                    var h = x
+                    for (l, c) in zip(gdnLayers, gdnCaches) {
+                        h = l.linearAttention!(h, cache: c, fuseQKNormalization: true)
+                    }
+                    return [h]
+                }
+            }))
+            // 4. All 30 GDN QKV+Z+out projections only (no conv/recurrence/norm)
+            parts.append(("gdn30_proj", time {
+                DFlash2TreeScope.with(scope) {
+                    var acc = x
+                    for l in gdnLayers {
+                        let g = l.linearAttention!
+                        let (qkv, z) = LaneQMM.fusedDual(x, first: g.inProjQKV, second: g.inProjZ)
+                            ?? (qwen4ExpProjection(g.inProjQKV, x), qwen4ExpProjection(g.inProjZ, x))
+                        let o = qwen4ExpProjection(g.outProj, z)
+                        acc = acc + o * 0 + qkv[0..., 0..., ..<1] * 0
+                    }
+                    return [acc]
+                }
+            }))
+            // 5. All 10 QSA layers (tree forward at ctx=256)
+            parts.append(("qsa10", time {
+                DFlash2TreeScope.with(scope) {
+                    var h = x
+                    for (l, c) in zip(qsaLayers, qsaCaches) {
+                        let cc = c.copy()
+                        h = l.attention!(h, cache: cc)
+                    }
+                    return [h]
+                }
+            }))
+            // 6. All 40 MoE blocks (router + routed + shared)
+            parts.append(("moe40", time {
+                DFlash2TreeScope.with(scope) {
+                    var h = x
+                    for l in layers {
+                        h = l.mlp(h)
+                    }
+                    return [h]
+                }
+            }))
+            // 7. All 40 MoE shared experts ONLY (gate + up + swiglu + down)
+            parts.append(("shared40", time {
+                DFlash2TreeScope.with(scope) {
+                    var h = x
+                    for l in layers {
+                        let se = l.mlp.sharedExpert
+                        if let g = se.gateProj as? Linear, let u = se.upProj as? Linear,
+                            let act = LaneQMM.fusedGateUpSwiGLU(h, gate: g, up: u)
+                        {
+                            h = se.downProj(act)
+                        } else {
+                            h = se(h)
+                        }
+                    }
+                    return [h]
+                }
+            }))
+            // 8. All 40 MoE routers ONLY
+            parts.append(("router40", time {
+                DFlash2TreeScope.with(scope) {
+                    var out: [MLXArray] = []
+                    for l in layers {
+                        let (inds, _) = l.mlp.routerSelection(x)
+                        out.append(inds)
+                    }
+                    return out
+                }
+            }))
+            // 9. LM head (`248K x 2048` Q8)
+            parts.append(("lm_head", time {
+                [m.projectToLogits(x)]
+            }))
+            let sumParts = parts.filter { !["gdn30_proj", "shared40", "router40"].contains($0.0) }
+                .reduce(0.0) { $0 + $1.1 }
+            let formatted = parts.map { String(format: "%@=%.2f", $0.0, $0.1) }.joined(separator: " ")
+            lines.append(String(format: "[PARTS] rows=%d %@ | sum=%.2f", rows, formatted, sumParts))
+        }
+        return lines
+    }
 }

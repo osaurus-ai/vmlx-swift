@@ -1552,9 +1552,7 @@ public enum NativeMTPPhaseDiagnostics {
     private static let storage = Storage()
 
     public static var enabled: Bool {
-        let env = ProcessInfo.processInfo.environment
-        return env["VMLX_NATIVE_MTP_PHASE_DIAG"] == "1"
-            || env["VMLINUX_NATIVE_MTP_PHASE_DIAG"] == "1"
+        RuntimeEnvironment.value("VMLX_NATIVE_MTP_PHASE_DIAG") == "1"
     }
 
     public static func reset() {

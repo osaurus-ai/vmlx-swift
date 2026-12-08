@@ -220,8 +220,7 @@ public enum GPU {
         return Int(maxBytes)
     }
 
-    /// Get information about the GPU device and system settings
-    public static func deviceInfo() -> DeviceInfo {
+    private static let cachedDeviceInfo: DeviceInfo = {
         var mib = [CTL_HW, HW_MEMSIZE]
         var memSize: size_t = 0
         var length: size_t = MemoryLayout.size(ofValue: memSize)
@@ -244,5 +243,10 @@ public enum GPU {
                 architecture: "Unknown", maxBufferSize: 0, maxRecommendedWorkingSetSize: 0,
                 memorySize: memSize)
         }
+    }()
+
+    /// Get information about the GPU device and system settings
+    public static func deviceInfo() -> DeviceInfo {
+        cachedDeviceInfo
     }
 }

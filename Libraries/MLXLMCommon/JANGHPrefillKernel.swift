@@ -67,16 +67,20 @@ final class JANGHPrefillKernel {
     // Only immutable dense-bank owners opt in; routed/K2 callers retain their old tile.
     private let smallTileAdmission = JANGHDenseFastAdmission(enabled: true)
 
-    static var nativeBackend: Backend {
-        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
-            return .steel
-        }
+    private static let hardwareBackend: Backend = {
         #if os(macOS)
             guard #available(macOS 26.2, *) else { return .steel }
             return backend(forMetalArchitecture: GPU.deviceInfo().architecture)
         #else
             return .steel
         #endif
+    }()
+
+    static var nativeBackend: Backend {
+        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
+            return .steel
+        }
+        return hardwareBackend
     }
 
     static func backend(forMetalArchitecture architecture: String) -> Backend {
