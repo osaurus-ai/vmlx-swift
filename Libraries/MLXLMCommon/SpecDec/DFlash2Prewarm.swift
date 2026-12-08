@@ -94,7 +94,7 @@ public enum DFlash2Warmup {
         else { return nil }
 
         let resolvedDrafterPath = drafterDirectory.resolvingSymlinksInPath().path
-        let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] == "1"
+        let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] != "0"
         guard let drafter = try DFlash2DrafterResolver.shared.optionalDrafter(at: drafterDirectory)
         else { return nil }
 

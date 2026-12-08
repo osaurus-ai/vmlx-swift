@@ -380,4 +380,86 @@ struct Wave12DecodeRooflineKernelTests {
             }
         }
     }
+
+    @Test("Wave 15 row-tiled q8MultiRowGateUpSwiGLU matches reference across M=2..16, GS=64/128, and f16/bf16 scales")
+    func testWave15Q8MultiRowGateUpSwiGLURowTiledParity() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        try MLXMetalTestLock.withLock {
+            let k = 2048
+            let n = 512
+            for (ci, cfg) in [(64, DType.float16), (64, DType.bfloat16), (128, DType.float16)].enumerated() {
+                let (gs, scaleDType) = cfg
+                let gDense = (MLXRandom.normal([n, k], key: MLXRandom.key(UInt64(5100 + ci))) * 0.04).asType(scaleDType)
+                let uDense = (MLXRandom.normal([n, k], key: MLXRandom.key(UInt64(5200 + ci))) * 0.04).asType(scaleDType)
+                let qG = QuantizedLinear(Linear(weight: gDense), groupSize: gs, bits: 8, mode: .affine)
+                let qU = QuantizedLinear(Linear(weight: uDense), groupSize: gs, bits: 8, mode: .affine)
+                let wG = dequantized(qG.weight, scales: qG.scales, biases: qG.biases, groupSize: gs, bits: 8, mode: .affine).asType(.float32)
+                let wU = dequantized(qU.weight, scales: qU.scales, biases: qU.biases, groupSize: gs, bits: 8, mode: .affine).asType(.float32)
+
+                for m in [2, 4, 8, 9, 12, 16] {
+                    let x = (MLXRandom.normal([1, m, k], key: MLXRandom.key(UInt64(5300 + ci * 32 + m))) * 0.5).asType(.bfloat16)
+                    let got = try #require(PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: qG, up: qU))
+                    let xf = x.reshaped(m, k).asType(.float32)
+                    let refG = matmul(xf, wG.transposed())
+                    let refU = matmul(xf, wU.transposed())
+                    let ref = (silu(refG) * refU).asType(.bfloat16).reshaped(1, m, n)
+                    MLX.eval(got, ref)
+                    let maxDiff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                    #expect(got.dtype == .bfloat16)
+                    #expect(got.shape == [1, m, n])
+                    #expect(maxDiff < 0.08, "gs=\(gs) scale=\(scaleDType) m=\(m) maxDiff=\(maxDiff)")
+                }
+            }
+        }
+    }
+
+    @Test("Wave 15 directMoEDedupVerify single-pass cnt=5..8 hot-expert reuse matches eager SwitchGLU")
+    func testWave15DirectMoESkewedCnt5To8Parity() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        try MLXMetalTestLock.withLock {
+            let inputDim = 1024
+            let expertDim = 512
+            let numExperts = 8
+            let rows = 13
+            let routes = 2  // 26 slots -> expert 0: cnt=5, expert 1: cnt=6, expert 2: cnt=7, expert 3: cnt=8
+            let gDense = (MLXRandom.normal([numExperts, expertDim, inputDim], key: MLXRandom.key(6101)) * 0.08).asType(.float16)
+            let uDense = (MLXRandom.normal([numExperts, expertDim, inputDim], key: MLXRandom.key(6102)) * 0.08).asType(.float16)
+            let dDense = (MLXRandom.normal([numExperts, inputDim, expertDim], key: MLXRandom.key(6103)) * 0.08).asType(.float16)
+            let (gw, gs, gb) = quantized(gDense, groupSize: 64, bits: 4, mode: .affine)
+            let (uw, us, ub) = quantized(uDense, groupSize: 64, bits: 4, mode: .affine)
+            let (dw, ds, db) = quantized(dDense, groupSize: 64, bits: 4, mode: .affine)
+            let gate = QuantizedSwitchLinear(
+                inputDims: inputDim, outputDims: expertDim, numExperts: numExperts,
+                weight: gw, scales: gs, biases: gb, groupSize: 64, bits: 4, mode: .affine)
+            let up = QuantizedSwitchLinear(
+                inputDims: inputDim, outputDims: expertDim, numExperts: numExperts,
+                weight: uw, scales: us, biases: ub, groupSize: 64, bits: 4, mode: .affine)
+            let down = QuantizedSwitchLinear(
+                inputDims: expertDim, outputDims: inputDim, numExperts: numExperts,
+                weight: dw, scales: ds, biases: db, groupSize: 64, bits: 4, mode: .affine)
+
+            let rawInds: [UInt32] = [
+                0, 3,  0, 3,  0, 3,  0, 3,  0, 3,
+                1, 3,  1, 3,  1, 3,  1, 2,  1, 2,
+                1, 2,  2, 2,  2, 2,
+            ]
+            let inds = MLXArray(rawInds).reshaped(rows, routes)
+            let x = (MLXRandom.normal([1, rows, inputDim], key: MLXRandom.key(6104)) * 0.5).asType(.bfloat16)
+
+            let got = try #require(
+                PrefillQMMNAX.directMoEDedupVerify(
+                    x: x, indices: inds, gate: gate, up: up, down: down))
+            let xExp = MLX.expandedDimensions(x, axes: [-2, -3])
+            let inds3D = inds.reshaped(1, rows, routes)
+            let gRef = gate(xExp, inds3D, sortedIndices: false).asType(.float32)
+            let uRef = up(xExp, inds3D, sortedIndices: false).asType(.float32)
+            let actRef = (silu(gRef) * uRef).asType(.bfloat16)
+            let ref = down(actRef, inds3D, sortedIndices: false).reshaped(rows, routes, inputDim)
+            MLX.eval(got, ref)
+
+            let maxDiff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            #expect(got.shape == [rows, routes, inputDim])
+            #expect(maxDiff < 0.08, "cnt=5..8 maxDiff=\(maxDiff)")
+        }
+    }
 }
