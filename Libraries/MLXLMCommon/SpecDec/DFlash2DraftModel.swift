@@ -1300,6 +1300,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         cache: [KVCache],
         embedder: any TokenEmbedderModel,
         useActiveVocabSubset: Bool = false,
+        activeVocabSplit requestedSplit: (prefixCount: Int, suffixStart: Int)? = nil,
         contextPreprojected: Bool = false,
         logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil
     ) -> DFlash2LatticeArrays? {
@@ -1311,9 +1312,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         let applySoftcap = config.dflash.selectorSoftcapMode != "after_correction"
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
-        if useActiveVocabSubset,
-            !embedder.hasDedicatedDraftProposalHead,
-            let split = embedder.draftActiveVocabSplit,
+        let resolvedSplit = requestedSplit ?? (useActiveVocabSubset ? embedder.draftActiveVocabSplit : nil)
+        if let split = resolvedSplit,
             let subset = embedder.projectToDraftSubsetLogits(
                 hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
         {
@@ -1346,6 +1346,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         temperature: Float,
         logitsStart: Int = 1,
         useActiveVocabSubset: Bool = false,
+        activeVocabSplit requestedSplit: (prefixCount: Int, suffixStart: Int)? = nil,
         contextPreprojected: Bool = false,
         logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil
     ) -> DFlash2Proposal {
@@ -1354,6 +1355,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
                 inputs: inputs, targetHidden: targetHidden, cache: cache, embedder: embedder,
                 temperature: temperature, markovHead: markovHead,
                 useActiveVocabSubset: useActiveVocabSubset,
+                activeVocabSplit: requestedSplit,
                 contextPreprojected: contextPreprojected)
         }
         let hidden = hiddenStates(
@@ -1370,9 +1372,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         let applySoftcap = config.dflash.selectorSoftcapMode != "after_correction"
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
-        if useActiveVocabSubset,
-            !embedder.hasDedicatedDraftProposalHead,
-            let split = embedder.draftActiveVocabSplit,
+        let resolvedSplit = requestedSplit ?? (useActiveVocabSubset ? embedder.draftActiveVocabSplit : nil)
+        if let split = resolvedSplit,
             let subset = embedder.projectToDraftSubsetLogits(
                 hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
         {
@@ -1409,6 +1410,7 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         inputs: MLXArray, targetHidden: MLXArray, cache: [KVCache],
         embedder: any TokenEmbedderModel, temperature: Float, markovHead: DSparkMarkovHead,
         useActiveVocabSubset: Bool = false,
+        activeVocabSplit requestedSplit: (prefixCount: Int, suffixStart: Int)? = nil,
         contextPreprojected: Bool = false
     ) -> DFlash2Proposal {
         let draftCount = inputs.dim(1) - 1
@@ -1423,9 +1425,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         }
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
-        if useActiveVocabSubset,
-            !embedder.hasDedicatedDraftProposalHead,
-            let split = embedder.draftActiveVocabSplit,
+        let resolvedSplit = requestedSplit ?? (useActiveVocabSubset ? embedder.draftActiveVocabSplit : nil)
+        if let split = resolvedSplit,
             markovHead.supportsActiveVocabSlice(prefixCount: split.prefixCount, suffixStart: split.suffixStart),
             let subset = embedder.projectToDraftSubsetLogits(
                 hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)

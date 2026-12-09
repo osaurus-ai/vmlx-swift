@@ -69,6 +69,7 @@ func storeCapturedHybridBoundary(
     kvMode: KVQuantizationMode,
     kvGroupSize: Int,
     quantizedKVStart: Int,
+    isStableRoot: Bool = false,
     dflash2Context: DFlash2PrefixContext? = nil
 ) -> Bool {
     guard ProcessInfo.processInfo.environment["VMLX_STRIP_BOUNDARY_EARLY_SPILL"] != "0",
@@ -94,7 +95,8 @@ func storeCapturedHybridBoundary(
         kvMode: kvMode)
     coordinator.storeAfterGeneration(
         promptTokens: tokens, perLayerData: [], ssmStates: states, cache: diskCache,
-        mediaSalt: mediaSalt, chainId: chainId, isResumeBoundary: true,
+        mediaSalt: mediaSalt, chainId: chainId, isStableRoot: isStableRoot,
+        isResumeBoundary: !isStableRoot,
         dflash2Context: dflash2Context)
     return coordinator.hasValidatedDiskEntry(tokens: tokens, mediaSalt: mediaSalt)
 }
