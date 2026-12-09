@@ -251,6 +251,21 @@ struct FlashPersistentDiskContinuationTests {
         }
     }
 
+    /// Early submissions in one explicit AR step of the two-layer fixture. Since wave11 an AR-only step submits after
+    /// layer 0 and then after every `VMLX_QWEN4_EXP_AR_FLUSH_STRIDE`-th layer (4 by default), so the fixture submits
+    /// once. Nil when the stride is overridden; then the tests check only that the step submits.
+    private static var arEarlySubmissionsPerStep: Int? {
+        RuntimeEnvironment.value("VMLX_QWEN4_EXP_AR_FLUSH_STRIDE") == nil ? 1 : nil
+    }
+
+    private static func expectAREarlySubmissions(_ submitted: Int, sourceLocation: SourceLocation = #_sourceLocation) {
+        if let perStep = arEarlySubmissionsPerStep {
+            #expect(submitted == perStep, sourceLocation: sourceLocation)
+        } else {
+            #expect(submitted > 0, sourceLocation: sourceLocation)
+        }
+    }
+
     @Test("early submission preserves exact mixed-quant logits and GDN/QSA/PLE continuation state")
     func earlySubmissionConnectedState() throws {
         try MLXMetalTestLock.withLock {
@@ -273,8 +288,11 @@ struct FlashPersistentDiskContinuationTests {
                                 let before = model.earlySubmissionCount
                                 let logits = model(MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), cache: cache)
                                 MLX.eval(logits, cache)
-                                #expect(model.earlySubmissionCount - before ==
-                                    (enabled && ids.count == 1 ? model.config.base.textConfiguration.hiddenLayers : 0))
+                                if enabled && ids.count == 1 {
+                                    Self.expectAREarlySubmissions(model.earlySubmissionCount - before)
+                                } else {
+                                    #expect(model.earlySubmissionCount == before)
+                                }
                                 observedLogits.append(SubmissionTensor(logits))
                                 observedStates.append(cache.map(SubmissionCache.init))
                             }
@@ -367,7 +385,8 @@ struct FlashPersistentDiskContinuationTests {
                 let arCache = model.newCache(parameters: nil)
                 let ar = model.nativeAutoregressiveBackboneForward(input, cache: arCache)
                 MLX.eval(ar.logits, ar.hiddenStates, arCache)
-                #expect(model.earlySubmissionCount == model.config.base.textConfiguration.hiddenLayers)
+                #expect(model.config.base.textConfiguration.hiddenLayers == 2, "arEarlySubmissionsPerStep assumes two layers")
+                Self.expectAREarlySubmissions(model.earlySubmissionCount)
                 #expect(SubmissionTensor(ar.logits) == SubmissionTensor(seed.logits))
                 #expect(SubmissionTensor(ar.hiddenStates) == SubmissionTensor(seed.hiddenStates))
                 #expect(arCache.map(SubmissionCache.init) == seedCache.map(SubmissionCache.init))
@@ -396,14 +415,15 @@ struct FlashPersistentDiskContinuationTests {
                             let hcBefore = model.hcCombineNormCallCount
                             let output = model(MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), cache: cache)
                             MLX.eval(output, cache)
-                            // Two generated GDN layers, no prefill dispatch.
+                            // Two generated GDN layers. A single batch takes the fused norms for
+                            // every row count, the 29-token prefill as much as a decode step.
                             #expect(model.gdnQKNormCallCount - before ==
-                                (enabled && ids.count == 1 ? 2 : 0))
+                                (enabled ? 2 : 0))
                             // Three intra-layer pairs plus the next/final mixers. Preparing
                             // the next attention norm is forbidden across PLE.
                             let hcPairs = pleLayerIDs.contains(2) ? 5 : 6
                             #expect(model.hcCombineNormCallCount - hcBefore ==
-                                (hcEnabled && ids.count == 1 ? hcPairs : 0))
+                                (hcEnabled ? hcPairs : 0))
                             logits.append(SubmissionTensor(output))
                             states.append(cache.map(SubmissionCache.init))
                         }
@@ -441,30 +461,41 @@ struct FlashPersistentDiskContinuationTests {
         }
     }
 
-    @Test("GDN Q/K norm only runs in explicit AR, never seed, prepare or verify")
+    @Test("GDN Q/K and HC norms run on every single-batch route")
     func gdnQKNormNativeRouting() throws {
         try MLXMetalTestLock.withLock {
             try withFixture(routedBits: [2, 3, 4], gdnHeadDimension: 128,
                             distinctHCNorms: true) { model in
                 model.gdnQKNormEnabled = true
                 model.hcCombineNormEnabled = true
+                // The recording verify fuses them too, unless VMLX_QWEN4_MTP_FUSE_NORMS=0.
+                let verifyFuses = RuntimeEnvironment.value("VMLX_QWEN4_MTP_FUSE_NORMS") != "0"
+                let verifyGDN = verifyFuses ? 1 : 0
+                // One GDN layer and four HC combine pairs per fused forward.
                 let input = MLXArray([Int32(2)]).reshaped(1, 1)
                 let prepared = try model.prepare(
                     LMInput(tokens: input), cache: model.newCache(parameters: nil), windowSize: 1)
                 if case .logits(let output) = prepared { MLX.eval(output.logits) }
+                #expect(model.gdnQKNormCallCount == 1)
+                #expect(model.hcCombineNormCallCount == 4)
                 let seedCache = model.newCache(parameters: nil)
                 let seed = model.nativeBackboneForward(input, cache: seedCache)
                 MLX.eval(seed.logits, seed.hiddenStates, seedCache)
+                #expect(model.gdnQKNormCallCount == 2)
+                #expect(model.hcCombineNormCallCount == 8)
                 let verifyCache = model.newCache(parameters: nil)
                 let verify = model.nativeBackboneMTPVerifyForward(input, cache: verifyCache)
                 MLX.eval(verify.logits, verify.hiddenStates, verifyCache)
-                #expect(model.gdnQKNormCallCount == 0)
-                #expect(model.hcCombineNormCallCount == 0)
+                #expect(model.gdnQKNormCallCount == 2 + verifyGDN)
+                #expect(model.hcCombineNormCallCount == 8 + 4 * verifyGDN)
                 let arCache = model.newCache(parameters: nil)
                 let ar = model.nativeAutoregressiveBackboneForward(input, cache: arCache)
                 MLX.eval(ar.logits, ar.hiddenStates, arCache)
-                #expect(model.gdnQKNormCallCount == 1)
-                #expect(model.hcCombineNormCallCount == 4)
+                #expect(model.gdnQKNormCallCount == 3 + verifyGDN)
+                #expect(model.hcCombineNormCallCount == 12 + 4 * verifyGDN)
+                // Every route gives the same rows bit for bit, the verify fused or not.
+                #expect(SubmissionTensor(ar.logits) == SubmissionTensor(verify.logits))
+                #expect(SubmissionTensor(ar.hiddenStates) == SubmissionTensor(verify.hiddenStates))
                 #expect(SubmissionTensor(ar.logits) == SubmissionTensor(seed.logits))
                 #expect(SubmissionTensor(ar.hiddenStates) == SubmissionTensor(seed.hiddenStates))
                 #expect(arCache.map(SubmissionCache.init) == seedCache.map(SubmissionCache.init))
