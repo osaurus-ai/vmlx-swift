@@ -905,7 +905,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             for b in input.cacheStablePrefixTokenCounts where b > restoredCount && b < stripAt {
                 set.insert(b)
             }
-            if let preLastUser = input.cachePrefixTokenCounts
+            if let preFinalUser = input.cachePreFinalUserBoundary,
+               preFinalUser > restoredCount && preFinalUser < stripAt
+            {
+                set.insert(preFinalUser)
+            } else if let preLastUser = input.cachePrefixTokenCounts
                 .filter({ $0 > restoredCount && $0 < stripAt })
                 .max()
             {

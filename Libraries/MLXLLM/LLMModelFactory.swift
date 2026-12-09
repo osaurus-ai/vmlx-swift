@@ -1539,6 +1539,7 @@ struct LLMUserInputProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: additionalContext),
                 cachePrefixTokenCounts: cacheBoundaries.all,
                 cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+                cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary,
                 toolSchemas: input.tools)
         } catch TokenizerError.missingChatTemplate {
             print(
