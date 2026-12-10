@@ -2860,7 +2860,12 @@ public actor BatchEngine {
                 !inputForPrepare.hasMediaContent, !slot.originalInput.hasMediaContent,
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil,
-                !slot.cache.contains(where: { $0 is HybridPoolCache })
+                !slot.cache.contains(where: { $0 is HybridPoolCache }),
+                // A standalone rotating/SWA cache under a persisting coordinator keeps its own
+                // split (the disk seed below), which differs from the solo path's strip capture;
+                // these cuts would not match that either.
+                !(cacheCoordinator?.canPersistBoundaries == true
+                    && cacheHasStandaloneRotatingWindowState(slot.cache))
             else { return [] }
             let storage = cacheCoordinator.flatMap {
                 $0.canPersistBoundaries && slot.originalInput.cachePromptIntent != .auxiliary
@@ -2886,6 +2891,25 @@ public actor BatchEngine {
                 }
             ).map { $0 - processed }
         }()
+        // Records the recurrent state at a cut (an offset into `inputForPrepare`) as prefill
+        // crosses it, so the store rebuilds that boundary from trimmed KV plus this state, without
+        // a post-answer replay.
+        let cutCaptureCoordinator = cacheCoordinator.flatMap {
+            $0.isHybrid && $0.canPersistBoundaries
+                && slot.originalInput.cachePromptIntent != .auxiliary ? $0 : nil
+        }
+        let cutOrigin = slot.cachePromptTokenIds.count - inputForPrepare.text.tokens.size
+        func captureState(atCut cut: Int) {
+            guard let coordinator = cutCaptureCoordinator else { return }
+            let boundary = cutOrigin + cut
+            captureCleanSSMStateInline(
+                coordinator: coordinator,
+                liveCache: slot.cache,
+                promptTokenIds: slot.cachePromptTokenIds,
+                genPromptLen: slot.cachePromptTokenIds.count - boundary,
+                enableSSMReDerive: true,
+                mediaSalt: slot.cacheSalt(forBoundary: boundary))
+        }
 
         // Chunked prefill interleaving: when decode slots are already active and this
         // plain-text prompt has more than one chunk remaining, advance exactly one
@@ -2898,12 +2922,12 @@ public actor BatchEngine {
             slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil
         {
             let stepSize = max(1, slot.prefillStepSize)
-            // Whole windows only, each ending before the next cut: prepare chunks a segment in
-            // whole windows from its start, so a shorter chunk would be a cut the solo path never
-            // makes, and a chunk ending on a cut would skip that cut's capture.
+            // A whole window, or a shorter chunk ending exactly on the next cut: prepare chunks a
+            // segment in whole windows from its start and a segment ends on a cut, so these are the
+            // chunks the solo path runs. A chunk that ends on a cut captures its state.
             let nextCut = prefillCuts.first ?? remainingPromptUnits
-            if remainingPromptUnits > stepSize + 1, stepSize < nextCut {
-                let chunkLen = stepSize
+            if remainingPromptUnits > stepSize + 1 {
+                let chunkLen = min(stepSize, nextCut)
                 if let split = splitPrefillInput(inputForPrepare, at: chunkLen),
                     let head = split.head
                 {
@@ -2943,6 +2967,9 @@ public actor BatchEngine {
                         slot.pendingPrefillInput = nil
                         activeSlots[slotIndex] = slot
                         return
+                    }
+                    if chunkLen == prefillCuts.first {
+                        captureState(atCut: chunkLen)
                     }
                     Memory.clearCache()
                     slot.pendingPrefillInput = split.tail
@@ -3046,12 +3073,6 @@ public actor BatchEngine {
                     // and the stable seeds from trimmed KV plus that state, without a
                     // post-answer prompt replay.
                     if !prefillCuts.isEmpty {
-                        let fullLen = slot.cachePromptTokenIds.count
-                        let processed = fullLen - inputForPrepare.text.tokens.size
-                        let capture = cacheCoordinator.flatMap {
-                            $0.isHybrid && $0.canPersistBoundaries
-                                && slot.originalInput.cachePromptIntent != .auxiliary ? $0 : nil
-                        }
                         var remaining = inputForPrepare
                         var consumed = 0
                         for cut in prefillCuts {
@@ -3068,16 +3089,7 @@ public actor BatchEngine {
                             }
                             MLX.eval(slot.cache)
                             try error.check()
-                            if let capture {
-                                let boundary = processed + cut
-                                captureCleanSSMStateInline(
-                                    coordinator: capture,
-                                    liveCache: slot.cache,
-                                    promptTokenIds: slot.cachePromptTokenIds,
-                                    genPromptLen: fullLen - boundary,
-                                    enableSSMReDerive: true,
-                                    mediaSalt: slot.cacheSalt(forBoundary: boundary))
-                            }
+                            captureState(atCut: cut)
                             progressAccumulator.report(completedInPrepare: cut)
                             remaining = split.tail
                             consumed = cut
