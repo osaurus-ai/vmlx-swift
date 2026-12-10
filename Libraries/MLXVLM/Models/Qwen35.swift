@@ -615,7 +615,8 @@ enum Qwen4ExpCompiledMoE {
     /// Shared expert with f16 affine metadata against bf16 activations (Allosaurus 0.2: 4-bit, f16 scales). `sharedExpert`
     /// admits bf16 metadata only, so this expert ran as separate uncompiled launches in every decode step. The 1-row
     /// step uses plain 2-D products (MLX's 1-row kernels); a verify window ([1, rows, K], rows 2...8) uses one M = 1
-    /// product per row, the same per-row arithmetic, in one region.
+    /// product per row, the same per-row arithmetic, in one region: the quantized projections as [rows, 1, K] batches,
+    /// the dense 1-wide gate as one 2-D [1, K] product per row.
     static func sharedExpertRowsF16Metadata(
         _ x: MLXArray, gate: QuantizedLinear, up: QuantizedLinear, down: QuantizedLinear,
         gateBiases: MLXArray, upBiases: MLXArray, downBiases: MLXArray, sharedGateWeight: MLXArray
@@ -658,9 +659,23 @@ enum Qwen4ExpCompiledMoE {
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
-                let gateOutput = (rows == 1
-                    ? matmul(args[0].reshaped(1, k), args[10].transposed())
-                    : matmul(args[0].reshaped(rows, 1, k), args[10].transposed())).reshaped(outB, outS, -1)
+                let gateOutput: MLXArray
+                if rows == 1 {
+                    gateOutput = matmul(args[0].reshaped(1, k), args[10].transposed())
+                        .reshaped(outB, outS, -1)
+                } else if isBatchedDecode {
+                    gateOutput = matmul(args[0].reshaped(rows, 1, k), args[10].transposed())
+                        .reshaped(outB, outS, -1)
+                } else {
+                    // One [1, K] x [K, 1] product per row, the 1-row step's own call: a single [rows, 1, K]
+                    // product against the shared weight reduces in another order, and on Flash-Next one verify
+                    // row's gate logit then differed from the AR step's by one bfloat16 step.
+                    let flat = args[0].reshaped(rows, k)
+                    gateOutput = concatenated(
+                        (0 ..< rows).map { matmul(flat[$0 ..< ($0 + 1)], args[10].transposed()) },
+                        axis: 0
+                    ).reshaped(outB, outS, -1)
+                }
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
@@ -682,8 +697,9 @@ enum Qwen4ExpCompiledMoE {
         groupSize: Int, bits: Int, mode: QuantizationMode
     ) -> MLXArray? {
         // One row: the AR step. 2...8 rows: native-MTP verify only (Flash verification scope), each row
-        // taking the 1-row step's arithmetic — M = 1 products per row ([rows, 1, K] batches) inside the
-        // same compiled region, so the fused silu*up and sigmoid*shared epilogues round exactly like AR.
+        // taking the 1-row step's arithmetic — M = 1 products per row ([rows, 1, K] batches; the dense 1-wide
+        // gate as the AR step's own [1, 1, K] product per row) inside the same compiled region, so the fused
+        // silu*up and sigmoid*shared epilogues round exactly like AR.
         // Outside the scope a multi-row call keeps its previous (uncompiled) route.
         let isBatchedDecode = x.ndim == 3 && x.dim(0) >= 2 && x.dim(1) == 1 && (2 ... 16).contains(x.dim(0))
         let rows = isBatchedDecode ? x.dim(0) : (x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0)
@@ -731,8 +747,14 @@ enum Qwen4ExpCompiledMoE {
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
-                let gateOutput = matmul(args[0].reshaped(rows, 1, k), args[10].transposed())
-                    .reshaped(outB, outS, -1)
+                let gateOutput =
+                    isBatchedDecode
+                    ? matmul(args[0].reshaped(rows, 1, k), args[10].transposed())
+                        .reshaped(outB, outS, -1)
+                    : concatenated(
+                        (0 ..< rows).map {
+                            matmul(args[0][0..., $0 ..< ($0 + 1), 0...], args[10].transposed())
+                        }, axis: 1)
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
