@@ -21,24 +21,31 @@ struct Qwen4ExpRowExactVerifyTests {
     /// attention layer, routed + shared experts, mHC; quantized as the JANG_2L bundle (group 64, float16 scales and
     /// biases) with bfloat16 everything else.
     private func model() throws -> Qwen4Exp {
-        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(Self.config.utf8))
+        let config = try JSONDecoder().decode(
+            Qwen4ExpConfiguration.self, from: Data(Self.config.utf8))
         MLXRandom.seed(394)
         let model = Qwen4Exp(config)
         // The bundle's layout: GDN projections 6-bit, routed experts 2-bit, MTP 4-bit, everything else quantized
         // (attention, indexer, router, shared expert, lm_head, embedding) 8-bit; mHC weights and the shared-expert
         // gate stay bfloat16.
         quantize(model: model) { path, module -> (groupSize: Int, bits: Int)? in
-            guard module is Linear || module is SwitchLinear || module is Embedding else { return nil }
+            guard module is Linear || module is SwitchLinear || module is Embedding else {
+                return nil
+            }
             if let linear = module as? Linear, linear.weight.dim(-1) % 64 != 0 { return nil }
             let parts = Set(path.split(separator: ".").map(String.init))
-            if parts.contains("shared_expert_gate") || path.contains("hyper_connection") { return nil }
+            if parts.contains("shared_expert_gate") || path.contains("hyper_connection") {
+                return nil
+            }
             if parts.contains("linear_attn") { return (64, 6) }
             if parts.contains("switch_mlp") || parts.contains("experts") { return (64, 2) }
             if parts.contains("mtp") { return (64, 4) }
             return (64, 8)
         }
         let converted = model.parameters().flattened().map { key, value -> (String, MLXArray) in
-            if key.hasSuffix(".scales") || key.hasSuffix(".biases") { return (key, value.asType(.float16)) }
+            if key.hasSuffix(".scales") || key.hasSuffix(".biases") {
+                return (key, value.asType(.float16))
+            }
             return (key, value.dtype == .float32 ? value.asType(.bfloat16) : value)
         }
         model.update(parameters: ModuleParameters.unflattened(converted))
@@ -51,7 +58,8 @@ struct Qwen4ExpRowExactVerifyTests {
     @Test("verify rows equal AR steps bitwise", arguments: [(2, 20), (4, 20), (8, 20), (4, 40)])
     func verifyMatchesAutoregressive(width: Int, promptTokens: Int) throws {
         let model = try model()
-        let prompt = MLXArray((0 ..< promptTokens).map { Int32(($0 * 37 + 11) % 250) }).reshaped(1, -1)
+        let prompt = MLXArray((0 ..< promptTokens).map { Int32(($0 * 37 + 11) % 250) }).reshaped(
+            1, -1)
         let tokens = (0 ..< width).map { Int32(($0 * 53 + 3) % 250) }
 
         let base = model.newCache(parameters: GenerateParameters())
@@ -70,14 +78,48 @@ struct Qwen4ExpRowExactVerifyTests {
 
         let verifyCache = base.map { $0.copy() }
         let verified = NativeMTPVerifierStatePolicy.withVerifierMode("input_capture_staged") {
-            model.nativeBackboneMTPVerifyForward(MLXArray(tokens).reshaped(1, width), cache: verifyCache)
+            model.nativeBackboneMTPVerifyForward(
+                MLXArray(tokens).reshaped(1, width), cache: verifyCache)
         }
         let rows = verified.logits[0].asType(.float32)
         MLX.eval(rows)
 
         for (row, reference) in arRows.enumerated() {
             let diff = abs(rows[row] - reference).max().item(Float.self)
-            #expect(diff == 0, "width \(width) prompt \(promptTokens) row \(row): max |verify - AR| = \(diff)")
+            #expect(
+                diff == 0,
+                "width \(width) prompt \(promptTokens) row \(row): max |verify - AR| = \(diff)")
+        }
+    }
+
+    /// A verify window's later rows hold the head's drafts, which are often wrong. Row 0 sees only the committed
+    /// prefix and its own token, so whatever the drafts are (and whichever experts they route to), it must stay
+    /// the AR step's row.
+    @Test("verify row 0 does not depend on the drafts behind it", arguments: [2, 4, 8])
+    func firstRowIgnoresDrafts(width: Int) throws {
+        let model = try model()
+        let prompt = MLXArray((0 ..< 20).map { Int32(($0 * 37 + 11) % 250) }).reshaped(1, -1)
+        let token: Int32 = 3
+        let base = model.newCache(parameters: GenerateParameters())
+        MLX.eval(model.nativeBackboneForward(prompt, cache: base).logits)
+        MLX.eval(base)
+
+        let arCache = base.map { $0.copy() }
+        let reference = model.nativeAutoregressiveBackboneForward(
+            MLXArray([token]).reshaped(1, 1), cache: arCache
+        ).logits[0, -1].asType(.float32)
+        MLX.eval(reference)
+
+        for trial in 0 ..< 8 {
+            let drafts = (1 ..< width).map { Int32(($0 * 71 + trial * 29 + 5) % 250) }
+            let verifyCache = base.map { $0.copy() }
+            let verified = NativeMTPVerifierStatePolicy.withVerifierMode("input_capture_staged") {
+                model.nativeBackboneMTPVerifyForward(
+                    MLXArray([token] + drafts).reshaped(1, width), cache: verifyCache)
+            }
+            let row = verified.logits[0, 0].asType(.float32)
+            let diff = abs(row - reference).max().item(Float.self)
+            #expect(diff == 0, "width \(width) drafts \(drafts): max |row 0 - AR| = \(diff)")
         }
     }
 
