@@ -69,11 +69,24 @@ public enum WeightLoader {
     /// parsed config is returned alongside so the caller can apply
     /// per-layer quantization during module construction.
     public static func load(from directory: URL) throws -> LoadedWeights {
+        try load(from: directory, components: nil)
+    }
+
+    /// Load safetensors shards for a subset of components (or all components when `nil`).
+    /// Enables staged loading (e.g. loading `text_encoder` on demand and releasing it
+    /// before denoising so peak memory stays bounded).
+    public static func load(from directory: URL, components: Set<String>?) throws -> LoadedWeights {
         // Detect JANG first so the caller gets the config regardless of
         // the shard layout.
         let jang = try JangBridge.detect(at: directory)
 
-        let componentShardGroups = try enumerateShardGroups(in: directory)
+        let allGroups = try enumerateShardGroups(in: directory)
+        let componentShardGroups: [ShardGroup]
+        if let components {
+            componentShardGroups = allGroups.filter { components.contains($0.component) }
+        } else {
+            componentShardGroups = allGroups
+        }
         guard !componentShardGroups.isEmpty else {
             throw FluxError.weightsNotFound(directory)
         }

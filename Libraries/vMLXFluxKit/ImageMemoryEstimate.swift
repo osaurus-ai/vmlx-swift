@@ -48,6 +48,9 @@ public enum ImageMemoryEstimator {
             latentScale = 16; textRows = 1024; vaeChannels = 144
         case "ideogram":
             hidden = integer("hidden_size", 2048); latentScale = 16; textRows = 512; vaeChannels = 128
+        case "ideogram-4.6":
+            hidden = try attentionWidth(heads: 18, dimension: 256)
+            latentScale = 16; textRows = 512; vaeChannels = 128
         case "flux3-image-klein":
             // Flux3Transformer2DModel: 24 heads x 128 (checked by Flux3Bundle); the text
             // encoder pads prompts to multiples of 80, so 512 rows covers ordinary prompts.
@@ -86,7 +89,7 @@ public enum ImageMemoryEstimator {
         // weights. Ideogram peaks31.213/41.209/76.615GB at512/1024/2048
         // with26.880GB live weights. Legacy Qwen and Edit share the96-channel
         // decoder; measured1024 peaks45.405/46.675GB respectively.
-        case "ideogram", "qwen-image", "qwen-image-edit": decodeMaps = 24
+        case "ideogram", "ideogram-4.6", "qwen-image", "qwen-image-edit": decodeMaps = 24
         // Native Qwen2.1 fp32 decoder uses144 channels, not the96-channel
         // encoder. 512² measured14.37GB and1536² measured41.26GB on the4bit
         // bundle; this workspace model is within8% at both sizes.
