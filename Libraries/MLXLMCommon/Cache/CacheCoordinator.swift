@@ -152,6 +152,9 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// The SSM state companion cache for hybrid models.
     public let ssmStateCache: SSMStateCache
 
+    /// Native-MTP head rows of primed prompts, so a restored prompt primes the head as a cold prefill does.
+    public let nativeMTPHeadRows = NativeMTPHeadRowStore()
+
     /// Pure in-RAM exact-boundary store used when `enableDiskCache == false` and
     /// `residentEntryBytes > 0` (user toggled Keep Cache in RAM with SSD cache off).
     let memoryBoundaryStore: ExactBoundaryMemoryStore?
@@ -2433,6 +2436,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         // The disk tier's resident payloads are RAM copies of files that stay on the SSD.
         diskCache?.releaseResidentEntries()
         memoryBoundaryStore?.releaseAll()
+        nativeMTPHeadRows.removeAll()
     }
 
     /// Wait for disk stores still being written in the background (``DiskCache`` write-behind) to
