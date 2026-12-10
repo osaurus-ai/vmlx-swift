@@ -4,7 +4,9 @@
 // attention / GDN projections, float16 scales and biases, bfloat16 activations) no verify row matched, at any width,
 // in three places: the batched GDN output tail rounded to bfloat16 where the AR tail keeps quantizedMM's promoted
 // float32; verify applied RoPE through cos/sin tables where the AR step uses MLXFast.RoPE; and the AR step's fused
-// GDN conv + SiLU + Q/K-norm kernel rounds differently from the separate ops verify (and prefill) use.
+// GDN conv + SiLU + Q/K-norm kernel rounds differently from the separate ops verify (and prefill) use. A fourth place
+// showed only on rarer content (thinking on): the compiled shared expert took a verify window's 1-wide gate as one
+// product over the window, which reduces in another order than the AR step's one-row product.
 
 import Foundation
 import MLX
@@ -120,6 +122,63 @@ struct Qwen4ExpRowExactVerifyTests {
             let row = verified.logits[0, 0].asType(.float32)
             let diff = abs(row - reference).max().item(Float.self)
             #expect(diff == 0, "width \(width) drafts \(drafts): max |row 0 - AR| = \(diff)")
+        }
+    }
+
+    /// The compiled shared expert (`Qwen4ExpCompiledMoE`, both its float16- and its bfloat16-metadata region): each
+    /// row of a verify window must equal the region's one-row output, which is the AR step's. Each row here is
+    /// +2^14, a run of 2^-10 terms and -2^14, against an all-ones shared-expert gate: a float32 partial sum that
+    /// holds 2^14 drops the small terms, so the gate logit depends on the order of its reduction, and a product
+    /// that reduces in another order than the AR step's shows.
+    @Test(
+        "compiled shared expert: verify rows equal its one-row step bitwise",
+        arguments: [DType.float16, .bfloat16], [2, 4, 8])
+    func compiledSharedExpertRowsMatchOneRowStep(metadata: DType, rows: Int) throws {
+        let k = 2560  // Flash-Next's hidden size
+        let intermediate = 512
+        MLXRandom.seed(407)
+        func layer(_ outputs: Int, _ inputs: Int) -> QuantizedLinear {
+            let (weight, scales, biases) = MLX.quantized(
+                MLXRandom.normal([outputs, inputs]) * 0.02, groupSize: 64, bits: 8)
+            return QuantizedLinear(
+                weight: weight, scales: scales.asType(metadata), biases: biases?.asType(metadata),
+                groupSize: 64, bits: 8)
+        }
+        let gate = layer(intermediate, k)
+        let up = layer(intermediate, k)
+        let down = layer(k, intermediate)
+        let gateWeight = MLX.ones([1, k], dtype: .bfloat16)
+        func shared(_ x: MLXArray) -> MLXArray? {
+            metadata == .float16
+                ? Qwen4ExpCompiledMoE.sharedExpertRowsF16Metadata(
+                    x, gate: gate, up: up, down: down, gateBiases: gate.biases!,
+                    upBiases: up.biases!, downBiases: down.biases!, sharedGateWeight: gateWeight)
+                : Qwen4ExpCompiledMoE.sharedExpert(
+                    x, gateWeight: gate.weight, gateScales: gate.scales, gateBiases: gate.biases!,
+                    upWeight: up.weight, upScales: up.scales, upBiases: up.biases!,
+                    downWeight: down.weight, downScales: down.scales, downBiases: down.biases!,
+                    sharedGateWeight: gateWeight, groupSize: 64, bits: 8, mode: .affine)
+        }
+        for trial in 0 ..< 4 {
+            var values = [Float](repeating: 1.0 / 1024, count: rows * k)
+            for r in 0 ..< rows {
+                values[r * k + (r * 613 + trial * 97) % (k / 2)] = 16384
+                values[r * k + k / 2 + (r * 211 + trial * 59) % (k / 2)] = -16384
+            }
+            let window = MLXArray(values).reshaped(1, rows, k).asType(.bfloat16)
+            let verified = try #require(
+                FlashVerificationScope.withVerification(inputShape: [1, rows]) { shared(window) })
+            for r in 0 ..< rows {
+                let input = MLXArray(Array(values[(r * k) ..< ((r + 1) * k)])).reshaped(1, 1, k)
+                    .asType(.bfloat16)
+                let step = try #require(shared(input))
+                let diff = abs(verified[0, r].asType(.float32) - step[0, 0].asType(.float32))
+                    .max().item(Float.self)
+                #expect(
+                    diff == 0,
+                    "\(metadata) rows \(rows) trial \(trial) row \(r): max |verify - step| = \(diff)"
+                )
+            }
         }
     }
 
