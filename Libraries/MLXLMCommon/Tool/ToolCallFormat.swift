@@ -250,6 +250,9 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
     /// ERNIE 5.5 invoke blocks.
     case ernie55
 
+    /// Amazon Ergo control-token JSON tool envelope: `<ctrl3>{...}<ctrl4>`.
+    case ergo
+
     // MARK: - Factory Methods
 
     /// Whether this format wraps tool calls in literal control markers that
@@ -317,6 +320,8 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return Ernie55ToolCallParser()
         case .inkling:
             return InklingToolCallParser()
+        case .ergo:
+            return ErgoToolCallParser()
         }
     }
 
@@ -332,7 +337,7 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             // Feeding it to the shared processor both executes examples and
             // contaminates its buffer before the real content-channel call.
             return false
-        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling:
+        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling, .ergo:
             // These contracts place complete reasoning inside
             // <think>...</think> before any tool call. Tool-shaped examples or
             // malformed protocol text inside reasoning_content are therefore
@@ -386,6 +391,7 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         let compact = compactAlias(type)
 
         if type == "ernie5_5_moe" { return .ernie55 }
+        if type == "ergo" { return .ergo }
         if compact == "k2horizon" { return .k2Horizon }
 
         // Llama family (need secondary signal for Llama 3 vs 1/2).

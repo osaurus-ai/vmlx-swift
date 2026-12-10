@@ -429,6 +429,9 @@ public enum ParserResolution {
         if let chatTemplate, chatTemplate.contains("<mm:think>"), chatTemplate.contains("</mm:think>") {
             return (ReasoningParser.fromCapabilityName("minimax_m3"), .chatTemplate)
         }
+        if let chatTemplate, chatTemplate.contains("<ctrl1>"), chatTemplate.contains("<ctrl2>") {
+            return (ReasoningParser.fromCapabilityName("ergo"), .chatTemplate)
+        }
         // Template-native `<think>...</think>` envelope. This is the PRECISE
         // reasoning signal: a reasoning-tuned bundle (e.g. VibeThinker, a
         // qwen2-based thinker) carries the literal tag pair in its chat
@@ -465,6 +468,7 @@ public enum ParserResolution {
     public static func templateReasoningStampName(_ parser: ReasoningParser?) -> String {
         if parser?.preservesXMLFunctionPayloads == true { return "minicpm5" }
         if parser?.startTag == "<mm:think>" { return "minimax_m3" }
+        if parser?.startTag == "<ctrl1>" { return "ergo" }
         return "qwen3"
     }
 

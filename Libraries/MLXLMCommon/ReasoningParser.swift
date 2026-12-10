@@ -1403,6 +1403,9 @@ extension ReasoningParser {
         case "ernie5_5_moe", "ernie55":
             return ReasoningParser(
                 startTag: "<ernie:think>", endTag: "</ernie:think>", startInReasoning: true)
+        case "ergo":
+            return ReasoningParser(
+                startTag: "<ctrl1>", endTag: "<ctrl2>", startInReasoning: false)
         case "inkling", "inkling2", "inkling2_loop", "inkling_channels":
             // Channel-switched (see `drainInklingChannel`). The model opens every
             // turn itself; the template has no generation prompt.

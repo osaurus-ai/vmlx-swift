@@ -614,6 +614,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         return keys.nbytes / keys.dim(2) + values.nbytes / values.dim(2)
     }
 
+    /// Direct read-only view of the underlying padded `(keys, values)` storage buffers and valid token count
+    /// for zero-copy split-K Flash-Decoding kernels.
+    public var rawStorageBuffers: (keys: MLXArray, values: MLXArray, validLength: Int)? {
+        guard let keys, let values else { return nil }
+        return (keys, values, offset)
+    }
+
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let previous = self.offset
 
@@ -1075,6 +1082,78 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
     public override func innerState() -> [MLXArray] {
         [self.keys, self.values].compactMap { $0 }
+    }
+
+    /// Pre-verify temporal snapshot for speculative rollback when a multi-token verify will evict ring entries.
+    public struct TemporalRollbackSnapshot {
+        let keys: MLXArray
+        let values: MLXArray
+        let preOffset: Int
+    }
+
+    public func captureTemporalRollbackSnapshot(blockLength: Int) -> TemporalRollbackSnapshot? {
+        guard let keys, let values else { return nil }
+        if offset + blockLength <= maxCacheSize && keys.dim(2) <= maxCacheSize {
+            return nil
+        }
+        return TemporalRollbackSnapshot(
+            keys: temporalOrder(keys),
+            values: temporalOrder(values),
+            preOffset: offset
+        )
+    }
+
+    /// Restore a RotatingKVCache after a `total`-token verify step to keep `kept` tokens (preserving temporal order).
+    public func applyTemporalRollback(
+        snapshot: TemporalRollbackSnapshot?,
+        kept: Int,
+        total: Int
+    ) {
+        let drop = total - kept
+        guard drop > 0 else { return }
+        guard let snapshot else {
+            offset -= drop
+            idx -= drop
+            if let k = keys, let v = values {
+                self.keys = k[.ellipsis, ..<idx, 0...]
+                self.values = v[.ellipsis, ..<idx, 0...]
+            }
+            return
+        }
+        let kNew: MLXArray
+        let vNew: MLXArray
+        if kept > 0, let kCur = keys, let vCur = values {
+            let kKept: MLXArray
+            let vKept: MLXArray
+            if total == 1 {
+                let pos = max(0, idx - 1)
+                kKept = kCur[.ellipsis, pos ..< (pos + 1), 0...]
+                vKept = vCur[.ellipsis, pos ..< (pos + 1), 0...]
+            } else {
+                let n = kCur.dim(2)
+                let start = n - total
+                let end = start + kept
+                kKept = kCur[.ellipsis, start ..< end, 0...]
+                vKept = vCur[.ellipsis, start ..< end, 0...]
+            }
+            let kc = concatenated([snapshot.keys, kKept], axis: 2)
+            let vc = concatenated([snapshot.values, vKept], axis: 2)
+            if kc.dim(2) > maxCacheSize {
+                let s = kc.dim(2) - maxCacheSize
+                kNew = kc[.ellipsis, s..., 0...]
+                vNew = vc[.ellipsis, s..., 0...]
+            } else {
+                kNew = kc
+                vNew = vc
+            }
+        } else {
+            kNew = snapshot.keys
+            vNew = snapshot.values
+        }
+        self.keys = kNew
+        self.values = vNew
+        self.offset = snapshot.preOffset + kept
+        self.idx = kNew.dim(2)
     }
 
     private func trim(trimSize: Int, _ array: MLXArray, append: MLXArray? = nil) -> MLXArray {
