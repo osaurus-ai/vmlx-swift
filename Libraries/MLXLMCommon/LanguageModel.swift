@@ -118,6 +118,12 @@ public struct LMInput {
     /// require an architecture-native rederive when a cache cannot be trimmed.
     public let cacheStablePrefixTokenCounts: [Int]
 
+    /// Optional exact message-prefix boundary right before the final `user` turn when
+    /// substantial prior history exists above the stable prefix. Allows hybrid/speculative
+    /// iterators to preserve the pre-final-turn junction when the trailing user message carries
+    /// dynamic per-turn suffixes or gets edited.
+    public let cachePreFinalUserBoundary: Int?
+
     /// Typed cache-persistence contract for this prepared prompt.
     public let cachePromptIntent: CachePromptIntent
 
@@ -239,6 +245,7 @@ public struct LMInput {
         cacheScopeSalt: String? = nil,
         cachePrefixTokenCounts: [Int] = [],
         cacheStablePrefixTokenCounts: [Int] = [],
+        cachePreFinalUserBoundary: Int? = nil,
         cachePromptIntent: CachePromptIntent = .generation,
         cacheRestorePolicy: CacheRestorePolicy = .standard,
         toolSchemas: [ToolSpec]? = nil,
@@ -249,6 +256,7 @@ public struct LMInput {
             cacheScopeSalt: cacheScopeSalt,
             cachePrefixTokenCounts: cachePrefixTokenCounts,
             cacheStablePrefixTokenCounts: cacheStablePrefixTokenCounts,
+            cachePreFinalUserBoundary: cachePreFinalUserBoundary,
             cachePromptIntent: cachePromptIntent,
             cacheRestorePolicy: cacheRestorePolicy,
             toolSchemas: toolSchemas,
@@ -263,6 +271,7 @@ public struct LMInput {
         cacheScopeSalt: String? = nil,
         cachePrefixTokenCounts: [Int] = [],
         cacheStablePrefixTokenCounts: [Int] = [],
+        cachePreFinalUserBoundary: Int? = nil,
         cachePromptIntent: CachePromptIntent = .generation,
         cacheRestorePolicy: CacheRestorePolicy = .standard,
         toolSchemas: [ToolSpec]? = nil,
@@ -276,6 +285,7 @@ public struct LMInput {
         self.cacheScopeSalt = cacheScopeSalt
         self.cachePrefixTokenCounts = cachePrefixTokenCounts
         self.cacheStablePrefixTokenCounts = cacheStablePrefixTokenCounts
+        self.cachePreFinalUserBoundary = cachePreFinalUserBoundary
         self.cachePromptIntent = cachePromptIntent
         self.cacheRestorePolicy = cacheRestorePolicy
         self.toolSchemas = toolSchemas
@@ -292,6 +302,7 @@ public struct LMInput {
             cacheScopeSalt: cacheScopeSalt,
             cachePrefixTokenCounts: cachePrefixTokenCounts,
             cacheStablePrefixTokenCounts: cacheStablePrefixTokenCounts,
+            cachePreFinalUserBoundary: cachePreFinalUserBoundary,
             cachePromptIntent: cachePromptIntent,
             cacheRestorePolicy: cacheRestorePolicy,
             toolSchemas: schemas,
@@ -309,6 +320,7 @@ public struct LMInput {
             cacheScopeSalt: cacheScopeSalt,
             cachePrefixTokenCounts: cachePrefixTokenCounts,
             cacheStablePrefixTokenCounts: cacheStablePrefixTokenCounts,
+            cachePreFinalUserBoundary: cachePreFinalUserBoundary,
             cachePromptIntent: intent,
             cacheRestorePolicy: cacheRestorePolicy,
             toolSchemas: toolSchemas,
@@ -326,6 +338,7 @@ public struct LMInput {
             cacheScopeSalt: cacheScopeSalt,
             cachePrefixTokenCounts: cachePrefixTokenCounts,
             cacheStablePrefixTokenCounts: cacheStablePrefixTokenCounts,
+            cachePreFinalUserBoundary: cachePreFinalUserBoundary,
             cachePromptIntent: cachePromptIntent,
             cacheRestorePolicy: policy,
             toolSchemas: toolSchemas,

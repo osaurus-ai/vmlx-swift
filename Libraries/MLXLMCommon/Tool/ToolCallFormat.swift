@@ -606,6 +606,14 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .hunyuan
         }
 
+        // Nanbeige 4.2 / 4.3 looped transformers emit XML function tool calls
+        // (`<tool_call><function=NAME><parameter=KEY>...</parameter></function></tool_call>`)
+        // by default, and XMLFunctionParser also accepts `tool_call_format="json"`.
+        // JANG bundles stamp `xml_function`; this fallback covers config-only bundles.
+        if compact.hasPrefix("nanbeige") {
+            return .xmlFunction
+        }
+
         return nil
     }
 

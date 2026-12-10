@@ -1784,6 +1784,8 @@ public func reasoningStampFromModelType(_ modelType: String?) -> String {
         "step3p5",      // StepFun Step 3.5 text runtime / parser family.
         "step3p7",      // Step 3.7 VLM wrapper uses Step 3.5 text template.
         "stepfun",
+        "nanbeige",     // Nanbeige 4.2 / 4.3 looped transformers prefill `<think>\n`
+                        // (and `<think>\n\n</think>\n\n` when enable_thinking=false).
     ]
     if thinkXmlPrefixes.contains(where: compact.hasPrefix) {
         return "think_xml"

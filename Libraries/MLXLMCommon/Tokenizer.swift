@@ -93,10 +93,16 @@ public protocol GenerationPromptControllableTokenizer: Tokenizer {
 public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
     public let all: [Int]
     public let stable: [Int]
+    /// Exact message-prefix boundary right before the final `user` turn when substantial
+    /// conversation history exists above the stable prefix (`>= 256` tokens). Persisting this
+    /// junction preserves prefix reuse when the trailing user message is edited or carries a
+    /// dynamic per-turn suffix (timestamps, status reminders) without altering the spaced `all` ladder.
+    public let preFinalUserBoundary: Int?
 
-    public init(all: [Int], stable: [Int]) {
+    public init(all: [Int], stable: [Int], preFinalUserBoundary: Int? = nil) {
         self.all = all
         self.stable = stable
+        self.preFinalUserBoundary = preFinalUserBoundary
     }
 }
 
@@ -675,7 +681,19 @@ public func canonicalChatCacheBoundaries(
         ?? trailingContinuationBoundary()
     let history = historyTop.map { [$0] + historyLadder(below: $0) } ?? []
     let all = Array(Set(stable + history)).sorted()
-    let result = CanonicalChatCacheBoundaries(all: all, stable: stable)
+    let preFinalUser: Int? = {
+        guard lastRole == "user",
+              messages.count - 1 > stableMessages.count,
+              let boundary = exactPrefixBoundary(prefixCount: messages.count - 1),
+              let top = historyTop,
+              boundary < top
+        else { return nil }
+        let floor = stable.last ?? 0
+        guard boundary - floor >= 256 else { return nil }
+        return boundary
+    }()
+    let result = CanonicalChatCacheBoundaries(
+        all: all, stable: stable, preFinalUserBoundary: preFinalUser)
     if boundaryCacheEnabled, let tokenizerID {
         CanonicalBoundaryCache.shared.storeExact(
             .init(

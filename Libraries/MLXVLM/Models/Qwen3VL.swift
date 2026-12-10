@@ -180,6 +180,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
                 cachePrefixTokenCounts: cacheBoundaries.all,
                 cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+                cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary,
                 toolSchemas: input.tools)
         }
 

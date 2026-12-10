@@ -55,8 +55,13 @@ public protocol TokenEmbedderModel: LanguageModel {
     /// verification remains 100% lossless.
     var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? { get }
 
+    /// Optional ordered narrow-to-wide active-vocabulary tiers `[(prefixCount, suffixStart)]`
+    /// for progressive draft-head narrowing (e.g. ASCII/Latin/code tier -> CJK+Latin tier ->
+    /// full vocabulary). Defaults to `[draftActiveVocabSplit]` when implemented.
+    var draftActiveVocabSplits: [(prefixCount: Int, suffixStart: Int)] { get }
+
     /// Project hidden states through only the active `[0 ..< prefixCount) ∪ [suffixStart ..< vocab)`
-    /// rows of the target's LM head (zero-copy weight slices). Returns `nil` if unsupported.
+    /// rows of the drafter's LM head (zero-copy weight slices). Returns `nil` if unsupported.
     func projectToDraftSubsetLogits(
         _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray?
@@ -68,13 +73,17 @@ public protocol TokenEmbedderModel: LanguageModel {
     func projectToDraftLogits(_ hidden: MLXArray) -> MLXArray
 
     /// True when `projectToDraftLogits(_:)` routes through a dedicated compact proposal head
-    /// (so two-slice `projectToDraftSubsetLogits` concatenation is unnecessary).
+    /// (so two-slice `projectToDraftSubsetLogits` concatenation is unnecessary unless the target
+    /// explicitly supports slicing its dedicated proposal head).
     var hasDedicatedDraftProposalHead: Bool { get }
 }
 
 extension TokenEmbedderModel {
     public var paddedVocabularySize: Int? { nil }
     public var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? { nil }
+    public var draftActiveVocabSplits: [(prefixCount: Int, suffixStart: Int)] {
+        draftActiveVocabSplit.map { [$0] } ?? []
+    }
     public func projectToDraftSubsetLogits(
         _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray? { nil }
@@ -218,6 +227,31 @@ public enum DFlash2ProposalHeadCache {
         guard let q4 = resolve(for: obj, activationDType: computeDType) else { return nil }
         let x = hidden.dtype == q4.scales.dtype ? hidden : hidden.asType(q4.scales.dtype)
         let y = q4(x)
+        return y.dtype == hidden.dtype ? y : y.asType(hidden.dtype)
+    }
+
+    /// Zero-copy row-sliced projection through `[0 ..< prefixCount) ∪ [suffixStart ..< vocab)`
+    /// of the cached Q4 proposal head. Cuts both draft head DRAM bandwidth and downstream top-K
+    /// scan width while keeping target verification 100% full-vocabulary and lossless.
+    public static func projectSubset(
+        hidden: MLXArray, target: Any, prefixCount: Int, suffixStart: Int
+    ) -> MLXArray? {
+        let obj = target as AnyObject
+        let computeDType = (hidden.dtype == .float16 || hidden.dtype == .bfloat16)
+            ? hidden.dtype : .bfloat16
+        guard let q4 = resolve(for: obj, activationDType: computeDType) else { return nil }
+        let vocab = q4.weight.dim(0)
+        guard prefixCount > 0, suffixStart > prefixCount, suffixStart < vocab else { return nil }
+        let x = hidden.dtype == q4.scales.dtype ? hidden : hidden.asType(q4.scales.dtype)
+        let prefix = quantizedMM(
+            x, q4.weight[0 ..< prefixCount],
+            scales: q4.scales[0 ..< prefixCount], biases: q4.biases?[0 ..< prefixCount],
+            transpose: true, groupSize: q4.groupSize, bits: q4.bits, mode: q4.mode)
+        let suffix = quantizedMM(
+            x, q4.weight[suffixStart ..< vocab],
+            scales: q4.scales[suffixStart ..< vocab], biases: q4.biases?[suffixStart ..< vocab],
+            transpose: true, groupSize: q4.groupSize, bits: q4.bits, mode: q4.mode)
+        let y = concatenated([prefix, suffix], axis: -1)
         return y.dtype == hidden.dtype ? y : y.asType(hidden.dtype)
     }
 }

@@ -318,6 +318,13 @@ struct DFlash2WidthChooser {
     let proactiveTree: Bool
     let speculativeWidths: [Int]
     var maxSpeculativeWidth: Int { speculativeWidths.last ?? width }
+
+    /// Smallest pre-compiled speculative ladder rung covering `desiredRows`, so tail cycles
+    /// near `maxTokens` reuse already-compiled Metal verify/draft kernels instead of triggering
+    /// cold shader compilation on ad-hoc intermediate widths (`2, 3, 5, 6, 7, 9, ...`).
+    func snappedSpeculativeWidth(for desiredRows: Int) -> Int {
+        speculativeWidths.first(where: { $0 >= desiredRows }) ?? maxSpeculativeWidth
+    }
     private(set) var gamma: Double
     private var calActual: Double
     private var calPred: Double

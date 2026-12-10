@@ -6458,9 +6458,58 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         return (prefixCount: 151_936, suffixStart: 248_000)
     }
 
+    public var draftActiveVocabSplits: [(prefixCount: Int, suffixStart: Int)] {
+        // Two progressive 64-row-aligned active vocabulary tiers for Qwen4's 248,320 vocabulary:
+        //   Tier 0: `[0 ..< 96,000) ∪ [248,000 ..< vocab)` (96,320 rows, -61.2% DRAM & topK):
+        //           covers 100% of English/ASCII/code/math BPE merges plus all special chat tokens
+        //           (rows `96,000 ..< 149,000` contain zero English/code BPE tokens).
+        //   Tier 1: `[0 ..< 151,936) ∪ [248,000 ..< vocab)` (152,256 rows, -38.7%):
+        //           adds CJK vocabulary automatically on the first CJK prompt or emitted token.
+        // Any token outside Tier 1 widens to full 248,320; target verification always scores full
+        // vocabulary so speculative decoding remains 100% lossless.
+        guard draftActiveVocabSplit != nil else { return [] }
+        return [
+            (prefixCount: 96_000, suffixStart: 248_000),
+            (prefixCount: 151_936, suffixStart: 248_000),
+        ]
+    }
+
     public func projectToDraftSubsetLogits(
         _ headInput: MLXArray, prefixCount: Int, suffixStart: Int
     ) -> MLXArray? {
+        if let proposalHead, RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0" {
+            let vocab = proposalHead.weight.dim(0)
+            guard prefixCount > 0, suffixStart > prefixCount, suffixStart < vocab else { return nil }
+            let x = headInput.dtype == proposalHead.scales.dtype
+                ? headInput : headInput.asType(proposalHead.scales.dtype)
+            let p = quantizedMM(
+                x, proposalHead.weight[0 ..< prefixCount],
+                scales: proposalHead.scales[0 ..< prefixCount],
+                biases: proposalHead.biases?[0 ..< prefixCount],
+                transpose: true, groupSize: proposalHead.groupSize,
+                bits: proposalHead.bits, mode: proposalHead.mode)
+            let s = quantizedMM(
+                x, proposalHead.weight[suffixStart ..< vocab],
+                scales: proposalHead.scales[suffixStart ..< vocab],
+                biases: proposalHead.biases?[suffixStart ..< vocab],
+                transpose: true, groupSize: proposalHead.groupSize,
+                bits: proposalHead.bits, mode: proposalHead.mode)
+            var logits = concatenated([p, s], axis: -1)
+            if let computeDType = config.declaredComputeDType, logits.dtype != computeDType {
+                logits = logits.asType(computeDType)
+            }
+            return logits
+        }
+        if RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0",
+            let raw = DFlash2ProposalHeadCache.projectSubset(
+                hidden: headInput, target: self,
+                prefixCount: prefixCount, suffixStart: suffixStart)
+        {
+            if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {
+                return raw.asType(computeDType)
+            }
+            return raw
+        }
         guard let q = head as? QuantizedLinear,
             (head as? LaneQuantizedLinear)?.laneTiled != true
         else { return nil }
@@ -7163,6 +7212,72 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
+}
+
+extension Qwen4Exp: DFlash2LongContextPrewarmModel {
+    public func dflash2PrewarmLongContextKernels(widths: [Int]) {
+        guard let qsaLayer = textModel.layers.first(where: { !$0.isLinear }),
+            let attention = qsaLayer.attention
+        else { return }
+        let text = textModel.config.base.textConfiguration
+        let hidden = text.hiddenSize
+        let dtype = textModel.config.declaredComputeDType ?? .bfloat16
+        let budget = textModel.config.extras.indexerBudget
+        let ratio = max(1, textModel.config.extras.indexerCompressRatio)
+        let seedLen = budget + ratio * 2
+        let kvHeads = text.kvHeads
+        let headDim = text.headDim ?? (hidden / max(1, text.attentionHeads))
+        let idxDim = textModel.config.extras.indexerHeadDim
+
+        // Pre-compile sparse QSA verify (`ctx > indexerBudget`) on one layer with a tiny temporary
+        // single-layer cache (~4 MiB) so crossing 2K mid-conversation never triggers a JIT stall.
+        let cache = QSAKVCache()
+        let zeroK = MLXArray.zeros([1, kvHeads, seedLen, headDim], dtype: dtype)
+        let zeroV = MLXArray.zeros([1, kvHeads, seedLen, headDim], dtype: dtype)
+        _ = cache.updateIndexerKeys(MLXArray.zeros([1, seedLen, idxDim], dtype: dtype))
+        _ = cache.update(keys: zeroK, values: zeroV)
+        MLX.eval(cache)
+
+        for w in widths where w >= 2 {
+            var parents = [-1]
+            for r in 1 ..< w {
+                if r <= 2 { parents.append(r - 1) }
+                else if r == 3 { parents.append(0) }
+                else { parents.append((r - 1) / 2) }
+            }
+            let plan = DFlash2TreePlan(tokens: Array(0 ..< w), parents: parents)
+            let scope = DFlash2TreeScope(plan: plan)
+            let x = MLXArray.zeros([1, w, hidden], dtype: dtype)
+            let cc = cache.copy()
+            let out = DFlash2TreeScope.with(scope) {
+                attention(x, cache: cc)
+            }
+            MLX.eval(out)
+        }
+
+        // Pre-compile mid-range sparse QSA prefill (`indexerBudget < ctx < sparsePrefillMinCtx`:
+        // `multiRowMaskKernel` + masked SDPA) on the existing 4 MiB single-layer cache so the first
+        // 2K..4K turn does not stall on shader compilation.
+        let midCache = cache.copy()
+        let xMidPrefill = MLXArray.zeros([1, 32, hidden], dtype: dtype)
+        let outMidPrefill = attention(xMidPrefill, cache: midCache)
+        MLX.eval(outMidPrefill)
+
+        // Pre-compile sparse QSA macro-batch prefill (`ctx >= sparsePrefillMinCtx`) on the same
+        // single layer when enabled so the first 4K+ turn does not stall on shader compilation.
+        if Qwen4ExpQSA.sparsePrefillEnabled {
+            let prefillSeed = max(seedLen, Qwen4ExpQSA.sparsePrefillMinCtx)
+            let pCache = QSAKVCache()
+            _ = pCache.updateIndexerKeys(MLXArray.zeros([1, prefillSeed, idxDim], dtype: dtype))
+            _ = pCache.update(
+                keys: MLXArray.zeros([1, kvHeads, prefillSeed, headDim], dtype: dtype),
+                values: MLXArray.zeros([1, kvHeads, prefillSeed, headDim], dtype: dtype))
+            MLX.eval(pCache)
+            let xPrefill = MLXArray.zeros([1, 16, hidden], dtype: dtype)
+            let outPrefill = attention(xPrefill, cache: pCache)
+            MLX.eval(outPrefill)
+        }
+    }
 }
 
 public enum Qwen4ExpPartsProbe {

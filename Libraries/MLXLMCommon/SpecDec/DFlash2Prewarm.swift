@@ -13,8 +13,23 @@ import MLXNN
     import os
 #endif
 
+/// Optional load-time hook for targets whose long-context attention switches to specialized sparse
+/// Metal kernels past a context threshold (e.g. QSA sparse verify/prefill > 2K/4K). Pre-compiling
+/// those kernels once on a tiny single-layer scratch tensor at load avoids mid-chat JIT stalls.
+public protocol DFlash2LongContextPrewarmModel {
+    func dflash2PrewarmLongContextKernels(widths: [Int])
+}
+
 public enum DFlash2Warmup {
     private static let logger = Logger(subsystem: "vmlx", category: "DFlash2Warmup")
+
+    /// True when `DFlash2Warmup.prepare` has already compiled kernels and seeded per-width costs
+    /// for `model` (so host wrappers like Osaurus can skip a redundant load-time warmup generation).
+    public static func isPrewarmed(model: Any) -> Bool {
+        let obj = model as AnyObject
+        let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] != "0"
+        return DFlash2WidthCostTable.shared(for: obj, widths: [], tracksClock: tracksClock).isPrewarmed
+    }
 
     /// Resolve and prewarm a bundled or explicitly configured DFlash 2 / DSpark drafter during
     /// `ModelFactory.loadModel` when sufficient physical RAM headroom exists.
@@ -169,6 +184,7 @@ public enum DFlash2Warmup {
         }
 
         // 2. Warm proposal head + drafter (`S > 0` context ingestion AND `S = 0` prefetched draft).
+        let warmupVocabSplit = target.draftActiveVocabSplits.first
         if let ctxHidden = extractFeature(prefillOut.capturedHiddenStates) {
             let blockLen = max(2, config.blockSize)
             var blockIds = [Int32(101)]
@@ -178,7 +194,8 @@ public enum DFlash2Warmup {
                 if let lat1 = try? withError({
                     drafter.proposeLattice(
                         inputs: block, targetHidden: ctxHidden, cache: draftCache,
-                        embedder: target, useActiveVocabSubset: target.draftActiveVocabSplit != nil,
+                        embedder: target, useActiveVocabSubset: warmupVocabSplit != nil,
+                        activeVocabSplit: warmupVocabSplit,
                         contextPreprojected: compactConditioning)
                 }) {
                     MLX.eval(lat1.arrays)
@@ -187,7 +204,8 @@ public enum DFlash2Warmup {
                 if let lat0 = try? withError({
                     drafter.proposeLattice(
                         inputs: block, targetHidden: emptyCtx, cache: draftCache,
-                        embedder: target, useActiveVocabSubset: target.draftActiveVocabSplit != nil,
+                        embedder: target, useActiveVocabSubset: warmupVocabSplit != nil,
+                        activeVocabSplit: warmupVocabSplit,
                         contextPreprojected: compactConditioning)
                 }) {
                     MLX.eval(lat0.arrays)
@@ -197,7 +215,8 @@ public enum DFlash2Warmup {
                     drafter.propose(
                         inputs: block, targetHidden: ctxHidden, cache: draftCache,
                         embedder: target, temperature: 1.0,
-                        useActiveVocabSubset: target.draftActiveVocabSplit != nil,
+                        useActiveVocabSubset: warmupVocabSplit != nil,
+                        activeVocabSplit: warmupVocabSplit,
                         contextPreprojected: compactConditioning)
                 }) {
                     var toEval = [prop1.tokens, prop1.candidates]
@@ -209,7 +228,8 @@ public enum DFlash2Warmup {
                     drafter.propose(
                         inputs: block, targetHidden: emptyCtx, cache: draftCache,
                         embedder: target, temperature: 0.0,
-                        useActiveVocabSubset: target.draftActiveVocabSplit != nil,
+                        useActiveVocabSubset: warmupVocabSplit != nil,
+                        activeVocabSplit: warmupVocabSplit,
                         contextPreprojected: compactConditioning)
                 }) {
                     MLX.eval(prop0.tokens, prop0.candidates)
@@ -289,7 +309,8 @@ public enum DFlash2Warmup {
                         if let lat = try? withError({
                             drafter.proposeLattice(
                                 inputs: dBlock, targetHidden: keptFeat, cache: draftCache,
-                                embedder: target, useActiveVocabSubset: target.draftActiveVocabSplit != nil,
+                                embedder: target, useActiveVocabSubset: warmupVocabSplit != nil,
+                                activeVocabSplit: warmupVocabSplit,
                                 contextPreprojected: compactConditioning)
                         }) {
                             MLX.eval(lat.arrays)
@@ -320,6 +341,10 @@ public enum DFlash2Warmup {
         if !widthSeconds.isEmpty || arSeconds != nil {
             costs.seedPrewarmed(arSeconds: arSeconds, widthSeconds: widthSeconds)
             DFlash2TokenIterator.markWidthsWarm(target: target as AnyObject, widths: [1] + specWidths)
+        }
+
+        if let longCtxPrewarm = target as? any DFlash2LongContextPrewarmModel {
+            longCtxPrewarm.dflash2PrewarmLongContextKernels(widths: specWidths)
         }
 
         Memory.clearCache()
