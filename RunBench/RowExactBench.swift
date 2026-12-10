@@ -626,10 +626,13 @@ func runRowExactBench(modelPath: String) async throws {
     }
 
     // 2. Verify windows over the same stream.
+    // BENCH_ROWEXACT_DRAFTS=random: like a rejected serving window, row 0 holds the stream's token and the rows
+    // behind it arbitrary drafts; only row 0 is compared and one row is committed.
+    let randomDrafts = env["BENCH_ROWEXACT_DRAFTS"] == "random"
     for w in widths {
         (cache, _) = prefill()
         let initialOffsets = cache.map(\.offset)
-        let kept = min(w, requestedCommit ?? w)
+        let kept = randomDrafts ? 1 : min(w, requestedCommit ?? w)
         var p = 0
         var bitwise = 0
         var compared = 0
@@ -637,7 +640,11 @@ func runRowExactBench(modelPath: String) async throws {
         var firstMismatch: Int?
         var maxDiff: Float = 0
         while p + w <= steps {
-            let ids = MLXArray(stream[p ..< p + w].map { Int32($0) }).reshaped(1, w)
+            let windowTokens =
+                randomDrafts
+                ? [stream[p]] + (1 ..< w).map { (p * 7919 + $0 * 104_729 + w * 31) % 248_000 }
+                : Array(stream[p ..< p + w])
+            let ids = MLXArray(windowTokens.map { Int32($0) }).reshaped(1, w)
             let out = NativeMTPVerifierStatePolicy.withVerifierMode("input_capture_staged") {
                 model.nativeBackboneMTPVerifyForward(ids, cache: cache)
             }
@@ -677,7 +684,7 @@ func runRowExactBench(modelPath: String) async throws {
                             argMax(arLogits[j], axis: -1).item(Int.self)))
                 }
             }
-            for j in 0 ..< w {
+            for j in 0 ..< (randomDrafts ? 1 : w) {
                 let ref = arLogits[p + j]
                 let got = rows[j]
                 let diff = abs(got - ref).max().item(Float.self)
