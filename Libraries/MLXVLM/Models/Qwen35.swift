@@ -3420,50 +3420,91 @@ enum Qwen35Language {
                         }
                     }
 
-                    let gdnCaptureLayer = Qwen4ExpRowExactCapture.currentLayer
-                    Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.qkv", mixedQKV)
-                    Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.z", z)
-                    Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.b", b)
-                    Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.a", a)
-                    let convolution = conv1d(builtConvInput)
-                    let convOut = silu(convolution)
-                    Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.conv_silu", convOut)
-                    let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
-                    let q = split[0].reshaped(B, S, numKHeads, headKDim)
-                    let k = split[1].reshaped(B, S, numKHeads, headKDim)
-                    v = split[2].reshaped(B, S, numVHeads, headVDim)
-                    var groupedNorm: MLXArray?
-                    if fuseQKNormalization, mask == nil,
-                        Qwen4ExpGDNQKNorm.eligible(shape: convOut.shape, dtype: convOut.dtype,
-                                                 heads: numKHeads, headDimension: headKDim)
-                    {
-                        if qkNormalization == nil {
-                            qkNormalization = Qwen4ExpGDNQKNorm(heads: numKHeads, headDimension: headKDim)
+                    // Row-exact verify: the AR step above runs the fused conv + SiLU +
+                    // Q/K-norm kernel, whose rounding differs from the separate conv1d /
+                    // silu / norm below (it applies SiLU before rounding the convolution).
+                    // Each verify row therefore runs that same kernel on its own conv
+                    // window, chaining the conv state row to row, so q / k / v are bitwise
+                    // the AR step's.
+                    let rowExactFused: (q: MLXArray, k: MLXArray, v: MLXArray)? = {
+                        guard B == 1, mask == nil, fuseQKNormalization,
+                            !CompiledDecodeTrace.isActive, !Qwen4ExpRowExactCapture.enabled,
+                            FlashVerificationScope.usesRowExactVerification(
+                                inputShape: inputs.shape, site: "gdn"),
+                            RuntimeEnvironment.value("VMLX_GDN_FUSED_DECODE_CONV_QKNORM") != "0",
+                            convKernelSize > 1, conv1d.bias == nil
+                        else { return nil }
+                        var state = convState
+                        var rows: [(q: MLXArray, k: MLXArray, v: MLXArray)] = []
+                        for row in 0 ..< S {
+                            guard
+                                let step = Self.fusedDecodeConvSiluQKNorm(
+                                    convState: state,
+                                    mixedQKV: mixedQKV[0..., row ..< (row + 1), 0...],
+                                    convWeight: conv1d.weight, scales: qkNormScales,
+                                    numKHeads: numKHeads, numVHeads: numVHeads,
+                                    headDim: headKDim, headVDim: headVDim,
+                                    convKernelSize: convKernelSize)
+                            else { return nil }
+                            rows.append((step.q, step.k, step.v))
+                            state = step.nextConvState
                         }
-                        groupedNorm = qkNormalization?(convOut)
-                    }
-                    if let groupedNorm {
-                        qNormed = groupedNorm[0..., 0..., ..<numKHeads, 0...]
-                        kNormed = groupedNorm[0..., 0..., numKHeads..., 0...]
-                        if qkNormalizationCallCount == 0 {
-                            Self.fusionDiagnosticLock.lock()
-                            let shouldLog = !Self.didReportGDNQKNorm
-                            if shouldLog { Self.didReportGDNQKNorm = true }
-                            Self.fusionDiagnosticLock.unlock()
-                            if shouldLog {
-                                NSLog("[Qwen4Exp] gdn_qk_norm=active heads=%d width=%d dtype=%@ multi_row=1 intermediate_rounding=preserved",
-                                      numKHeads, headKDim, String(describing: convOut.dtype))
-                            }
-                        }
-                        qkNormalizationCallCount += 1
+                        return (
+                            concatenated(rows.map(\.q), axis: 1),
+                            concatenated(rows.map(\.k), axis: 1),
+                            concatenated(rows.map(\.v), axis: 1)
+                        )
+                    }()
+                    if let rowExactFused {
+                        qNormed = rowExactFused.q
+                        kNormed = rowExactFused.k
+                        v = rowExactFused.v
                     } else {
-                        let invScale = pow(Float(headKDim), -0.5)
-                        qNormed =
-                            MLXArray(pow(invScale, 2), dtype: q.dtype)
-                            * MLXFast.rmsNorm(q, weight: MLXArray.mlxNone, eps: 1e-6)
-                        kNormed =
-                            MLXArray(invScale, dtype: k.dtype)
-                            * MLXFast.rmsNorm(k, weight: MLXArray.mlxNone, eps: 1e-6)
+                        let gdnCaptureLayer = Qwen4ExpRowExactCapture.currentLayer
+                        Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.qkv", mixedQKV)
+                        Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.z", z)
+                        Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.b", b)
+                        Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.a", a)
+                        let convolution = conv1d(builtConvInput)
+                        let convOut = silu(convolution)
+                        Qwen4ExpRowExactCapture.part(gdnCaptureLayer, "gdn.conv_silu", convOut)
+                        let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+                        let q = split[0].reshaped(B, S, numKHeads, headKDim)
+                        let k = split[1].reshaped(B, S, numKHeads, headKDim)
+                        v = split[2].reshaped(B, S, numVHeads, headVDim)
+                        var groupedNorm: MLXArray?
+                        if fuseQKNormalization, mask == nil,
+                            Qwen4ExpGDNQKNorm.eligible(shape: convOut.shape, dtype: convOut.dtype,
+                                                     heads: numKHeads, headDimension: headKDim)
+                        {
+                            if qkNormalization == nil {
+                                qkNormalization = Qwen4ExpGDNQKNorm(heads: numKHeads, headDimension: headKDim)
+                            }
+                            groupedNorm = qkNormalization?(convOut)
+                        }
+                        if let groupedNorm {
+                            qNormed = groupedNorm[0..., 0..., ..<numKHeads, 0...]
+                            kNormed = groupedNorm[0..., 0..., numKHeads..., 0...]
+                            if qkNormalizationCallCount == 0 {
+                                Self.fusionDiagnosticLock.lock()
+                                let shouldLog = !Self.didReportGDNQKNorm
+                                if shouldLog { Self.didReportGDNQKNorm = true }
+                                Self.fusionDiagnosticLock.unlock()
+                                if shouldLog {
+                                    NSLog("[Qwen4Exp] gdn_qk_norm=active heads=%d width=%d dtype=%@ multi_row=1 intermediate_rounding=preserved",
+                                          numKHeads, headKDim, String(describing: convOut.dtype))
+                                }
+                            }
+                            qkNormalizationCallCount += 1
+                        } else {
+                            let invScale = pow(Float(headKDim), -0.5)
+                            qNormed =
+                                MLXArray(pow(invScale, 2), dtype: q.dtype)
+                                * MLXFast.rmsNorm(q, weight: MLXArray.mlxNone, eps: 1e-6)
+                            kNormed =
+                                MLXArray(invScale, dtype: k.dtype)
+                                * MLXFast.rmsNorm(k, weight: MLXArray.mlxNone, eps: 1e-6)
+                        }
                     }
                 }
             }
@@ -3575,9 +3616,13 @@ enum Qwen35Language {
             let scopedRowExact =
                 !exactRowVerifier && B == 1 && (2...8).contains(S)
                 && FlashVerificationScope.usesRowExactVerification(inputShape: inputs.shape, site: "gdn")
+            // The batched route returns the activation dtype (`qwen4ExpProjection` casts to its input), but the
+            // 1-row compiled tail returns `quantizedMM`'s promoted dtype: float32 for bfloat16 activations with
+            // float16 scales (Qwen3.8 Flash-Next JANG_2L). Those rows take the per-row tail below.
             if (exactRowVerifier || scopedRowExact), fuseDecodeInputProjections,
                 RuntimeEnvironment.value("VMLX_GDN_BATCHED_TAIL") != "0",
                 (type(of: outProj) == QuantizedLinear.self || outProj is HadamardQuantizedLinear),
+                (outProj as? QuantizedLinear)?.scales.dtype == out.dtype,
                 let gated = Qwen4ExpCompiledGDNInputs.callTailGated(
                     output: out, gate: z, sigmoidGate: norm.sigmoidGate, normWeight: norm.weight,
                     eps: norm.eps)

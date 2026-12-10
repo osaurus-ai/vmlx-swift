@@ -4673,9 +4673,11 @@ private final class Qwen4ExpAttention: Module {
                 q: query, k: key, cos: cos, sin: sin)
             #endif
         } else if explicitPositions == nil, !CompiledDecodeTrace.isActive,
-            !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "rope"),
             RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
         {
+            // Verify rows take this path too: the AR step uses it, and MLX's one-row and multi-row RoPE kernels
+            // compute each row identically (same inverse frequency, position and fast cos/sin), so a chain verify
+            // row is bitwise the AR step. The cos/sin tables below round after each op and are not.
             let rotaryDim = Int(Float(headDim) * text.partialRotaryFactor)
             let ropeOffset = past + positionOffset
             query = MLXFast.RoPE(
