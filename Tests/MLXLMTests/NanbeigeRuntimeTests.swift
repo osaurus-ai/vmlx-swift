@@ -321,31 +321,35 @@ struct NanbeigeRuntimeTests {
                 mlpBias: false)
 
             MLXRandom.seed(101)
-            let attn = LlamaAttention(llamaCfg)
-            MLXNN.quantize(model: attn, groupSize: groupSize, bits: bits, mode: .affine)
-            attn.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
-
-            MLXRandom.seed(201)
-            let mlp = LlamaMLP(llamaCfg)
-            MLXNN.quantize(model: mlp, groupSize: groupSize, bits: bits, mode: .affine)
-            mlp.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
+            let block = LlamaTransformerBlock(llamaCfg)
+            MLXNN.quantize(model: block, groupSize: groupSize, bits: bits, mode: .affine)
+            block.apply { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
 
             for rows in [1, 2] {
                 MLXRandom.seed(UInt64(300 + rows + bits))
                 let x = (MLXRandom.normal([rows, 1, k]) * 0.25).asType(.bfloat16)
 
+                // Verify at non-zero cache offset so in-register NeoX RoPE is exercised too.
                 let refCache = KVCacheSimple()
                 let fusedCache = KVCacheSimple()
-                let refAttn = attn(x, mask: .none, cache: refCache)
-                let fusedAttn = try #require(
-                    NanbeigeFusedQMV.attention(x, attention: attn, mask: .none, cache: fusedCache))
-                let attnDiff = MLX.max(MLX.abs(refAttn.asType(.float32) - fusedAttn.asType(.float32))).item(Float.self)
-                #expect(attnDiff <= 1e-2, "bits=\(bits) rows=\(rows) attn max diff \(attnDiff)")
+                let seedK = MLX.zeros([rows, nk / headDim, 7, headDim], dtype: .bfloat16)
+                let seedV = MLX.zeros([rows, nk / headDim, 7, headDim], dtype: .bfloat16)
+                _ = refCache.update(keys: seedK, values: seedV)
+                _ = fusedCache.update(keys: seedK, values: seedV)
 
-                let refMlp = mlp(x)
-                let fusedMlp = try #require(NanbeigeFusedQMV.mlp(x, mlp: mlp))
-                let mlpDiff = MLX.max(MLX.abs(refMlp.asType(.float32) - fusedMlp.asType(.float32))).item(Float.self)
-                #expect(mlpDiff <= 2e-2, "bits=\(bits) rows=\(rows) mlp max diff \(mlpDiff)")
+                let refH = x + block.attention(block.inputLayerNorm(x), mask: .none, cache: refCache)
+                let fusedH = try #require(
+                    NanbeigeFusedQMV.attentionBlock(
+                        x, norm: block.inputLayerNorm, attention: block.attention,
+                        mask: .none, cache: fusedCache))
+                let attnDiff = MLX.max(MLX.abs(refH.asType(.float32) - fusedH.asType(.float32))).item(Float.self)
+                #expect(attnDiff <= 2e-2, "bits=\(bits) rows=\(rows) attnBlock max diff \(attnDiff)")
+
+                let refOut = refH + block.mlp(block.postAttentionLayerNorm(refH))
+                let fusedOut = try #require(
+                    NanbeigeFusedQMV.mlpBlock(refH, norm: block.postAttentionLayerNorm, mlp: block.mlp))
+                let mlpDiff = MLX.max(MLX.abs(refOut.asType(.float32) - fusedOut.asType(.float32))).item(Float.self)
+                #expect(mlpDiff <= 3e-2, "bits=\(bits) rows=\(rows) mlpBlock max diff \(mlpDiff)")
             }
         }
     }
