@@ -1098,20 +1098,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             totalUnitCount: totalPromptCount, detail: "native-mtp"))
         // Prompt priming (recursive heads only; a block drafter reads the target cache instead).
         let usesBlockDrafts = (model as? any NativeMTPBlockDraftModel)?.nativeMTPUsesBlockDrafts ?? false
-        let primesPrompt =
-            NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
+        let primer = NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
             && !usesBlockDrafts && !inputForPrepare.hasMediaContent
-        // A restored prompt prefills only its tail, so priming alone would leave the head without the restored
-        // part. Start from the head rows an earlier request primed for it (`NativeMTPHeadRowStore`).
-        var headRowPositions: [Int] = []
-        if primesPrompt, restoredCount > 0,
-            let rows = cacheCoordinator?.nativeMTPHeadRows.rows(
-                tokens: self.promptTokenIds, restored: restoredCount, mediaSalt: mediaSalt)
-        {
-            mtpCache = rows.cache
-            headRowPositions = rows.positions
-        }
-        let primer = primesPrompt ? NativeMTPPromptPrimer(model: model, cache: mtpCache) : nil
+            ? NativeMTPPromptPrimer(model: model, cache: mtpCache) : nil
         // A restored suffix of a media chat continues at the FULL prompt's M-RoPE positions (as
         // TokenIterator does); without this the suffix was positioned from the suffix alone.
         if let positioned = model as? any RestoredPrefixPositionModel {
@@ -1125,6 +1114,22 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             + inputForPrepare.text.tokens.size
         for layer in self.cache {
             (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+        }
+        // A restored prompt prefills only its tail, so priming alone would leave the head without the restored
+        // part. Load the head rows an earlier request primed for it (`NativeMTPHeadRowStore`) into the caches the
+        // primer folds the tail into.
+        var headRowPositions: [Int] = []
+        if primer != nil, restoredCount > 0,
+            let rows = cacheCoordinator?.nativeMTPHeadRows.rows(
+                tokens: self.promptTokenIds, restored: restoredCount, mediaSalt: mediaSalt),
+            rows.cache.count == mtpCache.count,
+            zip(mtpCache, rows.cache).allSatisfy({ type(of: $0) == type(of: $1) })
+        {
+            for (index, stored) in rows.cache.enumerated() {
+                mtpCache[index].state = stored.state
+                mtpCache[index].metaState = stored.metaState
+            }
+            headRowPositions = rows.positions
         }
         let prepared = try NativeMTPPromptPrimer.$current.withValue(primer) {
             try prepareCapturingCacheBoundaries(
