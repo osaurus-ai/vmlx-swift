@@ -295,6 +295,40 @@ final class MFluxLinear {
         if let bias { y = y + bias }
         return adapterState?.apply(name: adapterName, input: x, output: y) ?? y
     }
+
+    /// Vertically concatenate multiple bias-free group-quantized linears that share the
+    /// same input tensor (e.g. Q/K/V or SwiGLU gate/up) into a single quantized matmul.
+    /// Returns `nil` if quantization formats differ or adapters are active.
+    static func fusedVertical(_ linears: [MFluxLinear], name: String) -> MFluxLinear? {
+        guard linears.count >= 2, let first = linears.first else { return nil }
+        guard first.scales != nil, first.weightScale == nil, first.nf4Absmax == nil else { return nil }
+        for l in linears {
+            guard l.scales != nil, l.bias == nil, l.weightScale == nil, l.nf4Absmax == nil,
+                  l.adapterState == nil,
+                  l.inputDimensions == first.inputDimensions,
+                  l.bits == first.bits,
+                  l.groupSize == first.groupSize,
+                  (l.biases != nil) == (first.biases != nil)
+            else { return nil }
+        }
+        let w = concatenated(linears.map(\.weight), axis: 0)
+        let s = concatenated(linears.compactMap(\.scales), axis: 0)
+        let b: MLXArray? = first.biases != nil ? concatenated(linears.compactMap(\.biases), axis: 0) : nil
+        let outDims = linears.reduce(0) { $0 + $1.outputDimensions }
+        return try? MFluxLinear(
+            weight: w,
+            scales: s,
+            biases: b,
+            weightScale: nil,
+            nf4Absmax: nil,
+            nf4QuantMap: nil,
+            nf4QuantState: nil,
+            bias: nil,
+            inputDimensions: first.inputDimensions,
+            outputDimensions: outDims,
+            name: name
+        )
+    }
 }
 
 /// Embedding lookup that dequantizes the selected rows when quantized.

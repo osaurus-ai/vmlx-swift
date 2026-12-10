@@ -24,6 +24,7 @@ public enum VMLXFluxModels {
         _ = QwenImage21._register
         _ = FIBO._register
         _ = Ideogram4._register
+        _ = Ideogram46._register
         _ = SeedVR2._register
     }
 }

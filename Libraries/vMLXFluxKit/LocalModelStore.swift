@@ -173,6 +173,9 @@ public struct MLXStudioModelStore: Sendable {
         if key.contains("qwen-image") || key.contains("qwenimage") {
             return key.contains("edit") ? "qwen-image-edit" : "qwen-image"
         }
+        if key.contains("ideogram-4-6") || key.contains("ideogram46") || key.contains("ideogram-46") {
+            return "ideogram-4.6"
+        }
         if key.contains("ideogram") {
             return "ideogram"
         }
@@ -448,6 +451,8 @@ public struct MLXStudioModelStore: Sendable {
         case "qwen-image-2.1-turbo": return "Qwen-Image-2.1-Turbo"
         case "qwen-image": return "Qwen-Image"
         case "qwen-image-edit": return "Qwen-Image-Edit"
+        case "ideogram-4.6": return "Ideogram 4.6"
+        case "ideogram": return "Ideogram 4"
         case "fibo": return "FIBO"
         case "seedvr2": return "SeedVR2"
         case "wan-2.1": return "Wan 2.1"
