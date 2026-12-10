@@ -7,7 +7,8 @@
 //      iterator uses, commit each full window (commitStagedVerifiedBlock), and compare every row's logits
 //      with the AR logits of the same position: bitwise equality, max |diff|, argmax agreement.
 // A row-exact verifier must report bitwise=all for every W. Env: BENCH_ROWEXACT_TOKENS (default 96),
-// BENCH_ROWEXACT_PROMPT (default: the speed probe's first prose prompt).
+// BENCH_ROWEXACT_PROMPT (default: the speed probe's first prose prompt), BENCH_ROWEXACT_THINKING=1 (render the prompt
+// with thinking on; the stream is then reasoning, which reaches content the thinking-off stream does not).
 
 import Foundation
 import MLX
@@ -124,7 +125,7 @@ func runRowExactBench(modelPath: String) async throws {
         return model.nativeBackboneForward(inputs, cache: cache)
     }
     var input = UserInput(prompt: promptText)
-    input.additionalContext = ["enable_thinking": false]
+    input.additionalContext = ["enable_thinking": env["BENCH_ROWEXACT_THINKING"] == "1"]
     let prepared = try await context.processor.prepare(input: input)
     let prompt = prepared.text.tokens.reshaped(1, -1)
     let cacheSalt = computeCacheSalt(
