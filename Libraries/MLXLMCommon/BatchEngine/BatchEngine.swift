@@ -2856,8 +2856,10 @@ public actor BatchEngine {
         let prefillCuts: [Int] = {
             let fullLen = slot.cachePromptTokenIds.count
             let processed = fullLen - inputForPrepare.text.tokens.size
+            // Media restored with the prefix is behind every cut; only media still to prefill
+            // keeps the prompt whole (as the strip boundary above).
             guard processed >= 0,
-                !inputForPrepare.hasMediaContent, !slot.originalInput.hasMediaContent,
+                !inputForPrepare.hasMediaContent,
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil,
                 !slot.cache.contains(where: { $0 is HybridPoolCache }),
