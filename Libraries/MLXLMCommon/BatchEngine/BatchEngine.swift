@@ -2830,9 +2830,16 @@ public actor BatchEngine {
         let remainingPromptUnits = max(0, inputForPrepare.text.tokens.size)
         let completedBeforePrefill = max(0, totalPromptUnits - remainingPromptUnits)
 
-        // Compute hybrid strip boundary up front so interleaved chunked prefill never
-        // steps past the exact boundary checkpoint.
-        let hybridBoundarySplit: Int? = {
+        // Cut this prefill where the solo iterator cuts it (`TokenIterator.prefillCutBoundaries`):
+        // at the hybrid strip boundary and at the stable system/tool boundaries, and nowhere else.
+        // Recurrent state and chunked attention are path-dependent, so a prompt cut elsewhere is a
+        // different computation, and greedy output depended on whether continuous batching was on:
+        // this scheduler paused one token short of the strip boundary to capture an N-1 sibling
+        // and never cut at a stable boundary. On Qwen3.8 Flash-Next greedy plain decoding parted
+        // from the solo path in 6 of 10 speed-probe prompts, and so from native MTP, which always
+        // runs solo. Offsets into `inputForPrepare`, computed up front so interleaved chunked
+        // prefill never steps past a cut.
+        let hybridStripBoundary: Int? = {
             guard cacheCoordinator?.isHybrid == true,
                 cacheCoordinator?.canPersistBoundaries == true,
                 slot.originalInput.cachePromptIntent != .auxiliary,
@@ -2840,20 +2847,44 @@ public actor BatchEngine {
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.diskSeedSnapshot == nil
             else { return nil }
+            return TokenIterator.hybridStripBoundaryIndex(
+                coordinator: cacheCoordinator,
+                promptTokenIds: slot.cachePromptTokenIds,
+                input: slot.originalInput,
+                cache: slot.cache)
+        }()
+        let prefillCuts: [Int] = {
             let fullLen = slot.cachePromptTokenIds.count
-            let remainingLen = inputForPrepare.text.tokens.size
-            let processed = fullLen - remainingLen
-            guard processed >= 0 else { return nil }
-            guard
-                let boundary = TokenIterator.hybridStripBoundaryIndex(
-                    coordinator: cacheCoordinator,
-                    promptTokenIds: slot.cachePromptTokenIds,
-                    input: slot.originalInput,
-                    cache: slot.cache),
-                boundary > processed
-            else { return nil }
-            let split = boundary - processed
-            return (split > 0 && split < remainingLen) ? split : nil
+            let processed = fullLen - inputForPrepare.text.tokens.size
+            guard processed >= 0,
+                !inputForPrepare.hasMediaContent, !slot.originalInput.hasMediaContent,
+                !slot.originalInput.requiresPostPrepareCacheKey,
+                slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil,
+                !slot.cache.contains(where: { $0 is HybridPoolCache })
+            else { return [] }
+            let storage = cacheCoordinator.flatMap {
+                $0.canPersistBoundaries && slot.originalInput.cachePromptIntent != .auxiliary
+                    ? $0 : nil
+            }
+            // A qualified canonical required-tool request owns its cold head schedule (as in
+            // `TokenIterator.prepare`).
+            let ownsCanonicalSchedule = context.model is any CanonicalRequiredToolCacheModel
+                && slot.originalInput.cacheRestorePolicy == .freshRequiredToolSelection
+                && slot.originalInput.canonicalRequiredToolContext != nil
+            let promptTokenIds = slot.cachePromptTokenIds
+            return TokenIterator.prefillCutBoundaries(
+                promptTokenCount: fullLen,
+                restored: processed,
+                stablePrefixTokenCounts: slot.originalInput.cacheStablePrefixTokenCounts,
+                strip: hybridStripBoundary,
+                seedsOneShort: cacheRequiresDiskBackedCoordinatorRestore(slot.cache),
+                headSeeds: storage != nil && !ownsCanonicalSchedule,
+                isDurable: { count in
+                    storage?.hasDurableDiskEntry(
+                        tokens: Array(promptTokenIds.prefix(count)),
+                        mediaSalt: slot.cacheSalt(forBoundary: count)) ?? false
+                }
+            ).map { $0 - processed }
         }()
 
         // Chunked prefill interleaving: when decode slots are already active and this
@@ -2867,11 +2898,12 @@ public actor BatchEngine {
             slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil
         {
             let stepSize = max(1, slot.prefillStepSize)
-            let maxBeforeFinal = remainingPromptUnits - 1
-            let maxBeforeHybrid = hybridBoundarySplit.map { max(0, $0 - 1) } ?? maxBeforeFinal
-            let maxInterleaveEnd = min(maxBeforeFinal, maxBeforeHybrid)
-            if remainingPromptUnits > stepSize + 1, maxInterleaveEnd > 0 {
-                let chunkLen = min(stepSize, maxInterleaveEnd)
+            // Whole windows only, each ending before the next cut: prepare chunks a segment in
+            // whole windows from its start, so a shorter chunk would be a cut the solo path never
+            // makes, and a chunk ending on a cut would skip that cut's capture.
+            let nextCut = prefillCuts.first ?? remainingPromptUnits
+            if remainingPromptUnits > stepSize + 1, stepSize < nextCut {
+                let chunkLen = stepSize
                 if let split = splitPrefillInput(inputForPrepare, at: chunkLen),
                     let head = split.head
                 {
@@ -3009,64 +3041,49 @@ public actor BatchEngine {
                             windowSize: slot.prefillStepSize)
                     }
 
-                    // The store path derives companion state at BOTH the strip
-                    // boundary and its N-1 sibling (the boundary set mirrors the
-                    // KV N-1 restore pattern), so capture both: pause one token
-                    // before the boundary, capture, advance the single boundary
-                    // token, capture again, then continue the tail. Missing the
-                    // N-1 sibling costs a full post-answer prompt replay for a
-                    // boundary one token away from state we already computed.
-                    if let splitAt = hybridBoundarySplit,
-                        splitAt > 1,
-                        let coordinator = cacheCoordinator,
-                        let split = splitPrefillInput(inputForPrepare, at: splitAt - 1),
-                        let head = split.head,
-                        let boundaryTokenSplit = splitPrefillInput(split.tail, at: 1)
-                    {
+                    // Prefill through the solo path's cuts, capturing the recurrent state at
+                    // each one as prefill crosses it: the store then rebuilds the strip boundary
+                    // and the stable seeds from trimmed KV plus that state, without a
+                    // post-answer prompt replay.
+                    if !prefillCuts.isEmpty {
                         let fullLen = slot.cachePromptTokenIds.count
-                        let remainingLen = inputForPrepare.text.tokens.size
-                        let boundary = (fullLen - remainingLen) + splitAt
-
-                        func completePrefill(_ input: LMInput) throws {
+                        let processed = fullLen - inputForPrepare.text.tokens.size
+                        let capture = cacheCoordinator.flatMap {
+                            $0.isHybrid && $0.canPersistBoundaries
+                                && slot.originalInput.cachePromptIntent != .auxiliary ? $0 : nil
+                        }
+                        var remaining = inputForPrepare
+                        var consumed = 0
+                        for cut in prefillCuts {
+                            guard let split = splitPrefillInput(remaining, at: cut - consumed),
+                                let head = split.head
+                            else { continue }
                             let result = try context.model.prepare(
-                                input,
-                                cache: slot.cache,
-                                windowSize: slot.prefillStepSize)
+                                head, cache: slot.cache, windowSize: slot.prefillStepSize)
                             try error.check()
-                            if case .tokens(let remainingTail) = result {
+                            if case .tokens(let remainingHead) = result {
                                 _ = context.model(
-                                    remainingTail[text: .newAxis],
-                                    cache: slot.cache,
-                                    state: nil)
+                                    remainingHead[text: .newAxis], cache: slot.cache, state: nil)
                                 try error.check()
                             }
                             MLX.eval(slot.cache)
                             try error.check()
+                            if let capture {
+                                let boundary = processed + cut
+                                captureCleanSSMStateInline(
+                                    coordinator: capture,
+                                    liveCache: slot.cache,
+                                    promptTokenIds: slot.cachePromptTokenIds,
+                                    genPromptLen: fullLen - boundary,
+                                    enableSSMReDerive: true,
+                                    mediaSalt: slot.cacheSalt(forBoundary: boundary))
+                            }
+                            progressAccumulator.report(completedInPrepare: cut)
+                            remaining = split.tail
+                            consumed = cut
                         }
-
-                        try completePrefill(head)
-                        captureCleanSSMStateInline(
-                            coordinator: coordinator,
-                            liveCache: slot.cache,
-                            promptTokenIds: slot.cachePromptTokenIds,
-                            genPromptLen: fullLen - (boundary - 1),
-                            enableSSMReDerive: true,
-                            mediaSalt: slot.cacheSalt(forBoundary: boundary - 1))
-                        if let boundaryHead = boundaryTokenSplit.head {
-                            try completePrefill(boundaryHead)
-                        }
-                        captureCleanSSMStateInline(
-                            coordinator: coordinator,
-                            liveCache: slot.cache,
-                            promptTokenIds: slot.cachePromptTokenIds,
-                            genPromptLen: fullLen - boundary,
-                            enableSSMReDerive: true,
-                            mediaSalt: slot.cacheSalt(forBoundary: boundary))
-                        progressAccumulator.report(completedInPrepare: splitAt)
                         return try context.model.prepare(
-                            boundaryTokenSplit.tail,
-                            cache: slot.cache,
-                            windowSize: slot.prefillStepSize)
+                            remaining, cache: slot.cache, windowSize: slot.prefillStepSize)
                     }
 
                     return try context.model.prepare(
