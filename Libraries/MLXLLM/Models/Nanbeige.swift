@@ -6,7 +6,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-/// Nanbeige 4.2 is a looped Transformer: one physical stack of Llama-shaped
+/// Nanbeige 4.2 / 4.3 is a looped Transformer: one physical stack of Llama-shaped
 /// layers is executed repeatedly with independent KV state for every
 /// (loop, layer) pair.
 public struct NanbeigeConfiguration: Codable, Sendable {
@@ -293,7 +293,7 @@ public final class NanbeigeModelInner: Module {
         for loopIndex in 0 ..< totalLoops {
             for (layerIndex, layer) in layers.enumerated() {
                 let cacheIndex = layerIndex + loopIndex * layers.count
-                hidden = layer(hidden, mask: mask, cache: cache?[cacheIndex])
+                hidden = Self.runLayer(layer, hidden, mask: mask, cache: cache?[cacheIndex])
             }
             if !skipLoopFinalNorm {
                 hidden = norm(hidden)
@@ -309,6 +309,361 @@ public final class NanbeigeModelInner: Module {
             }
         }
         return (hidden, refHidden)
+    }
+
+    private static func runLayer(
+        _ layer: LlamaTransformerBlock,
+        _ x: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: KVCache?
+    ) -> MLXArray {
+        let attnIn = layer.inputLayerNorm(x)
+        let attnOut: MLXArray
+        if let fused = NanbeigeFusedQMV.attention(
+            attnIn, attention: layer.attention, mask: mask, cache: cache)
+        {
+            attnOut = fused
+        } else {
+            attnOut = layer.attention(attnIn, mask: mask, cache: cache)
+        }
+        let h = x + attnOut
+
+        let mlpIn = layer.postAttentionLayerNorm(h)
+        let mlpOut: MLXArray
+        if let fused = NanbeigeFusedQMV.mlp(mlpIn, mlp: layer.mlp) {
+            mlpOut = fused
+        } else {
+            mlpOut = layer.mlp(mlpIn)
+        }
+        return h + mlpOut
+    }
+}
+
+/// Zero-weight-copy Metal 3 fused decode kernels (`M = 1...4`) for Nanbeige's
+/// affine `group_size = 32 / 64 / 128`, `bits = 6 / 8` BF16/FP16 layers.
+///
+/// Nanbeige 4.3 executes 22 physical layers × 2 loops = 44 layer passes per
+/// decode token, where `q_proj`/`k_proj`/`v_proj` share identical 8-bit g32
+/// affine geometry and `gate_proj`/`up_proj` share identical 6-bit or 8-bit g32
+/// affine geometry. Fusing QKV (3 launches → 1) and Gate+Up+SwiGLU (4 ops → 1
+/// launch, zero `[B, L, 10752]` intermediate buffers) eliminates 220+ Metal
+/// launches per token across every Apple Silicon GPU (M1–M5, no NAX required)
+/// with zero extra weight memory. Disable with `VMLX_NANBEIGE_FUSED_QMV=0`.
+enum NanbeigeFusedQMV {
+    private static let enabled: Bool =
+        ProcessInfo.processInfo.environment["VMLX_NANBEIGE_FUSED_QMV"] != "0"
+
+    private static let sharedHeader = """
+        template <typename T, int BITS>
+        inline float nb_load_vec(const device T* x, thread float* xt) {
+          float sum = 0.0f;
+          if constexpr (BITS == 6) {
+            for (int i = 0; i < 8; i += 4) {
+              float x0 = float(x[i]);
+              float x1 = float(x[i + 1]);
+              float x2 = float(x[i + 2]);
+              float x3 = float(x[i + 3]);
+              sum += x0 + x1 + x2 + x3;
+              xt[i] = x0;
+              xt[i + 1] = x1 / 64.0f;
+              xt[i + 2] = x2 / 16.0f;
+              xt[i + 3] = x3 / 4.0f;
+            }
+          } else {
+            for (int i = 0; i < 8; ++i) {
+              float v = float(x[i]);
+              sum += v;
+              xt[i] = v;
+            }
+          }
+          return sum;
+        }
+
+        template <int BITS>
+        inline float nb_qdot(
+            const device uchar* w,
+            const thread float* xt,
+            float scale,
+            float bias,
+            float sum) {
+          float accum = 0.0f;
+          if constexpr (BITS == 6) {
+            for (int i = 0; i < 2; ++i) {
+              const thread float* xp = xt + 4 * i;
+              const device uchar* wp = w + 3 * i;
+              accum += (wp[0] & 0x3f) * xp[0];
+              accum += (wp[0] & 0xc0) * xp[1];
+              accum += (wp[1] & 0x0f) * (xp[1] * 256.0f);
+              accum += (wp[1] & 0xf0) * xp[2];
+              accum += (wp[2] & 0x03) * (xp[2] * 256.0f);
+              accum += (wp[2] & 0xfc) * xp[3];
+            }
+          } else {
+            const device uchar4* w4 = (const device uchar4*)w;
+            uchar4 a = w4[0];
+            uchar4 b = w4[1];
+            accum += xt[0] * float(a.x) + xt[1] * float(a.y) + xt[2] * float(a.z) + xt[3] * float(a.w);
+            accum += xt[4] * float(b.x) + xt[5] * float(b.y) + xt[6] * float(b.z) + xt[7] * float(b.w);
+          }
+          return scale * accum + sum * bias;
+        }
+        """
+
+    private static let fusedQKVKernel = MLXFast.metalKernel(
+        name: "nanbeige_fused_qkv_qmv",
+        inputNames: ["x", "wq", "sq", "bq", "wk", "sk", "bk", "wv", "sv", "bv"],
+        outputNames: ["q", "k", "v"],
+        source: """
+            constexpr int bytes_per_pack = (BITS == 8) ? 4 : 3;
+            constexpr int block_bytes = 256 * bytes_per_pack / 4;
+            constexpr int scale_step = GROUP_SIZE / 8;
+            constexpr int groups_per_block = 256 / GROUP_SIZE;
+            const long packed_row_bytes = long(K) * bytes_per_pack / 4;
+            const long groups = long(K) / GROUP_SIZE;
+
+            const uint row = threadgroup_position_in_grid.x;
+            const uint n_global = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
+            const uint simd_lid = thread_index_in_simdgroup;
+
+            const device uchar* w_base;
+            const device T* s_base;
+            const device T* b_base;
+            device T* y_out;
+            long n_local;
+
+            if (n_global < uint(NQ)) {
+              n_local = long(n_global);
+              w_base = (const device uchar*)wq;
+              s_base = sq;
+              b_base = bq;
+              y_out = q + long(row) * NQ + n_local;
+            } else if (n_global < uint(NQ + NK)) {
+              n_local = long(n_global) - NQ;
+              w_base = (const device uchar*)wk;
+              s_base = sk;
+              b_base = bk;
+              y_out = k + long(row) * NK + n_local;
+            } else {
+              n_local = long(n_global) - NQ - NK;
+              w_base = (const device uchar*)wv;
+              s_base = sv;
+              b_base = bv;
+              y_out = v + long(row) * NV + n_local;
+            }
+
+            const device uchar* ws = w_base + n_local * packed_row_bytes + long(simd_lid) * (2 * bytes_per_pack);
+            const device T* ss = s_base + n_local * groups + long(simd_lid / scale_step);
+            const device T* bs = b_base + n_local * groups + long(simd_lid / scale_step);
+            const device T* xs = x + long(row) * K + long(simd_lid) * 8;
+
+            float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float xt[8];
+
+            for (int kk = 0; kk < K; kk += 256) {
+              float sum = nb_load_vec<T, BITS>(xs, xt);
+              for (int r = 0; r < 4; ++r) {
+                result[r] += nb_qdot<BITS>(
+                    ws + long(r) * packed_row_bytes,
+                    xt,
+                    float(ss[long(r) * groups]),
+                    float(bs[long(r) * groups]),
+                    sum);
+              }
+              ws += block_bytes;
+              ss += groups_per_block;
+              bs += groups_per_block;
+              xs += 256;
+            }
+
+            for (int r = 0; r < 4; ++r) {
+              float val = simd_sum(result[r]);
+              if (simd_lid == 0) {
+                y_out[r] = static_cast<T>(val);
+              }
+            }
+            """,
+        header: sharedHeader,
+        ensureRowContiguous: true)
+
+    private static let fusedGateUpSwiGLUKernel = MLXFast.metalKernel(
+        name: "nanbeige_fused_gate_up_swiglu_qmv",
+        inputNames: ["x", "wg", "sg", "bg", "wu", "su", "bu"],
+        outputNames: ["out"],
+        source: """
+            constexpr int bytes_per_pack = (BITS == 8) ? 4 : 3;
+            constexpr int block_bytes = 256 * bytes_per_pack / 4;
+            constexpr int scale_step = GROUP_SIZE / 8;
+            constexpr int groups_per_block = 256 / GROUP_SIZE;
+            const long packed_row_bytes = long(K) * bytes_per_pack / 4;
+            const long groups = long(K) / GROUP_SIZE;
+
+            const uint row = threadgroup_position_in_grid.x;
+            const long n0 = long(threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup * 2);
+            const uint simd_lid = thread_index_in_simdgroup;
+
+            const long w_off = n0 * packed_row_bytes + long(simd_lid) * (2 * bytes_per_pack);
+            const long s_off = n0 * groups + long(simd_lid / scale_step);
+            const device uchar* wsg = (const device uchar*)wg + w_off;
+            const device T* ssg = sg + s_off;
+            const device T* bsg = bg + s_off;
+            const device uchar* wsu = (const device uchar*)wu + w_off;
+            const device T* ssu = su + s_off;
+            const device T* bsu = bu + s_off;
+            const device T* xs = x + long(row) * K + long(simd_lid) * 8;
+            device T* ys = out + long(row) * N + n0;
+
+            float g_res[2] = {0.0f, 0.0f};
+            float u_res[2] = {0.0f, 0.0f};
+            float xt[8];
+
+            for (int kk = 0; kk < K; kk += 256) {
+              float sum = nb_load_vec<T, BITS>(xs, xt);
+              for (int r = 0; r < 2; ++r) {
+                const long rw = long(r) * packed_row_bytes;
+                const long rs = long(r) * groups;
+                g_res[r] += nb_qdot<BITS>(wsg + rw, xt, float(ssg[rs]), float(bsg[rs]), sum);
+                u_res[r] += nb_qdot<BITS>(wsu + rw, xt, float(ssu[rs]), float(bsu[rs]), sum);
+              }
+              wsg += block_bytes;
+              ssg += groups_per_block;
+              bsg += groups_per_block;
+              wsu += block_bytes;
+              ssu += groups_per_block;
+              bsu += groups_per_block;
+              xs += 256;
+            }
+
+            for (int r = 0; r < 2; ++r) {
+              float g = simd_sum(g_res[r]);
+              float u = simd_sum(u_res[r]);
+              if (simd_lid == 0) {
+                float sg_val = g / (1.0f + metal::exp(-g));
+                ys[r] = static_cast<T>(sg_val * u);
+              }
+            }
+            """,
+        header: sharedHeader,
+        ensureRowContiguous: true)
+
+    private static func isSupportedAffine(_ linear: Linear, dtype: DType) -> QuantizedLinear? {
+        guard type(of: linear) == QuantizedLinear.self,
+            let q = linear as? QuantizedLinear,
+            q.mode == .affine,
+            q.bias == nil,
+            (q.bits == 6 || q.bits == 8),
+            (q.groupSize == 32 || q.groupSize == 64 || q.groupSize == 128),
+            q.weight.dtype == .uint32,
+            q.weight.ndim == 2,
+            q.scales.dtype == dtype,
+            let biases = q.biases,
+            biases.dtype == dtype,
+            q.weight.dim(0) % 8 == 0
+        else { return nil }
+        return q
+    }
+
+    static func attention(
+        _ x: MLXArray,
+        attention: LlamaAttention,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: KVCache?
+    ) -> MLXArray? {
+        guard enabled,
+            x.ndim == 3,
+            (x.dtype == .bfloat16 || x.dtype == .float16)
+        else { return nil }
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let rows = B * L
+        let K = x.dim(2)
+        guard (1 ... 4).contains(rows), K > 0, K % 256 == 0 else { return nil }
+        guard
+            let wq = isSupportedAffine(attention.wq, dtype: x.dtype),
+            let wk = isSupportedAffine(attention.wk, dtype: x.dtype),
+            let wv = isSupportedAffine(attention.wv, dtype: x.dtype),
+            wq.bits == wk.bits, wq.bits == wv.bits,
+            wq.groupSize == wk.groupSize, wq.groupSize == wv.groupSize,
+            let bq = wq.biases, let bk = wk.biases, let bv = wv.biases
+        else { return nil }
+
+        let nq = wq.weight.dim(0)
+        let nk = wk.weight.dim(0)
+        let nv = wv.weight.dim(0)
+        guard (wq.weight.dim(1) * 32) / wq.bits == K,
+            (wk.weight.dim(1) * 32) / wk.bits == K,
+            (wv.weight.dim(1) * 32) / wv.bits == K
+        else { return nil }
+
+        let totalBlocks = (nq + nk + nv) / 8
+        let outs = fusedQKVKernel(
+            [x, wq.weight, wq.scales, bq, wk.weight, wk.scales, bk, wv.weight, wv.scales, bv],
+            template: [
+                ("T", x.dtype), ("BITS", wq.bits), ("GROUP_SIZE", wq.groupSize),
+                ("K", K), ("NQ", nq), ("NK", nk), ("NV", nv),
+            ],
+            grid: (rows * 32, totalBlocks * 2, 1),
+            threadGroup: (32, 2, 1),
+            outputShapes: [[B, L, nq], [B, L, nk], [B, L, nv]],
+            outputDTypes: [x.dtype, x.dtype, x.dtype])
+
+        let headDim = attention.args.resolvedHeadDimensions
+        var queries = outs[0].reshaped(B, L, -1, headDim).transposed(0, 2, 1, 3)
+        var keys = outs[1].reshaped(B, L, -1, headDim).transposed(0, 2, 1, 3)
+        let values = outs[2].reshaped(B, L, -1, headDim).transposed(0, 2, 1, 3)
+
+        queries = applyRotaryPosition(attention.rope, to: queries, cache: cache)
+        keys = applyRotaryPosition(attention.rope, to: keys, cache: cache)
+
+        let output = attentionWithCacheUpdate(
+            queries: queries,
+            keys: keys,
+            values: values,
+            cache: cache,
+            scale: attention.scale,
+            mask: mask
+        )
+        .transposed(0, 2, 1, 3)
+        .reshaped(B, L, -1)
+
+        return attention.wo(output)
+    }
+
+    static func mlp(_ x: MLXArray, mlp: LlamaMLP) -> MLXArray? {
+        guard enabled,
+            x.ndim == 3,
+            (x.dtype == .bfloat16 || x.dtype == .float16)
+        else { return nil }
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let rows = B * L
+        let K = x.dim(2)
+        guard (1 ... 4).contains(rows), K > 0, K % 256 == 0 else { return nil }
+        guard
+            let wg = isSupportedAffine(mlp.gate, dtype: x.dtype),
+            let wu = isSupportedAffine(mlp.up, dtype: x.dtype),
+            wg.bits == wu.bits,
+            wg.groupSize == wu.groupSize,
+            let bg = wg.biases, let bu = wu.biases
+        else { return nil }
+
+        let n = wg.weight.dim(0)
+        guard wu.weight.dim(0) == n,
+            (wg.weight.dim(1) * 32) / wg.bits == K,
+            (wu.weight.dim(1) * 32) / wu.bits == K
+        else { return nil }
+
+        let activated = fusedGateUpSwiGLUKernel(
+            [x, wg.weight, wg.scales, bg, wu.weight, wu.scales, bu],
+            template: [
+                ("T", x.dtype), ("BITS", wg.bits), ("GROUP_SIZE", wg.groupSize),
+                ("K", K), ("N", n),
+            ],
+            grid: (rows * 32, (n / 4) * 2, 1),
+            threadGroup: (32, 2, 1),
+            outputShapes: [[B, L, n]],
+            outputDTypes: [x.dtype])[0]
+
+        return mlp.down(activated)
     }
 }
 
@@ -409,6 +764,13 @@ public final class NanbeigeModel: Module, LLMModel, KVCacheDimensionProvider {
                 maxStrength: maxStrength)
             return MLX.concatenated([prefixLogits, guidedLast], axis: 1)
         }
+    }
+
+    public var cacheComputationIdentity: String? {
+        if model.totalLoops > 1, let tag = loopCDConfiguration.cacheIdentityTag {
+            return "nanbeige.\(tag)"
+        }
+        return nil
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
