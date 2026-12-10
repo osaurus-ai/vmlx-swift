@@ -484,6 +484,99 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         }
     }
 
+    /// Continuous batching must not change where a hybrid prompt's prefill is cut. Recurrent
+    /// state is path-dependent, so another cut is another computation: the batch scheduler
+    /// paused one token short of the strip boundary ([0, s-1) | s-1 | [s, L)) where the solo
+    /// iterator and native MTP cut once ([0, s) | [s, L)), and on Qwen3.8 Flash-Next greedy
+    /// plain decoding then differed from the solo path in 6 of 10 speed-probe prompts, so native
+    /// MTP (always solo) and plain decoding parted under the app's defaults.
+    func testContinuousBatchingCutsAHybridPromptWhereTheSoloPathDoes() async throws {
+        let prompt = userTurn + genPromptSuffix
+        // A window wider than the prompt (the app's case) and one that chunks the head.
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step)
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step)
+            XCTAssertEqual(batched, solo,
+                "window \(step): the batch scheduler must cut the prompt where the solo path does")
+        }
+    }
+
+    /// The same with a stable system prefix, the app's usual prompt: the solo path also cuts at
+    /// the seed its store keeps for that prefix, so continuous batching must cut there too.
+    func testContinuousBatchingCutsAtTheStableSeedWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + userTurn + genPromptSuffix
+        let history = system.count + userTurn.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count])
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count])
+            XCTAssertEqual(batched, solo,
+                "window \(step): the batch scheduler must cut at the seed where the solo path does")
+        }
+    }
+
+    /// Without any cache the solo path still cuts at each stable boundary and the token before
+    /// it (the final-suffix partition native MTP mirrors), so continuous batching alone must not
+    /// drop those cuts.
+    func testContinuousBatchingWithoutACacheCutsAStablePrefixWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + userTurn + genPromptSuffix
+        let history = system.count + userTurn.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], cached: false)
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], cached: false)
+            XCTAssertEqual(batched, solo,
+                "window \(step): with no cache the scheduler must cut where the solo path does")
+        }
+    }
+
+    /// The chunk sizes `BatchEngine.generate` forwards to cover `prompt` on a fresh hybrid disk
+    /// coordinator (or none): the solo fast path at `maxBatchSize` 1, the batch scheduler above
+    /// it (the app's continuous batching).
+    private func prefillSchedule(
+        prompt: [Int], maxBatchSize: Int, step: Int,
+        prefixCounts: [Int] = [], stableCounts: [Int] = [], cached: Bool = true
+    ) async throws -> [Int] {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
+        tempDirs.append(directory)
+        let suffix = genPromptSuffix
+        return try await MLXMetalTestLock.withLock {
+            let model = RecordingHybridModel()
+            let coordinator: CacheCoordinator? =
+                cached
+                ? CacheCoordinator(config: CacheCoordinatorConfig(
+                    usePagedCache: false, enableDiskCache: true, diskCacheDir: directory,
+                    modelKey: "hybrid-batch-cut"))
+                : nil
+            coordinator?.setHybrid(true)
+            coordinator?.setGenPromptSuffixTokens(suffix)
+            let processor = TestInputProcessor()
+            let context = ModelContext(configuration: processor.configuration, model: model,
+                processor: processor, tokenizer: processor.tokenizer)
+            let engine = BatchEngine(
+                context: context, maxBatchSize: maxBatchSize, cacheCoordinator: coordinator)
+            let input = LMInput(
+                tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
+                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+            let stream = await engine.generate(
+                input: input,
+                parameters: GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step))
+            for await _ in stream {}
+            await engine.shutdown()
+            // The chunks that cover the prompt; decode steps and store-time work follow them.
+            var total = 0
+            return Array(model.forwardChunkSizes.prefix { size in
+                defer { total += size }
+                return total < prompt.count
+            })
+        }
+    }
+
     func testHybridStableBoundaryPublishesWarmupSafeSeed() throws {
         let lock = lockSerializedMLXTest()
         defer { lock.unlock() }
