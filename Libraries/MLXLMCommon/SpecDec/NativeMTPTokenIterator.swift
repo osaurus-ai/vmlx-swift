@@ -1216,10 +1216,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             keepPromptHeadRows(
                 primer: primer, restored: restoredCount, restoredRows: headRowPositions)
             self.mtpDraftTime += NativeMTPClock.now() - primeStart
-            RuntimeDiagnostics.write(Data(String(
-                format: "[NativeMTP] prompt_priming rows=%d prompt_positions=%d sec=%.3f restored_rows=%d\n",
-                promptPrimedRows, primer.receivedPositions, NativeMTPClock.now() - primeStart,
-                headRowPositions.count).utf8))
+            RuntimeDiagnostics.write(
+                Data(
+                    String(
+                        format:
+                            "[NativeMTP] prompt_priming rows=%d prompt_positions=%d sec=%.3f restored_rows=%d\n",
+                        promptPrimedRows, primer.receivedPositions,
+                        NativeMTPClock.now() - primeStart,
+                        headRowPositions.count
+                    ).utf8))
         }
 
         let bridgeStart = NativeMTPClock.now()
