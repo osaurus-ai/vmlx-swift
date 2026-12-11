@@ -17,6 +17,8 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
     private(set) var prepareMaskValues: [[Float]?] = []
     /// An attention-only (dense KV) backbone instead of the recurrent one.
     var dense = false
+    /// Declares the rows before the first media token media-independent (``PrefixCacheInvariantModel``).
+    var mediaIndependentPrefix = false
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] { [dense ? KVCacheSimple() : MambaCache()] }
     func makeNativeMTPCache() -> [KVCache] { [dense ? KVCacheSimple() : MambaCache()] }
@@ -80,6 +82,12 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
             logits: MLXArray((0..<32).map { $0 == next % 32 ? Float(10) : Float(-10) }).reshaped(1, 1, 32),
             hiddenStates: MLXArray([Float(next), 0, 0, 0]).reshaped(1, 1, 4))
     }
+}
+
+extension NativeBoundaryRecordingModel: PrefixCacheInvariantModel {
+    var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { mediaIndependentPrefix }
+    /// As for a model that does not conform: only a forced tool-selection request reads it.
+    var exactPrefixRestoreIsSuffixIndependent: Bool { false }
 }
 
 final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
@@ -408,19 +416,114 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertGreaterThan(after, before)
     }
 
-    func testMediaDoesNotAcquireTextOnlyBoundarySplits() throws {
+    // MARK: Media prompts: the same cuts, payload placement and stored boundaries as TokenIterator
+
+    /// The image placeholder token of the media prompts below.
+    private let placeholder = 99
+
+    private func mediaInput(_ ids: [Int]) -> LMInput {
+        LMInput(text: .init(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), tokenIds: ids),
+                image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: [placeholder],
+                cachePrefixTokenCounts: [stable.count, ids.count - suffix.count],
+                cacheStablePrefixTokenCounts: [stable.count])
+    }
+
+    /// An image after the system prompt: text head, then the image.
+    func testMediaPromptCutsPrefillWhereTokenIteratorDoes() throws {
+        let ids = stable + [placeholder, placeholder] + user + suffix
+        // The final-suffix partition {4, 5} lies before the image, so the payload rides on the last piece.
+        try assertMediaPrefillMatchesTokenIterator(
+            ids, expectedCuts: [stable.count - 1, stable.count], expectedMedia: [false, false, true])
+    }
+
+    /// With a hybrid disk cache the head is cut at the stable seed (4) and at the end of the user turn (14),
+    /// the boundary the next turn and a retry restore. The image sits between them, and that boundary is stored.
+    func testMediaPromptWithHybridCacheCutsAndStoresWhereTokenIteratorDoes() throws {
+        let ids = stable + [placeholder, placeholder] + user + suffix
+        let strip = ids.count - suffix.count
+        let stored = try assertMediaPrefillMatchesTokenIterator(
+            ids, coordinated: true, expectedCuts: [stable.count - 1, strip], expectedMedia: [false, true, false])
+        XCTAssertTrue(stored.contains(strip), "a retry of an image request restores from this boundary")
+    }
+
+    /// A cut with image tokens on both sides would split the media payload, so neither engine makes it.
+    func testCutWithMediaOnBothSidesIsSkippedAsTokenIteratorSkipsIt() throws {
+        let ids = [1, placeholder, 3, 4, 5] + [11, placeholder, 13, 14, 15, 16, 17] + suffix
+        try assertMediaPrefillMatchesTokenIterator(ids, expectedCuts: [], expectedMedia: [true])
+        let strip = ids.count - suffix.count
+        try assertMediaPrefillMatchesTokenIterator(
+            ids, coordinated: true, expectedCuts: [strip], expectedMedia: [true, false])
+    }
+
+    /// On a model whose states before the first image do not depend on it, a boundary before the image is keyed
+    /// without the media (`CacheBoundarySaltPlan`), so a later request with other media, or none, restores it.
+    func testMediaIndependentPrefixIsStoredUnderTheSaltTokenIteratorUses() throws {
+        let ids = stable + [placeholder, placeholder] + user + suffix
+        let stored = try assertMediaPrefillMatchesTokenIterator(
+            ids, coordinated: true, mediaIndependentPrefix: true,
+            expectedCuts: [stable.count - 1, ids.count - suffix.count], expectedMedia: [false, true, false])
+        XCTAssertTrue(stored.contains(stable.count - 1), "the system-prompt seed is keyed without the image")
+    }
+
+    /// Runs `TokenIterator` and `NativeMTPTokenIterator` on the same media prompt, each with its own disk
+    /// cache when `coordinated`, and checks that native MTP prefills it in the same pieces, puts the media
+    /// payload on the same piece, and stores the same boundaries. `expectedCuts`/`expectedMedia` pin what
+    /// `TokenIterator` does, so a change on its side cannot make the comparison vacuous. Returns the prompt
+    /// lengths both stored, each looked up under the salt `CacheBoundarySaltPlan` gives that boundary.
+    @discardableResult
+    private func assertMediaPrefillMatchesTokenIterator(
+        _ ids: [Int], coordinated: Bool = false, mediaIndependentPrefix: Bool = false,
+        expectedCuts: [Int], expectedMedia: [Bool],
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws -> Set<Int> {
         let lock = lockSerializedMLXTest(); defer { lock.unlock() }
+        func cuts(_ model: NativeBoundaryRecordingModel) -> [Int] {
+            Array(model.prepareTokenCounts.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1) }.dropLast())
+        }
+        func storedBoundaries(_ disk: CacheCoordinator?, model: NativeBoundaryRecordingModel,
+                              parameters: GenerateParameters) -> Set<Int> {
+            guard let disk else { return [] }
+            let prompt = mediaInput(ids)
+            let plan = CacheBoundarySaltPlan.make(
+                requestSalt: computeCacheSalt(for: prompt, parameters: parameters, model: model),
+                input: prompt, lookupTokenIds: ids, model: model, parameters: parameters)
+            return Set((1..<ids.count).filter {
+                disk.hasDurableDiskEntry(tokens: Array(ids.prefix($0)), mediaSalt: plan.salt(forBoundary: $0))
+            })
+        }
+
+        let ar = NativeBoundaryRecordingModel()
+        ar.mediaIndependentPrefix = mediaIndependentPrefix
+        var arParameters = parameters(step: 512)
+        arParameters.draftStrategy = nil
+        let arDisk = coordinated ? coordinator() : nil
+        var arIterator = try TokenIterator(
+            input: mediaInput(ids), model: ar, parameters: arParameters, cacheCoordinator: arDisk)
+        XCTAssertEqual(cuts(ar), expectedCuts, "TokenIterator's cuts", file: file, line: line)
+        XCTAssertEqual(ar.prepareMedia, expectedMedia, "TokenIterator's payload placement", file: file, line: line)
+        let arBefore = ar.forwarded.count
+        arIterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+        let arReplayed = ar.forwarded.count - arBefore
+
         let model = NativeBoundaryRecordingModel()
-        let ids = stable + user + suffix
-        let mediaInput = LMInput(text: .init(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), tokenIds: ids),
-                                image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: [1],
-                                cachePrefixTokenCounts: [stable.count, ids.count - suffix.count],
-                                cacheStablePrefixTokenCounts: [stable.count])
-        let iterator = try NativeMTPTokenIterator(input: mediaInput, model: model,
-            parameters: parameters(step: 512), depth: 1, cacheCoordinator: coordinator())
-        XCTAssertEqual(model.prepareMedia, [true])
-        XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty)
-        XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids)
+        model.mediaIndependentPrefix = mediaIndependentPrefix
+        let disk = coordinated ? coordinator() : nil
+        var iterator = try NativeMTPTokenIterator(input: mediaInput(ids), model: model,
+            parameters: parameters(step: 512), depth: 1, cacheCoordinator: disk)
+        XCTAssertEqual(cuts(model), cuts(ar), "native MTP's cuts", file: file, line: line)
+        XCTAssertEqual(model.prepareMedia, ar.prepareMedia, "native MTP's payload placement", file: file, line: line)
+        XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids, file: file, line: line)
+        let before = model.forwarded.count
+        iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+        // A boundary prefill crossed is stored from the snapshot taken there; only one it could not cut
+        // (media on both sides) may be rebuilt by replaying its prefix, and then by both engines alike.
+        XCTAssertEqual(model.forwarded.count - before, arReplayed, "tokens replayed after generation",
+                       file: file, line: line)
+
+        let arStored = storedBoundaries(arDisk, model: ar, parameters: arParameters)
+        let nativeStored = storedBoundaries(disk, model: model, parameters: parameters(step: 512))
+        XCTAssertEqual(nativeStored, arStored, "boundaries stored", file: file, line: line)
+        return arStored.intersection(nativeStored)
     }
 
     private final class ProgressRows: @unchecked Sendable {
@@ -506,17 +609,25 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids, file: file, line: line)
     }
 
-    func testAuxiliaryPromptDoesNotCaptureOrPersistBoundaries() throws {
+    /// An auxiliary prompt (title, suggestions) stores nothing, but it is still prefilled in the pieces
+    /// `TokenIterator` uses, so its greedy text does not depend on the engine either.
+    func testAuxiliaryPromptCutsWhereTokenIteratorDoesButCapturesAndPersistsNothing() throws {
         let lock = lockSerializedMLXTest(); defer { lock.unlock() }
-        let model = NativeBoundaryRecordingModel()
         let ids = stable + user + suffix
         let auxiliary = LMInput(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count),
             tokenIds: ids, cachePrefixTokenCounts: [stable.count, ids.count - suffix.count],
             cacheStablePrefixTokenCounts: [stable.count], cachePromptIntent: .auxiliary)
+        let ar = NativeBoundaryRecordingModel()
+        var arParameters = parameters(step: 512)
+        arParameters.draftStrategy = nil
+        _ = try TokenIterator(input: auxiliary, model: ar, parameters: arParameters, cacheCoordinator: coordinator())
+        XCTAssertEqual(ar.prepareTokenCounts, [stable.count - 1, 1, ids.count - stable.count])
+
+        let model = NativeBoundaryRecordingModel()
         let disk = coordinator()
         var iterator = try NativeMTPTokenIterator(input: auxiliary, model: model,
             parameters: parameters(step: 512), depth: 1, cacheCoordinator: disk)
-        XCTAssertEqual(model.prepareMedia, [false])
+        XCTAssertEqual(model.prepareTokenCounts, ar.prepareTokenCounts)
         XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty)
         let before = model.forwarded
         iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
