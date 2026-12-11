@@ -1075,12 +1075,24 @@ public func loadWeights(
         for (key, value) in perLayerQuantization.perLayerQuantization {
             if key.hasPrefix("language_model.model.") {
                 let stripped = String(key.dropFirst("language_model.".count))
-                remappedPerLayer[stripped] = value
+                let bare = String(key.dropFirst("language_model.model.".count))
+                if remappedPerLayer[stripped] == nil { remappedPerLayer[stripped] = value }
+                let lmBare = "language_model.\(bare)"
+                if remappedPerLayer[lmBare] == nil { remappedPerLayer[lmBare] = value }
+                if remappedPerLayer[bare] == nil { remappedPerLayer[bare] = value }
             } else if key.hasPrefix("language_model.") {
                 let stripped = String(key.dropFirst("language_model.".count))
-                remappedPerLayer[stripped] = value
+                if remappedPerLayer[stripped] == nil { remappedPerLayer[stripped] = value }
+                if !stripped.hasPrefix("model.") {
+                    let lmModel = "language_model.model.\(stripped)"
+                    if remappedPerLayer[lmModel] == nil { remappedPerLayer[lmModel] = value }
+                }
             }
         }
+        let configuredLookup = BaseConfiguration.PerLayerQuantization(
+            quantization: nil,
+            perLayerQuantization: remappedPerLayer
+        )
 
         // Defense-in-depth: cross-check the config-supplied per-layer
         // overrides against actual safetensors shapes. If a bundle's
@@ -1120,14 +1132,13 @@ public func loadWeights(
             var corrections = 0
             for (path, expected) in shapeInferred.perLayerQuantization {
                 if case .quantize(let q) = expected {
-                    if let configured = remappedPerLayer[path],
-                        case .quantize(let cq) = configured,
+                    let configured = configuredLookup.quantization(layer: path)
+                    if let cq = configured,
                         cq.bits == q.bits && cq.groupSize == q.groupSize && cq.mode == q.mode
                     { continue }
                     // Keep an explicit config that is itself shape-consistent (the walk
                     // disagreed only because the packed width is bit-width ambiguous).
-                    if let configured = remappedPerLayer[path],
-                        case .quantize(let cq) = configured,
+                    if let cq = configured,
                         declaredBitsAreShapeConsistent(path, cq)
                     { continue }
                     remappedPerLayer[path] = expected
@@ -1208,7 +1219,11 @@ public func loadWeights(
                 add(String(path.dropFirst("language_model.".count)))
                 add(String(path.dropFirst("language_model.model.".count)))
             } else if path.hasPrefix("language_model.") {
-                add(String(path.dropFirst("language_model.".count)))
+                let inner = String(path.dropFirst("language_model.".count))
+                add(inner)
+                if !inner.hasPrefix("model.") {
+                    add("language_model.model.\(inner)")
+                }
             } else if path.hasPrefix("model.") {
                 add("language_model.\(path)")
                 add(String(path.dropFirst("model.".count)))

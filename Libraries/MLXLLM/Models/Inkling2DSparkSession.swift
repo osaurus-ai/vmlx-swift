@@ -170,7 +170,10 @@ final class Inkling2DSparkDraftSession: DSparkDraftSession, @unchecked Sendable 
         }
         pending.recorder.rewind(keep: keep)
         let d = model.drafter!
-        let feat = cache[2 * model.args.numCacheSlots + d.cfg.layers] as! MambaCache
+        guard let feat = cache[2 * model.args.numCacheSlots + d.cfg.layers] as? MambaCache else {
+            model.pendingVerify = nil
+            return false
+        }
         feat[0] = caps[(keep - 1) ..< keep].asType(f32)
         feat.offset -= drop
         model.pendingVerify = nil

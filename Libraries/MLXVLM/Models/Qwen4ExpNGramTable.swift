@@ -1401,30 +1401,42 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         return (file, AffineSpec(bits: bits, groupSize: groupSize))
     }
 
-    private static func readAffineSpecs(
+    static func readAffineSpecs(
         modelDirectory: URL, layerIndex: Int
     ) throws -> [Int: AffineSpec] {
         let configURL = modelDirectory.appendingPathComponent("config.json")
         let data = try Data(contentsOf: configURL)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let jang = root["jang_config"] as? [String: Any],
-            let bitMap = jang["bit_map"] as? [String: Any]
-        else { return [:] }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
 
         var result: [Int: AffineSpec] = [:]
-        for (key, value) in bitMap {
-            guard key.contains("ple.ngram_embedding.shards."), key.hasSuffix(".weight"),
-                let dict = value as? [String: Any],
-                let bits = (dict["bits"] as? NSNumber)?.intValue,
-                let groupSize = (dict["group_size"] as? NSNumber)?.intValue
-            else { continue }
-            let components = key.split(separator: ".")
-            guard let marker = components.firstIndex(of: "shards"), marker + 1 < components.count,
-                let shard = Int(components[marker + 1])
-            else { continue }
-            if key.contains("layers.*") || key.contains("layers.\(layerIndex)") {
-                result[shard] = AffineSpec(bits: bits, groupSize: groupSize)
+        func collect(from map: [String: Any]) {
+            for (key, value) in map {
+                guard key.contains("ngram_embedding.shards."),
+                    let dict = value as? [String: Any],
+                    let bits = (dict["bits"] as? NSNumber)?.intValue,
+                    let groupSize = (dict["group_size"] as? NSNumber)?.intValue
+                else { continue }
+                let components = key.split(separator: ".")
+                guard let marker = components.firstIndex(of: "shards"), marker + 1 < components.count,
+                    let shard = Int(components[marker + 1])
+                else { continue }
+                if key.contains("layers.*") || key.contains("layers.\(layerIndex).") {
+                    result[shard] = AffineSpec(bits: bits, groupSize: groupSize)
+                }
             }
+        }
+        if let quantConfig = root["quantization_config"] as? [String: Any] {
+            collect(from: quantConfig)
+        }
+        if let quant = root["quantization"] as? [String: Any] {
+            collect(from: quant)
+        }
+        if let jang = root["jang_config"] as? [String: Any],
+            let bitMap = jang["bit_map"] as? [String: Any]
+        {
+            collect(from: bitMap)
         }
         return result
     }

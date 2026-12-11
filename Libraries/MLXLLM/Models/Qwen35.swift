@@ -1270,6 +1270,10 @@ public class Qwen35TextModelInner: Module {
         let faMask = createAttentionMask(h: hiddenStates, cache: cacheArray?[faIdx])
         let ssmMask = createSSMMask(h: hiddenStates, cache: cacheArray?[ssmIdx] as? MambaCache)
 
+        let metal3DeepLayerFlush = !LaneQMM.available()
+            && layers.count >= 48
+            && hiddenStates.dim(1) >= 2
+            && !CompiledDecodeTrace.isActive
         for (index, layer) in layers.enumerated() {
             let mask = layer.isLinear ? ssmMask : nil
             let attnMask =
@@ -1281,6 +1285,9 @@ public class Qwen35TextModelInner: Module {
                 ssmMask: mask,
                 cache: cacheArray?[index],
                 recordPrefixCommitStates: recordPrefixCommitStates)
+            if metal3DeepLayerFlush, index + 1 < layers.count, index % 8 == 7 {
+                asyncEval(hiddenStates)
+            }
         }
 
         return hiddenStates
@@ -1308,6 +1315,10 @@ public class Qwen35TextModelInner: Module {
         var captured: [Int: MLXArray] = [:]
         captured.reserveCapacity(captureLayerIDs.count)
 
+        let metal3DeepLayerFlush = !LaneQMM.available()
+            && layers.count >= 48
+            && hiddenStates.dim(1) >= 2
+            && !CompiledDecodeTrace.isActive
         for (i, layer) in layers.enumerated() {
             let mask = layer.isLinear ? ssmMask : nil
             let attnMask =
@@ -1318,6 +1329,9 @@ public class Qwen35TextModelInner: Module {
                 recordPrefixCommitStates: recordPrefixCommitStates)
             if captureLayerIDs.contains(i) {
                 captured[i] = hiddenStates
+            }
+            if metal3DeepLayerFlush, i + 1 < layers.count, i % 8 == 7 {
+                asyncEval(hiddenStates)
             }
         }
 

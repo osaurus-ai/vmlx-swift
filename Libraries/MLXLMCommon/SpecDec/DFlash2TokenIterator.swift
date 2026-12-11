@@ -1258,90 +1258,105 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         guard !tokens.isEmpty else {
             throw DFlash2RuntimeError.emptyPrompt
         }
-        let sortedBoundaries = Array(Set(captureBoundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
-        let boundarySet = Set(sortedBoundaries)
-        let step = Swift.max(1, stepSize)
-        var logits: MLXArray?
-        var conditioning = initialContext
-        var retained = conditioning?.hidden
-        var capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
-        let initialOffset = cache.first?.offset ?? 0
-        let totalReservedRows = initialOffset + tokens.count
-        for layer in cache {
-            (layer as? KVCacheSimple)?.reserveRows(until: totalReservedRows)
-        }
-        var start = 0
-        while start < tokens.count {
-            try Task.checkCancellation()
-            let remaining = tokens.count - start
-            // Leave the final token to its own chunk so the last logits
-            // row is the one the first sample comes from, matching the
-            // reference's `min(step_size, remaining - 1)`.
-            var take = target.dflash2PrefillSeparatesFinalToken
-                ? (remaining == 1 ? 1 : Swift.min(step, remaining - 1))
-                : Swift.min(step, remaining)
-            // Force a chunk edge at the earliest upcoming capture boundary so each snapshot
-            // is the state after EXACTLY that many tokens — a snapshot taken mid-chunk would
-            // describe a prefix no key ever matches.
-            if let nextBoundary = sortedBoundaries.first(where: { $0 > start && $0 < start + take }) {
-                take = nextBoundary - start
+        return try withError { error -> PrefillResult in
+            let sortedBoundaries = Array(Set(captureBoundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
+            let boundarySet = Set(sortedBoundaries)
+            let step = Swift.max(1, stepSize)
+            var chunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+            var logits: MLXArray?
+            var conditioning = initialContext
+            var retained = conditioning?.hidden
+            var capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+            let initialOffset = cache.first?.offset ?? 0
+            let totalReservedRows = initialOffset + tokens.count
+            for layer in cache {
+                (layer as? KVCacheSimple)?.reserveRows(until: totalReservedRows)
             }
-            let end = start + take
-            let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
-                .reshaped(1, take)
-            // Skip capturing hidden layers on early chunks of a long prompt when every row in
-            // this chunk would be immediately evicted by `hiddenLimit` before any boundary/end.
-            let needCapture: Bool = {
-                guard let limit = hiddenLimit else { return true }
-                for boundary in sortedBoundaries where start < boundary && boundary - end <= limit {
-                    return true
+            var start = 0
+            while start < tokens.count {
+                try Task.checkCancellation()
+                try error.check()
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let remaining = tokens.count - start
+                let effectiveStep = chunker.nextChunkSize(pastTokens: initialOffset + start)
+                // Leave the final token to its own chunk so the last logits
+                // row is the one the first sample comes from, matching the
+                // reference's `min(step_size, remaining - 1)`.
+                var take = target.dflash2PrefillSeparatesFinalToken
+                    ? (remaining == 1 ? 1 : Swift.min(effectiveStep, remaining - 1))
+                    : Swift.min(effectiveStep, remaining)
+                // Force a chunk edge at the earliest upcoming capture boundary so each snapshot
+                // is the state after EXACTLY that many tokens — a snapshot taken mid-chunk would
+                // describe a prefix no key ever matches.
+                if let nextBoundary = sortedBoundaries.first(where: { $0 > start && $0 < start + take }) {
+                    take = nextBoundary - start
                 }
-                return (tokens.count - end) <= limit
-            }()
-            let (chunkLogits, captured) = target.callAsFunction(
-                chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
-                recordPrefixCommitStates: false)
-            logits = chunkLogits
-            if needCapture {
-                let rawHidden = extractContextFeature(
-                    captured: captured, targetLayerIDs: orderedLayerIDs)
-                let chunkHidden = projectChunk?(rawHidden) ?? rawHidden
-                conditioning =
-                    DFlash2PrefixContext.appending(
-                        chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
-                        isProjected: isProjected, to: conditioning, limit: hiddenLimit)
-                    ?? DFlash2PrefixContext.appending(
-                        chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
-                        isProjected: isProjected, to: nil, limit: hiddenLimit)
-                retained = conditioning?.hidden
+                let end = start + take
+                let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
+                    .reshaped(1, take)
+                // Skip capturing hidden layers on early chunks of a long prompt when every row in
+                // this chunk would be immediately evicted by `hiddenLimit` before any boundary/end.
+                let needCapture: Bool = {
+                    guard let limit = hiddenLimit else { return true }
+                    for boundary in sortedBoundaries where start < boundary && boundary - end <= limit {
+                        return true
+                    }
+                    return (tokens.count - end) <= limit
+                }()
+                let (chunkLogits, captured) = target.callAsFunction(
+                    chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
+                    recordPrefixCommitStates: false)
+                try error.check()
+                logits = chunkLogits
+                if needCapture {
+                    let rawHidden = extractContextFeature(
+                        captured: captured, targetLayerIDs: orderedLayerIDs)
+                    let chunkHidden = projectChunk?(rawHidden) ?? rawHidden
+                    conditioning =
+                        DFlash2PrefixContext.appending(
+                            chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
+                            isProjected: isProjected, to: conditioning, limit: hiddenLimit)
+                        ?? DFlash2PrefixContext.appending(
+                            chunkHidden, endingAt: initialOffset + end, layerIDs: orderedLayerIDs,
+                            isProjected: isProjected, to: nil, limit: hiddenLimit)
+                    retained = conditioning?.hidden
+                    try error.check()
+                }
+                if boundarySet.contains(end) {
+                    try Task.checkCancellation()
+                    MLX.eval(cache)
+                    try error.check()
+                    capturedBoundaries[end] = (cache.map { $0.copy() }, conditioning)
+                }
+                if end < tokens.count {
+                    try Task.checkCancellation()
+                    MLX.eval(cache)
+                    if let retained { MLX.eval(retained) }
+                    try error.check()
+                    chunker.observe(
+                        chunkTokens: take,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
+                    Memory.clearCache()
+                    progressHandler?(end)
+                }
+                start = end
             }
-            if boundarySet.contains(end) {
-                try Task.checkCancellation()
-                MLX.eval(cache)
-                capturedBoundaries[end] = (cache.map { $0.copy() }, conditioning)
+            try error.check()
+            guard let logits, let retained else {
+                throw DFlash2RuntimeError.emptyPrompt
             }
-            if end < tokens.count {
-                try Task.checkCancellation()
-                MLX.eval(cache)
-                if let retained { MLX.eval(retained) }
-                Memory.clearCache()
-                progressHandler?(end)
-            }
-            start = end
+            let lastLogits = logits[0..., (logits.dim(1) - 1)..., 0...]
+            try Task.checkCancellation()
+            MLX.eval(lastLogits, retained)
+            try error.check()
+            progressHandler?(tokens.count)
+            let primary = sortedBoundaries.last.flatMap { capturedBoundaries[$0] }
+            return PrefillResult(
+                lastLogits: lastLogits, hidden: retained,
+                boundarySnapshot: primary?.0,
+                boundaryContext: primary?.1,
+                capturedBoundaries: capturedBoundaries)
         }
-        guard let logits, let retained else {
-            throw DFlash2RuntimeError.emptyPrompt
-        }
-        let lastLogits = logits[0..., (logits.dim(1) - 1)..., 0...]
-        try Task.checkCancellation()
-        MLX.eval(lastLogits, retained)
-        progressHandler?(tokens.count)
-        let primary = sortedBoundaries.last.flatMap { capturedBoundaries[$0] }
-        return PrefillResult(
-            lastLogits: lastLogits, hidden: retained,
-            boundarySnapshot: primary?.0,
-            boundaryContext: primary?.1,
-            capturedBoundaries: capturedBoundaries)
     }
 
     // MARK: - Iteration

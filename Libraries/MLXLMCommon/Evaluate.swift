@@ -3752,7 +3752,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                 // CompilableKVCache erases the type — the qwen4_exp
                 // indexer's `as? QSAKVCache` then fails and the sparse
                 // selector runs cacheless (osaurus#2525 secondary hazard).
-                (layer is KVCacheSimple && !(layer is QSAKVCache))
+                (layer is KVCacheSimple && !(layer is QSAKVCache) && !(layer is NonQuantizableKVCache))
                     || (layer is RotatingKVCache && !(layer is CompilableRotatingKVCache))
                     || (layer is MambaCache && !(layer is CompilableMambaCache))
             }

@@ -269,6 +269,18 @@ public final class Spark25Model: Module, LLMModel, KVCacheDimensionProvider {
         let h = model(inputs, cache: cache)
         return lmHead?(h) ?? model.embedding.asLinear(h)
     }
+
+    /// Generation consumes only the last prompt position. Project only that row
+    /// during chunked prefill instead of allocating and computing full
+    /// `[batch, chunk, vocab]` logits that `LLMModel.prepare` immediately discards.
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
+        -> LMOutput
+    {
+        let h = model(input.tokens, cache: cache)
+        let last = h[0..., (h.dim(1) - 1) ..< h.dim(1), 0...]
+        let logits = lmHead?(last) ?? model.embedding.asLinear(last)
+        return LMOutput(logits: logits)
+    }
     public func newCache(parameters: GenerateParameters? = nil) -> [KVCache] {
         config.layerTypes.map { type in
             if type == .sliding, let window = config.slidingWindow {
