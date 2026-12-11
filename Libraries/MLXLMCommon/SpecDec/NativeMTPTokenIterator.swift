@@ -2054,7 +2054,6 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             !originalInput.requiresPostPrepareCacheKey,
             !input.hasMediaContent,
             !input.requiresPostPrepareCacheKey,
-            usesHybridMambaCache,
             !cache.contains(where: { $0 is HybridPoolCache })
         else {
             return try prepareReporting(input, offset: initialOffset)
@@ -2087,7 +2086,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // which the AR lane had already stopped paying on 2026-10-13.
         // Stable prefill splits affect the numerical result even when there
         // is no durable cache. Match AR's split schedule independently of
-        // whether the runtime will retain snapshots for a later store.
+        // whether the runtime will retain snapshots for a later store, and
+        // for attention-only caches too: TokenIterator cuts every topology.
         let storage = cacheCoordinator.flatMap { $0.canPersistBoundaries ? $0 : nil }
         let stripAt = storage.flatMap {
             TokenIterator.hybridStripBoundaryIndex(
@@ -2166,7 +2166,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     stage: .prefill, completedUnitCount: boundary,
                     totalUnitCount: total, detail: "native-mtp-boundary"))
             }
-            if storage != nil, cache.allSatisfy({ $0.offset == boundary }) {
+            // A cache that can be trimmed back needs no copy: the store trims
+            // the prompt snapshot to the boundary (`cacheSnapshotForBoundary`).
+            if storage != nil, usesHybridMambaCache, cache.allSatisfy({ $0.offset == boundary }) {
                 // Materialize OWNED copies before subsequent prefill/decode
                 // mutates recurrent state or needs unique buffer ownership.
                 prefillBoundarySnapshots[boundary] = makePromptBoundaryCacheSnapshot(from: cache)

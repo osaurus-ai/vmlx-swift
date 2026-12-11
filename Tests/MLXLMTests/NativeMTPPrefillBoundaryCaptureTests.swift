@@ -11,11 +11,15 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
     private(set) var forwarded: [Int] = []
     private(set) var forwardLengths: [Int] = []
     private(set) var prepareMedia: [Bool] = []
+    /// Tokens handed to each `prepare` call, in order: the prefill's cut schedule.
+    private(set) var prepareTokenCounts: [Int] = []
     private(set) var prepareMaskShapes: [[Int]?] = []
     private(set) var prepareMaskValues: [[Float]?] = []
+    /// An attention-only (dense KV) backbone instead of the recurrent one.
+    var dense = false
 
-    func newCache(parameters: GenerateParameters?) -> [KVCache] { [MambaCache()] }
-    func makeNativeMTPCache() -> [KVCache] { [MambaCache()] }
+    func newCache(parameters: GenerateParameters?) -> [KVCache] { [dense ? KVCacheSimple() : MambaCache()] }
+    func makeNativeMTPCache() -> [KVCache] { [dense ? KVCacheSimple() : MambaCache()] }
 
     static func state(after ids: [Int]) -> Int {
         ids.reduce(0) { ($0 * 7 + $1) % 997 }
@@ -23,6 +27,7 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
 
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
         prepareMedia.append(input.hasMediaContent)
+        prepareTokenCounts.append(input.text.tokens.size)
         prepareMaskShapes.append(input.text.mask?.shape)
         prepareMaskValues.append(input.text.mask?.reshaped([-1]).asArray(Float.self))
         var tokens = input.text.tokens.reshaped([-1])
@@ -56,6 +61,10 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
         if let recurrent {
             recurrent.offset += ids.count
             recurrent.state = [MLXArray([Float(value), Float(recurrent.offset)]).reshaped(1, 1, 2)]
+        }
+        if let attention = cache?.first as? KVCacheSimple {
+            let rows = MLXArray.zeros([1, 1, ids.count, 1])
+            _ = attention.update(keys: rows, values: rows)
         }
         return .init(logits: MLXArray(logits).reshaped(1, ids.count, 32),
                      hiddenStates: MLXArray(hidden).reshaped(1, ids.count, 4))
@@ -450,15 +459,51 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         }
     }
 
-    func testNoCoordinatorDoesNotSplitPreparation() throws {
+    /// Where prefill is cut changes the cache it builds, so greedy native MTP matches greedy AR only if it
+    /// prefills a prompt in the segments `TokenIterator` uses. That holds with no cache to store into too.
+    func testNoCoordinatorCutsPrefillWhereTokenIteratorDoes() throws {
+        try assertPrefillCutsMatchTokenIterator(dense: false)
+    }
+
+    func testDenseCacheCutsPrefillWhereTokenIteratorDoes() throws {
+        try assertPrefillCutsMatchTokenIterator(dense: true)
+    }
+
+    /// With a disk cache an attention-only prompt is cut the same way, and no boundary copy is retained:
+    /// the store trims the prompt snapshot back to each boundary instead.
+    func testDenseCacheWithCoordinatorCutsWhereTokenIteratorDoesAndRetainsNoCopies() throws {
+        try assertPrefillCutsMatchTokenIterator(dense: true, coordinated: true)
+    }
+
+    private func assertPrefillCutsMatchTokenIterator(
+        dense: Bool, coordinated: Bool = false, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
         let lock = lockSerializedMLXTest(); defer { lock.unlock() }
-        let model = NativeBoundaryRecordingModel()
         let ids = stable + user + suffix
+        func cuts(_ model: NativeBoundaryRecordingModel) -> [Int] {
+            Array(model.prepareTokenCounts.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1) }.dropLast())
+        }
+        func disk() -> CacheCoordinator? {
+            guard coordinated else { return nil }
+            let result = coordinator()
+            result.setHybrid(!dense)
+            return result
+        }
+        let ar = NativeBoundaryRecordingModel()
+        ar.dense = dense
+        var arParameters = parameters(step: 512)
+        arParameters.draftStrategy = nil
+        _ = try TokenIterator(input: input(ids), model: ar, parameters: arParameters, cacheCoordinator: disk())
+        // TokenIterator's final-suffix partition: the stable boundary and the token before it.
+        XCTAssertEqual(cuts(ar), [stable.count - 1, stable.count], file: file, line: line)
+
+        let model = NativeBoundaryRecordingModel()
+        model.dense = dense
         let iterator = try NativeMTPTokenIterator(input: input(ids), model: model,
-            parameters: parameters(step: 512), depth: 1)
-        XCTAssertEqual(model.prepareMedia, [false])
-        XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty)
-        XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids)
+            parameters: parameters(step: 512), depth: 1, cacheCoordinator: disk())
+        XCTAssertEqual(cuts(model), cuts(ar), file: file, line: line)
+        XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty, file: file, line: line)
+        XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids, file: file, line: line)
     }
 
     func testAuxiliaryPromptDoesNotCaptureOrPersistBoundaries() throws {
