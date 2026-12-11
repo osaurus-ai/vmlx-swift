@@ -1,0 +1,138 @@
+// Copyright © 2026 Osaurus AI. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+import Foundation
+import MLX
+
+/// Bounds per-chunk GPU execution time during prompt prefill so macOS IOGPU does not
+/// terminate long-context or deep-model prefills with `Impacting Interactivity`
+/// (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`, APPLE-MACOS-3FJ).
+///
+/// Two complementary mechanisms prevent watchdog kills without regressing normal prompts:
+/// 1. **Context-depth & heavy-model initial caps**: Attention work per chunk scales as
+///    `O(chunk * past)`. When `past` is already large (including right after restoring a
+///    64K+ prefix from disk) or a deep high-parameter model runs on Metal 3 (M1–M4), the
+///    chunk cap scales down proactively before the first oversized commit can stall.
+///    Normal prompts (`past < 16K` on Metal 3, `past < 32K` on Metal 4 NAX) keep the
+///    caller's full `requestedStep` untouched.
+/// 2. **Closed-loop wall-time feedback**: After each evaluated chunk, if wall-clock
+///    duration exceeds `targetChunkSeconds` (default `0.75s`, safely below macOS's ~2s
+///    interactivity deadline), the step shrinks proportionally for all subsequent chunks.
+public struct AdaptivePrefillChunker: Sendable {
+    public static let defaultTargetChunkSeconds: Double = {
+        if let raw = RuntimeEnvironment.value("VMLX_PREFILL_TARGET_CHUNK_SECONDS"),
+            let parsed = Double(raw), parsed > 0.05
+        {
+            return parsed
+        }
+        return 0.75
+    }()
+
+    public static var isEnabledByDefault: Bool {
+        RuntimeEnvironment.value("VMLX_ADAPTIVE_PREFILL_CHUNKING") != "0"
+    }
+
+    public let requestedStep: Int
+    public let isMetal3: Bool
+    public let enabled: Bool
+    public let targetChunkSeconds: Double
+    private let modelInitialCap: Int
+    private var durationBoundedStep: Int
+
+    public init(
+        requestedStep: Int,
+        layerCount: Int,
+        isMetal3: Bool? = nil,
+        activeBytes: Int? = nil,
+        enabled: Bool? = nil,
+        targetChunkSeconds: Double? = nil
+    ) {
+        let clampedRequested = max(1, requestedStep)
+        let metal3 = isMetal3 ?? !LaneQMM.available()
+        let active = activeBytes ?? Memory.activeMemory
+        let isEnabled = enabled ?? Self.isEnabledByDefault
+
+        self.requestedStep = clampedRequested
+        self.isMetal3 = metal3
+        self.enabled = isEnabled
+        self.targetChunkSeconds = max(0.05, targetChunkSeconds ?? Self.defaultTargetChunkSeconds)
+        self.durationBoundedStep = clampedRequested
+
+        if isEnabled && metal3 {
+            let fourteenGiB = 14 * 1024 * 1024 * 1024
+            if layerCount >= 48 && active >= fourteenGiB {
+                // Deep dense/large models (e.g. 64-layer 27B) on M1–M4 Metal 3:
+                // 512 tokens in one chunk can exceed ~2s even at past = 0.
+                self.modelInitialCap = min(clampedRequested, 128)
+            } else if layerCount >= 40 && active >= fourteenGiB {
+                // 40–47 layer large MoE models (e.g. 49-layer 40B MoE) on M1–M4 Metal 3.
+                self.modelInitialCap = min(clampedRequested, 256)
+            } else {
+                self.modelInitialCap = clampedRequested
+            }
+        } else {
+            self.modelInitialCap = clampedRequested
+        }
+    }
+
+    public init(
+        requestedStep: Int,
+        cache: [any KVCache],
+        isMetal3: Bool? = nil,
+        activeBytes: Int? = nil,
+        enabled: Bool? = nil,
+        targetChunkSeconds: Double? = nil
+    ) {
+        self.init(
+            requestedStep: requestedStep,
+            layerCount: cache.count,
+            isMetal3: isMetal3,
+            activeBytes: activeBytes,
+            enabled: enabled,
+            targetChunkSeconds: targetChunkSeconds)
+    }
+
+    public static func currentCacheOffset(_ cache: [any KVCache]) -> Int {
+        cache.map(\.offset).max() ?? 0
+    }
+
+    /// Upper bound on chunk size at the given accumulated KV context length (`pastTokens`).
+    public func contextBoundedStep(pastTokens: Int) -> Int {
+        guard enabled else { return requestedStep }
+        if isMetal3 {
+            if pastTokens >= 131_072 { return min(requestedStep, 32) }
+            if pastTokens >= 65_536 { return min(requestedStep, 64) }
+            if pastTokens >= 32_768 { return min(requestedStep, 128) }
+            if pastTokens >= 16_384 { return min(requestedStep, 256) }
+            return requestedStep
+        } else {
+            if pastTokens >= 131_072 { return min(requestedStep, 128) }
+            if pastTokens >= 65_536 { return min(requestedStep, 256) }
+            if pastTokens >= 32_768 { return min(requestedStep, 512) }
+            return requestedStep
+        }
+    }
+
+    /// Effective chunk size for the next prefill chunk at `pastTokens`.
+    public func nextChunkSize(pastTokens: Int) -> Int {
+        guard enabled else { return requestedStep }
+        let cap = min(modelInitialCap, min(contextBoundedStep(pastTokens: pastTokens), durationBoundedStep))
+        return max(1, min(requestedStep, cap))
+    }
+
+    /// Feed back the measured wall-clock duration of a completed chunk (`MLX.eval(cache)`).
+    /// Shrinks subsequent chunks whenever a chunk runs past `targetChunkSeconds`.
+    public mutating func observe(chunkTokens: Int, elapsedSeconds: Double) {
+        guard enabled, chunkTokens > 1, elapsedSeconds > targetChunkSeconds else { return }
+        let minFloor = elapsedSeconds >= targetChunkSeconds * 2.0 ? 16 : 32
+        guard chunkTokens > minFloor else {
+            durationBoundedStep = min(durationBoundedStep, minFloor)
+            return
+        }
+        let ratio = (targetChunkSeconds * 0.8) / elapsedSeconds
+        let rawTarget = Int(Double(chunkTokens) * ratio)
+        let aligned = (rawTarget / minFloor) * minFloor
+        let shrunk = max(minFloor, min(chunkTokens - minFloor, aligned))
+        durationBoundedStep = min(durationBoundedStep, shrunk)
+    }
+}

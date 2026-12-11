@@ -3748,7 +3748,12 @@ private final class Qwen4ExpQSAIndexer: Module {
         sharedXSum: LaneQMM.SharedXSum? = nil,
         allowSparseBlocks: Bool = false
     ) -> Qwen4ExpQSA.Selection? {
+        guard x.ndim >= 2 else { return nil }
         let B = x.dim(0), S = x.dim(1)
+        // Inside `withError`, a prior MLX C++ error propagates an empty array (`dim(0) == 0`).
+        // Return nil rather than trapping with SIGTRAP so the enclosing `error.check()` surfaces
+        // the real MLXError cleanly (APPLE-MACOS-4JB).
+        guard B > 0, S > 0 else { return nil }
         precondition(B == 1, "qwen4_exp QSA currently supports batch size 1")
         let past = cache?.offset ?? 0
         let keyStart = extras.indexerNHeads * extras.indexerHeadDim
@@ -4087,7 +4092,9 @@ private final class Qwen4ExpQSAIndexer: Module {
         _ x: MLXArray, cache: QSAKVCache, rotaryContext: Qwen4ExpRotaryContext?,
         sharedXSum: LaneQMM.SharedXSum?
     ) -> (queries: MLXArray, pooled: MLXArray, total: Int)? {
+        guard x.ndim >= 2 else { return nil }
         let B = x.dim(0), S = x.dim(1)
+        guard B > 0, S > 0 else { return nil }
         precondition(B == 1)
         let past = cache.offset
         let keyStart = extras.indexerNHeads * extras.indexerHeadDim
@@ -5984,7 +5991,12 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 l.ple.map { (idx, $0) }
             }
             let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
-            let overlapPLE = step > 0 && count > step && tokens.dim(0) == 1 && !pleLayers.isEmpty
+            var chunker = step > 0
+                ? AdaptivePrefillChunker(requestedStep: step, cache: cache)
+                : nil
+            var currentStep = chunker?.nextChunkSize(
+                pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
+            let overlapPLE = step > 0 && count > currentStep && tokens.dim(0) == 1 && !pleLayers.isEmpty
             let hostTokens: [Int64] = overlapPLE ? tokens.asArray(Int32.self).map(Int64.init) : []
             var plePriors: [Int: [Int64]] = [:]
             if overlapPLE {
@@ -6029,54 +6041,74 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 return next
             }
             var currentPLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]? = overlapPLE
-                ? startPLEPrefetch(from: 0, end: min(step, count), priors: plePriors)
+                ? startPLEPrefetch(from: 0, end: min(currentStep, count), priors: plePriors)
                 : nil
+            var currentPLEPrefetchLength = overlapPLE ? min(currentStep, count) : 0
             if step > 0 {
-                while count - offset > step {
+                while count - offset > currentStep {
                     try Task.checkCancellation()
                     try error.check()
-                    let chunkEnd = offset + step
+                    let chunkStart = CFAbsoluteTimeGetCurrent()
+                    let chunkEnd = offset + currentStep
+                    let chunkLen = currentStep
                     let chunk = tokens[0..., offset..<chunkEnd]
-                    // Launch chunk `k+1`'s PLE SSD gather BEFORE running chunk `k`'s GPU forward + eval.
+                    let activePLEPrefetches = currentPLEPrefetchLength == chunkLen
+                        ? currentPLEPrefetches : nil
+                    // Predict the next chunk's context-bounded size before launching its
+                    // overlapped PLE SSD gather; if measured duration shrinks it further,
+                    // the length check above falls back cleanly to exact-size prefetch.
+                    let predictedNextStep = chunker?.nextChunkSize(
+                        pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache) + chunkLen)
+                        ?? step
                     var nextPLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]? = nil
+                    var nextPLEPrefetchLength = 0
                     if overlapPLE {
                         let nextPriors = advancePriors(plePriors, chunkStart: offset, chunkEnd: chunkEnd)
-                        let nextEnd = min(chunkEnd + step, count)
+                        let nextEnd = min(chunkEnd + predictedNextStep, count)
                         nextPLEPrefetches = startPLEPrefetch(from: chunkEnd, end: nextEnd, priors: nextPriors)
+                        nextPLEPrefetchLength = nextEnd - chunkEnd
                         plePriors = nextPriors
                     }
                     if let primer {
                         let forward = textModel.forward(
                             chunk, cache: cache,
-                            precomputedPLEPrefetches: currentPLEPrefetches,
+                            precomputedPLEPrefetches: activePLEPrefetches,
                             positionOffset: ropeDelta(for: cache))
                         try error.check()
                         primer.fold(hidden: forward.preMixer, tokens: chunk)
                     } else {
                         _ = textModel.forward(
                             chunk, cache: cache,
-                            precomputedPLEPrefetches: currentPLEPrefetches,
+                            precomputedPLEPrefetches: activePLEPrefetches,
                             positionOffset: ropeDelta(for: cache))
                     }
                     try error.check()
                     MLX.eval(cache)
                     try error.check()
+                    chunker?.observe(
+                        chunkTokens: chunkLen,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                     offset = chunkEnd
                     currentPLEPrefetches = nextPLEPrefetches
+                    currentPLEPrefetchLength = nextPLEPrefetchLength
                     CanonicalTextPrefillCheckpointReporter.reportQwen4ExpColdTextChunk(
-                        input: input, cache: cache, chunkSize: step, completed: offset,
+                        input: input, cache: cache, chunkSize: chunkLen, completed: offset,
                         beganWithEmptyCache: beganWithEmptyCache)
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(offset)
                     MLX.Memory.clearCache()
+                    currentStep = chunker?.nextChunkSize(
+                        pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
                 }
             }
             try Task.checkCancellation()
             try error.check()
             let tail = tokens[0..., offset...]
+            let tailPLEPrefetches = currentPLEPrefetchLength == tail.dim(1)
+                ? currentPLEPrefetches : nil
             let forward = textModel.forward(
                 tail, cache: cache,
-                precomputedPLEPrefetches: currentPLEPrefetches,
+                precomputedPLEPrefetches: tailPLEPrefetches,
                 positionOffset: ropeDelta(for: cache))
             try error.check()
             if let primer {
@@ -6172,7 +6204,10 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let defaultStep = ProcessInfo.processInfo.physicalMemory <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
-        if total <= step {
+        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+        var currentMediaStep = mediaChunker.nextChunkSize(
+            pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+        if total <= currentMediaStep {
             let headInput = textModel(
                 inputIds, embeddings: mergedEmbeddings, cache: cache,
                 positionIds: continuedPositions)
@@ -6187,7 +6222,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         var lastHeadInput: MLXArray?
         while offset < total {
             try Task.checkCancellation()
-            let end = min(total, offset + step)
+            let chunkStart = CFAbsoluteTimeGetCurrent()
+            let end = min(total, offset + currentMediaStep)
             let chunkIds = inputIds[0..., offset ..< end]
             let chunkEmbeds = mergedEmbeddings[0..., offset ..< end, 0...]
             let chunkPositions = continuedPositions[0..., 0..., offset ..< end]
@@ -6198,10 +6234,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 lastHeadInput = headInput[0..., (end - offset - 1)..., 0...]
             } else {
                 MLX.eval(cache)
+                mediaChunker.observe(
+                    chunkTokens: end - offset,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 MLX.Memory.clearCache()
             }
             offset = end
             PrefillProgressReporter.reportCompletedUnits(offset)
+            currentMediaStep = mediaChunker.nextChunkSize(
+                pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
         }
         guard let lastHeadInput else {
             throw VLMError.processing("qwen4_exp empty media prompt")

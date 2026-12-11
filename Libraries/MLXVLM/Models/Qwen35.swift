@@ -4615,7 +4615,7 @@ enum Qwen35Language {
                 let down = sharedExpert.downProj as? QuantizedLinear,
                 let gateBiases = gate.biases, let upBiases = up.biases,
                 let downBiases = down.biases,
-                sharedExpertGate.bias == nil,
+                sharedExpertGate.bias == nil, !(sharedExpertGate is QuantizedLinear),
                 [up, down].allSatisfy({
                     $0.groupSize == gate.groupSize && $0.bits == gate.bits
                         && $0.mode == gate.mode
@@ -5562,6 +5562,13 @@ enum Qwen35Language {
             let pipelineTreeVerify = DFlash2TreeScope.current != nil
                 && !CompiledDecodeTrace.isActive
                 && ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_PIPELINE"] != "0"
+            // On Metal 3 (M1–M4), flush every 8 layers for deep (>= 48-layer) multi-row
+            // forwards (prefill / DFlash2 verify) so a 64-layer 27B dense step never packs
+            // into a single long GPU burst that triggers macOS `Impacting Interactivity`.
+            let metal3DeepLayerFlush = !LaneQMM.available()
+                && layers.count >= 48
+                && hiddenStates.dim(1) >= 2
+                && !CompiledDecodeTrace.isActive
 
             for (index, layer) in layers.enumerated() {
                 let layerSSMMask = layer.isLinear ? ssmMask : nil
@@ -5579,7 +5586,10 @@ enum Qwen35Language {
                 // Tree verify runs eager: submit every 4 layers (and after layer 0) so the GPU
                 // starts while the host is still building the rest of the 64-layer graph — the
                 // donors' pipelined verify build. Same graph, same bits.
-                if pipelineTreeVerify, index + 1 < layers.count, index == 0 || index % 4 == 3 {
+                if index + 1 < layers.count,
+                    (pipelineTreeVerify && (index == 0 || index % 4 == 3))
+                        || (metal3DeepLayerFlush && index % 8 == 7)
+                {
                     asyncEval(hiddenStates)
                 }
             }
@@ -6499,8 +6509,13 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
 
         let prefillStepSize = windowSize ?? 512
         let promptTokenCount = inputIds.dim(1)
+        var prefillChunker = prefillStepSize > 0
+            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            : nil
+        var currentPrefillStep = prefillChunker?.nextChunkSize(
+            pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
         if let inputEmbeddings, pixelValues != nil, !cache.isEmpty,
-            prefillStepSize > 0, promptTokenCount > prefillStepSize,
+            prefillStepSize > 0, promptTokenCount > currentPrefillStep,
             input.text.mask == nil || input.text.mask?.ndim == 2,
             let positions = languageModel.resolvedPositionIds(
                 inputs: inputIds,
@@ -6520,9 +6535,10 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
             try Task.checkCancellation()
             MLX.eval(inputEmbeddings, positions)
             var offset = 0
-            while offset + prefillStepSize < promptTokenCount {
+            while offset + currentPrefillStep < promptTokenCount {
                 try Task.checkCancellation()
-                let end = offset + prefillStepSize
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let end = offset + currentPrefillStep
                 _ = languageModel(
                     inputIds[0..., offset ..< end],
                     inputsEmbeds: inputEmbeddings[0..., offset ..< end, 0...],
@@ -6531,9 +6547,14 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                 // Both attention KV and GDN convolution/recurrent state must
                 // complete before transient buffers can be released.
                 MLX.eval(cache)
+                prefillChunker?.observe(
+                    chunkTokens: currentPrefillStep,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
                 MLX.Memory.clearCache()
+                currentPrefillStep = prefillChunker?.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
             }
             try Task.checkCancellation()
             return .logits(languageModel(
@@ -6561,16 +6582,17 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
         // reconstructed correctly per chunk — same as Gemma4's chunked VLM
         // prefill, which also drops the incoming mask.
         if inputEmbeddings == nil, pixelValues == nil,
-            prefillStepSize > 0, promptTokenCount > prefillStepSize
+            prefillStepSize > 0, promptTokenCount > currentPrefillStep
         {
             var offset = 0
-            while offset + prefillStepSize < promptTokenCount {
+            while offset + currentPrefillStep < promptTokenCount {
                 // Bound the orphan-producer window on client disconnect —
                 // see LLMModel.prepare. Prefill has no other cancellation
                 // points and an orphan producer racing a follow-up request
                 // on the shared GPU command queue aborts the process.
                 try Task.checkCancellation()
-                let end = offset + prefillStepSize
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let end = offset + currentPrefillStep
                 _ = languageModel(
                     inputIds[0..., offset ..< end],
                     inputsEmbeds: nil,
@@ -6582,9 +6604,14 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                     videoGridTHW: nil
                 )
                 MLX.eval(cache)
+                prefillChunker?.observe(
+                    chunkTokens: currentPrefillStep,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
                 MLX.Memory.clearCache()
+                currentPrefillStep = prefillChunker?.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
             }
             let output = languageModel(
                 inputIds[0..., offset...],

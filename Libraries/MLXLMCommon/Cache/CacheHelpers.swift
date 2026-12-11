@@ -1563,7 +1563,7 @@ private func restoreQKVLayer(
         qkv.offset = comp.offset
         return true
     }
-    if layer is KVCacheSimple {
+    if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
         let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
@@ -1580,7 +1580,7 @@ private func restoreQKVLayer(
                 qkv.offset = comp.offset
                 return true
             }
-            if cacheList[i] is KVCacheSimple {
+            if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache), !(cacheList[i] is QSAKVCache) {
                 let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
                 qkv.state = comp.stateArrays
                 qkv.offset = comp.offset
@@ -1609,7 +1609,7 @@ private func restoreTQLayer(
         )
         return tq.offset > 0
     }
-    if layer is KVCacheSimple {
+    if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
         let tq = makeTurboQuantLayer(from: comp)
         tq.restoreCompressed(
             encodedKeys: comp.encodedKeys,
@@ -1634,7 +1634,7 @@ private func restoreTQLayer(
                 )
                 return tq.offset > 0
             }
-            if cacheList[i] is KVCacheSimple {
+            if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache), !(cacheList[i] is QSAKVCache) {
                 let tq = makeTurboQuantLayer(from: comp)
                 tq.restoreCompressed(
                     encodedKeys: comp.encodedKeys,

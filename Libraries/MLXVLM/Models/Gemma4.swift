@@ -1431,22 +1431,33 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
         let prefillStepSize = windowSize ?? 512
         let tokenCount = emb.dim(1)
         let out: MLXArray
-        if prefillStepSize > 0, tokenCount > prefillStepSize {
+        var chunker = prefillStepSize > 0
+            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            : nil
+        var currentStep = chunker?.nextChunkSize(
+            pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
+        if prefillStepSize > 0, tokenCount > currentStep {
             var offset = 0
-            while offset + prefillStepSize < tokenCount {
+            while offset + currentStep < tokenCount {
                 // Bound the orphan-producer window on client disconnect —
                 // see LLMModel.prepare. Prefill has no other cancellation
                 // points and an orphan producer racing a follow-up request
                 // on the shared GPU command queue aborts the process.
                 try Task.checkCancellation()
-                let end = offset + prefillStepSize
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let end = offset + currentStep
                 let tokenChunk = llmTokens[0..., offset ..< end]
                 let embeddingChunk = emb[0..., offset ..< end, 0...]
                 _ = languageModel(tokenChunk, inputEmbedding: embeddingChunk, cache: paddedCache)
                 MLX.eval(cache)
+                chunker?.observe(
+                    chunkTokens: currentStep,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
                 MLX.Memory.clearCache()
+                currentStep = chunker?.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
             }
             out = languageModel(
                 llmTokens[0..., offset...],

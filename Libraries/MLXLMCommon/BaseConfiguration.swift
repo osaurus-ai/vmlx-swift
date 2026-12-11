@@ -222,6 +222,7 @@ public struct BaseConfiguration: Codable, Sendable {
                     addWithAttentionAlias(String(innerPath.dropFirst("model.".count)))
                 } else {
                     addWithAttentionAlias("model.\(innerPath)")
+                    addWithAttentionAlias("language_model.model.\(innerPath)")
                 }
             } else if layer.hasPrefix("model.") {
                 let barePath = String(layer.dropFirst("model.".count))

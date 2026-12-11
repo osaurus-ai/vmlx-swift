@@ -54,24 +54,36 @@ public func chunkedPrefillEmbedding<Result>(
     step: (MLXArray) -> Result
 ) throws -> Result {
     let T = inputEmbedding.dim(1)
-    guard prefillStepSize > 0, T > prefillStepSize else {
+    guard prefillStepSize > 0 else {
+        return step(inputEmbedding)
+    }
+    var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+    var currentStep = chunker.nextChunkSize(
+        pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+    guard T > currentStep else {
         return step(inputEmbedding)
     }
 
     var offset = 0
-    while offset + prefillStepSize < T {
+    while offset + currentStep < T {
         // Bound the orphan-producer window on client disconnect: prefill has
         // no other cancellation points, and an uncancellable producer racing
         // a follow-up request's prefill on the shared GPU command queue
         // aborts the process. See LLMModel.prepare for the full story.
         try Task.checkCancellation()
-        let end = offset + prefillStepSize
+        let chunkStart = CFAbsoluteTimeGetCurrent()
+        let end = offset + currentStep
         let chunk = inputEmbedding[0..., offset ..< end, 0...]
         _ = step(chunk)
         MLX.eval(cache)
+        chunker.observe(
+            chunkTokens: currentStep,
+            elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
         offset = end
         PrefillProgressReporter.reportCompletedUnits(offset)
         MLX.Memory.clearCache()
+        currentStep = chunker.nextChunkSize(
+            pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
     }
 
     // Final chunk: keep the result so the caller can sample from it.
