@@ -466,6 +466,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private(set) var mtpCacheRefreshCount = 0
     /// Head-cache rows written by prompt priming (`NativeMTPPromptPrimer`).
     private(set) var promptPrimedRows = 0
+    /// Prompt tokens this request took from the cache instead of prefilling them.
+    private(set) var promptRestoredTokens = 0
 
     // MARK: - Aligned head cache
     //
@@ -1085,6 +1087,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         try Task.checkCancellation()
         let totalPromptCount = self.promptTokenIds.count
         let restoredCount = Swift.max(0, totalPromptCount - inputForPrepare.text.tokens.size)
+        promptRestoredTokens = restoredCount
         if restoredCount > 0 {
             prefillProgressHandler?(PrefillProgress(
                 stage: .cacheRestore, completedUnitCount: restoredCount,
@@ -1111,6 +1114,22 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             + inputForPrepare.text.tokens.size
         for layer in self.cache {
             (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+        }
+        // A restored prompt prefills only its tail, so priming alone would leave the head without the restored
+        // part. Load the head rows an earlier request primed for it (`NativeMTPHeadRowStore`) into the caches the
+        // primer folds the tail into.
+        var headRowPositions: [Int] = []
+        if primer != nil, restoredCount > 0,
+            let rows = cacheCoordinator?.nativeMTPHeadRows.rows(
+                tokens: self.promptTokenIds, restored: restoredCount, mediaSalt: mediaSalt),
+            rows.cache.count == mtpCache.count,
+            zip(mtpCache, rows.cache).allSatisfy({ type(of: $0) == type(of: $1) })
+        {
+            for (index, stored) in rows.cache.enumerated() {
+                mtpCache[index].state = stored.state
+                mtpCache[index].metaState = stored.metaState
+            }
+            headRowPositions = rows.positions
         }
         let prepared = try NativeMTPPromptPrimer.$current.withValue(primer) {
             try prepareCapturingCacheBoundaries(
@@ -1198,11 +1217,19 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     totalUnitCount: self.promptTokenIds.count, detail: "native-mtp-head-prime"))
             let primeStart = NativeMTPClock.now()
             primer.finish(firstToken: firstToken)
-            promptPrimedRows = primer.foldedRows
+            promptPrimedRows = headRowPositions.count + primer.foldedRows
+            keepPromptHeadRows(
+                primer: primer, restored: restoredCount, restoredRows: headRowPositions)
             self.mtpDraftTime += NativeMTPClock.now() - primeStart
-            RuntimeDiagnostics.write(Data(String(
-                format: "[NativeMTP] prompt_priming rows=%d prompt_positions=%d sec=%.3f\n",
-                primer.foldedRows, primer.receivedPositions, NativeMTPClock.now() - primeStart).utf8))
+            RuntimeDiagnostics.write(
+                Data(
+                    String(
+                        format:
+                            "[NativeMTP] prompt_priming rows=%d prompt_positions=%d sec=%.3f restored_rows=%d\n",
+                        promptPrimedRows, primer.receivedPositions,
+                        NativeMTPClock.now() - primeStart,
+                        headRowPositions.count
+                    ).utf8))
         }
 
         let bridgeStart = NativeMTPClock.now()
@@ -1378,6 +1405,26 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// detokenizer, UI stream) that charged MTP alone for per-token host work and paused it.
     private func arSafetyClockNow() -> TimeInterval {
         NativeMTPClock.now() - consumerWaitTotal
+    }
+
+    /// Right after prompt priming: keep the head's prompt rows for a later request that restores this prompt
+    /// (`NativeMTPHeadRowStore`). The head holds `restoredRows` (positions taken from the store), then one row per
+    /// prefilled position from `restored` on; the last of those pairs the last prompt position with the sampled
+    /// token, so it is not a prompt row.
+    private func keepPromptHeadRows(
+        primer: NativeMTPPromptPrimer, restored: Int, restoredRows: [Int]
+    ) {
+        guard let coordinator = cacheCoordinator, coordinator.canPersistBoundaries,
+            originalInput.cachePromptIntent != .auxiliary
+        else { return }
+        let count = promptTokenIds.count
+        // Every prefilled position reached the primer and wrote its row; otherwise the positions are unknown.
+        guard count - restored >= 1, primer.receivedPositions == count - restored,
+            primer.foldedRows == primer.receivedPositions
+        else { return }
+        coordinator.nativeMTPHeadRows.store(
+            tokens: promptTokenIds, mediaSalt: mediaSalt,
+            positions: restoredRows + Array(restored ..< (count - 1)), head: mtpCache)
     }
 
     private var retainsPromptSnapshotForStores: Bool {
