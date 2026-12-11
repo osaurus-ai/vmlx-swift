@@ -3124,6 +3124,47 @@ public struct TokenIterator: TokenIteratorProtocol {
         return stripAt
     }
 
+    /// The absolute prompt positions at which ``prepare(input:windowSize:)`` cuts a text
+    /// prefill that starts at `restored`, for a cache without hybrid-pool layers and a request
+    /// without an aligned prefill plan, so that another engine can run the same computation
+    /// (the batch scheduler under continuous batching). Recurrent state and chunked attention
+    /// are path-dependent: a prompt cut elsewhere is a different computation, and greedy output
+    /// then depends on which engine served the request.
+    ///
+    /// - With a captured strip boundary `strip`: the store seeds of the stable boundaries
+    ///   inside the head (`boundary - 1` when `seedsOneShort`, as
+    ///   `prepareStableBoundarySegments(captureStoreSeedsOnly:)` keeps them, minus those
+    ///   `isDurable` reports, and none when the head runs its own canonical schedule), then
+    ///   `strip`, then each later stable boundary and the token before it.
+    /// - Without one: each stable boundary after `restored` and the token before it (the
+    ///   final-suffix partition).
+    static func prefillCutBoundaries(
+        promptTokenCount: Int,
+        restored: Int,
+        stablePrefixTokenCounts: [Int],
+        strip: Int?,
+        seedsOneShort: Bool,
+        headSeeds: Bool = true,
+        isDurable: (Int) -> Bool = { _ in false }
+    ) -> [Int] {
+        func finalSuffixPartition(after start: Int) -> Set<Int> {
+            Set(stablePrefixTokenCounts
+                .filter { $0 > start && $0 < promptTokenCount }
+                .flatMap { [$0, $0 - 1] })
+                .filter { $0 > start }
+        }
+        guard let strip, strip > restored, strip < promptTokenCount else {
+            return finalSuffixPartition(after: restored).sorted()
+        }
+        let seeds: Set<Int> = headSeeds
+            ? Set(stablePrefixTokenCounts
+                .filter { $0 > 0 && $0 <= strip && $0 < promptTokenCount }
+                .map { seedsOneShort && $0 > 1 ? $0 - 1 : $0 })
+                .filter { $0 > restored && $0 < strip && !isDurable($0) }
+            : []
+        return seeds.union([strip]).union(finalSuffixPartition(after: strip)).sorted()
+    }
+
     /// The prompt-minus-one seed used to make an exact disk restore safe for a
     /// standalone rotating/SWA cache or a typed DSV4 hybrid-pool cache.
     static func diskSeedBoundaryIndex(
