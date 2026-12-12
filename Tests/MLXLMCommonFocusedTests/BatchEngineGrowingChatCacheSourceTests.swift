@@ -652,7 +652,7 @@ struct BatchEngineGrowingChatCacheSourceTests {
                 + "                   let stripAt = sharedPromptStripBoundary"))
         #expect(mtp.contains(
             "cacheHasStandaloneRotatingWindowState(cache)),\n"
-                + "                   !originalInput.hasMediaContent"))
+                + "                   let stripAt = sharedPromptStripBoundary"))
         // DFlash2's store is boundary-driven with no local gate of its own; the
         // widened helper is what admits standalone rotating there.
         #expect(dflash2.contains("TokenIterator.hybridStripBoundaryIndex("))

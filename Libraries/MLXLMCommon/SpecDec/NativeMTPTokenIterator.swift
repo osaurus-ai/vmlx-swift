@@ -338,6 +338,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     var prefillBoundarySnapshots: [Int: [KVCache]] = [:]
     var spilledHybridStripBoundary: Int?
     let mediaSalt: String?
+    /// The salt each prompt boundary is stored and looked up under, as `TokenIterator.cacheSaltPlan`: a boundary
+    /// before a request's first media item is keyed without it when the model declares those rows
+    /// media-independent. Every boundary of a text-only request uses `mediaSalt`.
+    private(set) var cacheSaltPlan = CacheBoundarySaltPlan(requestSalt: nil)
 
     var tokenCount = 0
     var promptPrefillTime: TimeInterval = 0
@@ -878,6 +882,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let cacheSaltPlan = CacheBoundarySaltPlan.make(
             requestSalt: mediaSalt, input: input, lookupTokenIds: cacheLookupTokenIds,
             model: model, parameters: effectiveParameters)
+        self.cacheSaltPlan = cacheSaltPlan
         if let coordinator = cacheCoordinator,
            !cacheLookupTokenIds.isEmpty,
             (!input.requiresPostPrepareCacheKey || cacheLookupUsesPostPrepareAlias)
@@ -1451,7 +1456,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
               let snapshot = prefillBoundarySnapshots[boundary],
               storeCapturedHybridBoundary(
                 snapshot, tokens: Array(promptTokenIds.prefix(boundary)),
-                coordinator: coordinator, mediaSalt: mediaSalt,
+                coordinator: coordinator, mediaSalt: cacheSaltPlan.salt(forBoundary: boundary),
                 chainId: cacheInitParameters.cacheChainId,
                 kvBits: cacheInitParameters.kvBits,
                 kvMode: cacheInitParameters.kvMode,
@@ -1615,7 +1620,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     perLayerData: perLayerData,
                     ssmStates: ssmCapture,
                     cache: diskStoreCache,
-                    mediaSalt: mediaSalt,
+                    mediaSalt: cacheSaltPlan.salt(forBoundary: tokens.count),
                     chainId: cacheInitParameters.cacheChainId,
                     isStableRoot: isStableRoot,
                     isResumeBoundary: label == "history-boundary" || label == "gen-suffix-stripped",
@@ -1689,9 +1694,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 if ProcessInfo.processInfo.environment["VMLX_HYBRID_STRIPPED_STORE"] != "0",
                    (coordinator.isHybrid
                        || cacheHasStandaloneRotatingWindowState(cache)),
-                   !originalInput.hasMediaContent,
                    let stripAt = sharedPromptStripBoundary,
-                   spilledHybridStripBoundary != stripAt
+                   spilledHybridStripBoundary != stripAt,
+                   // A media prompt's boundary comes from the snapshot prefill took there (or a trim), never
+                   // from replaying the image prefix after the answer, as TokenIterator stores only its
+                   // captured strip snapshot.
+                   !originalInput.hasMediaContent || prefillBoundarySnapshots[stripAt] != nil
+                       || canTrimPromptCache(promptCacheSnapshot)
                 {
                     // NOTE: intentionally NOT gated on
                     // `!cachePrefixTokenCounts.contains(stripAt)` — see the solo
@@ -2024,10 +2033,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         return result
     }
 
-    /// Retain exact recurrent checkpoints while the original text prefill
-    /// crosses them. Replaying the whole prefix after generation delayed each
-    /// tool call even when writing the resulting SSD record took milliseconds.
-    /// Media and opaque post-prepare token layouts retain their existing path.
+    /// Retain exact recurrent checkpoints while the original prefill crosses
+    /// them. Replaying the whole prefix after generation delayed each tool
+    /// call even when writing the resulting SSD record took milliseconds.
+    /// Opaque post-prepare token layouts retain their existing path.
     private mutating func prepareCapturingCacheBoundaries(
         _ input: LMInput, windowSize: Int,
         prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil
@@ -2051,10 +2060,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 try model.prepare(part, cache: cache, windowSize: windowSize)
             }
         }
-        guard originalInput.cachePromptIntent != .auxiliary,
-            !originalInput.hasMediaContent,
-            !originalInput.requiresPostPrepareCacheKey,
-            !input.hasMediaContent,
+        // Media prompts and auxiliary ones are cut too: `TokenIterator.prepare` cuts both.
+        guard !originalInput.requiresPostPrepareCacheKey,
             !input.requiresPostPrepareCacheKey,
             !cache.contains(where: { $0 is HybridPoolCache })
         else {
@@ -2090,12 +2097,39 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // is no durable cache. Match AR's split schedule independently of
         // whether the runtime will retain snapshots for a later store, and
         // for attention-only caches too: TokenIterator cuts every topology.
-        let storage = cacheCoordinator.flatMap { $0.canPersistBoundaries ? $0 : nil }
+        // An auxiliary prompt stores nothing, so it takes only the
+        // final-suffix partition (TokenIterator's path for it as well).
+        let storage = originalInput.cachePromptIntent == .auxiliary
+            ? nil : cacheCoordinator.flatMap { $0.canPersistBoundaries ? $0 : nil }
         let stripAt = storage.flatMap {
             TokenIterator.hybridStripBoundaryIndex(
                 coordinator: $0, promptTokenIds: promptTokenIds,
                 input: originalInput, cache: cache)
         }
+
+        // A media payload goes with the one segment that holds its placeholder
+        // tokens, and a cut with placeholders on both sides of it is not made:
+        // the payload cannot be partitioned (TokenIterator.boundarySplit).
+        // `mediaPending` is true until that segment has been prefilled.
+        let flat = input.text.tokens.reshaped([-1])
+        var mediaPending = input.hasMediaContent
+        var placeholderAt: [Bool] = []
+        if mediaPending {
+            let ids = input.text.tokenIds ?? flat.asArray(Int.self)
+            let media = Set(input.mediaTokenIds ?? [])
+            placeholderAt = ids.map(media.contains)
+            // Without locatable placeholders no cut can be proven safe, and
+            // TokenIterator prefills such a prompt in one piece.
+            guard ids.count == size, placeholderAt.contains(true) else {
+                return try prepareReporting(input, offset: initialOffset)
+            }
+        }
+        func canCut(at end: Int, after start: Int) -> Bool {
+            guard mediaPending else { return true }
+            return placeholderAt[start..<end].contains(true) != placeholderAt[end...].contains(true)
+        }
+        // `hybridStripBoundaryIndex` keeps every placeholder before the strip
+        // boundary, so the rule never refuses that cut.
         let canonical = stripAt.flatMap { $0 >= restored ? $0 : nil }
         let stableStart = canonical ?? restored
         var wanted = Set(
@@ -2115,7 +2149,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 requiresRecurrentSSMCompanion: storage.requiresRecurrentSSMCompanion,
                 isDurable: { count in
                     storage.hasDurableDiskEntry(
-                        tokens: Array(promptTokenIds.prefix(count)), mediaSalt: mediaSalt)
+                        tokens: Array(promptTokenIds.prefix(count)),
+                        mediaSalt: cacheSaltPlan.salt(forBoundary: count))
                 }))
         }
         // Keep segmentation independent of whether an SSD entry already
@@ -2125,7 +2160,6 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             return try prepareReporting(input, offset: initialOffset)
         }
 
-        let flat = input.text.tokens.reshaped([-1])
         let mask = input.text.mask?.reshaped([-1])
         let batchedMask = (input.text.mask?.ndim ?? 1) >= 2
         func segment(_ start: Int, _ end: Int) -> LMInput {
@@ -2133,10 +2167,17 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 let sliced = values[start..<end]
                 return batchedMask ? sliced[.newAxis, 0...] : sliced
             }
+            let carriesMedia = mediaPending && placeholderAt[start..<end].contains(true)
+            if carriesMedia { mediaPending = false }
             return LMInput(
-                tokens: flat[start..<end][.newAxis, 0...],
-                mask: segmentMask,
-                tokenIds: input.text.tokenIds.map { Array($0[start..<end]) },
+                text: .init(
+                    tokens: flat[start..<end][.newAxis, 0...],
+                    mask: segmentMask,
+                    tokenIds: input.text.tokenIds.map { Array($0[start..<end]) }),
+                image: carriesMedia ? input.image : nil,
+                video: carriesMedia ? input.video : nil,
+                audio: carriesMedia ? input.audio : nil,
+                mediaTokenIds: input.mediaTokenIds,
                 cacheScopeSalt: input.cacheScopeSalt,
                 cachePrefixTokenCounts: input.cachePrefixTokenCounts,
                 cacheStablePrefixTokenCounts: input.cacheStablePrefixTokenCounts,
@@ -2151,6 +2192,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             try Task.checkCancellation()
             let end = boundary - restored
             if end > consumed {
+                guard canCut(at: end, after: consumed) else { continue }
                 let head = segment(consumed, end)
                 try withError { error in
                     let result = try prepareReporting(head, offset: restored + consumed)
@@ -2214,6 +2256,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private func validateStableDiskBoundary(
         tokens: [Int], coordinator: CacheCoordinator
     ) -> Bool {
+        let mediaSalt = cacheSaltPlan.salt(forBoundary: tokens.count)
         if coordinator.hasValidatedDiskEntry(tokens: tokens, mediaSalt: mediaSalt) {
             return true
         }
