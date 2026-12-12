@@ -45,13 +45,14 @@ struct ChatSessionRuntimeWiringSourceCoverageTests {
         #expect(source.contains("let iterator = try NativeMTPTokenIterator("))
     }
 
-    /// Speculation must stay gated on `canUseNativeMTP(for:)` — greedy-only, no media content,
+    /// Speculation must stay gated on `canUseNativeMTP(for:model:)` — penalty-free, media only for a
+    /// `NativeMTPMediaCapable` model (so the model must be passed: without it every image request decoded plain),
     /// unbounded KV. That predicate is what makes "this cannot change what text is produced" true;
     /// dispatching without it would turn a performance path into a correctness change.
     @Test("native MTP dispatch stays gated on canUseNativeMTP")
     func nativeMTPDispatchIsGated() throws {
         let source = try Self.source("Libraries/MLXLMCommon/ChatSession.swift")
-        #expect(source.contains("generateParameters.canUseNativeMTP(for: input)"))
+        #expect(source.contains("generateParameters.canUseNativeMTP(for: input, model: model)"))
         #expect(source.contains("NativeMTPRuntimeError.modelDoesNotExposeNativeMTP"))
     }
 
