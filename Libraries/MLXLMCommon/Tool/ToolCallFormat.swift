@@ -683,6 +683,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .dsml
         }
 
+        // DeepSeek-OCR / Unlimited-SVG (`deepseekocr`, `deepseek_vl_v2`) are
+        // tool-less OCR/SVG VLMs; never match the generic `deepseek` GLM4 parser.
+        if compact.hasPrefix("deepseekocr") || compact.hasPrefix("deepseekvlv2") {
+            return nil
+        }
+
         // Family aliases with minor-version suffixes. Capability metadata is
         // often stamped at the family level (`glm5_air`, `glm4_moe_lite`,
         // `deepseek_v3`, `laguna_glm_thinking_v5`) rather than the exact enum

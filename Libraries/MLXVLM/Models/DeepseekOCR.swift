@@ -159,6 +159,8 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
 
         var idx = 0
         var patchIdx = 0
+        var allImageFeatures: [MLXArray] = []
+        allImageFeatures.reserveCapacity(spatialCrop.count)
 
         for crop in spatialCrop {
             let widthCropNum = crop[0]
@@ -175,7 +177,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
                 imagePatches = nil
             }
 
-            // Global view for this image (one per batch item).
+            // Global view for this image.
             let imageOriSingle = imageOri[idx ..< (idx + 1)]
 
             let globalLocalFeatures: MLXArray
@@ -283,21 +285,31 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
                     [globalFeatures, viewSeparator[.newAxis, 0...]], axis: 0)
             }
 
-            // Scatter into the image-token positions of this batch row. Mirrors
-            // `input_embeds[idx, image_indices] = images_in_this_batch`.
-            if let seqMask {
-                let rowMask: [Bool] = seqMask[idx].asArray(Int32.self).map { $0 != 0 }
-                let imageIndices = rowMask.enumerated().compactMap { $0.element ? $0.offset : nil }
-                if !imageIndices.isEmpty {
-                    // Canonical scatter (mirrors QwenVL.mergeInputIdsWithImageFeatures):
-                    // full slice on batch + channel axes, MLXArray index on seq axis.
-                    let indexArray = MLXArray(imageIndices)
-                    inputEmbeds[idx ..< (idx + 1), indexArray, 0...] =
-                        globalLocalFeatures[.newAxis, 0..., 0...]
-                }
-            }
-
+            allImageFeatures.append(globalLocalFeatures)
             idx += 1
+        }
+
+        // Scatter concatenated features across all image placeholders in batch row 0.
+        // Fall back to `inputIds == imageTokenIndex` when `seqMask` is absent.
+        if !allImageFeatures.isEmpty {
+            let combined =
+                allImageFeatures.count == 1
+                ? allImageFeatures[0]
+                : concatenated(allImageFeatures, axis: 0)
+            let imageIndices: [Int]
+            if let seqMask, seqMask.dim(0) > 0, seqMask.dim(-1) == inputIds.dim(1) {
+                let rowMask: [Bool] = seqMask[0].asArray(Int32.self).map { $0 != 0 }
+                imageIndices = rowMask.enumerated().compactMap { $0.element ? $0.offset : nil }
+            } else {
+                let ids = inputIds[0].asArray(Int32.self)
+                let imgId = Int32(config.imageTokenIndex)
+                imageIndices = ids.enumerated().compactMap { $0.element == imgId ? $0.offset : nil }
+            }
+            if !imageIndices.isEmpty, imageIndices.count == combined.dim(0) {
+                let indexArray = MLXArray(imageIndices)
+                inputEmbeds[0 ..< 1, indexArray, 0...] =
+                    combined.asType(inputEmbeds.dtype)[.newAxis, 0..., 0...]
+            }
         }
 
         return inputEmbeds
@@ -347,37 +359,115 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
 
     // MARK: - VLMModel surface
 
+    public func newCache(parameters: GenerateParameters?) -> [any KVCache] {
+        languageModel.newCache(parameters: parameters)
+    }
+
     public func prepare(_ input: LMInput, cache: [any KVCache], windowSize: Int?) throws
         -> PrepareResult
     {
-        // Working float dtype for the pixel buffer. Must NOT be taken from the
-        // text embedding table: under quantization that weight is uint32 (a
-        // QuantizedEmbedding), and casting normalized [-1,1] pixels to uint32
-        // truncates every value to 0 (the whole global view became zero, which
-        // tripped the `imageOri.sum()==0` guard and silently dropped image
-        // injection). `image_newline` is a plain learned parameter in the
-        // embedding space (bf16), so it gives the correct float dtype.
-        let dtype = imageNewline.dtype
+        return try withError { error -> PrepareResult in
+            // Working float dtype for the pixel buffer. Must NOT be taken from the
+            // text embedding table: under quantization that weight is uint32 (a
+            // QuantizedEmbedding), and casting normalized [-1,1] pixels to uint32
+            // truncates every value to 0 (the whole global view became zero, which
+            // tripped the `imageOri.sum()==0` guard and silently dropped image
+            // injection). `image_newline` is a plain learned parameter in the
+            // embedding space (bf16/fp16), so it gives the correct float dtype.
+            let dtype = imageNewline.dtype
 
-        let inputIds = input.text.tokens
-        let seqMask = input.text.mask
+            let rawTokens = input.text.tokens
+            let inputIds = rawTokens.ndim == 1 ? rawTokens.expandedDimensions(axis: 0) : rawTokens
+            let seqMask: MLXArray? = input.text.mask.map { m in
+                m.ndim == 1 ? m.expandedDimensions(axis: 0) : m
+            }
 
-        let embeds: MLXArray
-        if let image = input.image,
-            let (patches, imageOri, spatialCrop) = unpackPixels(image, dtype: dtype)
-        {
-            embeds = inputEmbeddings(
-                inputIds: inputIds,
-                patches: patches,
-                imageOri: imageOri,
-                spatialCrop: spatialCrop,
-                seqMask: seqMask)
-        } else {
-            embeds = languageModel.model.embedTokens(inputIds)
+            // Skip vision encoding on a restored prefix cache hit whose remaining
+            // suffix contains no image placeholders (e.g. Turn 2+ SVG follow-up).
+            let suffixHasImageTokens: Bool
+            if input.image != nil {
+                let pastTokens = AdaptivePrefillChunker.currentCacheOffset(cache)
+                if pastTokens == 0 {
+                    suffixHasImageTokens = true
+                } else if let seqMask, seqMask.dim(-1) == inputIds.dim(1) {
+                    suffixHasImageTokens = (seqMask .!= 0).any().item(Bool.self)
+                } else {
+                    suffixHasImageTokens = (inputIds .== Int32(config.imageTokenIndex)).any().item(Bool.self)
+                }
+            } else {
+                suffixHasImageTokens = false
+            }
+
+            let embeds: MLXArray
+            if suffixHasImageTokens,
+                let image = input.image,
+                let (patches, imageOri, spatialCrop) = unpackPixels(image, dtype: dtype)
+            {
+                embeds = inputEmbeddings(
+                    inputIds: inputIds,
+                    patches: patches,
+                    imageOri: imageOri,
+                    spatialCrop: spatialCrop,
+                    seqMask: seqMask)
+            } else {
+                embeds = languageModel.model.embedTokens(inputIds)
+            }
+
+            let total = inputIds.dim(1)
+            guard total > 0 else {
+                return .tokens(input.text)
+            }
+            let requestedStep = max(1, windowSize ?? 512)
+            var chunker = AdaptivePrefillChunker(requestedStep: requestedStep, cache: cache)
+            var currentStep = chunker.nextChunkSize(
+                pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+
+            if total <= currentStep {
+                let hidden = languageModel.model(inputIds, cache: cache, inputsEmbeds: embeds)
+                try error.check()
+                let lastLogits = languageModel.lmHead(hidden[0..., (total - 1)..., 0...])
+                try error.check()
+                PrefillProgressReporter.reportCompletedUnits(total)
+                return .logits(.init(logits: lastLogits))
+            }
+
+            // Chunk long prompts (e.g. multi-turn 10K-token SVG edits) with
+            // AdaptivePrefillChunker so Metal 3 never hits the interactivity
+            // watchdog, and project lm_head on the final row only.
+            MLX.eval(embeds)
+            try error.check()
+            var offset = 0
+            var lastLogits: MLXArray?
+            while offset < total {
+                try Task.checkCancellation()
+                try error.check()
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let end = min(total, offset + currentStep)
+                let chunkIds = inputIds[0..., offset ..< end]
+                let chunkEmbeds = embeds[0..., offset ..< end, 0...]
+                let hidden = languageModel.model(chunkIds, cache: cache, inputsEmbeds: chunkEmbeds)
+                try error.check()
+                if end == total {
+                    lastLogits = languageModel.lmHead(hidden[0..., (end - offset - 1)..., 0...])
+                    try error.check()
+                } else {
+                    MLX.eval(cache)
+                    try error.check()
+                    chunker.observe(
+                        chunkTokens: end - offset,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
+                    MLX.Memory.clearCache()
+                }
+                offset = end
+                PrefillProgressReporter.reportCompletedUnits(offset)
+                currentStep = chunker.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+            }
+            guard let lastLogits else {
+                throw VLMError.processing("DeepseekOCR empty prompt")
+            }
+            return .logits(.init(logits: lastLogits))
         }
-
-        let logits = languageModel(inputIds, cache: cache, inputsEmbeds: embeds)
-        return .logits(.init(logits: logits))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
