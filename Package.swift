@@ -1132,7 +1132,9 @@ package.targets.append(
     .testTarget(
         name: "VMLXLinuxTests",
         dependencies: ["MLX", "MLXNN", "MLXLMCommon", "MLXEmbedders", "MLXVLM"],
-        path: "Tests/VMLXLinuxTests"
+        path: "Tests/VMLXLinuxTests",
+        // Read in place through #filePath, as MLXLMTests reads its fixtures.
+        exclude: ["Fixtures"]
     )
 )
 
