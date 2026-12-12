@@ -1329,10 +1329,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let bufferLength =
                 promptOffset + (self.maxTokens ?? 4096) + self.adaptiveDepthCeiling + 8
             self.cache = self.cache.map { layer in
-                // Never promote QSAKVCache: the qwen4_exp indexer needs the
-                // concrete type for its raw-key lane (osaurus#2525).
+                // Never promote QSAKVCache or NonQuantizableKVCache: qwen4_exp's
+                // indexer needs its concrete raw-key lane (osaurus#2525) and
+                // non-quantizable caches (e.g. Inkling2) must retain their
+                // opt-out marker across cache lifecycle (APPLE-MACOS-48K).
                 if !(layer is CompilableKVCache), layer is KVCacheSimple,
-                    !(layer is QSAKVCache)
+                    !(layer is QSAKVCache), !(layer is NonQuantizableKVCache)
                 {
                     return CompilableKVCache(from: layer, maxLength: bufferLength)
                 }

@@ -3478,7 +3478,9 @@ public actor BatchEngine {
             // Skip if layers are already CompilableKVCache (e.g., restored
             // via cache coordinator — not yet implemented but harmless
             // guard).
-            guard slot.cache.allSatisfy({ $0 is KVCacheSimple }) else { return }
+            guard slot.cache.allSatisfy({
+                $0 is KVCacheSimple && !($0 is NonQuantizableKVCache) && !($0 is QSAKVCache)
+            }) else { return }
 
             let maxLen = slot.parameters.compiledMaxCacheLength ?? 4096
             let promoted: [KVCache] = slot.cache.map { layer in

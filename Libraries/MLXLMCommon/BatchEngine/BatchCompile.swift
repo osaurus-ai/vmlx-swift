@@ -165,6 +165,11 @@ public enum CacheFamily: Hashable, Sendable, CustomStringConvertible {
         if cache is CacheList       { return .cacheList }
         if cache is RotatingKVCache { return .rotating }
         if cache is TurboQuantKVCache { return .turboQuant }
+        // Subclasses of `KVCacheSimple` whose concrete identity or quantization
+        // opt-out must never be erased into `CompilableKVCache` (APPLE-MACOS-48K,
+        // osaurus#2525).
+        if cache is NonQuantizableKVCache { return .heterogeneous }
+        if cache is QSAKVCache      { return .heterogeneous }
         if cache is CompilableKVCache { return .simple }
         if cache is KVCacheSimple   { return .simple }
         if cache is ZayaCCACache    { return .zayaCCA }

@@ -1087,6 +1087,16 @@ public func loadWeights(
                     let lmModel = "language_model.model.\(stripped)"
                     if remappedPerLayer[lmModel] == nil { remappedPerLayer[lmModel] = value }
                 }
+            } else if key.hasPrefix("vision_tower.") {
+                let tail = String(key.dropFirst("vision_tower.".count))
+                if remappedPerLayer["visual.\(tail)"] == nil {
+                    remappedPerLayer["visual.\(tail)"] = value
+                }
+            } else if key.hasPrefix("model.visual.") {
+                let tail = String(key.dropFirst("model.visual.".count))
+                if remappedPerLayer["visual.\(tail)"] == nil {
+                    remappedPerLayer["visual.\(tail)"] = value
+                }
             }
         }
         let configuredLookup = BaseConfiguration.PerLayerQuantization(
