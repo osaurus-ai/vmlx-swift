@@ -795,7 +795,8 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
     public func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
         try withError { error -> PrepareResult in
             let defaultChunk = Int(ProcessInfo.processInfo.environment["VMLX_HY4_PREFILL_STEP"] ?? "") ?? 2048
-            let stepSize = (windowSize == nil || windowSize == 512 || windowSize == 1024) ? defaultChunk : max(windowSize!, 1)
+            let requestedStep = (windowSize == nil || windowSize == 512 || windowSize == 1024) ? defaultChunk : max(windowSize!, 1)
+            var chunker = AdaptivePrefillChunker(requestedStep: requestedStep, cache: cache)
             let flatTokens = input.text.tokens.reshaped([-1])
             let totalTokens = flatTokens.size
             guard totalTokens > 0 else { return .tokens(input.text) }
@@ -805,6 +806,8 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
             var pos = 0
 
             // Pre-launch first chunk's Engram prefetch immediately
+            var stepSize = chunker.nextChunkSize(
+                pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
             var nextEnd = min(totalTokens, pos + stepSize)
             if totalTokens - pos > stepSize {
                 nextEnd = min(pos + stepSize, totalTokens - 1)
@@ -812,31 +815,37 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
             var curPlan = model.launchEngramPrefetch(
                 tokenIds: Array(allIdsCPU[pos ..< nextEnd]),
                 prevTail: holder?.engramTail ?? [])
+            var curEnd = nextEnd
 
             while pos < totalTokens {
                 try Task.checkCancellation()
-                let isLast = (totalTokens - pos) <= stepSize
-                let end = isLast ? totalTokens : min(pos + stepSize, totalTokens - 1)
+                let end = curEnd
+                let isLast = end >= totalTokens
 
-                // Overlap NEXT chunk's NVMe Engram prefetch behind THIS chunk's GPU execution!
-                var upcomingPlan: HyV4EngramChunkPlan? = nil
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let chunkTokens = flatTokens[pos ..< end][.newAxis, 0...]
                 if !isLast {
-                    let nextIsLast = (totalTokens - end) <= stepSize
-                    let end2 = nextIsLast ? totalTokens : min(end + stepSize, totalTokens - 1)
+                    // Overlap NEXT chunk's NVMe Engram prefetch behind THIS chunk's GPU execution!
+                    // Size the upcoming chunk from the projected post-chunk cache offset.
+                    let projectedPast = AdaptivePrefillChunker.currentCacheOffset(cache) + (end - pos)
+                    let nextStep = chunker.nextChunkSize(pastTokens: projectedPast)
+                    let nextIsLast = (totalTokens - end) <= nextStep
+                    let end2 = nextIsLast ? totalTokens : min(end + nextStep, totalTokens - 1)
                     let seedTail = curPlan?.newTail ?? (holder?.engramTail ?? [])
-                    upcomingPlan = model.launchEngramPrefetch(
+                    let upcomingPlan = model.launchEngramPrefetch(
                         tokenIds: Array(allIdsCPU[end ..< end2]),
                         prevTail: seedTail,
                         after: curPlan?.lastHandle)
-                }
 
-                let chunkTokens = flatTokens[pos ..< end][.newAxis, 0...]
-                if !isLast {
                     _ = model(chunkTokens, cache: cache, tailOnly: true, prelaunchedEngram: curPlan)
                     MLX.eval(cache)
                     try error.check()
+                    chunker.observe(
+                        chunkTokens: end - pos,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                     pos = end
                     curPlan = upcomingPlan
+                    curEnd = end2
                     PrefillProgressReporter.reportCompletedUnits(pos)
                 } else {
                     let lastHidden = model(chunkTokens, cache: cache, tailOnly: true, prelaunchedEngram: curPlan)

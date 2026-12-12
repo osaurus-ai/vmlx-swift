@@ -1208,7 +1208,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let bufferLength = promptOffset + (self.maxTokens ?? 4096)
                 + effectiveBlockSize + 8
             self.cache = self.cache.map { layer in
-                if !(layer is CompilableKVCache), layer is KVCacheSimple, !(layer is QSAKVCache) {
+                if !(layer is CompilableKVCache), layer is KVCacheSimple,
+                    !(layer is QSAKVCache), !(layer is NonQuantizableKVCache)
+                {
                     return CompilableKVCache(from: layer, maxLength: bufferLength)
                 }
                 return layer

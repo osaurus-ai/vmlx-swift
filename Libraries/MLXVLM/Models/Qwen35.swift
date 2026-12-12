@@ -7798,31 +7798,42 @@ extension Qwen35: DFlash2MediaPrefillModel {
         else { throw VLMError.processing("media prefill could not resolve M-RoPE positions") }
         let typedCache = castCache(cache)
         MLX.eval(embeddings, positions)
-        let step = Swift.max(1, stepSize)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
         var offset = start
         var lastLogits: MLXArray?
-        while offset < total {
-            try Task.checkCancellation()
-            var end = Swift.min(total, offset + step)
-            if let boundary, offset < boundary, end > boundary { end = boundary }
-            let (hidden, captured) = languageModel.model.callAsFunctionCapturing(
-                inputIds[0..., offset ..< end],
-                inputsEmbeds: embeddings[0..., offset ..< end, 0...],
-                cache: typedCache,
-                positionIds: positions[0..., 0..., offset ..< end],
-                captureLayerIDs: captureLayerIDs)
-            onChunk(captured)
-            if end == boundary {
-                MLX.eval(cache)
-                onBoundary()
+        try withError { error in
+            while offset < total {
+                try Task.checkCancellation()
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let step = chunker.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+                var end = Swift.min(total, offset + step)
+                if let boundary, offset < boundary, end > boundary { end = boundary }
+                let (hidden, captured) = languageModel.model.callAsFunctionCapturing(
+                    inputIds[0..., offset ..< end],
+                    inputsEmbeds: embeddings[0..., offset ..< end, 0...],
+                    cache: typedCache,
+                    positionIds: positions[0..., 0..., offset ..< end],
+                    captureLayerIDs: captureLayerIDs)
+                onChunk(captured)
+                if end == boundary {
+                    MLX.eval(cache)
+                    try error.check()
+                    onBoundary()
+                }
+                if end == total {
+                    lastLogits = languageModel.headLogits(hidden[0..., (end - offset - 1)..., 0...])
+                } else {
+                    MLX.eval(cache)
+                    try error.check()
+                    chunker.observe(
+                        chunkTokens: end - offset,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
+                    MLX.Memory.clearCache()
+                }
+                offset = end
+                PrefillProgressReporter.reportCompletedUnits(offset)
             }
-            if end == total {
-                lastLogits = languageModel.headLogits(hidden[0..., (end - offset - 1)..., 0...])
-            } else {
-                MLX.eval(cache)
-                MLX.Memory.clearCache()
-            }
-            offset = end
         }
         guard let lastLogits else { throw VLMError.processing("empty media prompt") }
         return lastLogits

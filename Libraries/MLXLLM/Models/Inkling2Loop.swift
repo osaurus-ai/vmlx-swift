@@ -1957,27 +1957,42 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         // when every image is inside the restored cache prefix).
         let embeddings = try imageEmbeddings(ids: ids, image: input.image)
         let n = ids.dim(1)
-        let requested = windowSize ?? 512
-        let step = max(requested == 512 && n > 512 ? 1024 : requested, 1)
+        let requested = max(windowSize ?? 512, 1)
+        let probeChunker = AdaptivePrefillChunker(requestedStep: requested, cache: cache)
+        // Preserve the 1024 fast path on Metal 4 NAX short prompts while bounding
+        // Metal 3 (M1–M4) and long contexts via AdaptivePrefillChunker (APPLE-MACOS-3FJ).
+        let idealStep = (!probeChunker.isMetal3 && requested == 512 && n > 512) ? 1024 : requested
+        var chunker = AdaptivePrefillChunker(requestedStep: idealStep, cache: cache)
         var offset = 0
         var chunksRun = 0
-        while n - offset > step {
-            try Task.checkCancellation()
-            _ = trunk(
-                ids[0..., offset ..< (offset + step)], cache: cache,
-                embeddings: embeddings?[0..., offset ..< (offset + step), 0...])
-            MLX.eval(cache)
-            offset += step
-            chunksRun += 1
-            PrefillProgressReporter.reportCompletedUnits(offset)
-            if chunksRun % 4 == 0 {
-                MLX.Memory.clearCache()
+        try withError { error in
+            while true {
+                let step = chunker.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+                guard n - offset > step else { break }
+                try Task.checkCancellation()
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                _ = trunk(
+                    ids[0..., offset ..< (offset + step)], cache: cache,
+                    embeddings: embeddings?[0..., offset ..< (offset + step), 0...])
+                MLX.eval(cache)
+                try error.check()
+                chunker.observe(
+                    chunkTokens: step,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
+                offset += step
+                chunksRun += 1
+                PrefillProgressReporter.reportCompletedUnits(offset)
+                if chunksRun % 4 == 0 {
+                    MLX.Memory.clearCache()
+                }
             }
         }
         let h = trunk(ids[0..., offset...], cache: cache, embeddings: embeddings?[0..., offset..., 0...])
         if chunksRun > 0 {
             MLX.Memory.clearCache()
         }
+        PrefillProgressReporter.reportCompletedUnits(n)
         return .logits(LMOutput(logits: logits(h[0..., (h.dim(1) - 1)..., 0...])))
     }
 

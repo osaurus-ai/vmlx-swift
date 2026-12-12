@@ -191,6 +191,12 @@ public struct BaseConfiguration: Codable, Sendable {
                     }
                 }
 
+                if value.contains(".ple."), !value.contains(".ple.ple_embedding.") {
+                    add(value.replacingOccurrences(of: ".ple.", with: ".ple.ple_embedding."))
+                } else if value.contains(".ple.ple_embedding.") {
+                    add(value.replacingOccurrences(of: ".ple.ple_embedding.", with: ".ple."))
+                }
+
                 if value.contains(".attn.") {
                     add(value.replacingOccurrences(of: ".attn.", with: ".self_attn."))
                 } else if value.hasSuffix(".attn") {
@@ -211,6 +217,19 @@ public struct BaseConfiguration: Codable, Sendable {
             }
 
             addWithAttentionAlias(layer)
+            if layer.hasPrefix("visual.") {
+                let tail = String(layer.dropFirst("visual.".count))
+                addWithAttentionAlias("vision_tower.\(tail)")
+                addWithAttentionAlias("model.visual.\(tail)")
+            } else if layer.hasPrefix("vision_tower.") {
+                let tail = String(layer.dropFirst("vision_tower.".count))
+                addWithAttentionAlias("visual.\(tail)")
+                addWithAttentionAlias("model.visual.\(tail)")
+            } else if layer.hasPrefix("model.visual.") {
+                let tail = String(layer.dropFirst("model.visual.".count))
+                addWithAttentionAlias("visual.\(tail)")
+                addWithAttentionAlias("vision_tower.\(tail)")
+            }
             if layer.hasPrefix("language_model.model.") {
                 let modelPath = String(layer.dropFirst("language_model.".count))
                 addWithAttentionAlias(modelPath)

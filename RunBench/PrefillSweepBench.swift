@@ -37,7 +37,7 @@ func runPrefillSweepBench(modelPath: String) async throws {
             LMInput(text: LMInput.Text(tokens: tokens)), cache: cache, windowSize: step)
         {
         case .tokens(let rest):
-            logits = context.model(rest, cache: cache, state: nil).logits
+            logits = context.model(rest[text: .newAxis], cache: cache, state: nil).logits
         case .logits(let out):
             logits = out.logits
         }

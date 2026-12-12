@@ -563,7 +563,19 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         var commonDimensions: Int?
 
         for shardIndex in 0 ..< (declared == nil ? shardCount : 1) {
-            let base = "language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)"
+            let base: String
+            if declared == nil {
+                let candidates = [
+                    "language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
+                    "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shards.\(shardIndex)",
+                    "language_model.model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
+                    "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shards.\(shardIndex)",
+                    "model.language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
+                ]
+                base = candidates.first { index.weightMap[$0 + ".weight"] != nil } ?? candidates[0]
+            } else {
+                base = ""
+            }
             func name(_ suffix: String) -> String { declared == nil ? base + "." + suffix : suffix }
             let weightName = name("weight")
             guard let filename = index.weightMap[weightName] else {

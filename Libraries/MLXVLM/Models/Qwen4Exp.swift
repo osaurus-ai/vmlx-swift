@@ -6457,32 +6457,42 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         lastDFlash2MediaRopeDelta = delta
 
         MLX.eval(embeddings, positions)
-        let step = Swift.max(1, stepSize)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
         var offset = start
         var lastLogits: MLXArray?
-        while offset < total {
-            try Task.checkCancellation()
-            var end = Swift.min(total, offset + step)
-            if let boundary, offset < boundary, end > boundary { end = boundary }
-            let forward = textModel.forward(
-                inputIds[0..., offset ..< end],
-                embeddings: embeddings[0..., offset ..< end, 0...],
-                cache: cache,
-                positionIds: positions[0..., 0..., offset ..< end],
-                captureLayerIDs: captureLayerIDs)
-            onChunk(forward.capturedHiddenStates)
-            if end == boundary {
-                MLX.eval(cache)
-                onBoundary()
+        try withError { error in
+            while offset < total {
+                try Task.checkCancellation()
+                let chunkStart = CFAbsoluteTimeGetCurrent()
+                let step = chunker.nextChunkSize(
+                    pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
+                var end = Swift.min(total, offset + step)
+                if let boundary, offset < boundary, end > boundary { end = boundary }
+                let forward = textModel.forward(
+                    inputIds[0..., offset ..< end],
+                    embeddings: embeddings[0..., offset ..< end, 0...],
+                    cache: cache,
+                    positionIds: positions[0..., 0..., offset ..< end],
+                    captureLayerIDs: captureLayerIDs)
+                onChunk(forward.capturedHiddenStates)
+                if end == boundary {
+                    MLX.eval(cache)
+                    try error.check()
+                    onBoundary()
+                }
+                if end == total {
+                    lastLogits = projectToLogits(forward.mixed[0..., (end - offset - 1)..., 0...])
+                } else {
+                    MLX.eval(cache)
+                    try error.check()
+                    chunker.observe(
+                        chunkTokens: end - offset,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
+                    MLX.Memory.clearCache()
+                }
+                offset = end
+                PrefillProgressReporter.reportCompletedUnits(offset)
             }
-            if end == total {
-                lastLogits = projectToLogits(forward.mixed[0..., (end - offset - 1)..., 0...])
-            } else {
-                MLX.eval(cache)
-                MLX.Memory.clearCache()
-            }
-            offset = end
-            PrefillProgressReporter.reportCompletedUnits(offset)
         }
         guard let lastLogits else { throw VLMError.processing("qwen4_exp empty media prompt") }
         return lastLogits
@@ -6771,22 +6781,66 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     public func excludeFromGenericSafetensorsLoad(key: String) -> Bool {
         customRoutedTensorNames.contains(key)
             || key.contains("ngram_embedding.shards")
+            || key.contains("ngram_embedding.weight_scale")
             || key.contains("ngram_heads_")
             || key.contains("layer_multipliers")
+    }
+
+    /// Distinguishes two converter layouts that both store trunk tensors under `language_model.model.*`:
+    /// - Pre-sanitized converter bundles (MLX-Serve): norms are already `+1` shifted, MTP fusion norms
+    ///   are folded to `1 + weight` under `language_model.mtp.*`, and vision lives under `model.visual.*`.
+    /// - Zero-centered `mlx-vlm` bundles (e.g. `Chungulus/Qwen4-35B-A3B-Uncensored-MLX-oQ4e-MTP`):
+    ///   norms remain zero-centered (matching HF source weights), MTP lives under bare `mtp.*` with
+    ///   zero-centered `pre_fc_norm_*`, and vision lives under `vision_tower.*`.
+    private static func hasPreShiftedConvertedNorms(weights: [String: MLXArray]) -> Bool {
+        let hasConvertedTrunk = weights.keys.contains {
+            $0.hasPrefix("language_model.model.")
+                || $0.hasPrefix("language_model.mtp.")
+                || $0.hasPrefix("language_model.lm_head.")
+        }
+        guard hasConvertedTrunk else { return false }
+        if weights.keys.contains(where: { $0.hasPrefix("language_model.mtp.") }) {
+            return true
+        }
+        if weights.keys.contains(where: {
+            $0.hasPrefix("vision_tower.")
+                || $0.hasPrefix("mtp.")
+                || $0.contains(".ple.ple_embedding.ngram_embedding.")
+        }) {
+            return false
+        }
+        // Text-only `language_model.model.*` without MTP or vision_tower: inspect layer-level
+        // zero-centered norms (excluding `hyper_connection_mixer.hc_norm`, whose natural mean is >2).
+        // Shifted norms average ~0.85..1.35; zero-centered norms average ~-0.15..+0.30.
+        var meanSum: Float = 0
+        var meanCount = 0
+        for (k, v) in weights {
+            guard k.hasPrefix("language_model.model.layers.") else { continue }
+            guard k.contains("hc_norm.weight") || k.contains(".ple.norm_")
+                || k.contains(".q_norm.weight") || k.contains(".k_norm.weight")
+                || k.contains("layernorm.weight")
+            else { continue }
+            meanSum += MLX.mean(v.asType(.float32)).item(Float.self)
+            meanCount += 1
+            if meanCount >= 8 { break }
+        }
+        if meanCount > 0 {
+            return (meanSum / Float(meanCount)) >= 0.5
+        }
+        return true
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var output: [String: MLXArray] = [:]
         output.reserveCapacity(weights.count)
+        let runtimePlus1Metadata =
+            config.jangMetadata?.normConvention?.lowercased() == "runtime_plus1_applied"
+        let preShiftedConverted = !runtimePlus1Metadata
+            && Self.hasPreShiftedConvertedNorms(weights: weights)
+        let normAlreadyShifted = runtimePlus1Metadata || preShiftedConverted
         for (originalKey, originalValue) in weights {
             var key = originalKey
             var value = originalValue
-            // An mlx-vlm-style converter saves the module tree's own names,
-            // `language_model.model.*`, `language_model.lm_head`, `language_model.mtp.*`, with every
-            // value already through the reference sanitize: norms shifted, MTP fusion norms folded
-            // to `1 + weight`, conv weights in MLX layout. Its values are not transformed twice.
-            let converted = key.hasPrefix("language_model.model.")
-                || key.hasPrefix("language_model.mtp.") || key.hasPrefix("language_model.lm_head.")
             if key.hasPrefix("model.language_model.") || key.hasPrefix("model.mtp.")
                 || key.hasPrefix("model.visual.")
             {
@@ -6794,11 +6848,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             } else if key.hasPrefix("language_model.model.") {
                 key.removeFirst("language_model.model.".count)
                 key = "language_model." + key
-            } else if converted {
+            } else if key.hasPrefix("language_model.mtp.") || key.hasPrefix("language_model.lm_head.") {
                 key.removeFirst("language_model.".count)
+            } else if key.hasPrefix("vision_tower.") {
+                key.removeFirst("vision_tower.".count)
+                key = "visual." + key
             }
             if (key.hasPrefix("mtp.") && mtp == nil)
                 || key.contains("ngram_embedding.shards")
+                || key.contains("ngram_embedding.weight_scale")
                 || key.contains("ngram_heads_") || key.contains("layer_multipliers")
             { continue }
             // No tower to receive them. A multimodal bundle loaded text-only still SHIPS its
@@ -6848,11 +6906,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             if key.hasSuffix(".conv1d.weight"), value.ndim == 3, value.dim(-1) != 1 {
                 value = value.movedAxis(source: 2, destination: 1)
             }
-            if converted, key.hasPrefix("mtp.pre_fc_norm_") {
+            if preShiftedConverted, key.hasPrefix("mtp.pre_fc_norm_") {
                 value = (value.asType(.float32) - 1).asType(value.dtype)
             }
-            let normAlreadyShifted = converted
-                || config.jangMetadata?.normConvention?.lowercased() == "runtime_plus1_applied"
             if !normAlreadyShifted,
                 key.contains("hc_norm.weight") || key.contains(".ple.norm_")
                     || key.contains(".q_norm.weight") || key.contains(".k_norm.weight")
