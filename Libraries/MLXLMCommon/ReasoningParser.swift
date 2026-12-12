@@ -1241,6 +1241,14 @@ extension ReasoningParser {
         // marker intact. The bundle also sets `reasoning_prefill_open_tag:
         // true`, matching the template's unconditional `<|assistant|><think>`
         // tail, so this starts INSIDE reasoning like the rest of the family.
+        // DeepSeek-OCR / Unlimited-SVG (`deepseekocr`, `deepseek_vl_v2`) are
+        // non-reasoning OCR/SVG VLMs that emit plain text or `<svg>...</svg>`
+        // and never emit `<think>...</think>`. Exclude them before the generic
+        // `deepseek` prefix match so SVG output is never swallowed into reasoning.
+        if compact.hasPrefix("deepseekocr") || compact.hasPrefix("deepseekvlv2") {
+            return nil
+        }
+
         if normalized == "glm_think_block"
             || normalized.hasPrefix("glm4_moe")
             || normalized.hasPrefix("glm5")
@@ -1740,6 +1748,14 @@ public func reasoningStampFromModelType(_ modelType: String?) -> String {
     // the VL sidecar / JANG capability contract and does not open the text
     // ZAYA `<think>` rail by model_type alone.
     if compact.hasPrefix("zaya1vl") {
+        return "none"
+    }
+
+    // DeepSeek-OCR / Unlimited-SVG (`deepseekocr`, `deepseek_vl_v2`) are
+    // non-reasoning OCR/SVG VLMs; never match the generic `"deepseek"`
+    // reasoning prefix below or `<svg>...</svg>` output gets routed into
+    // the thinking channel.
+    if compact.hasPrefix("deepseekocr") || compact.hasPrefix("deepseekvlv2") {
         return "none"
     }
 

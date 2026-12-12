@@ -192,13 +192,23 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
                 y: -image.extent.origin.y * sy))
     }
 
+    /// Composite transparent pixels onto white so RGBA logos/icons do not turn
+    /// gray or black when padded (mirrors `baidu/Unlimited-SVG` `flatten_alpha`).
+    /// No-op on opaque RGB images.
+    private func flattenAlpha(_ image: CIImage) -> CIImage {
+        let extent = image.extent
+        let white = CIImage(color: .white).cropped(to: extent)
+        return image.composited(over: white).cropped(to: extent)
+    }
+
     /// Aspect-preserving pad to a square `side`, mean-colored background.
     /// Port of `ImageOps.pad(image, (side, side), color=mean*255)`.
     private func padToSquare(_ image: CIImage, side: Int) -> MLXArray {
-        let extent = image.extent
+        let opaque = flattenAlpha(image)
+        let extent = opaque.extent
         let scale = min(
             CGFloat(side) / extent.width, CGFloat(side) / extent.height)
-        let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let scaled = opaque.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let sExtent = scaled.extent
         let tx = (CGFloat(side) - sExtent.width) * 0.5 - sExtent.origin.x
         let ty = (CGFloat(side) - sExtent.height) * 0.5 - sExtent.origin.y
@@ -252,7 +262,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
                 cropRatio = (1, 1)
             } else {
                 let (tiles, ratio) = dynamicPreprocess(
-                    image: image, origWidth: w, origHeight: h)
+                    image: flattenAlpha(image), origWidth: w, origHeight: h)
                 cropTiles = tiles
                 cropRatio = ratio
             }
@@ -305,9 +315,30 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     /// The user content the official caller passes is `<image>\n{instruction}`
     /// (one `<image>` marker per image), e.g. `<image>\nFree OCR.`. A leading
     /// BOS (id 0) is prepended later in `prepare`.
+    private static let imageSplitSentinel = "\u{E000}VMLX_DSOCR_IMAGE\u{E001}"
+
+    /// Split `text` into `imageCount + 1` text segments around image slots.
+    ///
+    /// - If `text` already contains exactly `imageCount` literal `<image>` markers
+    ///   (e.g. a caller passing the README's `<image> SVG:` prompt directly), use
+    ///   them in place rather than prepending duplicates.
+    /// - Otherwise prepend `imageCount` internal sentinel slots at the start so
+    ///   literal `<image>` tags inside user text or pasted `<svg>` markup never
+    ///   trigger a marker-count mismatch or `precondition` crash.
+    private func splitPromptAroundImages(text: String, imageCount: Int) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard imageCount > 0 else { return [trimmed] }
+        let literalSplits = trimmed.components(separatedBy: "<image>")
+        if literalSplits.count == imageCount + 1 {
+            return literalSplits
+        }
+        let markers = String(repeating: Self.imageSplitSentinel + "\n", count: imageCount)
+        let combined = "\(markers)\(trimmed)".trimmingCharacters(in: .whitespacesAndNewlines)
+        return combined.components(separatedBy: Self.imageSplitSentinel)
+    }
+
     private func renderPrompt(text: String, imageCount: Int) -> String {
         let imageMarkers = String(repeating: "<image>\n", count: imageCount)
-        // Mirror `sft_prompt.strip()` on the concatenated content.
         return "\(imageMarkers)\(text)".trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -316,20 +347,48 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         case .text(let t):
             return t
         case .messages(let messages):
-            // Concatenate user-role text content.
-            return messages.compactMap { msg -> String? in
-                guard let role = msg["role"] as? String, role == "user" else { return nil }
-                if let content = msg["content"] as? String { return content }
-                if let parts = msg["content"] as? [[String: Any]] {
-                    return parts.compactMap { $0["text"] as? String }.joined()
+            let extracted: [(role: String, text: String)] = messages.compactMap { msg in
+                guard let role = msg["role"] as? String else { return nil }
+                let text: String
+                if let content = msg["content"] as? String {
+                    text = content
+                } else if let parts = msg["content"] as? [[String: Any]] {
+                    text = parts.compactMap { $0["text"] as? String }.joined()
+                } else {
+                    return nil
                 }
-                return nil
-            }.joined(separator: "\n")
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : (role, trimmed)
+            }
+            // Single-turn user prompt (or only user messages): match official
+            // `model.infer` plain format verbatim without extra role wrappers.
+            let hasMultiTurnContext = extracted.contains { $0.role != "user" }
+            if !hasMultiTurnContext {
+                return extracted.map(\.text).joined(separator: "\n")
+            }
+            return extracted.map { entry in
+                switch entry.role {
+                case "assistant": return "<|Assistant|>: \(entry.text)"
+                case "user": return "<|User|>: \(entry.text)"
+                default: return entry.text
+                }
+            }.joined(separator: "\n") + "\n<|Assistant|>:"
         case .chat(let chatMessages):
-            return chatMessages
-                .filter { $0.role == .user }
-                .map(\.content)
-                .joined(separator: "\n")
+            let nonEmpty = chatMessages.compactMap { msg -> (Chat.Message.Role, String)? in
+                let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : (msg.role, trimmed)
+            }
+            let hasMultiTurnContext = nonEmpty.contains { $0.0 != .user }
+            if !hasMultiTurnContext {
+                return nonEmpty.map(\.1).joined(separator: "\n")
+            }
+            return nonEmpty.map { role, text in
+                switch role {
+                case .assistant: return "<|Assistant|>: \(text)"
+                case .user: return "<|User|>: \(text)"
+                default: return text
+                }
+            }.joined(separator: "\n") + "\n<|Assistant|>:"
         }
     }
 
@@ -351,14 +410,13 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
         }
 
-        // Build the prompt, splitting on the <image> marker exactly like
-        // tokenize_with_images: text-around tokens get mask=false, each image
-        // expands into its image-token block (mask=true).
-        let prompt = renderPrompt(text: text, imageCount: images.count)
-        let textSplits = prompt.components(separatedBy: "<image>")
-        precondition(
-            textSplits.count == images.count + 1,
-            "image-marker count must match image count")
+        // Build the prompt, splitting on image slots cleanly without ever
+        // trapping on literal `<image>` tags inside user text or pasted SVG.
+        let textSplits = splitPromptAroundImages(text: text, imageCount: images.count)
+        guard textSplits.count == images.count + 1 else {
+            throw VLMError.processing(
+                "DeepseekOCRProcessor image-marker count (\(textSplits.count - 1)) does not match image count (\(images.count))")
+        }
 
         var tokenizedStr: [Int] = []
         var imagesSeqMask: [Bool] = []
