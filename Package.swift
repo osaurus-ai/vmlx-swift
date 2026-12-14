@@ -887,6 +887,7 @@ let package = Package(
             dependencies: ["MLX", "MLXLMCommon", "MLXLLM", "MLXVLM", "VMLXJinja", "VMLX"],
             path: "Tests/MLXLMCommonFocusedTests",
             sources: [
+                "TokenIteratorAdditionalProcessorTests.swift",
                 "MultiRowDecodeAttentionTests.swift",
                 "FastGPUSamplerFocusedTests.swift",
                 "ProposalHeadStampTests.swift",
