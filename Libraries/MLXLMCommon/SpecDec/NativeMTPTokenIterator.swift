@@ -4,6 +4,21 @@
 import Foundation
 import MLX
 
+/// Host-side token IDs for the current native-MTP verify block (`[t_0, ..., t_{W-1}]`).
+/// Lets models with host-hashed n-gram tables (e.g. `Qwen4Exp` PLE) skip GPU→CPU
+/// readback of `inputIds` during linear-chain tree verification.
+public enum NativeMTPVerifyTokenHint {
+    @TaskLocal public static var tokens: [Int]?
+}
+
+/// Optional policy for native-MTP models whose speculative verify forward is width-flat
+/// (`W=2..4` costs ~1× single-row AR, e.g. lane-batched chain-tree verification), so lower
+/// acceptance ratios still beat AR and wall-clock pricing can govern depth without premature
+/// legacy acceptance-floor demotions.
+public protocol NativeMTPFlatVerifyPolicy {
+    var hasFlatNativeMTPVerifyCost: Bool { get }
+}
+
 enum NativeMTPRuntimeError: Error, CustomStringConvertible {
     case modelDoesNotExposeNativeMTP
     case emptyPrompt
@@ -375,10 +390,22 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// Compact top-K draft distributions (`[1, K]` ids + probs) for sampled top-K cycles,
     /// avoiding 248K-element `zeros`/`putAlong`/`categorical` work per draft step.
     private var draftSparseTopK: [SpeculativeSamplingController.SparseTopKSample] = []
-    /// Optional active-vocabulary split for greedy MTP drafting (cuts LM-head projection ~39%
-    /// on Qwen4 while target verification always scores the full vocabulary).
-    private let draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)?
-    private var draftActiveVocabInRange: Bool
+    /// Optional progressive active-vocabulary splits for MTP drafting (e.g. Qwen4 Tier 0:
+    /// 96,000 + 320 = -61.2% draft head DRAM & topK for English/code/math, auto-widening to
+    /// Tier 1: 151,936 + 320 on CJK, then full 248,320; target verification always scores full).
+    private let draftActiveVocabSplits: [(prefixCount: Int, suffixStart: Int)]
+    private var draftActiveVocabTier: Int
+    private var currentDraftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? {
+        draftActiveVocabTier < draftActiveVocabSplits.count
+            ? draftActiveVocabSplits[draftActiveVocabTier] : nil
+    }
+    private mutating func widenDraftActiveVocabIfNeeded(for token: Int) {
+        while draftActiveVocabTier < draftActiveVocabSplits.count {
+            let split = draftActiveVocabSplits[draftActiveVocabTier]
+            if token < split.prefixCount || token >= split.suffixStart { break }
+            draftActiveVocabTier += 1
+        }
+    }
     /// Sampled requests with a top-k filter: batched lossless acceptance on the host from one
     /// readback per cycle (SpeculativeTopKAcceptance.swift). `nil` = greedy or no top-k.
     private let topKAcceptance: SpeculativeTopKAcceptance.Filter?
@@ -823,15 +850,30 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let promptTokenElapsed = NativeMTPClock.now() - promptTokenStart
         self.promptTokenIds = promptTokenIds
         let envVocabSubset = ProcessInfo.processInfo.environment["VMLX_DRAFT_VOCAB_SUBSET"] != "0"
-        let activeSplit = envVocabSubset ? (model as? any TokenEmbedderModel)?.draftActiveVocabSplit : nil
-        self.draftActiveVocabSplit = activeSplit
-        if let activeSplit {
-            self.draftActiveVocabInRange = promptTokenIds.allSatisfy {
-                $0 < activeSplit.prefixCount || $0 >= activeSplit.suffixStart
+        let activeSplits: [(prefixCount: Int, suffixStart: Int)]
+        if envVocabSubset, let embedder = model as? any TokenEmbedderModel {
+            let tiered = embedder.draftActiveVocabSplits
+            if !tiered.isEmpty {
+                activeSplits = tiered
+            } else if let single = embedder.draftActiveVocabSplit {
+                activeSplits = [single]
+            } else {
+                activeSplits = []
             }
         } else {
-            self.draftActiveVocabInRange = false
+            activeSplits = []
         }
+        self.draftActiveVocabSplits = activeSplits
+        var initialTier = 0
+        for tok in promptTokenIds {
+            while initialTier < activeSplits.count {
+                let split = activeSplits[initialTier]
+                if tok < split.prefixCount || tok >= split.suffixStart { break }
+                initialTier += 1
+            }
+            if initialTier >= activeSplits.count { break }
+        }
+        self.draftActiveVocabTier = initialTier
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.restoredPrefixStart = input.cachePrefixTokenCounts.contains { $0 > 0 }
         self.originalInput = input
@@ -1255,13 +1297,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         nextMain = secondToken
         let secondID = recordMaterializeSync { secondToken.item(Int.self) }
         pendingTokens.append(secondID)
-        if let split = self.draftActiveVocabSplit, self.draftActiveVocabInRange {
-            if (firstID >= split.prefixCount && firstID < split.suffixStart)
-                || (secondID >= split.prefixCount && secondID < split.suffixStart)
-            {
-                self.draftActiveVocabInRange = false
-            }
-        }
+        widenDraftActiveVocabIfNeeded(for: firstID)
+        widenDraftActiveVocabIfNeeded(for: secondID)
         let draftStart = NativeMTPClock.now()
         if !Self.arSafetyDisabled, arSafetySeedStepSec == nil, Self.preservePrimedHeadAcrossShortAR {
             // The very next `next()` calls run 2 AR seed steps to time single-token AR before
@@ -1302,7 +1339,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeSampler: speculativeSampler,
                 processor: processor,
                 preferSparseTopK: self.prefersSparseTopKDrafts,
-                activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
+                activeVocabSplit: self.currentDraftActiveVocabSplit)
             drafts = draftBatch.tokens
             draftsAreCopy = false
             draftProbabilities = draftBatch.probabilities
@@ -1391,11 +1428,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         pendingIndex += 1
         tokenCount += 1
         lastReturnedTokenId = token
-        if let split = draftActiveVocabSplit, draftActiveVocabInRange,
-            token >= split.prefixCount, token < split.suffixStart
-        {
-            draftActiveVocabInRange = false
-        }
+        widenDraftActiveVocabIfNeeded(for: token)
         lastTokenReturnedAt = NativeMTPClock.now()
         return token
     }
@@ -2865,11 +2898,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let room = (maxTokens ?? Int.max / 2) - tokenCount - queued - 1
             copyWindow = copyProposer?.propose(room: room) ?? []
         }
-        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
-            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
-                draftActiveVocabInRange = false
-                break
-            }
+        if draftActiveVocabTier < draftActiveVocabSplits.count {
+            for t in pendingTokens { widenDraftActiveVocabIfNeeded(for: t) }
         }
         let draftStart = NativeMTPClock.now()
         if !copyWindow.isEmpty {
@@ -2899,7 +2929,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeSampler: speculativeSampler,
                 processor: processor,
                 preferSparseTopK: prefersSparseTopKDrafts,
-                activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
+                activeVocabSplit: currentDraftActiveVocabSplit)
             drafts = draftBatch.tokens
             draftProbabilities = draftBatch.probabilities
             draftSparseTopK = draftBatch.sparseTopK
@@ -3463,7 +3493,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             speculativeSampler: speculativeSampler,
             processor: processor,
             preferSparseTopK: prefersSparseTopKDrafts,
-            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
+            activeVocabSplit: currentDraftActiveVocabSplit)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -3668,9 +3698,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // equal-or-better wall speed than d2; the legacy 0.85 floor would
         // have downshifted it.
         let staged = stagedVerifierCommitCount > 0
-        let depthThreeFloor = staged ? 0.60 : Self.depthThreeMinimumAcceptanceRatio
-        let depthTwoFloor = staged ? 0.50 : Self.depthTwoMinimumAcceptanceRatio
-        let depthOneFloor = staged ? 0.40 : Self.depthOneMinimumAcceptanceRatio
+        let flatVerify = staged
+            && (model as? any NativeMTPFlatVerifyPolicy)?.hasFlatNativeMTPVerifyCost == true
+        let depthThreeFloor = flatVerify ? 0.42 : (staged ? 0.60 : Self.depthThreeMinimumAcceptanceRatio)
+        let depthTwoFloor = flatVerify ? 0.32 : (staged ? 0.50 : Self.depthTwoMinimumAcceptanceRatio)
+        let depthOneFloor = flatVerify ? 0.20 : (staged ? 0.40 : Self.depthOneMinimumAcceptanceRatio)
         // A restored prefix arrives with a cold aligned-head cache; its first
         // windows under-read acceptance and a demote here sticks (see re-arm
         // below, but avoid the churn entirely): give restored sessions 4×
@@ -4128,11 +4160,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             draftSparseTopK.removeAll(keepingCapacity: true)
             return
         }
-        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
-            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
-                draftActiveVocabInRange = false
-                break
-            }
+        if draftActiveVocabTier < draftActiveVocabSplits.count {
+            for t in pendingTokens { widenDraftActiveVocabIfNeeded(for: t) }
         }
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
@@ -4146,7 +4175,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             speculativeSampler: speculativeSampler,
             processor: processor,
             preferSparseTopK: prefersSparseTopKDrafts,
-            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
+            activeVocabSplit: currentDraftActiveVocabSplit)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities

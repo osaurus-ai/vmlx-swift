@@ -5418,6 +5418,14 @@ private final class Qwen4ExpMTPModule: Module {
         let normalized = preFCNormHidden(hiddenStates).reshaped(
             Array(hiddenStates.shape.dropLast()) + [hcCount, hiddenSize])
         var hidden = fcHidden(normalized) + expandedDimensions(embedded, axis: -2)
+        // QuantizedLinear with float16 scales promotes bf16 activations to fp32.
+        // Pin back to trunk compute dtype so mtp.layers.0 runs native BF16 mHC/QSA/MoE kernels.
+        if RuntimeEnvironment.value("VMLX_QWEN4_MTP_BF16_HIDDEN") != "0",
+            hidden.dtype != hiddenStates.dtype,
+            (hiddenStates.dtype == .bfloat16 || hiddenStates.dtype == .float16)
+        {
+            hidden = hidden.asType(hiddenStates.dtype)
+        }
         hidden = hidden.reshaped(hiddenStates.shape)
         let lastIndex = layers.count - 1
         for (index, layer) in layers.enumerated() {
@@ -5723,7 +5731,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     NativeMTPPromptPrimingModel, PrefixCacheInvariantModel, DFlash2StagedVerifyRollbackModel,
     HiddenStateCaptureModel, TokenEmbedderModel, DFlash2MediaPrefillModel,
     ToolCallTurnStopTokenModel, CompiledDecodeExternalInputModel, ModalityBearing,
-    ModelComponentMapping, LaneQMMTargetPolicy
+    ModelComponentMapping, LaneQMMTargetPolicy, NativeMTPPrewarmableModel
 {
     /// Keep raw packed weights untiled so fused S=1 AR paths (`compiledDecodeTail`,
     /// `sharedExpertRowsF16Metadata`) keep reading raw MLX layout with zero weight copies,
@@ -5735,6 +5743,22 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     /// Last M-RoPE media delta computed by `dflash2MediaPrefill` (per-cache delta still lives on
     /// `QSAKVCache.mediaPositionOffset` so multi-cache / restore flows stay cache-scoped).
     private var lastDFlash2MediaRopeDelta: Int = 0
+
+    /// Per-cache linear-chain `DFlash2TreeScope` recorded by `nativeBackboneMTPVerifyForward`
+    /// for JANGHT bundles so `commitStagedVerifiedBlock` commits GDN + PLE via `commitTree`.
+    private let nativeMTPChainTreeLock = NSLock()
+    private var nativeMTPChainTreeScopes: [ObjectIdentifier: DFlash2TreeScope] = [:]
+
+    /// True when native-MTP verify should use the fast linear-chain `DFlash2TreeScope` + `LaneQMM`
+    /// path instead of `FlashVerificationScope` row-splitting. Scoped strictly to custom JANGHT
+    /// routed trunks (`JANGTRoutedExpertLayer`, e.g. Raptor-1.0-Preview-JANGHT / Qwen4-35B-A3B-JANGHT)
+    /// whose mixed q6/g64 GDN + shared_expert layers cannot be bitwise-admitted by `RowExactAffineQMV`
+    /// and run >2.1x faster (14.3 ms vs 31.4 ms at W=4) on the chain-tree path with zero extra weight copy.
+    /// Affine q4/q8 trunks retain the exact `FlashVerificationScope` verifier untouched.
+    var usesFastChainTreeMTPVerify: Bool {
+        guard RuntimeEnvironment.value("VMLX_QWEN4_MTP_CHAIN_TREE") != "0" else { return false }
+        return textModel.layers.contains { $0.mlp.switchMLP is JANGTRoutedExpertLayer }
+    }
 
     /// Qwen4 templates render assistant tool-call turns back with their closing `<|im_end|>`
     /// stop token (`248046`) and preserve reasoning + tool-call tokens across tool loops
@@ -6688,6 +6712,38 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     public func nativeBackboneMTPVerifyForward(
         _ inputs: MLXArray, cache: [KVCache]?
     ) -> NativeMTPForwardResult {
+        if usesFastChainTreeMTPVerify,
+            let cache, !cache.isEmpty,
+            inputs.ndim == 2, inputs.dim(0) == 1, (2 ... 16).contains(inputs.dim(1)),
+            dflash2SupportsTree(cache: cache)
+        {
+            LaneQMM.installForSpeculativeOrBatchedTarget(self)
+            let width = inputs.dim(1)
+            let tokens: [Int]
+            if let hinted = NativeMTPVerifyTokenHint.tokens, hinted.count == width {
+                tokens = hinted
+            } else {
+                tokens = inputs.reshaped(-1).asArray(Int32.self).map(Int.init)
+            }
+            let plan = DFlash2TreePlan(tokens: tokens, parents: Array(-1 ..< (width - 1)))
+            let scope = DFlash2TreeScope(plan: plan)
+            let delta = ropeDelta(for: cache)
+            scope.positionDelta = delta
+            let cacheKey = ObjectIdentifier(cache[0] as AnyObject)
+            nativeMTPChainTreeLock.lock()
+            if nativeMTPChainTreeScopes.count > 16 {
+                nativeMTPChainTreeScopes.removeAll(keepingCapacity: true)
+            }
+            nativeMTPChainTreeScopes[cacheKey] = scope
+            nativeMTPChainTreeLock.unlock()
+            let forward = DFlash2TreeScope.with(scope) {
+                textModel.forward(
+                    inputs, cache: cache, recordPrefixCommitStates: false,
+                    positionOffset: delta, autoregressive: false)
+            }
+            return NativeMTPForwardResult(
+                logits: projectToLogits(forward.mixed), hiddenStates: forward.preMixer)
+        }
         return FlashVerificationScope.withVerification(inputShape: inputs.shape) {
             let forward = textModel.forward(
                 inputs, cache: cache, recordPrefixCommitStates: true,
@@ -6727,17 +6783,17 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         // checkpoint head, so acceptance can shift but outputs cannot.
         let mixed = mtp.mixed(lastPreMixer)
         let logits: MLXArray
-        if let proposalHead {
-            let raw = proposalHead(mixed)
-            logits =
-                config.declaredComputeDType.map { raw.dtype == $0 ? raw : raw.asType($0) } ?? raw
-        } else if RuntimeEnvironment.value("VMLX_QWEN4_MTP_DRAFT_VOCAB_SUBSET") != "0",
+        if RuntimeEnvironment.value("VMLX_QWEN4_MTP_DRAFT_VOCAB_SUBSET") != "0",
             let scope = NativeMTPDraftVocabScope.current,
             let subset = projectToDraftSubsetLogits(
                 mixed, prefixCount: scope.prefixCount, suffixStart: scope.suffixStart)
         {
             scope.markUsedSubset()
             logits = subset
+        } else if let proposalHead {
+            let raw = proposalHead(mixed)
+            logits =
+                config.declaredComputeDType.map { raw.dtype == $0 ? raw : raw.asType($0) } ?? raw
         } else {
             logits = projectToLogits(mixed)
         }
@@ -6762,6 +6818,28 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     public func commitStagedVerifiedBlock(
         cache: [KVCache], acceptedInputs: Int, blockLength: Int
     ) -> Bool {
+        let savedScope: DFlash2TreeScope? = {
+            guard let first = cache.first else { return nil }
+            let key = ObjectIdentifier(first as AnyObject)
+            nativeMTPChainTreeLock.lock()
+            defer { nativeMTPChainTreeLock.unlock() }
+            return nativeMTPChainTreeScopes.removeValue(forKey: key)
+        }()
+        if let scope = savedScope, scope.plan.rows == blockLength {
+            // QSA caches were already trimmed by `NativeMTPTokenIterator` (linear-chain rows were
+            // appended in order [0..<blockLength]); commit only GDN recurrent + PLE state here.
+            let keptRows = Array(0 ..< acceptedInputs)
+            for (index, layer) in textModel.layers.enumerated() where layer.isLinear {
+                guard index < cache.count, let mamba = cache[index] as? MambaCache,
+                    let gdn = layer.linearAttention,
+                    gdn.commitTree(cache: mamba, scope: scope, keptRows: keptRows)
+                else { return false }
+                if let ple = layer.ple,
+                    !ple.commitTree(cache: mamba, scope: scope, keptRows: keptRows)
+                { return false }
+            }
+            return true
+        }
         for (index, layer) in textModel.layers.enumerated() where layer.isLinear {
             guard index < cache.count, let mamba = cache[index] as? MambaCache,
                 let gdn = layer.linearAttention,
@@ -6784,6 +6862,70 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             || key.contains("ngram_embedding.weight_scale")
             || key.contains("ngram_heads_")
             || key.contains("layer_multipliers")
+    }
+
+    @discardableResult
+    public func prewarmNativeMTPAtLoad() -> MLXArray? {
+        guard nativeMTPAvailable, usesFastChainTreeMTPVerify else { return nil }
+        LaneQMM.installForSpeculativeOrBatchedTarget(self)
+        let scratchCache = newCache(parameters: GenerateParameters())
+        let mtpCache = makeNativeMTPCache()
+        // 1. 64-token prefill (>= JANGT routed expert sortThreshold) + AR S=1 step so turn-1
+        //    prompt processing and decode hit warm Metal PSOs with zero JIT stall.
+        let vocab = max(256, config.base.textConfiguration.vocabularySize)
+        let nPrefill = 64
+        let prefillTokens = (0 ..< nPrefill).map { Int32(100 + (($0 * 7) % min(1000, vocab - 101))) }
+        let prefillIds = MLXArray(prefillTokens).reshaped(1, nPrefill)
+        let pre = nativeBackboneForward(prefillIds, cache: scratchCache)
+        let arIds = MLXArray([Int32(105)]).reshaped(1, 1)
+        let ar = nativeAutoregressiveBackboneForward(arIds, cache: scratchCache)
+        MLX.eval(pre.logits, pre.hiddenStates, ar.logits, ar.hiddenStates)
+        // 2. Prime + single-row and multi-row MTP forward to compile native MTP layer + proposalHead PSOs.
+        let primeTokens = Array(prefillTokens.dropFirst()) + [Int32(105)]
+        nativeMTPPrime(
+            hiddenStates: pre.hiddenStates,
+            nextTokenIds: MLXArray(primeTokens).reshaped(1, nPrefill),
+            cache: mtpCache)
+        let draft1 = nativeMTPForward(
+            hiddenStates: ar.hiddenStates,
+            nextTokenIds: MLXArray([Int32(106)]).reshaped(1, 1),
+            cache: mtpCache)
+        let draft2 = nativeMTPForward(
+            hiddenStates: concatenated([ar.hiddenStates, ar.hiddenStates], axis: 1),
+            nextTokenIds: MLXArray([Int32(107), Int32(108)]).reshaped(1, 2),
+            cache: mtpCache)
+        MLX.eval(draft1.logits, draft1.hiddenStates, draft2.logits, draft2.hiddenStates)
+        if let tier0 = draftActiveVocabSplits.first {
+            let scope = NativeMTPDraftVocabScope.Scope(
+                prefixCount: tier0.prefixCount, suffixStart: tier0.suffixStart)
+            let draftSub = NativeMTPDraftVocabScope.with(scope) {
+                nativeMTPForward(
+                    hiddenStates: ar.hiddenStates,
+                    nextTokenIds: MLXArray([Int32(109)]).reshaped(1, 1),
+                    cache: mtpCache)
+            }
+            MLX.eval(draftSub.logits, draftSub.hiddenStates)
+        }
+        // 3. Linear-chain verify across W=[4, 3, 2, 5, 6, 8] to compile all multi-row verify PSOs.
+        var sampleLogits: MLXArray?
+        for width in [4, 3, 2, 5, 6, 8] {
+            let tokens = (0 ..< width).map { 120 + $0 * 3 }
+            let verifyIds = MLXArray(tokens.map(Int32.init)).reshaped(1, width)
+            let verified = NativeMTPVerifyTokenHint.$tokens.withValue(tokens) {
+                nativeBackboneMTPVerifyForward(verifyIds, cache: scratchCache)
+            }
+            MLX.eval(verified.logits, verified.hiddenStates)
+            if width == 4 { sampleLogits = verified.logits }
+            for layer in scratchCache where layer.isTrimmable {
+                _ = layer.trim(width - 1)
+            }
+            _ = commitStagedVerifiedBlock(cache: scratchCache, acceptedInputs: 1, blockLength: width)
+        }
+        // 4. Pre-compile sparse QSA verify/prefill PSOs on a tiny 4 MiB single-layer cache so
+        //    crossing indexer_budget (2048 tokens) mid-conversation never stalls.
+        dflash2PrewarmLongContextKernels(widths: [4, 2])
+        MLX.Memory.clearCache()
+        return sampleLogits
     }
 
     /// Distinguishes two converter layouts that both store trunk tensors under `language_model.model.*`:
@@ -7219,6 +7361,10 @@ final class Qwen4ExpMHCSubstageBridge {
 /// Qwen4Exp keeps the media M-RoPE offset IN the cache (`mediaPositionOffset`) and every native
 /// forward applies it (`ropeDelta(for:)`), so copies and disk restores carry it too.
 extension Qwen4Exp: NativeMTPMediaCapable {}
+
+extension Qwen4Exp: NativeMTPFlatVerifyPolicy {
+    public var hasFlatNativeMTPVerifyCost: Bool { usesFastChainTreeMTPVerify }
+}
 
 /// Qwen4Exp draft-tree verification for DFlash2: GDN uses `vlmGatedDeltaTree` + fused tree conv,
 /// PLE uses per-path n-gram hashing (host tokens, zero GPU sync) + fused tree dilated conv, and

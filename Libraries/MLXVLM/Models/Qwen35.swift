@@ -4716,6 +4716,7 @@ enum Qwen35Language {
             let rows = x.dim(1)
             guard decodeEquivalentVerifierRows,
                 compileDecodeRegions, (2 ... 4).contains(rows),
+                FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe"),
                 DFlash2TreeScope.current == nil,
                 !MultiRowDecodeAttention.speculativeScope
             else { return false }

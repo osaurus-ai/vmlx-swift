@@ -413,8 +413,24 @@ extension LaneQMM {
         if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ8
         }
+        if let fastQ6 = PrefillQMMNAX.q6MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
+            return fastQ6
+        }
         if !available() {
             return Metal3LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up)
+        }
+        if RuntimeEnvironment.value("VMLX_LANE_QMM_SMALL_M3") != "0",
+            x.dtype == .bfloat16,
+            let g = gate as? LaneQuantizedLinear, let u = up as? LaneQuantizedLinear,
+            !g.laneTiled, !u.laneTiled, (g.bits == 6 || g.bits == 4), g.bits == u.bits
+        {
+            var mSmall = 1
+            for d in x.shape.dropLast() { mSmall *= d }
+            if (2 ... 4).contains(mSmall),
+                let m3 = Metal3LaneQMM.fusedGateUpSwiGLU(x, gate: g, up: u)
+            {
+                return m3
+            }
         }
         guard x.dtype == .bfloat16,
             let g = gate as? LaneQuantizedLinear,
@@ -480,8 +496,24 @@ extension LaneQMM {
         if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
             return fastQ8
         }
+        if let fastQ6 = PrefillQMMNAX.q6MultiRowDual(x, first: first, second: second) {
+            return fastQ6
+        }
         if !available() {
             return Metal3LaneQMM.fusedDual(x, first: first, second: second)
+        }
+        if RuntimeEnvironment.value("VMLX_LANE_QMM_SMALL_M3") != "0",
+            x.dtype == .bfloat16,
+            let a = first as? LaneQuantizedLinear, let b = second as? LaneQuantizedLinear,
+            !a.laneTiled, !b.laneTiled, (a.bits == 6 || a.bits == 4), a.bits == b.bits
+        {
+            var mSmall = 1
+            for d in x.shape.dropLast() { mSmall *= d }
+            if (2 ... 4).contains(mSmall),
+                let m3 = Metal3LaneQMM.fusedDual(x, first: a, second: b)
+            {
+                return m3
+            }
         }
         guard x.dtype == .bfloat16,
             let a = first as? LaneQuantizedLinear,
@@ -1086,6 +1118,20 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
         {
             y = fastQ8
+        } else if !laneTiled, !Self.propagatePromotedOutput, bits == 6, let biases,
+            let fastQ6 = PrefillQMMNAX.q6MultiRowMatmul(
+                x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
+        {
+            y = fastQ6
+        } else if !laneTiled, !Self.propagatePromotedOutput,
+            RuntimeEnvironment.value("VMLX_LANE_QMM_SMALL_M3") != "0",
+            (bits == 6 || bits == 4), (2 ... 4).contains(rows), x.dtype == .bfloat16,
+            let biases, biases.dtype == scales.dtype,
+            let m3 = Metal3LaneQMM.matmul(
+                x, weight: weight, scales: scales, biases: biases,
+                bits: bits, groupSize: groupSize)
+        {
+            y = m3
         } else if rows <= effectiveMaxRows && x.dtype == .bfloat16 && (laneTiled || rows >= laneUntiledMinRows)
         {
             if let laneSBT {
