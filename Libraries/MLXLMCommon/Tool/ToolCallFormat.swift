@@ -513,9 +513,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .xmlFunction
         }
 
-        // Qwen3-Next & Qwen4 families (qwen3_next, qwen4_moe, qwen4_exp, etc.)
+        // Qwen3-Next & Qwen4 families (qwen3_next, qwen4_moe, etc.). Not qwen4_exp (Qwen 3.8
+        // Flash Next): its model_type does not define its tool wire contract, so its own
+        // template decides, or the inference fails closed.
+        let qwen4Exp = normalized.hasPrefix("qwen4_exp") || compact.hasPrefix("qwen4exp")
         if normalized.hasPrefix("qwen3_next") || compact.hasPrefix("qwen3next")
-            || normalized.hasPrefix("qwen4") || compact.hasPrefix("qwen4")
+            || (!qwen4Exp && (normalized.hasPrefix("qwen4") || compact.hasPrefix("qwen4")))
         {
             return .xmlFunction
         }
