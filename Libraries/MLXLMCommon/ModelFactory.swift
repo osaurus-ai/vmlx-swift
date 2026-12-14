@@ -602,6 +602,11 @@ public func loadModel(
         modelDirectory: loadDirectory,
         loadConfiguration: loadConfiguration,
         facts: facts)
+    NativeMTPWarmup.prewarmAtLoadIfEligible(
+        model: context.model,
+        modelDirectory: loadDirectory,
+        loadConfiguration: loadConfiguration,
+        facts: facts)
     loadTiming.mark("runtime_activation")
     return context
 }

@@ -20,6 +20,67 @@ public protocol DFlash2LongContextPrewarmModel {
     func dflash2PrewarmLongContextKernels(widths: [Int])
 }
 
+/// Optional load-time hook for native-MTP models whose verify/draft Metal PSOs benefit from
+/// installing zero-copy `LaneQMM` / `Metal3LaneQMM` and pre-compiling AR, verify, and MTP kernels
+/// on a throwaway scratch cache at load time (eliminating turn-1 JIT ramp-up stalls).
+public protocol NativeMTPPrewarmableModel: AnyObject {
+    @discardableResult
+    func prewarmNativeMTPAtLoad() -> MLXArray?
+}
+
+public enum NativeMTPWarmup {
+    private static let logger = Logger(subsystem: "vmlx", category: "NativeMTPWarmup")
+
+    static func prewarmAtLoadIfEligible(
+        model: Any,
+        modelDirectory: URL,
+        loadConfiguration: LoadConfiguration,
+        facts: LoadBundleFacts
+    ) {
+        let env = ProcessInfo.processInfo.environment
+        guard env["VMLX_NATIVE_MTP_PREWARM"] != "0",
+            env["VMLX_SPEC_LOAD_WARMUP"] != "0",
+            env["BENCH_SPEED_ARM"] != "ar",
+            env["BENCH_ROWCOST"] != "1",
+            env["BENCH_ROWEXACT"] != "1",
+            env["XCTestConfigurationFilePath"] == nil || env["VMLX_NATIVE_MTP_FORCE_PREWARM"] == "1",
+            loadConfiguration.nativeMTP,
+            Device.defaultDevice().deviceType == .gpu,
+            let prewarmable = model as? any NativeMTPPrewarmableModel
+        else { return }
+
+        let physical = facts.physicalMemory
+        guard physical >= (24 << 30),
+            facts.gpuResidentWeightBytes > 0 && facts.gpuResidentWeightBytes * 2 < physical
+        else { return }
+
+        let started = CFAbsoluteTimeGetCurrent()
+        if let sampleLogits = prewarmable.prewarmNativeMTPAtLoad(),
+            sampleLogits.ndim == 3, sampleLogits.dim(1) >= 1,
+            let baseFilter = SpeculativeTopKAcceptance.Filter(
+                temperature: 1.0, topP: 0.95, topK: 20, minP: 0)
+        {
+            let lastRow = sampleLogits[0..., (-1)..., 0...]
+            var fFalse = baseFilter
+            fFalse.nucleusWithinTopK = false
+            let (ids1, lp1) = SpeculativeTopKAcceptance.topK(logits: lastRow, filter: fFalse)
+            let (idsW, lpW) = SpeculativeTopKAcceptance.topK(logits: sampleLogits, filter: fFalse)
+            var fTrue = baseFilter
+            fTrue.nucleusWithinTopK = true
+            let (idsT, lpT) = SpeculativeTopKAcceptance.topK(logits: sampleLogits, filter: fTrue)
+            let g1 = argMax(sampleLogits, axis: -1)
+            MLX.eval(ids1, lp1, idsW, lpW, idsT, lpT, g1)
+            Memory.clearCache()
+        }
+        let ms = Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded())
+        logger.info(
+            "Native MTP load prewarm completed for \(modelDirectory.lastPathComponent, privacy: .public) in \(ms, privacy: .public) ms"
+        )
+        LoadDiagnostics.write(Data(
+            "[NativeMTPWarmup] model=\(modelDirectory.lastPathComponent) wallMs=\(ms)\n".utf8))
+    }
+}
+
 public enum DFlash2Warmup {
     private static let logger = Logger(subsystem: "vmlx", category: "DFlash2Warmup")
 
