@@ -401,4 +401,140 @@ enum DeepseekV41HCPrefill {
             outputShapes: [[b, l, hc, d]],
             outputDTypes: [blockOut.dtype])[0]
     }
+
+    // MARK: - 4. Fused postAndPrepNext: hcPost + invRms(hNext) + collapseAndRMSNorm(hNext, nextPre, nextNorm) in 1 launch
+
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu at call site.
+    // Eliminates two full DRAM reads of the [L, HC, D] stream (~336 MB per sublayer at L=4096).
+    private static let postAndPrepNextKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_hc_post_prep_next",
+        inputNames: ["block_out", "residual", "post", "comb", "next_pre", "norm_w", "eps_pair"],
+        outputNames: ["h_next", "normed_next", "inv_rms_next"],
+        source: """
+            constexpr int VPT = D / 256;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            if (row >= uint(L)) return;
+
+            float p_post[HC];
+            float p_next[HC];
+            float p_comb[HC * HC];
+            const size_t p_base = (size_t)row * uint(HC);
+            const size_t c_base = (size_t)row * uint(HC * HC);
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < HC; ++j) {
+              p_post[j] = post[p_base + uint(j)];
+              p_next[j] = next_pre[p_base + uint(j)];
+            }
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < HC * HC; ++k) p_comb[k] = comb[c_base + uint(k)];
+
+            const device T* bo_row = block_out + (size_t)row * uint(D);
+            const device T* res_row = residual + (size_t)row * uint(HC * D);
+            device T* h_dst = h_next + (size_t)row * uint(HC * D);
+
+            float y[VPT];
+            float norm_sq = 0.0f;
+            float hc_sq = 0.0f;
+
+            for (int i = 0; i < VPT; ++i) {
+              const uint col = uint(i) * 256u + tid;
+              const float bo = float(bo_row[col]);
+              float rval[HC];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < HC; ++c) rval[c] = float(res_row[(size_t)c * uint(D) + col]);
+
+              float collapsed = 0.0f;
+              #pragma clang loop unroll(full)
+              for (int j = 0; j < HC; ++j) {
+                float acc = p_post[j] * bo;
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < HC; ++c) {
+                  acc = fma(p_comb[j * HC + c], rval[c], acc);
+                }
+                const T hj_t = static_cast<T>(acc);
+                h_dst[(size_t)j * uint(D) + col] = hj_t;
+                const float hj = float(hj_t);
+                hc_sq = fma(hj, hj, hc_sq);
+                collapsed = fma(p_next[j], hj, collapsed);
+              }
+              const float vt = float(static_cast<T>(collapsed));
+              y[i] = vt;
+              norm_sq = fma(vt, vt, norm_sq);
+            }
+
+            threadgroup float sg_nsq[8];
+            threadgroup float sg_hsq[8];
+            const float sn = simd_sum(norm_sq);
+            const float sh = simd_sum(hc_sq);
+            if (lane == 0u) {
+              sg_nsq[sg] = sn;
+              sg_hsq[sg] = sh;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float tot_n = sg_nsq[0], tot_h = sg_hsq[0];
+            #pragma clang loop unroll(full)
+            for (int s = 1; s < 8; ++s) {
+              tot_n += sg_nsq[s];
+              tot_h += sg_hsq[s];
+            }
+            const float inv_norm = metal::rsqrt(tot_n * (1.0f / float(D)) + eps_pair[0]);
+            if (tid == 0u) {
+              inv_rms_next[row] = metal::rsqrt(tot_h * (1.0f / float(HC * D)) + eps_pair[1]);
+            }
+
+            device T* n_dst = normed_next + (size_t)row * uint(D);
+            for (int i = 0; i < VPT; ++i) {
+              const uint col = uint(i) * 256u + tid;
+              n_dst[col] = static_cast<T>(y[i] * inv_norm * float(norm_w[col]));
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Fused post + next sublayer prep: computes `hNext`, `normedNext`, and `invRmsNext` in one pass,
+    /// then uses M5 NAX BF16 `matmul(hNext, nextFn.T) * invRmsNext` + `hcSplitSinkhorn` for `(nextPre, nextPost, nextComb)`.
+    static func postAndPrepNext(
+        blockOut: MLXArray, residual: MLXArray, post: MLXArray, comb: MLXArray,
+        collapsePre: MLXArray, nextNorm: RMSNorm, nextHC: DeepseekV4HyperConnection
+    ) -> (h: MLXArray, normed: MLXArray, pre: MLXArray, post: MLXArray, comb: MLXArray)? {
+        guard enabled, naxMixEnabled, Device.defaultDevice().deviceType == .gpu,
+            blockOut.ndim == 3, residual.ndim == 4,
+            [.bfloat16, .float16].contains(blockOut.dtype),
+            residual.dtype == blockOut.dtype
+        else { return nil }
+        let b = blockOut.dim(0), l = blockOut.dim(1), d = blockOut.dim(2), hc = residual.dim(2)
+        let totalRows = b * l
+        let kd = hc * d
+        let m = nextHC.fn.dim(0)
+        guard totalRows >= 64, hc > 0, hc <= 8, d % 256 == 0, d / 256 <= 32,
+            residual.dim(0) == b, residual.dim(1) == l, residual.dim(3) == d,
+            nextNorm.weight.dim(0) == d, nextHC.fn.dim(1) == kd, m > 0, m <= 32
+        else { return nil }
+        let postF32 = post.dtype == .float32 ? post : post.asType(.float32)
+        let combF32 = comb.dtype == .float32 ? comb : comb.asType(.float32)
+        let preF32 = collapsePre.dtype == .float32 ? collapsePre : collapsePre.asType(.float32)
+        let outs = postAndPrepNextKernel(
+            [blockOut.reshaped(totalRows, d), residual.reshaped(totalRows, hc, d),
+             postF32.reshaped(totalRows, hc), combF32.reshaped(totalRows, hc, hc),
+             preF32.reshaped(totalRows, hc), nextNorm.weight.asType(blockOut.dtype),
+             MLXArray([nextNorm.eps, nextHC.hcNormEps])],
+            template: [("T", blockOut.dtype), ("L", totalRows), ("HC", hc), ("D", d)],
+            grid: (256, totalRows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[b, l, hc, d], [b, l, d], [totalRows, 1]],
+            outputDTypes: [blockOut.dtype, blockOut.dtype, .float32])
+        let hNext = outs[0]
+        let normedNext = outs[1]
+        let invRmsNext = outs[2]
+        let fnT = nextHC.fn.asType(blockOut.dtype).transposed()
+        let dots = matmul(hNext.reshaped(totalRows, kd), fnT).asType(.float32)
+        let rawMixes = (dots * invRmsNext).reshaped(b, l, m)
+        let split = DeepseekV4Math.hcSplitSinkhorn(
+            mixes: rawMixes, scale: nextHC.scale, base: nextHC.base,
+            hcMult: nextHC.hcMult, iters: nextHC.hcIters, eps: nextHC.hcEps)
+        return (hNext, normedNext, split.pre, split.post, split.comb)
+    }
 }

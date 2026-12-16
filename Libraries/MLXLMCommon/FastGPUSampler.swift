@@ -166,6 +166,34 @@ enum FastGPUSampler {
         #endif
     }
 
+    /// Single-dispatch `[count, vocab]` FP32 Gumbel noise matching `sample(..., seedWords:, basePosition:)`
+    /// bit-for-bit (`vmlx_gumbel(seed, firstPosition + row, token)`), replacing per-row `MLXRandom.gumbel` + `stacked`.
+    static func philoxGumbel(
+        seedWords: MLXArray,
+        firstPosition: UInt64,
+        count: Int,
+        vocab: Int
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard isEnabled, Device.defaultDevice() == .gpu, count > 0, vocab > 0 else { return nil }
+        let paramsU = MLXArray([
+            UInt32(vocab),
+            UInt32(count),
+            UInt32(truncatingIfNeeded: firstPosition),
+            UInt32(truncatingIfNeeded: firstPosition >> 32),
+        ])
+        let threadsX = ((vocab + 255) / 256) * 256
+        return philoxGumbelKernel(
+            [seedWords, paramsU],
+            grid: (threadsX, count, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[count, vocab]],
+            outputDTypes: [.float32])[0]
+        #else
+        return nil
+        #endif
+    }
+
     /// Convenience wrapper drawing a lazy 64-bit GPU seed from `randomState`.
     static func sample(
         logits: MLXArray,
@@ -946,6 +974,23 @@ enum FastGPUSampler {
               int fallback = (top_i[0] < vocab) ? int(top_i[0]) : 0;
               tokens[row] = (best_id >= 0) ? best_id : fallback;
             }
+            """,
+        header: sharedHeader,
+        ensureRowContiguous: true)
+
+    private static let philoxGumbelKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "vmlx_philox_gumbel_rows",
+        inputNames: ["seed_words", "params_u"],
+        outputNames: ["out"],
+        source: """
+            const uint col = thread_position_in_grid.x;
+            const uint row = thread_position_in_grid.y;
+            const uint vocab = params_u[0];
+            const uint count = params_u[1];
+            if (col >= vocab || row >= count) return;
+            const uint2 seed = uint2(seed_words[0], seed_words[1]);
+            const ulong base_pos = ulong(params_u[2]) | (ulong(params_u[3]) << 32);
+            out[ulong(row) * ulong(vocab) + ulong(col)] = vmlx_gumbel(seed, base_pos + ulong(row), col);
             """,
         header: sharedHeader,
         ensureRowContiguous: true)

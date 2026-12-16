@@ -314,10 +314,21 @@ public enum DeepseekV4Math {
         routed.asType(.float32).sum(axis: -2)
     }
 
+    private static let _compiledAddSharedBF16 = vmlxTrustedCompile(shapeless: true) { (args: [MLXArray]) -> [MLXArray] in
+        [(args[0].asType(.float32) + args[1].asType(.float32)).asType(.bfloat16)]
+    }
+    private static let _compiledAddSharedF16 = vmlxTrustedCompile(shapeless: true) { (args: [MLXArray]) -> [MLXArray] in
+        [(args[0].asType(.float32) + args[1].asType(.float32)).asType(.float16)]
+    }
+
     public static func addSharedExpertFP32(
         _ routed: MLXArray, shared: MLXArray, outputDType: DType
     ) -> MLXArray {
-        (routed.asType(.float32) + shared.asType(.float32)).asType(outputDType)
+        if !CompiledDecodeTrace.isActive, routed.ndim >= 2, routed.dim(-2) <= 8 {
+            if outputDType == .bfloat16 { return _compiledAddSharedBF16([routed, shared])[0] }
+            if outputDType == .float16 { return _compiledAddSharedF16([routed, shared])[0] }
+        }
+        return (routed.asType(.float32) + shared.asType(.float32)).asType(outputDType)
     }
 
     /// Official hyper-connection expansion. PyTorch broadcasts the first
@@ -462,19 +473,34 @@ public enum DeepseekV4Math {
         if shouldRun { body() }
     }
 
+    private static let explicitAttnSubchunk: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DSV4_ATTN_SUBCHUNK"],
+            let v = Int(raw)
+        else { return nil }
+        return max(0, v)
+    }()
+
+    /// True when the loaded model leaves >= 24 GiB below Metal's ~75% physical-RAM working-set limit
+    /// (e.g. 95 GiB JANGHT1.4 on 256 GB M5 Ultra -> ~97 GiB headroom -> 8192/2048 chunks; tight-fit
+    /// setups like 95 GiB JANGHT1.4 on 128 GB M5 Max or 195 GiB JANGHT3.0 on 256 GB M5 Ultra stay at
+    /// 4096/1024 to avoid crossing the working-set cliff).
+    public static var hasAmpleWorkingSetHeadroom: Bool {
+        let workingSet = UInt64(Double(ProcessInfo.processInfo.physicalMemory) * 0.75)
+        let active = UInt64(max(0, Memory.activeMemory))
+        return workingSet > active && (workingSet - active) >= 24 * 1024 * 1024 * 1024
+    }
+
     /// Python `_dsv4_attn_subchunk_tokens` parity: attention sub-chunk length
     /// for wide-chunk prefill. SWA/CSA attention cost grows super-linearly
     /// with chunk width while MoE gather_qmm throughput grows with batch, so
-    /// attention runs in 512-token sub-slices against the layer cache while
-    /// MoE consumes the full chunk. 0 disables.
-    public static let attnSubchunkTokens: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DSV4_ATTN_SUBCHUNK"],
-            let v = Int(raw)
-        else {
-            return ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024 ? 1024 : 512
-        }
-        return max(0, v)
-    }()
+    /// attention runs in sub-slices against the layer cache while MoE consumes
+    /// the full chunk. 0 disables.
+    public static var attnSubchunkTokens: Int {
+        if let v = explicitAttnSubchunk { return v }
+        if hasAmpleWorkingSetHeadroom { return 2048 }
+        if ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024 { return 1024 }
+        return 512
+    }
 
     /// DeepSeek-V4.1 prompt-suffix pruning in chunked prefill (`DeepseekV4Model.prepare`):
     /// the layers after the last kv-source / Engram / candidate-source layer run only the

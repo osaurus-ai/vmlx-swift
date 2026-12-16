@@ -132,72 +132,64 @@ enum JANGHPrefillInt8Kernel {
     private static func decodeHelperSource(bits: Int, mags: [Int]) -> String {
         switch bits {
         case 2:
-            // Branchless 2-bit odd-symmetric decode: 0->-M1, 1->-M0, 2->+M0, 3->+M1
+            // Constant 4-entry odd-symmetric LUT + single 8B uint2 load (32 x 2-bit weights = 64 bits).
             let m0 = mags[0], m1 = mags[1]
             return """
-                static inline int8_t jh_q2(uint c) {
-                  const int8_t m = ((c ^ (c >> 1u)) & 1u) ? int8_t(\(m0)) : int8_t(\(m1));
-                  return (c & 2u) ? m : int8_t(-m);
-                }
+                constant int8_t jh_lut2[4] = { int8_t(\(-m1)), int8_t(\(-m0)), int8_t(\(m0)), int8_t(\(m1)) };
                 static inline void jh_dec32_i8(const device uint32_t* r, threadgroup int8_t* d) {
-                  const uint w0 = r[0], w1 = r[1];
+                  const uint2 w = *reinterpret_cast<const device uint2*>(r);
+                  const uint w0 = w.x, w1 = w.y;
                   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(d);
-                  d4[0] = char4(jh_q2(w0 & 3u), jh_q2((w0 >> 2) & 3u), jh_q2((w0 >> 4) & 3u), jh_q2((w0 >> 6) & 3u));
-                  d4[1] = char4(jh_q2((w0 >> 8) & 3u), jh_q2((w0 >> 10) & 3u), jh_q2((w0 >> 12) & 3u), jh_q2((w0 >> 14) & 3u));
-                  d4[2] = char4(jh_q2((w0 >> 16) & 3u), jh_q2((w0 >> 18) & 3u), jh_q2((w0 >> 20) & 3u), jh_q2((w0 >> 22) & 3u));
-                  d4[3] = char4(jh_q2((w0 >> 24) & 3u), jh_q2((w0 >> 26) & 3u), jh_q2((w0 >> 28) & 3u), jh_q2((w0 >> 30) & 3u));
-                  d4[4] = char4(jh_q2(w1 & 3u), jh_q2((w1 >> 2) & 3u), jh_q2((w1 >> 4) & 3u), jh_q2((w1 >> 6) & 3u));
-                  d4[5] = char4(jh_q2((w1 >> 8) & 3u), jh_q2((w1 >> 10) & 3u), jh_q2((w1 >> 12) & 3u), jh_q2((w1 >> 14) & 3u));
-                  d4[6] = char4(jh_q2((w1 >> 16) & 3u), jh_q2((w1 >> 18) & 3u), jh_q2((w1 >> 20) & 3u), jh_q2((w1 >> 22) & 3u));
-                  d4[7] = char4(jh_q2((w1 >> 24) & 3u), jh_q2((w1 >> 26) & 3u), jh_q2((w1 >> 28) & 3u), jh_q2((w1 >> 30) & 3u));
+                  d4[0] = char4(jh_lut2[w0 & 3u], jh_lut2[(w0 >> 2) & 3u], jh_lut2[(w0 >> 4) & 3u], jh_lut2[(w0 >> 6) & 3u]);
+                  d4[1] = char4(jh_lut2[(w0 >> 8) & 3u], jh_lut2[(w0 >> 10) & 3u], jh_lut2[(w0 >> 12) & 3u], jh_lut2[(w0 >> 14) & 3u]);
+                  d4[2] = char4(jh_lut2[(w0 >> 16) & 3u], jh_lut2[(w0 >> 18) & 3u], jh_lut2[(w0 >> 20) & 3u], jh_lut2[(w0 >> 22) & 3u]);
+                  d4[3] = char4(jh_lut2[(w0 >> 24) & 3u], jh_lut2[(w0 >> 26) & 3u], jh_lut2[(w0 >> 28) & 3u], jh_lut2[(w0 >> 30) & 3u]);
+                  d4[4] = char4(jh_lut2[w1 & 3u], jh_lut2[(w1 >> 2) & 3u], jh_lut2[(w1 >> 4) & 3u], jh_lut2[(w1 >> 6) & 3u]);
+                  d4[5] = char4(jh_lut2[(w1 >> 8) & 3u], jh_lut2[(w1 >> 10) & 3u], jh_lut2[(w1 >> 12) & 3u], jh_lut2[(w1 >> 14) & 3u]);
+                  d4[6] = char4(jh_lut2[(w1 >> 16) & 3u], jh_lut2[(w1 >> 18) & 3u], jh_lut2[(w1 >> 20) & 3u], jh_lut2[(w1 >> 22) & 3u]);
+                  d4[7] = char4(jh_lut2[(w1 >> 24) & 3u], jh_lut2[(w1 >> 26) & 3u], jh_lut2[(w1 >> 28) & 3u], jh_lut2[(w1 >> 30) & 3u]);
                 }
                 """
         case 3:
             let (m0, m1, m2, m3) = (mags[0], mags[1], mags[2], mags[3])
-            // 32 3-bit values = 96 bits = 3 uint32 words!
+            // Constant 8-entry odd-symmetric LUT (32 x 3-bit weights = 96 bits = 3 uint32 words).
             return """
-                static inline int8_t jh_q3(uint c) {
-                  const uint mi = (c & 4u) ? (c & 3u) : (3u - (c & 3u));
-                  const int8_t m01 = (mi & 1u) ? int8_t(\(m1)) : int8_t(\(m0));
-                  const int8_t m23 = (mi & 1u) ? int8_t(\(m3)) : int8_t(\(m2));
-                  const int8_t m = (mi & 2u) ? m23 : m01;
-                  return (c & 4u) ? m : int8_t(-m);
-                }
+                constant int8_t jh_lut3[8] = {
+                  int8_t(\(-m3)), int8_t(\(-m2)), int8_t(\(-m1)), int8_t(\(-m0)),
+                  int8_t(\(m0)), int8_t(\(m1)), int8_t(\(m2)), int8_t(\(m3))
+                };
                 static inline void jh_dec32_i8(const device uint32_t* r, threadgroup int8_t* d) {
                   const uint w0 = r[0], w1 = r[1], w2 = r[2];
                   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(d);
-                  d4[0] = char4(jh_q3(w0 & 7u), jh_q3((w0 >> 3) & 7u), jh_q3((w0 >> 6) & 7u), jh_q3((w0 >> 9) & 7u));
-                  d4[1] = char4(jh_q3((w0 >> 12) & 7u), jh_q3((w0 >> 15) & 7u), jh_q3((w0 >> 18) & 7u), jh_q3((w0 >> 21) & 7u));
-                  d4[2] = char4(jh_q3((w0 >> 24) & 7u), jh_q3((w0 >> 27) & 7u), jh_q3(((w0 >> 30) | (w1 << 2)) & 7u), jh_q3((w1 >> 1) & 7u));
-                  d4[3] = char4(jh_q3((w1 >> 4) & 7u), jh_q3((w1 >> 7) & 7u), jh_q3((w1 >> 10) & 7u), jh_q3((w1 >> 13) & 7u));
-                  d4[4] = char4(jh_q3((w1 >> 16) & 7u), jh_q3((w1 >> 19) & 7u), jh_q3((w1 >> 22) & 7u), jh_q3((w1 >> 25) & 7u));
-                  d4[5] = char4(jh_q3((w1 >> 28) & 7u), jh_q3(((w1 >> 31) | (w2 << 1)) & 7u), jh_q3((w2 >> 2) & 7u), jh_q3((w2 >> 5) & 7u));
-                  d4[6] = char4(jh_q3((w2 >> 8) & 7u), jh_q3((w2 >> 11) & 7u), jh_q3((w2 >> 14) & 7u), jh_q3((w2 >> 17) & 7u));
-                  d4[7] = char4(jh_q3((w2 >> 20) & 7u), jh_q3((w2 >> 23) & 7u), jh_q3((w2 >> 26) & 7u), jh_q3((w2 >> 29) & 7u));
+                  d4[0] = char4(jh_lut3[w0 & 7u], jh_lut3[(w0 >> 3) & 7u], jh_lut3[(w0 >> 6) & 7u], jh_lut3[(w0 >> 9) & 7u]);
+                  d4[1] = char4(jh_lut3[(w0 >> 12) & 7u], jh_lut3[(w0 >> 15) & 7u], jh_lut3[(w0 >> 18) & 7u], jh_lut3[(w0 >> 21) & 7u]);
+                  d4[2] = char4(jh_lut3[(w0 >> 24) & 7u], jh_lut3[(w0 >> 27) & 7u], jh_lut3[((w0 >> 30) | (w1 << 2)) & 7u], jh_lut3[(w1 >> 1) & 7u]);
+                  d4[3] = char4(jh_lut3[(w1 >> 4) & 7u], jh_lut3[(w1 >> 7) & 7u], jh_lut3[(w1 >> 10) & 7u], jh_lut3[(w1 >> 13) & 7u]);
+                  d4[4] = char4(jh_lut3[(w1 >> 16) & 7u], jh_lut3[(w1 >> 19) & 7u], jh_lut3[(w1 >> 22) & 7u], jh_lut3[(w1 >> 25) & 7u]);
+                  d4[5] = char4(jh_lut3[(w1 >> 28) & 7u], jh_lut3[((w1 >> 31) | (w2 << 1)) & 7u], jh_lut3[(w2 >> 2) & 7u], jh_lut3[(w2 >> 5) & 7u]);
+                  d4[6] = char4(jh_lut3[(w2 >> 8) & 7u], jh_lut3[(w2 >> 11) & 7u], jh_lut3[(w2 >> 14) & 7u], jh_lut3[(w2 >> 17) & 7u]);
+                  d4[7] = char4(jh_lut3[(w2 >> 20) & 7u], jh_lut3[(w2 >> 23) & 7u], jh_lut3[(w2 >> 26) & 7u], jh_lut3[(w2 >> 29) & 7u]);
                 }
                 """
         case 4:
             let m = mags
-            // 32 4-bit values = 128 bits = 4 uint32 words!
+            // Constant 16-entry odd-symmetric LUT + single 16B uint4 load (32 x 4-bit weights = 128 bits).
             return """
-                static inline int8_t jh_q4(uint c) {
-                  const uint mi = (c & 8u) ? (c & 7u) : (7u - (c & 7u));
-                  const int8_t m01 = (mi & 1u) ? int8_t(\(m[1])) : int8_t(\(m[0]));
-                  const int8_t m23 = (mi & 1u) ? int8_t(\(m[3])) : int8_t(\(m[2]));
-                  const int8_t m45 = (mi & 1u) ? int8_t(\(m[5])) : int8_t(\(m[4]));
-                  const int8_t m67 = (mi & 1u) ? int8_t(\(m[7])) : int8_t(\(m[6]));
-                  const int8_t m03 = (mi & 2u) ? m23 : m01;
-                  const int8_t m47 = (mi & 2u) ? m67 : m45;
-                  const int8_t mv = (mi & 4u) ? m47 : m03;
-                  return (c & 8u) ? mv : int8_t(-mv);
-                }
+                constant int8_t jh_lut4[16] = {
+                  int8_t(\(-m[7])), int8_t(\(-m[6])), int8_t(\(-m[5])), int8_t(\(-m[4])),
+                  int8_t(\(-m[3])), int8_t(\(-m[2])), int8_t(\(-m[1])), int8_t(\(-m[0])),
+                  int8_t(\(m[0])), int8_t(\(m[1])), int8_t(\(m[2])), int8_t(\(m[3])),
+                  int8_t(\(m[4])), int8_t(\(m[5])), int8_t(\(m[6])), int8_t(\(m[7]))
+                };
                 static inline void jh_dec32_i8(const device uint32_t* r, threadgroup int8_t* d) {
+                  const uint4 wv = *reinterpret_cast<const device uint4*>(r);
+                  const uint ws[4] = { wv.x, wv.y, wv.z, wv.w };
                   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(d);
                   #pragma clang loop unroll(full)
                   for (uint wi = 0; wi < 4u; ++wi) {
-                    const uint w = r[wi];
-                    d4[wi * 2u]      = char4(jh_q4(w & 15u), jh_q4((w >> 4) & 15u), jh_q4((w >> 8) & 15u), jh_q4((w >> 12) & 15u));
-                    d4[wi * 2u + 1u] = char4(jh_q4((w >> 16) & 15u), jh_q4((w >> 20) & 15u), jh_q4((w >> 24) & 15u), jh_q4((w >> 28) & 15u));
+                    const uint w = ws[wi];
+                    d4[wi * 2u]      = char4(jh_lut4[w & 15u], jh_lut4[(w >> 4) & 15u], jh_lut4[(w >> 8) & 15u], jh_lut4[(w >> 12) & 15u]);
+                    d4[wi * 2u + 1u] = char4(jh_lut4[(w >> 16) & 15u], jh_lut4[(w >> 20) & 15u], jh_lut4[(w >> 24) & 15u], jh_lut4[(w >> 28) & 15u]);
                   }
                 }
                 """
@@ -300,7 +292,7 @@ enum JANGHPrefillInt8Kernel {
         let outType = JANGTKernels.metalType(outDType)
         let (mags, invScale) = quantizedMagnitudes(bits: bits, alpha: alpha, beta: beta)
         let magKey = mags.map(String.init).joined(separator: "_")
-        let name = "vmlx_jh_pf_i8_b\(bits)_\(magKey)_\(outType)"
+        let name = "vmlx_jh_pf_i8_v3_b\(bits)_\(magKey)_\(outType)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()

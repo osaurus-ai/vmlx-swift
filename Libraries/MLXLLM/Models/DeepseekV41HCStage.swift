@@ -107,44 +107,39 @@ enum DeepseekV41HCStage {
             threadgroup float t_sums[32];
             threadgroup float t_inv[1];
 
-            if (tg < MIX / 4) {
-              // gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4: out rows tg*4..+3, simdgroup sg owns K columns
-              // (32 sg + lane) * 4 + 1024 i.
-              float result[4] = {0, 0, 0, 0};
-              const int out_row = int(tg) * 4;
+            if (tg < MIX) {
+              // 1 output row per threadgroup (24 TGs instead of 6 -> 4x parallelism on M5 Max/Ultra),
+              // exact gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4 K-reduction order (bit-identical to stock).
+              float result = 0.0f;
+              const int out_row = int(tg);
               if (sg < 8) {
                 int bn = (32 * int(sg) + int(lane)) * 4;
+                const device float* fn_row = fn + size_t(out_row) * N;
                 for (int i = 0; i < N / 1024; ++i) {
                   float v_coeff[4];
                   for (int tn = 0; tn < 4; tn++) v_coeff[tn] = hcs_stream<T, HC, D, X>(h, y, post, comb, bn + tn);
-                  for (int tm = 0; tm < 4; tm++) {
-                    float inter[4];
-                    for (int tn = 0; tn < 4; tn++) inter[tn] = fn[size_t(out_row + tm) * N + bn + tn];
-                    for (int tn = 0; tn < 4; tn++) {
-                      result[tm] += inter[tn] * v_coeff[tn];
-                    }
-                  }
+                  const float4 fv = *reinterpret_cast<const device float4*>(fn_row + bn);
+                  result += fv.x * v_coeff[0];
+                  result += fv.y * v_coeff[1];
+                  result += fv.z * v_coeff[2];
+                  result += fv.w * v_coeff[3];
                   bn += 1024;
                 }
-                for (int tm = 0; tm < 4; tm++) {
-                  for (ushort sn = 16; sn >= 1; sn >>= 1) {
-                    result[tm] += simd_shuffle_down(result[tm], sn);
-                  }
+                for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                  result += simd_shuffle_down(result, sn);
                 }
                 if (lane == 0) {
-                  for (int tm = 0; tm < 4; tm++) t_gemv[sg * 8 + tm] = result[tm];
+                  t_gemv[sg] = result;
                 }
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
               if (sg == 0 && lane == 0) {
                 for (int sgn = 1; sgn < 8; sgn++) {
-                  for (int tm = 0; tm < 4; tm++) {
-                    result[tm] += t_gemv[sgn * 8 + tm];
-                  }
+                  result += t_gemv[sgn];
                 }
-                for (int tm = 0; tm < 4; tm++) z[out_row + tm] = result[tm];
+                z[out_row] = result;
               }
-            } else if (tg == MIX / 4) {
+            } else if (tg == MIX) {
               // row_reduce_looped (sum) over x * x: 1024 threads, 4 reads each, N / 4096 blocks.
               float row_total = 0;
               int base = int(lid) * 4;
@@ -370,7 +365,7 @@ enum DeepseekV41HCStage {
              (comb ?? cpre).reshaped(-1).asType(.float32), cpre.reshaped(-1).asType(.float32),
              norm.weight, hc.fn, scalar(norm.eps)],
             template: [("T", dt), ("HC", HC), ("D", D), ("X", expand)],
-            grid: (threads * (mix / 4 + 2), 1, 1),
+            grid: (threads * (mix + 2), 1, 1),
             threadGroup: (threads, 1, 1),
             outputShapes: [[D], [mix], [1], expand ? [HC * D] : [1]],
             outputDTypes: [dt, .float32, .float32, dt])

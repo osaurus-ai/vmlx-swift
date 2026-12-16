@@ -197,6 +197,10 @@ public struct DSparkSampling {
             minP: parameters.minP, seed: parameters.randomSeed)
     }
 
+    var seedWords: MLXArray {
+        MLXArray([UInt32(truncatingIfNeeded: seed), UInt32(truncatingIfNeeded: seed >> 32)])
+    }
+
     func key(position: Int) -> MLXArray {
         MLXRandom.key(
             (seed &* 2_654_435_761 &+ UInt64(position) &* 40503 &+ 1) & 0x7FFF_FFFF_FFFF_FFFF)
@@ -204,7 +208,12 @@ public struct DSparkSampling {
 
     /// Gumbel rows `[count, vocab]` f32 for absolute positions `first ..< first + count`.
     public func noise(first: Int, count: Int, vocab: Int) -> MLXArray {
-        stacked((0 ..< count).map { MLXRandom.gumbel([vocab], key: key(position: first + $0)) })
+        if let fast = FastGPUSampler.philoxGumbel(
+            seedWords: seedWords, firstPosition: UInt64(max(0, first)), count: count, vocab: vocab)
+        {
+            return fast
+        }
+        return stacked((0 ..< count).map { MLXRandom.gumbel([vocab], key: key(position: first + $0)) })
     }
 
     /// The AR sampler's draw for each row of `logits` `[n, vocab]` with `noise` `[n, vocab]`:
@@ -214,14 +223,34 @@ public struct DSparkSampling {
         return argMax(z + noise, axis: -1).asType(.int32)
     }
 
+    /// Fast GPU position-keyed pick: when filtered (`top_p < 1`, `top_k > 0`, or `min_p > 0`),
+    /// invokes `FastGPUSampler.sample` directly with the exact same Philox-4x32-10 Gumbel
+    /// `(seed, firstPosition + row, token)` as `noise(first:count:vocab:)`, eliminating full-vocab `argSort`.
+    func pick(_ logits: MLXArray, firstPosition: Int, noise: MLXArray?) -> MLXArray {
+        if let filters,
+            let fast = FastGPUSampler.sample(
+                logits: logits,
+                temperature: filters.tempValue,
+                topP: filters.topPValue,
+                topK: filters.topK ?? 0,
+                minP: filters.minPValue,
+                seedWords: seedWords,
+                basePosition: UInt64(max(0, firstPosition)))
+        {
+            return fast
+        }
+        let n = noise ?? self.noise(first: firstPosition, count: logits.dim(0), vocab: logits.dim(-1))
+        return pick(logits, noise: n)
+    }
+
     /// The token at absolute `position` from its single logits row (`[vocab]` or `[1, vocab]`): id `[1]`
-    /// int32. ``pick(_:noise:)`` with that position's noise row, so a token decided by an AR step equals the
+    /// int32. ``pick(_:firstPosition:noise:)`` with that position's noise row, so a token decided by an AR step equals the
     /// one a verify row would give it. While dSpark sampling is active every sampled token after the
     /// prompt's comes from here or from a verify row, so the stream depends only on (seed, prompt), never
     /// on which steps the wall-clock governor made speculative.
     public func sample(_ row: MLXArray, position: Int) -> MLXArray {
         let row = row.reshaped(1, -1)
-        return pick(row, noise: noise(first: position, count: 1, vocab: row.dim(-1)))
+        return pick(row, firstPosition: position, noise: nil)
     }
 }
 
@@ -273,8 +302,8 @@ public struct DSparkGovernor: Sendable, Equatable {
     private var slowSpecStreak = 0
 
     public init(
-        probeEvery: Int = 16, arProbeEvery: Int = 64, alpha: Double = 0.15, warmupSpec: Int = 2,
-        probeBurst: Int = 1, arSwitchStreak: Int = 2, arMargin: Double = 1.03
+        probeEvery: Int = 16, arProbeEvery: Int = 128, alpha: Double = 0.15, warmupSpec: Int = 3,
+        probeBurst: Int = 1, arSwitchStreak: Int = 3, arMargin: Double = 1.04
     ) {
         self.probeEvery = Swift.max(1, probeEvery)
         self.arProbeEvery = Swift.max(1, arProbeEvery)
@@ -595,10 +624,13 @@ public struct DSparkDecoder {
                 drafts = session.draft(seed: seed, cache: cache, count: w)
             }
         } else if let sampling, let vocab = session.vocabularySize {
-            let rows = sampling.noise(first: position + 1, count: span + 1, vocab: vocab)
-            noise = rows
+            let gpuFastFiltered = sampling.filters != nil && FastGPUSampler.isEnabled && Device.defaultDevice() == .gpu
+            let noiseCount = gpuFastFiltered ? Swift.max(w, 1) : (span + 1)
+            let rows = sampling.noise(first: position + 1, count: noiseCount, vocab: vocab)
+            noise = gpuFastFiltered ? nil : rows
+            let draftNoise = gpuFastFiltered ? rows : rows[..<span]
             drafts = session.draft(
-                seed: seed, cache: cache, count: w, noise: rows[..<span],
+                seed: seed, cache: cache, count: w, noise: draftNoise,
                 inverseTemperature: 1 / sampling.temperature)
         } else {
             drafts = session.draft(seed: seed, cache: cache, count: w)
@@ -620,9 +652,8 @@ public struct DSparkDecoder {
             // The target's samples for positions position+1 ... position+feed.count.
             let rows = logits[0]
             let vocab = rows.dim(-1)
-            let n = noise.flatMap { $0.dim(-1) == vocab ? $0[..<feed.count] : nil }
-                ?? sampling.noise(first: position + 1, count: feed.count, vocab: vocab)
-            truth = sampling.pick(rows, noise: n).asArray(Int32.self).map(Int.init)
+            let n = noise.flatMap { $0.dim(-1) == vocab && $0.dim(0) >= feed.count ? $0[..<feed.count] : nil }
+            truth = sampling.pick(rows, firstPosition: position + 1, noise: n).asArray(Int32.self).map(Int.init)
         } else {
             truth = argMax(logits[0], axis: -1).asType(.int32).asArray(Int32.self).map(Int.init)
         }

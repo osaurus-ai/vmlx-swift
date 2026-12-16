@@ -77,6 +77,118 @@ enum DeepseekV41RoPE {
             outputDTypes: [x.dtype])[0]
     }
 
+    // MARK: - 1b. Coalesced [B, L, H, D] -> [B, L, H, D] forward partial RoPE (no transpose, for NAX v4 SHD)
+
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu at call sites.
+    private static let qApplySHDKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_q_apply_shd",
+        inputNames: ["x", "cos_t", "sin_t"],
+        outputNames: ["y"],
+        source: """
+            // Grid: (D/2, H, B*L). Input & output contiguous [B*L, H, D].
+            const uint c2 = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint bl = thread_position_in_grid.z;
+            if (c2 >= uint(D / 2) || h >= uint(H) || bl >= uint(B * L)) return;
+            const uint l = bl % uint(L);
+            const uint col = c2 * 2u;
+            const size_t idx = ((size_t)bl * uint(H) + h) * uint(D) + col;
+            if (col < uint(D - ROPE)) {
+              y[idx] = x[idx];
+              y[idx + 1u] = x[idx + 1u];
+            } else {
+              const uint p = (col - uint(D - ROPE)) >> 1u;
+              const float a = float(x[idx]);
+              const float bv = float(x[idx + 1u]);
+              const float cv = cos_t[(size_t)l * uint(ROPE / 2) + p];
+              const float sv = sin_t[(size_t)l * uint(ROPE / 2) + p];
+              y[idx] = T(a * cv - bv * sv);
+              y[idx + 1u] = T(a * sv + bv * cv);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Applies forward partial RoPE keeping `[B, L, H, D]` layout (zero transpose; feeds `DSV41IndexedAttentionNAX.attendSHD`).
+    static func qApplySHD(
+        _ x: MLXArray, cos: MLXArray, sin: MLXArray, b: Int, l: Int, h: Int, d: Int, ropeDim: Int
+    ) -> MLXArray? {
+        guard enabled, Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16, .float32].contains(x.dtype),
+            d % 2 == 0, ropeDim > 0, ropeDim <= d, ropeDim % 2 == 0,
+            b > 0, l > 0, h > 0
+        else { return nil }
+        let halfD = d / 2
+        let tgX = min(256, halfD)
+        let cosF = cos.dtype == .float32 ? cos : cos.asType(.float32)
+        let sinF = sin.dtype == .float32 ? sin : sin.asType(.float32)
+        return qApplySHDKernel(
+            [x.reshaped(b, l, h, d), cosF.reshaped(l, ropeDim / 2), sinF.reshaped(l, ropeDim / 2)],
+            template: [("T", x.dtype), ("B", b), ("L", l), ("H", h), ("D", d), ("ROPE", ropeDim)],
+            grid: (halfD, h, b * l),
+            threadGroup: (tgX, 1, 1),
+            outputShapes: [[b, l, h, d]],
+            outputDTypes: [x.dtype])[0]
+    }
+
+    // MARK: - 2b. Fused [B, L, H, D] -> [G, B*L, (H/G)*D] + inverse partial RoPE (from NAX v4 SHD output)
+
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu at call sites.
+    private static let oInvRoPEGroupSHDKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_o_inv_rope_group_shd",
+        inputNames: ["x", "cos_t", "sin_t"],
+        outputNames: ["y"],
+        source: """
+            // Grid: (D/2, H, B*L). Input: [B*L, H, D]. Output: [G, B*L, HPG*D].
+            const uint c2 = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint bl = thread_position_in_grid.z;
+            if (c2 >= uint(D / 2) || h >= uint(H) || bl >= uint(B * L)) return;
+            const uint l = bl % uint(L);
+            const uint g = h / uint(HPG);
+            const uint hl = h % uint(HPG);
+            const uint col = c2 * 2u;
+            const size_t src = ((size_t)bl * uint(H) + h) * uint(D) + col;
+            const size_t dst = (((size_t)g * uint(B * L) + bl) * uint(HPG) + hl) * uint(D) + col;
+            if (col < uint(D - ROPE)) {
+              y[dst] = x[src];
+              y[dst + 1u] = x[src + 1u];
+            } else {
+              const uint p = (col - uint(D - ROPE)) >> 1u;
+              const float a = float(x[src]);
+              const float bv = float(x[src + 1u]);
+              const float cv = cos_t[(size_t)l * uint(ROPE / 2) + p];
+              const float sv = sin_t[(size_t)l * uint(ROPE / 2) + p];
+              y[dst] = T(a * cv + bv * sv);
+              y[dst + 1u] = T(-a * sv + bv * cv);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Fuses inverse partial RoPE + `[B, L, H, D] -> [G, B*L, (H/G)*D]` directly from NAX v4's `[B, L, H, D]` output.
+    static func oInverseRoPEAndGroupSHD(
+        _ sdpaOutSHD: MLXArray, cos: MLXArray, sin: MLXArray, groups: Int, ropeDim: Int
+    ) -> MLXArray? {
+        guard enabled, Device.defaultDevice().deviceType == .gpu,
+            sdpaOutSHD.ndim == 4, [.bfloat16, .float16, .float32].contains(sdpaOutSHD.dtype)
+        else { return nil }
+        let b = sdpaOutSHD.dim(0), l = sdpaOutSHD.dim(1), h = sdpaOutSHD.dim(2), d = sdpaOutSHD.dim(3)
+        guard groups > 0, h % groups == 0, d % 2 == 0, ropeDim > 0, ropeDim <= d, ropeDim % 2 == 0,
+            b > 0, l > 0
+        else { return nil }
+        let hpg = h / groups
+        let halfD = d / 2
+        let tgX = min(256, halfD)
+        let cosF = cos.dtype == .float32 ? cos : cos.asType(.float32)
+        let sinF = sin.dtype == .float32 ? sin : sin.asType(.float32)
+        return oInvRoPEGroupSHDKernel(
+            [sdpaOutSHD, cosF.reshaped(l, ropeDim / 2), sinF.reshaped(l, ropeDim / 2)],
+            template: [("T", sdpaOutSHD.dtype), ("B", b), ("L", l), ("H", h), ("HPG", hpg), ("D", d), ("ROPE", ropeDim)],
+            grid: (halfD, h, b * l),
+            threadGroup: (tgX, 1, 1),
+            outputShapes: [[groups, b * l, hpg * d]],
+            outputDTypes: [sdpaOutSHD.dtype])[0]
+    }
+
     // MARK: - 2. Fused [B, H, L, D] -> [G, B*L, (H/G)*D] + inverse partial RoPE (for grouped wo_a)
 
     // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu at call sites.

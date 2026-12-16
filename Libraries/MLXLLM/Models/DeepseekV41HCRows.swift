@@ -189,55 +189,63 @@ enum DeepseekV41HCRows {
             constexpr int N = HC * D;
             constexpr int MIX = (2 + HC) * HC;
             const uint tg = threadgroup_position_in_grid.x;
-            const uint r = threadgroup_position_in_grid.y;
             const uint lid = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
-            threadgroup float t_gemv[8 * 8];
+            threadgroup float t_gemv[8][ROWS];
             threadgroup float t_sums[32];
             threadgroup float t_inv[1];
-            auto hr = h + size_t(r) * N;
-            auto yr = y + size_t(r) * D;
-            auto pr = post + size_t(r) * HC;
-            auto cr = comb + size_t(r) * HC * HC;
 
-            if (tg < MIX / 4) {
-              // gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4 for this row.
-              float result[4] = {0, 0, 0, 0};
-              const int out_row = int(tg) * 4;
+            if (tg < uint(MIX)) {
+              // 1 output row of fn per threadgroup (24 TGs), reading fn ONCE across all ROWS verify rows!
+              // Cuts fn DRAM traffic by ROWS x (944 MB -> 157 MB at R=6) while remaining bit-identical to 1-row stock.
+              float result[ROWS];
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < ROWS; r++) result[r] = 0.0f;
+              const int out_row = int(tg);
               if (sg < 8) {
                 int bn = (32 * int(sg) + int(lane)) * 4;
+                const device float* fn_row = fn + size_t(out_row) * N;
                 for (int i = 0; i < N / 1024; ++i) {
-                  float v_coeff[4];
-                  for (int tn = 0; tn < 4; tn++) v_coeff[tn] = hcs_stream<T, HC, D, X>(hr, yr, pr, cr, bn + tn);
-                  for (int tm = 0; tm < 4; tm++) {
-                    float inter[4];
-                    for (int tn = 0; tn < 4; tn++) inter[tn] = fn[size_t(out_row + tm) * N + bn + tn];
-                    for (int tn = 0; tn < 4; tn++) {
-                      result[tm] += inter[tn] * v_coeff[tn];
-                    }
+                  const float4 fv = *reinterpret_cast<const device float4*>(fn_row + bn);
+                  #pragma clang loop unroll(full)
+                  for (int r = 0; r < ROWS; r++) {
+                    auto hr = h + size_t(r) * N;
+                    auto yr = y + size_t(r) * D;
+                    auto pr = post + size_t(r) * HC;
+                    auto cr = comb + size_t(r) * HC * HC;
+                    const float v0 = hcs_stream<T, HC, D, X>(hr, yr, pr, cr, bn);
+                    const float v1 = hcs_stream<T, HC, D, X>(hr, yr, pr, cr, bn + 1);
+                    const float v2 = hcs_stream<T, HC, D, X>(hr, yr, pr, cr, bn + 2);
+                    const float v3 = hcs_stream<T, HC, D, X>(hr, yr, pr, cr, bn + 3);
+                    result[r] += fv.x * v0;
+                    result[r] += fv.y * v1;
+                    result[r] += fv.z * v2;
+                    result[r] += fv.w * v3;
                   }
                   bn += 1024;
                 }
-                for (int tm = 0; tm < 4; tm++) {
+                for (int r = 0; r < ROWS; r++) {
                   for (ushort sn = 16; sn >= 1; sn >>= 1) {
-                    result[tm] += simd_shuffle_down(result[tm], sn);
+                    result[r] += simd_shuffle_down(result[r], sn);
                   }
-                }
-                if (lane == 0) {
-                  for (int tm = 0; tm < 4; tm++) t_gemv[sg * 8 + tm] = result[tm];
+                  if (lane == 0) t_gemv[sg][r] = result[r];
                 }
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
               if (sg == 0 && lane == 0) {
-                for (int sgn = 1; sgn < 8; sgn++) {
-                  for (int tm = 0; tm < 4; tm++) {
-                    result[tm] += t_gemv[sgn * 8 + tm];
-                  }
+                for (int r = 0; r < ROWS; r++) {
+                  float tot = result[r];
+                  for (int sgn = 1; sgn < 8; sgn++) tot += t_gemv[sgn][r];
+                  z[size_t(r) * MIX + out_row] = tot;
                 }
-                for (int tm = 0; tm < 4; tm++) z[size_t(r) * MIX + out_row + tm] = result[tm];
               }
-            } else if (tg == MIX / 4) {
+            } else if (tg < uint(MIX + ROWS)) {
+              const uint r = tg - uint(MIX);
+              auto hr = h + size_t(r) * N;
+              auto yr = y + size_t(r) * D;
+              auto pr = post + size_t(r) * HC;
+              auto cr = comb + size_t(r) * HC * HC;
               // row_reduce_looped (sum) over x * x for this row: 1024 threads, 4 reads each, N / 4096 blocks.
               float row_total = 0;
               int base = int(lid) * 4;
@@ -258,6 +266,11 @@ enum DeepseekV41HCRows {
               total = simd_sum(value);
               if (lid == 0) ss[r] = total;
             } else {
+              const uint r = tg - uint(MIX + ROWS);
+              auto hr = h + size_t(r) * N;
+              auto yr = y + size_t(r) * D;
+              auto pr = post + size_t(r) * HC;
+              auto cr = comb + size_t(r) * HC * HC;
               float cp[HC];
               for (int j = 0; j < HC; j++) cp[j] = cpre[size_t(r) * HC + j];
               if (X) {
@@ -412,8 +425,8 @@ enum DeepseekV41HCRows {
             [hf, (y ?? hf).reshaped(-1), (post ?? cpre).reshaped(-1).asType(.float32),
              (comb ?? cpre).reshaped(-1).asType(.float32), pre32,
              norm.weight, hc.fn, DeepseekV41HCStage.scalar(norm.eps)],
-            template: [("T", dt), ("HC", HC), ("D", D), ("X", expand)],
-            grid: (DeepseekV41HCStage.threads * (mix / 4 + 2), R, 1),
+            template: [("T", dt), ("HC", HC), ("D", D), ("X", expand), ("ROWS", R)],
+            grid: (DeepseekV41HCStage.threads * (mix + 2 * R), 1, 1),
             threadGroup: (DeepseekV41HCStage.threads, 1, 1),
             outputShapes: [[R, D], [R, mix], [R], expand ? [R, HC, D] : [1]],
             outputDTypes: [dt, .float32, .float32, dt])
