@@ -2321,12 +2321,13 @@ public actor BatchEngine {
                     "Slot \(slot.id.description, privacy: .public): skipped disk-backed required-tool cache restore; caller requested fresh tool selection"
                 )
             } else {
+                let preferredFetchBoundaries = slot.originalInput.cacheStablePrefixTokenCounts
+                    + [slot.originalInput.cachePreFinalUserBoundary].compactMap { $0 }
                 let result = coordinator.fetch(
                     tokens: tokenIds,
                     mediaSalt: slot.mediaSalt,
                     skipExactDiskBoundary: requiresDiskBackedRestore,
-                    preferredDiskBoundaries: slot.originalInput
-                        .cacheStablePrefixTokenCounts,
+                    preferredDiskBoundaries: preferredFetchBoundaries,
                     chainId: slot.parameters.cacheChainId,
                     mediaIndependentPrefix: saltPlan.mediaIndependentPrefix)
                 if case .hit(
@@ -4576,6 +4577,26 @@ public actor BatchEngine {
                                     ? "stable-system-tool-boundary"
                                     : "stable-system-tool-safe-seed")
                                 : "history-boundary")
+                    }
+                }
+
+                if let preFinal = slot.originalInput.cachePreFinalUserBoundary,
+                   preFinal > 0, preFinal < promptTokens.count,
+                   !usesCanonicalHybridBoundary,
+                   !slot.originalInput.cachePrefixTokenCounts.contains(preFinal),
+                   !(slot.prefillStoredDiskSeed && preFinal == promptTokens.count - 1)
+                {
+                    let preFinalTokens = Array(promptTokens.prefix(preFinal))
+                    if !coordinator.hasDurableDiskEntry(
+                        tokens: preFinalTokens,
+                        mediaSalt: slot.cacheSalt(forBoundary: preFinalTokens.count)),
+                       let snapshot = boundarySnapshot(
+                           tokens: preFinalTokens, forceRederive: false)
+                    {
+                        storeCacheEntry(
+                            tokens: preFinalTokens,
+                            snapshot: snapshot,
+                            label: "history-boundary")
                     }
                 }
 

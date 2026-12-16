@@ -1,5 +1,10 @@
 // Copyright © 2024 Apple Inc.
 
+#if canImport(CryptoKit)
+    import CryptoKit
+#else
+    import Crypto
+#endif
 import Foundation
 
 /// A lossless piece from a compatible plain ByteLevel tokenizer.
@@ -106,14 +111,21 @@ public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
     }
 }
 
-/// Bounded, byte-exact cache for `canonicalChatCacheBoundaries` results and
-/// verified stable prefixes. Reference-typed tokenizers only (value-type mocks
-/// bypass the cache).
+/// Optional stable identity for value-type tokenizer wrappers (such as
+/// `TokenizerBridge` and `MetadataTokenizer`) so `CanonicalBoundaryCache` can
+/// reuse verified system/tool and message-prefix boundaries across turns without
+/// requiring the wrapper itself to be a class.
+public protocol BoundaryCacheIdentifiableTokenizer: Tokenizer {
+    var boundaryCacheIdentity: String? { get }
+}
+
+/// Bounded, byte-exact cache for `canonicalChatCacheBoundaries` results,
+/// verified stable prefixes, and verified message-prefix renders.
 private final class CanonicalBoundaryCache: @unchecked Sendable {
     static let shared = CanonicalBoundaryCache()
 
     struct ExactEntry {
-        let tokenizerID: ObjectIdentifier
+        let tokenizerKey: String
         let promptTokens: [Int]
         let messageCount: Int
         let stableMessageCount: Int
@@ -125,7 +137,7 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
     }
 
     struct StableEntry {
-        let tokenizerID: ObjectIdentifier
+        let tokenizerKey: String
         let stableSignature: String
         let staticSystemPrefix: String?
         let contextSignature: String
@@ -133,13 +145,24 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
         let verifiedPrefixes: [(boundary: Int, tokens: [Int])]
     }
 
+    struct PrefixRenderEntry {
+        let tokenizerKey: String
+        let contextSignature: String
+        let prefixCount: Int
+        let messagesDigest: Data
+        let tokenCount: Int
+        let tokensDigest: Data
+    }
+
     private let lock = NSLock()
     private var exactEntries: [ExactEntry] = []
     private var stableEntries: [StableEntry] = []
+    private var prefixRenderEntries: [PrefixRenderEntry] = []
     private static let maxEntries = 32
+    private static let maxPrefixRenderEntries = 256
 
     func lookupExact(
-        tokenizerID: ObjectIdentifier,
+        tokenizerKey: String,
         promptTokens: [Int],
         messageCount: Int,
         stableMessageCount: Int,
@@ -152,7 +175,7 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
         defer { lock.unlock() }
         for idx in exactEntries.indices.reversed() {
             let entry = exactEntries[idx]
-            if entry.tokenizerID == tokenizerID,
+            if entry.tokenizerKey == tokenizerKey,
                entry.messageCount == messageCount,
                entry.stableMessageCount == stableMessageCount,
                entry.lastRole == lastRole,
@@ -182,7 +205,7 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
     }
 
     func lookupStable(
-        tokenizerID: ObjectIdentifier,
+        tokenizerKey: String,
         stableSignature: String,
         staticSystemPrefix: String?,
         contextSignature: String,
@@ -192,7 +215,7 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
         defer { lock.unlock() }
         for idx in stableEntries.indices.reversed() {
             let entry = stableEntries[idx]
-            guard entry.tokenizerID == tokenizerID,
+            guard entry.tokenizerKey == tokenizerKey,
                   entry.staticSystemPrefix == staticSystemPrefix,
                   entry.contextSignature == contextSignature,
                   entry.stableSignature == stableSignature
@@ -221,6 +244,103 @@ private final class CanonicalBoundaryCache: @unchecked Sendable {
         }
         stableEntries.append(entry)
     }
+
+    func lookupPrefixRender(
+        tokenizerKey: String,
+        contextSignature: String,
+        prefixCount: Int,
+        messagesDigest: Data
+    ) -> (tokenCount: Int, tokensDigest: Data)? {
+        lock.lock()
+        defer { lock.unlock() }
+        for idx in prefixRenderEntries.indices.reversed() {
+            let entry = prefixRenderEntries[idx]
+            if entry.tokenizerKey == tokenizerKey,
+               entry.prefixCount == prefixCount,
+               entry.contextSignature == contextSignature,
+               entry.messagesDigest == messagesDigest
+            {
+                if idx != prefixRenderEntries.count - 1 {
+                    let hit = prefixRenderEntries.remove(at: idx)
+                    prefixRenderEntries.append(hit)
+                }
+                return (entry.tokenCount, entry.tokensDigest)
+            }
+        }
+        return nil
+    }
+
+    func storePrefixRender(_ entry: PrefixRenderEntry) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = prefixRenderEntries.firstIndex(where: {
+            $0.tokenizerKey == entry.tokenizerKey
+                && $0.prefixCount == entry.prefixCount
+                && $0.contextSignature == entry.contextSignature
+                && $0.messagesDigest == entry.messagesDigest
+        }) {
+            prefixRenderEntries.remove(at: existing)
+        } else if prefixRenderEntries.count >= Self.maxPrefixRenderEntries {
+            prefixRenderEntries.removeFirst()
+        }
+        prefixRenderEntries.append(entry)
+    }
+}
+
+private func canonicalHashUpdate(_ text: String, into hasher: inout SHA256) {
+    hasher.update(data: Data(text.utf8))
+}
+
+private func canonicalHash(for value: Any?, into hasher: inout SHA256) {
+    switch value {
+    case nil:
+        canonicalHashUpdate("n;", into: &hasher)
+    case let bool as Bool:
+        canonicalHashUpdate(bool ? "b1;" : "b0;", into: &hasher)
+    case let int as Int:
+        canonicalHashUpdate("i\(int);", into: &hasher)
+    case let double as Double:
+        canonicalHashUpdate("d\(double.bitPattern);", into: &hasher)
+    case let str as String:
+        canonicalHashUpdate("s\(str.utf8.count):", into: &hasher)
+        hasher.update(data: Data(str.utf8))
+        canonicalHashUpdate(";", into: &hasher)
+    case let arr as [any Sendable]:
+        canonicalHashUpdate("a\(arr.count)[", into: &hasher)
+        for elem in arr { canonicalHash(for: elem, into: &hasher) }
+        canonicalHashUpdate("]", into: &hasher)
+    case let arr as [Any]:
+        canonicalHashUpdate("a\(arr.count)[", into: &hasher)
+        for elem in arr { canonicalHash(for: elem, into: &hasher) }
+        canonicalHashUpdate("]", into: &hasher)
+    case let dict as [String: any Sendable]:
+        canonicalHashUpdate("o\(dict.count){", into: &hasher)
+        for key in dict.keys.sorted() {
+            canonicalHashUpdate("\(key.utf8.count):\(key)=", into: &hasher)
+            canonicalHash(for: dict[key], into: &hasher)
+        }
+        canonicalHashUpdate("}", into: &hasher)
+    case let dict as [String: Any]:
+        canonicalHashUpdate("o\(dict.count){", into: &hasher)
+        for key in dict.keys.sorted() {
+            canonicalHashUpdate("\(key.utf8.count):\(key)=", into: &hasher)
+            canonicalHash(for: dict[key], into: &hasher)
+        }
+        canonicalHashUpdate("}", into: &hasher)
+    default:
+        let desc = String(describing: value!)
+        canonicalHashUpdate("?\(desc.utf8.count):\(desc);", into: &hasher)
+    }
+}
+
+private func tokenSliceSHA256(_ tokens: ArraySlice<Int>) -> Data {
+    var hasher = SHA256()
+    var count = Int64(tokens.count).littleEndian
+    withUnsafeBytes(of: &count) { hasher.update(bufferPointer: $0) }
+    tokens.withUnsafeBufferPointer { buffer in
+        hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+    }
+    return Data(hasher.finalize())
 }
 
 private func canonicalSignature(
@@ -285,9 +405,15 @@ public func canonicalChatCacheBoundaries(
     })
     let ladderEnabled = ProcessInfo.processInfo.environment["VMLX_CACHE_BOUNDARY_LADDER"] != "0"
     let boundaryCacheEnabled = ProcessInfo.processInfo.environment["VMLX_NO_BOUNDARY_CACHE"] != "1"
-    let tokenizerID: ObjectIdentifier? = (type(of: tokenizer) is AnyClass)
-        ? ObjectIdentifier(tokenizer as AnyObject)
-        : nil
+    let tokenizerKey: String? = {
+        if let identifiable = tokenizer as? any BoundaryCacheIdentifiableTokenizer {
+            return identifiable.boundaryCacheIdentity
+        }
+        if type(of: tokenizer) is AnyClass {
+            return String(describing: ObjectIdentifier(tokenizer as AnyObject))
+        }
+        return nil
+    }()
     let lastRole = messages.last?["role"] as? String
 
     var contextSig = ""
@@ -299,9 +425,9 @@ public func canonicalChatCacheBoundaries(
         canonicalSignature(for: tools, into: &contextSig)
     }
 
-    if boundaryCacheEnabled, let tokenizerID,
+    if boundaryCacheEnabled, let tokenizerKey,
        let cached = CanonicalBoundaryCache.shared.lookupExact(
-           tokenizerID: tokenizerID,
+           tokenizerKey: tokenizerKey,
            promptTokens: promptTokens,
            messageCount: messages.count,
            stableMessageCount: stableMessages.count,
@@ -314,6 +440,26 @@ public func canonicalChatCacheBoundaries(
         return cached
     }
 
+    // Cumulative message-prefix SHA256 digests so verifying a prior turn's
+    // rendered prefix boundary takes O(1) hash lookup instead of re-rendering
+    // and re-tokenizing 32k–128k tokens on CPU every turn.
+    var prefixMessageDigests: [Data]? = nil
+    func messagePrefixDigest(_ prefixCount: Int) -> Data {
+        if prefixMessageDigests == nil {
+            var digests: [Data] = []
+            digests.reserveCapacity(messages.count + 1)
+            var hasher = SHA256()
+            digests.append(Data(hasher.finalize()))
+            for msg in messages {
+                canonicalHash(for: msg, into: &hasher)
+                let copy = hasher
+                digests.append(Data(copy.finalize()))
+            }
+            prefixMessageDigests = digests
+        }
+        return prefixMessageDigests![prefixCount]
+    }
+
     // Memoize exact-prefix renders by message prefix length within this call so
     // `messages` and `messages.dropLast(1)` are never rendered and tokenized
     // multiple times across continuation, fallback, and ladder probes.
@@ -321,6 +467,28 @@ public func canonicalChatCacheBoundaries(
     func exactPrefixBoundary(prefixCount: Int) -> Int? {
         if let memo = exactPrefixMemo[prefixCount] {
             return memo
+        }
+        let msgDigest: Data? = (boundaryCacheEnabled && tokenizerKey != nil && prefixCount >= 0 && prefixCount <= messages.count)
+            ? messagePrefixDigest(prefixCount)
+            : nil
+        if boundaryCacheEnabled, let tokenizerKey, let msgDigest,
+           let cached = CanonicalBoundaryCache.shared.lookupPrefixRender(
+               tokenizerKey: tokenizerKey,
+               contextSignature: contextSig,
+               prefixCount: prefixCount,
+               messagesDigest: msgDigest)
+        {
+            let verified: Int?
+            if cached.tokenCount > 0,
+               cached.tokenCount < promptTokens.count,
+               tokenSliceSHA256(promptTokens.prefix(cached.tokenCount)) == cached.tokensDigest
+            {
+                verified = cached.tokenCount
+            } else {
+                verified = nil
+            }
+            exactPrefixMemo[prefixCount] = verified
+            return verified
         }
         let boundaryMessages = prefixCount == messages.count
             ? messages
@@ -331,11 +499,27 @@ public func canonicalChatCacheBoundaries(
             tools: tools,
             additionalContext: additionalContext,
             addGenerationPrompt: false),
-            !tokens.isEmpty,
-            tokens.count < promptTokens.count,
-            promptTokens.prefix(tokens.count).elementsEqual(tokens)
+            !tokens.isEmpty
         {
-            result = tokens.count
+            if boundaryCacheEnabled, let tokenizerKey, let msgDigest {
+                CanonicalBoundaryCache.shared.storePrefixRender(
+                    .init(
+                        tokenizerKey: tokenizerKey,
+                        contextSignature: contextSig,
+                        prefixCount: prefixCount,
+                        messagesDigest: msgDigest,
+                        tokenCount: tokens.count,
+                        tokensDigest: tokenSliceSHA256(tokens[...])
+                    )
+                )
+            }
+            if tokens.count < promptTokens.count,
+               promptTokens.prefix(tokens.count).elementsEqual(tokens)
+            {
+                result = tokens.count
+            } else {
+                result = nil
+            }
         } else {
             result = nil
         }
@@ -460,13 +644,13 @@ public func canonicalChatCacheBoundaries(
     // an empty message list. Exact-prefix validation below is the safety gate.
     let hasStableMaterial = !stableMessages.isEmpty || tools?.isEmpty == false
     var stableSig = ""
-    if boundaryCacheEnabled, tokenizerID != nil {
+    if boundaryCacheEnabled, tokenizerKey != nil {
         canonicalSignature(for: stableMessages, into: &stableSig)
     }
     let stable: [Int]
-    if boundaryCacheEnabled, let tokenizerID,
+    if boundaryCacheEnabled, let tokenizerKey,
        let cachedStable = CanonicalBoundaryCache.shared.lookupStable(
-           tokenizerID: tokenizerID,
+           tokenizerKey: tokenizerKey,
            stableSignature: stableSig,
            staticSystemPrefix: staticSystemPrefix,
            contextSignature: contextSig,
@@ -486,11 +670,11 @@ public func canonicalChatCacheBoundaries(
             )
         ).sorted()
         stable = computedStable
-        if boundaryCacheEnabled, let tokenizerID {
+        if boundaryCacheEnabled, let tokenizerKey {
             let verified = computedStable.map { ($0, Array(promptTokens.prefix($0))) }
             CanonicalBoundaryCache.shared.storeStable(
                 .init(
-                    tokenizerID: tokenizerID,
+                    tokenizerKey: tokenizerKey,
                     stableSignature: stableSig,
                     staticSystemPrefix: staticSystemPrefix,
                     contextSignature: contextSig,
@@ -638,7 +822,8 @@ public func canonicalChatCacheBoundaries(
     func historyLadder(below top: Int) -> [Int] {
         guard ProcessInfo.processInfo.environment["VMLX_CACHE_BOUNDARY_LADDER"] != "0"
         else { return [] }
-        let maximumRungs = 3
+        let isLongContext = top >= 16_384
+        let maximumRungs = isLongContext ? 5 : 3
         let minimumGap = 512
         let floor = stable.last ?? 0
         guard top - floor >= minimumGap * 2 else { return [] }
@@ -647,7 +832,10 @@ public func canonicalChatCacheBoundaries(
         var nextHigher = top
         // Exponential backoff from the tail: recent turns are re-rendered most
         // often, so granularity is worth more there than deep in the history.
-        for drop in [1, 2, 4, 8, 16] {
+        // Long-context sessions (>= 16k) extend to drop 32 / 5 rungs so deep
+        // compaction or mid-history edits still land on a warm checkpoint.
+        let drops = isLongContext ? [1, 2, 4, 8, 16, 32] : [1, 2, 4, 8, 16]
+        for drop in drops {
             if rungs.count == maximumRungs { break }
             guard messages.count - drop > stableMessages.count else { break }
             guard let rung = exactPrefixBoundary(prefixCount: messages.count - drop),
@@ -694,10 +882,10 @@ public func canonicalChatCacheBoundaries(
     }()
     let result = CanonicalChatCacheBoundaries(
         all: all, stable: stable, preFinalUserBoundary: preFinalUser)
-    if boundaryCacheEnabled, let tokenizerID {
+    if boundaryCacheEnabled, let tokenizerKey {
         CanonicalBoundaryCache.shared.storeExact(
             .init(
-                tokenizerID: tokenizerID,
+                tokenizerKey: tokenizerKey,
                 promptTokens: promptTokens,
                 messageCount: messages.count,
                 stableMessageCount: stableMessages.count,

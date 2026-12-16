@@ -1589,6 +1589,9 @@ struct LLMUserInputProcessor: UserInputProcessor {
                     + processed.map { "\($0.grid.bestW)x\($0.grid.bestH)->\($0.grid.llmH)x\($0.grid.llmW)" }
                     .joined(separator: ","))
         }
+        let remappedPreFinalUser: Int? = boundaries.preFinalUserBoundary.flatMap { b in
+            (b >= 0 && b < expansion.rawToExpanded.count) ? expansion.rawToExpanded[b] : nil
+        }
         return LMInput(
             text: .init(tokens: MLXArray(expansion.tokens), tokenIds: expansion.tokens),
             image: DeepseekV41VisionPrompt.processedImage(processed, patchSize: vision.patchSize),
@@ -1598,6 +1601,7 @@ struct LLMUserInputProcessor: UserInputProcessor {
                 boundaries.all, rawToExpanded: expansion.rawToExpanded),
             cacheStablePrefixTokenCounts: DeepseekV41VisionPrompt.remapBoundaries(
                 boundaries.stable, rawToExpanded: expansion.rawToExpanded),
+            cachePreFinalUserBoundary: remappedPreFinalUser,
             toolSchemas: input.tools)
     }
 

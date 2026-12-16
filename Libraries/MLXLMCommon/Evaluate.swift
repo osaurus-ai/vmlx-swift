@@ -2272,12 +2272,13 @@ public struct TokenIterator: TokenIteratorProtocol {
                     )
                 }
             } else {
+                let preferredFetchBoundaries = originalInput.cacheStablePrefixTokenCounts
+                    + [originalInput.cachePreFinalUserBoundary].compactMap { $0 }
                 let result = coordinator.fetch(
                     tokens: cacheLookupTokenIds,
                     mediaSalt: mediaSalt,
                     skipExactDiskBoundary: requiresDiskBackedRestore,
-                    preferredDiskBoundaries: originalInput
-                        .cacheStablePrefixTokenCounts,
+                    preferredDiskBoundaries: preferredFetchBoundaries,
                     chainId: parameters.cacheChainId,
                     mediaIndependentPrefix: cacheSaltPlan.mediaIndependentPrefix)
                 switch result {
@@ -2793,7 +2794,10 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
             if compiledForward != nil { return "compiled decode is active" }
             if needsCacheQuantization { return "KV quantization is active" }
-            if state != nil || input.image != nil || input.video != nil { return "media inputs" }
+            if state != nil { return "model forward state" }
+            if (input.image != nil || input.video != nil) && !target.dsparkSupportsPostMediaPrefill {
+                return "media inputs"
+            }
             if let why = target.dsparkCacheUnsupportedReason(cache) { return why }
             // Untiled NAX BM=16 LaneQMM only beats MLX QMV once verify width reaches >= 12;
             // narrower DSpark targets (e.g. blockSize=7 on MiniMax-M3.1) keep QMV to avoid 16-row
@@ -2801,7 +2805,13 @@ public struct TokenIterator: TokenIteratorProtocol {
             if blockSize >= 12 {
                 LaneQMM.installForSpeculativeOrBatchedTarget(model)
             }
-            let promptIds = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+            let rawPromptIds = promptTokenIds.isEmpty
+                ? input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+                : promptTokenIds
+            let mediaTokens = Set(originalInput.mediaTokenIds ?? [])
+            let promptIds = mediaTokens.isEmpty
+                ? rawPromptIds
+                : rawPromptIds.filter { !mediaTokens.contains($0) }
             dspark = DSparkDecoder(
                 session: session, blockSize: blockSize, stopTokenIDs: stopTokenIDs,
                 sampling: DSparkSampling(parameters: parameters),
@@ -3178,7 +3188,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             coordinator.canPersistBoundaries,
             !skipBoundary,
             promptTokenIds.count > 1,
-            !input.hasMediaContent,
+            (!input.hasMediaContent
+                || input.canCaptureHybridStripBoundary(
+                    promptTokenIds: promptTokenIds, boundary: promptTokenIds.count - 1)),
             !input.requiresPostPrepareCacheKey,
             (cacheHasStandaloneRotatingWindowState(cache)
                 || cacheRequiresPrefillCapturedDiskSeed(cache))
@@ -3229,9 +3241,13 @@ public struct TokenIterator: TokenIteratorProtocol {
         // Keep a media payload with the complete placeholder span it belongs
         // to. Stable system/history boundaries can precede that span; putting
         // the payload on the text-only head loses it from the actual media
-        // prefill. A split inside the span cannot partition opaque tower inputs.
+        // prefill. A split inside a span cannot partition opaque tower inputs.
+        // For models that declare per-item media spans (`MediaItemPrefixCacheModel`),
+        // a boundary strictly between two items partitions head and tail cleanly.
         var mediaInHead = false
         var mediaInTail = false
+        var splitHeadItems: ArraySlice<MediaItemSpan>? = nil
+        var splitTailItems: ArraySlice<MediaItemSpan>? = nil
         if input.hasMediaContent {
             guard let mediaTokenIds = input.mediaTokenIds, !mediaTokenIds.isEmpty else { return nil }
             let ids = input.text.tokenIds ?? input.text.tokens.reshaped(-1).asArray(Int.self)
@@ -3239,7 +3255,25 @@ public struct TokenIterator: TokenIteratorProtocol {
             let media = Set(mediaTokenIds)
             mediaInHead = ids[..<split].contains(where: media.contains)
             mediaInTail = ids[split...].contains(where: media.contains)
-            guard mediaInHead != mediaInTail else { return nil }
+            if mediaInHead && mediaInTail {
+                let spans = cacheSaltPlan.itemSpans
+                let absStart = inputStart ?? (promptTokenIds.count - size)
+                let absEnd = absStart + size
+                guard !spans.isEmpty,
+                      spans.allSatisfy({
+                          boundary <= $0.tokenRange.lowerBound || boundary >= $0.tokenRange.upperBound
+                      })
+                else { return nil }
+                let headItems = spans.filter {
+                    $0.tokenRange.lowerBound >= absStart && $0.tokenRange.upperBound <= boundary
+                }
+                let tailItems = spans.filter {
+                    $0.tokenRange.lowerBound >= boundary && $0.tokenRange.upperBound <= absEnd
+                }
+                guard !headItems.isEmpty, !tailItems.isEmpty else { return nil }
+                splitHeadItems = headItems[...]
+                splitTailItems = tailItems[...]
+            }
         }
 
         // The mask, when present, is per-token (`Qwen3VLProcessor` hands the
@@ -3257,35 +3291,48 @@ public struct TokenIterator: TokenIteratorProtocol {
         let flat = input.text.tokens.reshaped([-1])
         let headTokenIds = input.text.tokenIds.map { Array($0[..<split]) }
         let tailTokenIds = input.text.tokenIds.map { Array($0[split...]) }
-        let head =
-            split > 0
-            ? LMInput(
-                text: LMInput.Text(
-                    tokens: flat[..<split][.newAxis, 0...],
-                    mask: flatMask.map { slice($0[..<split]) },
-                    tokenIds: headTokenIds),
-                image: mediaInHead ? input.image : nil,
-                video: mediaInHead ? input.video : nil,
-                audio: mediaInHead ? input.audio : nil,
+        let headText = LMInput.Text(
+            tokens: flat[..<split][.newAxis, 0...],
+            mask: flatMask.map { slice($0[..<split]) },
+            tokenIds: headTokenIds)
+        let tailText = LMInput.Text(
+            tokens: flat[split...][.newAxis, 0...],
+            mask: flatMask.map { slice($0[split...]) },
+            tokenIds: tailTokenIds)
+        let head: LMInput?
+        if split > 0 {
+            if let splitHeadItems {
+                head = mediaSubsetInput(originalInput, items: splitHeadItems, text: headText)
+            } else {
+                head = LMInput(
+                    text: headText,
+                    image: mediaInHead ? input.image : nil,
+                    video: mediaInHead ? input.video : nil,
+                    audio: mediaInHead ? input.audio : nil,
+                    mediaTokenIds: input.mediaTokenIds,
+                    cacheScopeSalt: input.cacheScopeSalt,
+                    cachePromptIntent: input.cachePromptIntent,
+                    toolSchemas: input.toolSchemas,
+                    canonicalRequiredToolContext: input.canonicalRequiredToolContext)
+            }
+        } else {
+            head = nil
+        }
+        let tail: LMInput
+        if let splitTailItems {
+            tail = mediaSubsetInput(originalInput, items: splitTailItems, text: tailText)
+        } else {
+            tail = LMInput(
+                text: tailText,
+                image: mediaInTail ? input.image : nil,
+                video: mediaInTail ? input.video : nil,
+                audio: mediaInTail ? input.audio : nil,
                 mediaTokenIds: input.mediaTokenIds,
                 cacheScopeSalt: input.cacheScopeSalt,
                 cachePromptIntent: input.cachePromptIntent,
                 toolSchemas: input.toolSchemas,
                 canonicalRequiredToolContext: input.canonicalRequiredToolContext)
-            : nil
-        let tail = LMInput(
-            text: LMInput.Text(
-                tokens: flat[split...][.newAxis, 0...],
-                mask: flatMask.map { slice($0[split...]) },
-                tokenIds: tailTokenIds),
-            image: mediaInTail ? input.image : nil,
-            video: mediaInTail ? input.video : nil,
-            audio: mediaInTail ? input.audio : nil,
-            mediaTokenIds: input.mediaTokenIds,
-            cacheScopeSalt: input.cacheScopeSalt,
-            cachePromptIntent: input.cachePromptIntent,
-            toolSchemas: input.toolSchemas,
-            canonicalRequiredToolContext: input.canonicalRequiredToolContext)
+        }
         return (head, tail)
     }
 
@@ -3507,13 +3554,62 @@ public struct TokenIterator: TokenIteratorProtocol {
             // it. The split runs the head as its own prompt (`model.prepare`
             // ends its pruned chunks at the head's end), so the snapshot is
             // the state a cold prefill of exactly those tokens produces.
-            let history = poolCacheCapturesHistoryBoundaries
-                ? originalInput.cachePrefixTokenCounts.filter { !stable.contains($0) }
-                : []
+            let history: [Int]
+            if poolCacheCapturesHistoryBoundaries {
+                history = originalInput.cachePrefixTokenCounts.filter { !stable.contains($0) }
+            } else if poolCacheCapturesBoundariesInPrefill,
+                      promptTokenIds.count >= 16_384,
+                      segmentEnd - alreadyConsumed >= 12_288
+            {
+                // Long-context interior recovery checkpoints (at most 2, >= 8192 tokens apart) so
+                // 16k–128k conversations have warm mid-history restore points without burdening
+                // short prompts.
+                let interior = originalInput.cachePrefixTokenCounts
+                    .filter {
+                        !stable.contains($0)
+                            && $0 > alreadyConsumed + 4096
+                            && $0 < segmentEnd - 4096
+                    }
+                    .sorted(by: >)
+                var picked: [Int] = []
+                for rung in interior {
+                    if picked.count == 2 { break }
+                    if let prev = picked.last, prev - rung < 8192 { continue }
+                    picked.append(rung)
+                }
+                history = picked
+            } else {
+                history = []
+            }
+            var extraBoundaries: [Int] = []
+            if let preFinalUser = originalInput.cachePreFinalUserBoundary,
+               preFinalUser > alreadyConsumed,
+               preFinalUser < segmentEnd,
+               preFinalUser < promptTokenIds.count
+            {
+                let nearRows = poolCacheNearCutRows(windowSize: windowSize)
+                let nearPreFinalBudget = Swift.max(nearRows ?? 0, 2560)
+                if !poolCacheCapturesBoundariesInPrefill
+                    || nearRows == nil
+                    || segmentEnd - preFinalUser <= nearPreFinalBudget
+                    || preFinalUser >= 4096
+                {
+                    extraBoundaries.append(preFinalUser)
+                }
+            }
+            if poolCacheCapturesBoundariesInPrefill,
+               let strip = hybridStripBoundary,
+               strip > alreadyConsumed,
+               strip < segmentEnd,
+               segmentEnd - strip <= 16
+            {
+                extraBoundaries.append(strip)
+            }
             wanted = Set(stable
                 .filter { $0 > 0 && $0 <= segmentEnd && $0 < promptTokenIds.count }
                 .map { requiresDiskRestore && $0 > 1 ? $0 - 1 : $0 }
-                + history.filter { $0 > 0 && $0 <= segmentEnd && $0 < promptTokenIds.count })
+                + history.filter { $0 > 0 && $0 <= segmentEnd && $0 < promptTokenIds.count }
+                + extraBoundaries)
                 .filter { boundary in
                     boundary > alreadyConsumed && boundary < segmentEnd
                         && !(cacheCoordinator?.hasDurableDiskEntry(
@@ -3522,7 +3618,17 @@ public struct TokenIterator: TokenIteratorProtocol {
                 }.sorted()
             if poolCacheCapturesBoundariesInPrefill, let nearRows = poolCacheNearCutRows(windowSize: windowSize) {
                 let stableStores = Set(stable.map { requiresDiskRestore && $0 > 1 ? $0 - 1 : $0 })
-                let far = wanted.filter { stableStores.contains($0) && segmentEnd - $0 > nearRows }
+                // On long prompts (>= 8192 tokens), retain the single outermost system+tools seed
+                // (>= 1024 tokens) so spawned subagents and new chats never cold-prefill a large
+                // shared prefix; short prompts (< 8192) preserve the strict near-tail cut rule.
+                let longPromptOutermostStable: Int? = segmentEnd >= 8192
+                    ? wanted.filter { stableStores.contains($0) && $0 >= 1024 }.max()
+                    : nil
+                let far = wanted.filter {
+                    stableStores.contains($0)
+                        && segmentEnd - $0 > nearRows
+                        && $0 != longPromptOutermostStable
+                }
                 if !far.isEmpty {
                     poolStableBoundariesLeftUncut.formUnion(far)
                     wanted.removeAll { far.contains($0) }
@@ -4189,7 +4295,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             !originalInput.requiresPostPrepareCacheKey,
             let boundaries = Self.alignedStoreBoundaries(
                 plan: plan, promptTokenCount: promptTokenIds.count,
-                historyBoundaries: cachePrefixTokenCounts,
+                historyBoundaries: cachePrefixTokenCounts
+                    + [originalInput.cachePreFinalUserBoundary].compactMap { $0 },
                 stableBoundaries: originalInput.cacheStablePrefixTokenCounts),
             boundaries.allSatisfy({ cacheSupportsPrefixViews(cache, rows: $0.rows) })
         {
@@ -4294,6 +4401,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                             storageSnapshotTokenCount: storageSnapshotTokenCount)
                     }
                     if let seedSnapshot {
+                        stableBoundarySnapshots.removeValue(forKey: seedTokens.count)
                         store(
                             tokens: seedTokens,
                             cache: seedSnapshot,
@@ -4337,7 +4445,11 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // this boundary — this store is the only one that can, and
                     // `stripAt` routinely coincides with a `cachePrefixTokenCounts`
                     // entry.
-                    if let strippedSnapshot = hybridStripSnapshot {
+                    if let strippedSnapshot = hybridStripSnapshot
+                        ?? (poolCacheCapturesBoundariesInPrefill
+                            ? stableBoundarySnapshots.removeValue(forKey: stripAt)
+                            : nil)
+                    {
                         // The stripped boundary is where a hybrid model's
                         // next turn resumes (measured: every warm turn of
                         // LFM2.5 landed here), so it is the row to keep.
@@ -4358,12 +4470,56 @@ public struct TokenIterator: TokenIteratorProtocol {
                     hybridStripSnapshot = nil
                 }
 
+                var storedPreFinalUserBoundary: Int?
+                if let preFinal = originalInput.cachePreFinalUserBoundary,
+                   preFinal > 0, preFinal < promptTokenIds.count,
+                   preFinal != shorterPlainPrompt?.boundary,
+                   !originalInput.cacheStablePrefixTokenCounts.contains(preFinal)
+                {
+                    let preFinalTokens = Array(promptTokenIds.prefix(preFinal))
+                    if coordinator.hasDurableDiskEntry(
+                        tokens: preFinalTokens,
+                        mediaSalt: cacheSaltPlan.salt(forBoundary: preFinalTokens.count))
+                    {
+                        stableBoundarySnapshots.removeValue(forKey: preFinal)
+                        storedPreFinalUserBoundary = preFinal
+                    } else if !poolCacheCapturesBoundariesInPrefill
+                        || stableBoundarySnapshots[preFinal] != nil
+                    {
+                        let snapshot =
+                            stableBoundarySnapshots.removeValue(forKey: preFinal)
+                            ?? (usesCanonicalHybridBoundary
+                                ? nil
+                                : cacheSnapshotForBoundary(
+                                    tokens: preFinalTokens,
+                                    storageSnapshot: storageTopologySnapshot,
+                                    storageSnapshotTokenCount: storageSnapshotTokenCount,
+                                    allowDiskBackedRederive: false))
+                        if let snapshot {
+                            store(
+                                tokens: preFinalTokens,
+                                cache: snapshot,
+                                kvBits: nil,
+                                kvMode: selectivePromptBoundaryDiskKVMode(
+                                    cache: snapshot,
+                                    requested: kvMode,
+                                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
+                                isStableBoundary: false,
+                                isResumeBoundary: true,
+                                ownsSnapshot: true)
+                            storedPreFinalUserBoundary = preFinal
+                        }
+                    }
+                }
+
                 for boundary in Set(cachePrefixTokenCounts).sorted()
                 where boundary > 0 && boundary < promptTokenIds.count {
                     // Already attempted above, including an in-flight or
                     // refused publication. Do not turn failure into a second
                     // write or claim a durable hit; later lookup may miss.
-                    if boundary == shorterPlainPrompt?.boundary { continue }
+                    if boundary == shorterPlainPrompt?.boundary
+                        || boundary == storedPreFinalUserBoundary
+                    { continue }
                     let isStableBoundary = originalInput
                         .cacheStablePrefixTokenCounts.contains(boundary)
                     if usesCanonicalHybridBoundary, !isStableBoundary {
@@ -4409,13 +4565,13 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // this end, or inside the prefix this request restored). A replay here would hold the answer
                     // stream open for a whole prefix prefill, and on every later turn of the chat as well, since a
                     // boundary nobody cut never becomes durable.
-                    if isStableBoundary, poolCacheCapturesBoundariesInPrefill,
+                    if poolCacheCapturesBoundariesInPrefill,
                        stableBoundarySnapshots[storeBoundary] == nil
                     {
                         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
                             RuntimeDiagnostics.write(Data(
                                 ("[vmlx][cache/store-boundary] boundary=\(boundary) store=\(storeBoundary)"
-                                    + " stable=true not captured in prefill, left to a later prompt"
+                                    + " stable=\(isStableBoundary) not captured in prefill, left to a later prompt"
                                     + " (cut far from the end: \(poolStableBoundariesLeftUncut.contains(storeBoundary)))\n")
                                     .utf8))
                         }
@@ -4432,7 +4588,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // cannot trim, which is a whole extra prefill per boundary
                     // and runs after the answer is already visible.
                     let boundarySnapshotOrNil =
-                        stableBoundarySnapshots[storeBoundary]
+                        stableBoundarySnapshots.removeValue(forKey: storeBoundary)
                         ?? cacheSnapshotForBoundary(
                             tokens: boundaryTokens,
                             storageSnapshot: storageTopologySnapshot,

@@ -81,13 +81,19 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
             //
             { (huggingFaceTokenizer: VMLXTokenizers.Tokenizer) -> MLXLMCommon.Tokenizer in
                 struct TokenizerBridge: MLXLMCommon.GenerationPromptControllableTokenizer,
-                    MLXLMCommon.DeepseekV4ChatFamilyConfigurableTokenizer
+                    MLXLMCommon.DeepseekV4ChatFamilyConfigurableTokenizer,
+                    MLXLMCommon.BoundaryCacheIdentifiableTokenizer
                 {
                     private let upstream: any VMLXTokenizers.Tokenizer
                     // DSV4-0731 and DeepSeek-V4.1 share the BOS/EOS sniffed below but
                     // not their prompt contract. The loader sets this from the bundle's
                     // config.json; an unset bridge keeps the 0731 contract.
                     private var deepseekV4ChatFamily: MLXLMCommon.DeepseekV4ChatFamily = .deepseekV4
+
+                    var boundaryCacheIdentity: String? {
+                        guard type(of: upstream) is AnyClass else { return nil }
+                        return "\\(ObjectIdentifier(upstream as AnyObject)):\\(deepseekV4ChatFamily.rawValue)"
+                    }
 
                     init(_ upstream: any VMLXTokenizers.Tokenizer) {
                         self.upstream = upstream
@@ -917,9 +923,15 @@ public struct TokenizerLoaderMacro: ExpressionMacro {
         return
             """
             { () -> MLXLMCommon.TokenizerLoader in
-                struct MetadataTokenizer: MLXLMCommon.GenerationPromptControllableTokenizer {
+                struct MetadataTokenizer: MLXLMCommon.GenerationPromptControllableTokenizer,
+                    MLXLMCommon.BoundaryCacheIdentifiableTokenizer
+                {
                     let base: any MLXLMCommon.GenerationPromptControllableTokenizer
                     let grammarTokenVocabulary: MLXLMCommon.GrammarTokenVocabulary?
+                    var boundaryCacheIdentity: String? {
+                        (base as? any MLXLMCommon.BoundaryCacheIdentifiableTokenizer)?.boundaryCacheIdentity
+                            ?? ((type(of: base) is AnyClass) ? String(describing: ObjectIdentifier(base as AnyObject)) : nil)
+                    }
                     var incrementalByteLevelDecoder: (@Sendable (Int) -> MLXLMCommon.ByteLevelDecodingPiece)? {
                         base.incrementalByteLevelDecoder
                     }

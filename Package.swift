@@ -1029,6 +1029,7 @@ let package = Package(
                 "RotatingSharedKVCacheLifetimeTests.swift",
                 "DeepseekV41DSparkFocusedTests.swift",
                 "DeepseekV41VisionFocusedTests.swift",
+                "LongContextPrefixCacheAndVLTests.swift",
             ]
         ),
         .testTarget(

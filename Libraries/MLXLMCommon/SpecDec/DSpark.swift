@@ -52,6 +52,10 @@ public protocol DSparkSpeculativeModel: AnyObject {
     /// What one more verify row costs, in decode steps, when this model's Adaptive width is priced
     /// (`DSparkPricedWidth`); nil (the default) keeps the acceptance rule.
     var dsparkWidthCostPerRow: Double? { get }
+    /// True when this model's `prepare` consumes any image/video payload during prefill (leaving
+    /// `LMOutput.state == nil` and the auxiliary hidden tail populated) so pure-text dSpark decode
+    /// can run losslessly after media prefill. Default false.
+    var dsparkSupportsPostMediaPrefill: Bool { get }
     /// Load the head from `directory` once (later calls are no-ops). Returns false when this model
     /// cannot use a dSpark head (for example DSV4-0731).
     func attachDSparkDraft(directory: URL) throws -> Bool
@@ -65,6 +69,7 @@ extension DSparkSpeculativeModel {
     public var dsparkLadderTop: Int? { dsparkBlockSize }
     public var dsparkPinnedWidth: Int? { nil }
     public var dsparkWidthCostPerRow: Double? { nil }
+    public var dsparkSupportsPostMediaPrefill: Bool { false }
 }
 
 /// Per-request drafter state (the per-stage attention windows). Not shared between requests.

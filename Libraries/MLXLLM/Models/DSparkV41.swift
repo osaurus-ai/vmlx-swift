@@ -854,6 +854,13 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
         DSparkPricedWidth.enabledByEnvironment ? 0.18 : nil
     }
 
+    /// DeepSeek-V4.1's `prepareImages` encodes every image during prefill chunks and hands a
+    /// pure-text remainder to the final forward (producing `state == nil` and populating the
+    /// exact auxiliary hidden tail), so post-prefill dSpark decode is 100% text-only and exact.
+    public var dsparkSupportsPostMediaPrefill: Bool {
+        config.isDeepseekV41
+    }
+
     /// Load `<directory>/dspark.safetensors` once. DeepSeek-V4.1 only: a DSV4-0731 model returns
     /// false and never records a tail.
     public func attachDSparkDraft(directory: URL) throws -> Bool {

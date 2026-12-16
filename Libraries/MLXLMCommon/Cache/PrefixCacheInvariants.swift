@@ -155,6 +155,7 @@ func mediaSubsetInput(
         mediaTokenIds: input.mediaTokenIds, cacheScopeSalt: input.cacheScopeSalt,
         cachePrefixTokenCounts: input.cachePrefixTokenCounts,
         cacheStablePrefixTokenCounts: input.cacheStablePrefixTokenCounts,
+        cachePreFinalUserBoundary: input.cachePreFinalUserBoundary,
         cachePromptIntent: input.cachePromptIntent, cacheRestorePolicy: input.cacheRestorePolicy,
         toolSchemas: input.toolSchemas,
         canonicalRequiredToolContext: input.canonicalRequiredToolContext)
@@ -338,6 +339,7 @@ public func mediaCarryingSuffixInput(
         mediaTokenIds: input.mediaTokenIds, cacheScopeSalt: input.cacheScopeSalt,
         cachePrefixTokenCounts: input.cachePrefixTokenCounts,
         cacheStablePrefixTokenCounts: input.cacheStablePrefixTokenCounts,
+        cachePreFinalUserBoundary: input.cachePreFinalUserBoundary,
         cachePromptIntent: input.cachePromptIntent, cacheRestorePolicy: input.cacheRestorePolicy,
         toolSchemas: input.toolSchemas,
         canonicalRequiredToolContext: input.canonicalRequiredToolContext)
