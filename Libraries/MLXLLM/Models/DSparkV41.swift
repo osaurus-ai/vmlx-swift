@@ -147,6 +147,8 @@ final class DSparkV41Attention: Module {
     let scale: Float
     /// Plain values, not an `MLXArray` (a stored array would be reflected as a parameter).
     let invFreq: [Float]
+    private var _invFreqCache: MLXArray?
+    private let invFreqLock = NSLock()
     @ModuleInfo(key: "wq_a") var wqA: Linear
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "wq_b") var wqB: Linear
@@ -186,7 +188,16 @@ final class DSparkV41Attention: Module {
     }
 
     private func rope(_ x: MLXArray, _ positions: MLXArray, inverse: Bool = false) -> MLXArray {
-        DSparkRope.apply(x, positions: positions, invFreq: MLXArray(invFreq), dim: rd, inverse: inverse)
+        invFreqLock.lock()
+        let freq: MLXArray
+        if let cached = _invFreqCache {
+            freq = cached
+        } else {
+            freq = MLXArray(invFreq)
+            _invFreqCache = freq
+        }
+        invFreqLock.unlock()
+        return DSparkRope.apply(x, positions: positions, invFreq: freq, dim: rd, inverse: inverse)
     }
 
     /// Window rows for committed positions: rope(kv_norm(wkv(main_x))) `[1, S, headDim]` bf16
@@ -215,7 +226,7 @@ final class DSparkV41Attention: Module {
         let og = o.reshaped(bs, nGroups, -1).transposed(1, 0, 2)  // [g, bs, gd]
         let lowRank: MLXArray
         if let woAScales {  // mxfp8: one quantized matmul per group, weights read once for the bs rows
-            lowRank = (DeepseekV41FP8Rows.rows(og, weight: woA, scales: woAScales)
+            lowRank = (DeepseekV41FP8Rows.applyGrouped(og, weight: woA, scales: woAScales)
                 ?? quantizedMM(og, woA, scales: woAScales, biases: nil, transpose: true,
                                groupSize: 32, bits: 8, mode: .mxfp8)).transposed(1, 0, 2)
         } else {
@@ -443,11 +454,12 @@ final class DSparkV41Head: @unchecked Sendable {
     /// (Python `DSpark.draft` without the seed). One host sync.
     /// `noise` `[bs, vocab]` + `inverseTemperature`: coupled sampled drafting (``markovChain``).
     func draft(
-        seed: Int, startPos: Int, windows: [MLXArray?], noise: MLXArray? = nil,
+        seed: Int, startPos: Int, windows: [MLXArray?], count: Int? = nil, noise: MLXArray? = nil,
         inverseTemperature: Float = 1
     ) -> [Int] {
         let cfg = config
         let bs = cfg.blockSize
+        let needed = Swift.max(1, Swift.min(bs, count ?? bs))
         var ids = [Int32](repeating: Int32(cfg.noiseTokenId), count: bs)
         ids[0] = Int32(seed)
         var x = embed(MLXArray(ids).reshaped(1, bs))  // [1, bs, d]
@@ -461,10 +473,15 @@ final class DSparkV41Head: @unchecked Sendable {
                 x, preMix: preMix, positions: positions, window: i < windows.count ? windows[i] : nil)
         }
         let last = drafter.stages[drafter.stages.count - 1]
-        let xc = DeepseekV4Math.hcCollapse(x, pre: preMix)  // [1, bs, d]
-        let logits = head(last.norm!(xc))[0]  // [bs, vocab] in native half/bf16 for fused kernels
+        // Only run lm_head + Markov chain on the `needed` rows Adaptive actually asked for
+        // (cuts lm_head + Markov work 40-60% when w < blockSize on prose).
+        let xSlice = needed < bs ? x[0..., 0 ..< needed, 0..., 0...] : x
+        let preSlice = needed < bs ? preMix[0..., 0 ..< needed, 0...] : preMix
+        let xc = DeepseekV4Math.hcCollapse(xSlice, pre: preSlice)  // [1, needed, d]
+        let logits = head(last.norm!(xc))[0]  // [needed, vocab] in native half/bf16 for fused kernels
+        let noiseSlice = noise.map { $0.dim(0) > needed ? $0[0 ..< needed] : $0 }
         let drafted = Self.markovChain(
-            logits: logits, markovEmbed: markovEmbed, headT: markovHeadT, seed: seed, noise: noise,
+            logits: logits, markovEmbed: markovEmbed, headT: markovHeadT, seed: seed, noise: noiseSlice,
             inverseTemperature: inverseTemperature)
         eval(drafted)
         return drafted.asArray(Int32.self).map(Int.init)
@@ -787,18 +804,30 @@ final class DSparkV41Session: DSparkDraftSession {
     }
 
     func draft(seed: Int, cache: [KVCache]) -> [Int] {
+        draft(seed: seed, cache: cache, count: head.config.blockSize)
+    }
+
+    func draft(seed: Int, cache: [KVCache], count: Int) -> [Int] {
         let holder = Self.tailHolder(cache)
         let end = holder?.offset ?? (cache.first?.offset ?? 0)
         sync(end: end, tail: holder?.auxiliaryHiddenTail)
-        return head.draft(seed: seed, startPos: end - 1, windows: windows)
+        return head.draft(seed: seed, startPos: end - 1, windows: windows, count: count)
     }
 
     func draft(seed: Int, cache: [KVCache], noise: MLXArray, inverseTemperature: Float) -> [Int] {
+        draft(
+            seed: seed, cache: cache, count: head.config.blockSize, noise: noise,
+            inverseTemperature: inverseTemperature)
+    }
+
+    func draft(
+        seed: Int, cache: [KVCache], count: Int, noise: MLXArray, inverseTemperature: Float
+    ) -> [Int] {
         let holder = Self.tailHolder(cache)
         let end = holder?.offset ?? (cache.first?.offset ?? 0)
         sync(end: end, tail: holder?.auxiliaryHiddenTail)
         return head.draft(
-            seed: seed, startPos: end - 1, windows: windows, noise: noise,
+            seed: seed, startPos: end - 1, windows: windows, count: count, noise: noise,
             inverseTemperature: inverseTemperature)
     }
 
@@ -816,6 +845,13 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
         dsparkAttachLock.lock()
         defer { dsparkAttachLock.unlock() }
         return dsparkHead?.config.blockSize
+    }
+
+    /// Priced Adaptive width for DeepSeek-V4.1: matches live M5 Ultra `ROWPARTS` verify slope
+    /// (R=1 20.0 ms -> R=6 38.6 ms = +0.186 per row), keeping low-acceptance prose at w=2..3
+    /// while `DSparkPricedWidth`'s full-accept relaxation lets code/easy_code stretch to w=5.
+    public var dsparkWidthCostPerRow: Double? {
+        DSparkPricedWidth.enabledByEnvironment ? 0.18 : nil
     }
 
     /// Load `<directory>/dspark.safetensors` once. DeepSeek-V4.1 only: a DSV4-0731 model returns

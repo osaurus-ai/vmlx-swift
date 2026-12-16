@@ -178,6 +178,13 @@ public struct DSparkPricedWidth: Sendable, Equatable {
             let hit = j < k ? 1.0 : 0.0
             acceptance[j] += alpha * (hit - acceptance[j])
         }
+        // Full accept at width < ladderTop means the next position was never observed; gently
+        // relax its stale estimate back toward the observed streak so width can ramp back up
+        // when transitioning from low-acceptance reasoning into high-acceptance code/prose.
+        if k == drafts, drafts < ladderTop {
+            let target = Swift.max(0.7, acceptance[drafts - 1])
+            acceptance[drafts] += alpha * (target - acceptance[drafts])
+        }
     }
 
     /// The next round's drafts.

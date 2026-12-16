@@ -413,23 +413,42 @@ final class EngramTable: @unchecked Sendable {
         return (rowBytes, scaleBytes)
     }
 
-    /// Dedup `ids` (first-occurrence order) -> (unique ids, inverse index per id).
+    /// Dedup `ids` sorted in ascending row order -> (unique sorted ids, inverse index per id).
+    /// Ascending row order gives elevator-sorted `pread()` offsets across the engram shard and
+    /// coalesces 4-byte E8M0 scale reads into shared 16 KB OS pages (bit-identical after `dequant[inv]`).
     static func dedup(_ ids: [Int64]) -> (uniq: [Int64], inv: [Int32]) {
+        guard !ids.isEmpty else { return ([], []) }
         var uniqIndex = [Int64: Int32](minimumCapacity: ids.count)
-        var uniq: [Int64] = []
-        uniq.reserveCapacity(ids.count)
-        var inv = [Int32](repeating: 0, count: ids.count)
+        var rawUniq: [Int64] = []
+        rawUniq.reserveCapacity(ids.count)
+        var rawInv = [Int32](repeating: 0, count: ids.count)
         for (i, id) in ids.enumerated() {
             if let u = uniqIndex[id] {
-                inv[i] = u
+                rawInv[i] = u
             } else {
-                let u = Int32(uniq.count)
+                let u = Int32(rawUniq.count)
                 uniqIndex[id] = u
-                uniq.append(id)
-                inv[i] = u
+                rawUniq.append(id)
+                rawInv[i] = u
             }
         }
-        return (uniq, inv)
+        let uCount = rawUniq.count
+        if uCount <= 16 {
+            return (rawUniq, rawInv)
+        }
+        var order = Array(0 ..< uCount)
+        order.sort { rawUniq[$0] < rawUniq[$1] }
+        var sortedUniq = [Int64](repeating: 0, count: uCount)
+        var oldToNew = [Int32](repeating: 0, count: uCount)
+        for (newIdx, oldIdx) in order.enumerated() {
+            sortedUniq[newIdx] = rawUniq[oldIdx]
+            oldToNew[oldIdx] = Int32(newIdx)
+        }
+        var inv = [Int32](repeating: 0, count: ids.count)
+        for i in 0 ..< ids.count {
+            inv[i] = oldToNew[Int(rawInv[i])]
+        }
+        return (sortedUniq, inv)
     }
 
     /// Host-side result of one lookup, ready to become an MLX tensor on the forward thread.
@@ -820,7 +839,7 @@ final class EngramRuntime: @unchecked Sendable {
             if background {
                 group.enter()
                 chained.append((table, layerIds, group, box))
-            } else if j == 0 {
+            } else if j == 0 && L < 64 {
                 box.raw = table.readLookup(layerIds)
             } else {
                 Self.prefetchQueue.async(group: group) { box.raw = table.readLookup(layerIds) }

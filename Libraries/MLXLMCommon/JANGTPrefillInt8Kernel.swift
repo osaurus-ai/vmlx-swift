@@ -166,7 +166,7 @@ enum JANGTPrefillInt8Kernel {
                 "{ uint s0 = (\(ex0)) & \(mask)u; uint s1 = (\(ex1)) & \(mask)u;"
                     + " half2 v0 = fma(as_type<half2>(((s0 * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u), hq_sc, hq_bs);"
                     + " half2 v1 = fma(as_type<half2>(((s1 * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u), hq_sc, hq_bs);"
-                    + " d4[\(j)] = char4(rint(v0.x), rint(v0.y), rint(v1.x), rint(v1.y)); }")
+                    + " d4[\(j)] = char4(char2(rint(v0)), char2(rint(v1))); }")
         }
         return """
             static inline void jt_dec16_i8(const device uint32_t* r, uint b, threadgroup int8_t* d) {
@@ -198,10 +198,14 @@ enum JANGTPrefillInt8Kernel {
         let rowScaleExpr = hasSrcRows ? "xscale[src_rows[y_row + row]]" : "xscale[y_row + row]"
 
         // TG SRAM layout:
-        //   fused (`gate+up`, `hasSrcRows == true`): `smem[16384]` holds `Xsh(5120) | Wg(5120) | Wu(5120)` = 15,360 B
-        //     during K-loop; if `rotateH32`, aliased to `float h32[4][32][32]` (16,384 B) in epilogue.
-        //   single (`down`, `hasSrcRows == false`): direct device `tA`, only `Wg[5120]` (`5 KB`!),
-        //     aliased to `tg_oc + tg_h` (<= 2.1 KB) during `downOutliers` epilogue.
+        //   fused (`gate+up`, `BM=64, BN=64, BK=64`, 8 SGs = 256 threads): `smem[16384]` holds
+        //     `Xsh(5120) | Wg(5120) | Wu(5120)` = 15,360 B during K-loop; SGs 0..3 compute Gate (`acc`)
+        //     while SGs 4..7 compute Up (`acc`), halving register pressure and per-thread trellis decode!
+        //     In epilogue `smem` aliases `float G_ep[64 * 64]` (16,384 B) for Gate->Up handoff (and
+        //     cooperative 8-SG H32 butterfly).
+        //   single (`down`, `BM=64, BN=64, BK=64`, 4 SGs = 128 threads): direct device `tA`, only `Wg[5120]`
+        //     (`5 KB` TG SRAM for max occupancy!), aliased to `tg_oc + tg_h` during `downOutliers` epilogue.
+        let bn = 64
         let smemDecl: String
         if fused {
             smemDecl = """
@@ -225,19 +229,15 @@ enum JANGTPrefillInt8Kernel {
         if hasSrcRows {
             tAType = "tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>"
             xPrep = """
-                // Cache 2 source row pointers per thread for 16-byte `ulong2` cooperative Xsh load (0 src_rows loads in K-loop).
-                const uint i0 = ltid, i1 = ltid + 128u;
-                const int r0 = int(i0 >> 2u), r1 = int(i1 >> 2u);
-                const uint c0 = (i0 & 3u) << 4u, c1 = (i1 & 3u) << 4u;
-                const bool v0 = r0 < tgp_bm, v1 = r1 < tgp_bm;
+                // 256 threads -> 1 `ulong2` (16 B) per thread for cooperative 64x64 Xsh load (0 src_rows loads in K-loop).
+                const int r0 = int(ltid >> 2u);
+                const uint c0 = (ltid & 3u) << 4u;
+                const bool v0 = r0 < tgp_bm;
                 const device int8_t* xp0 = v0 ? (x + (size_t)src_rows[y_row + r0] * K + c0) : x;
-                const device int8_t* xp1 = v1 ? (x + (size_t)src_rows[y_row + r1] * K + c1) : x;
                 threadgroup ulong2* xd0 = reinterpret_cast<threadgroup ulong2*>(Xsh + r0 * PAD + c0);
-                threadgroup ulong2* xd1 = reinterpret_cast<threadgroup ulong2*>(Xsh + r1 * PAD + c1);
                 """
             xLoadInLoop = """
                   *xd0 = v0 ? *reinterpret_cast<const device ulong2*>(xp0 + k0) : ulong2(0ul);
-                  *xd1 = v1 ? *reinterpret_cast<const device ulong2*>(xp1 + k0) : ulong2(0ul);
                 """
             tADecl = """
                 tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(Xsh + tm * PAD, dextents<int32_t, 2>(PAD, 32));
@@ -258,29 +258,35 @@ enum JANGTPrefillInt8Kernel {
         }
 
         let gateOutlSetup: String
-        let gateOutlAdd: String
+        let gateOutlAddGate: String
+        let gateOutlAddUp: String
         if fused && gateOutliers > 0 {
             gateOutlSetup = """
                 threadgroup float tg_xo[64 * \(gateOutliers)];
-                for (int q = int(ltid); q < tgp_bm * \(gateOutliers); q += 128) {
+                for (int q = int(ltid); q < tgp_bm * \(gateOutliers); q += 256) {
                   const int rr = q / \(gateOutliers);
                   const int oj = q % \(gateOutliers);
                   tg_xo[q] = xo[(size_t)src_rows[y_row + rr] * \(gateOutliers)u + uint(oj)];
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 """
-            gateOutlAdd = """
-                  const size_t wb = ((size_t)index * N + (y_col + col)) * \(gateOutliers)u;
-                  #pragma clang loop unroll(full)
-                  for (int oj = 0; oj < \(gateOutliers); ++oj) {
-                    const float xov = tg_xo[row * \(gateOutliers) + oj];
-                    gv = fma(xov, float(wog[wb + oj]), gv);
-                    uv = fma(xov, float(wou[wb + oj]), uv);
-                  }
+            gateOutlAddGate = """
+                      const size_t wb = ((size_t)index * N + (y_col + col)) * \(gateOutliers)u;
+                      #pragma clang loop unroll(full)
+                      for (int oj = 0; oj < \(gateOutliers); ++oj) {
+                        gv = fma(tg_xo[row * \(gateOutliers) + oj], float(wog[wb + oj]), gv);
+                      }
+                """
+            gateOutlAddUp = """
+                      const size_t wb = ((size_t)index * N + (y_col + col)) * \(gateOutliers)u;
+                      #pragma clang loop unroll(full)
+                      for (int oj = 0; oj < \(gateOutliers); ++oj) {
+                        uv = fma(tg_xo[row * \(gateOutliers) + oj], float(wou[wb + oj]), uv);
+                      }
                 """
         } else {
             gateOutlSetup = ""
-            gateOutlAdd = ""
+            gateOutlAddGate = ""
+            gateOutlAddUp = ""
         }
 
         let downOutlSetup: String
@@ -316,42 +322,55 @@ enum JANGTPrefillInt8Kernel {
 
         let epilogue: String
         if fused && rotateH32 {
-            // Inline H32 butterfly across each simdgroup's 32-column block (zero separate H32 launch!).
+            // 8-SG Split Gate/Up epilogue + cooperative 8-SG H32 butterfly (zero separate H32 launch!).
             epilogue = """
                 \(gateOutlSetup)
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                threadgroup float* my_H = reinterpret_cast<threadgroup float*>(smem) + sgi * 1024u;
-                if (sg_active) {
-                  const float lim_v = lim[0];
+                threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
+                if (!is_up && sg_active) {
                   #pragma clang loop unroll(full)
-                  for (uint16_t i = 0; i < accG.get_capacity(); ++i) {
-                    auto idx2 = accG.get_multidimensional_index(i);
-                    const int lc = int(idx2[0]);
-                    const int lr = int(idx2[1]);
-                    const int col = int(tn) + lc;
-                    const int row = int(tm) + lr;
-                    float act_v = 0.0f;
+                  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    auto idx2 = acc.get_multidimensional_index(i);
+                    const int col = int(tn) + int(idx2[0]);
+                    const int row = int(tm) + int(idx2[1]);
                     if (row < tgp_bm && col < tgp_bn) {
                       const float xsc = \(rowScaleExpr) * \(weightInvScale)f;
-                      float gv = float(accG[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
-                      float uv = float(accU[i]) * (xsc * su[(size_t)index * N + (y_col + col)]);
-                      \(gateOutlAdd)
-                      act_v = jt_act(gv, uv, lim_v);
+                      float gv = float(acc[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
+                      \(gateOutlAddGate)
+                      G_ep[row * 64 + col] = gv;
                     }
-                    my_H[lr * 32 + lc] = act_v;
                   }
-                  simdgroup_barrier(mem_flags::mem_threadgroup);
-                  const int gcol = y_col + int(tn) + int(lane);
-                  const int r_end = min(32, tgp_bm - int(tm));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_up && sg_active) {
+                  const float lim_v = lim[0];
+                  #pragma clang loop unroll(full)
+                  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    auto idx2 = acc.get_multidimensional_index(i);
+                    const int col = int(tn) + int(idx2[0]);
+                    const int row = int(tm) + int(idx2[1]);
+                    if (row < tgp_bm && col < tgp_bn) {
+                      const float xsc = \(rowScaleExpr) * \(weightInvScale)f;
+                      const float gv = G_ep[row * 64 + col];
+                      float uv = float(acc[i]) * (xsc * su[(size_t)index * N + (y_col + col)]);
+                      \(gateOutlAddUp)
+                      G_ep[row * 64 + col] = jt_act(gv, uv, lim_v);
+                    }
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                  const uint col_half = sgi & 1u;
+                  const int gcol = y_col + int(col_half * 32u + lane);
                   if (gcol < N) {
-                    for (int lr = 0; lr < r_end; ++lr) {
-                      float v = my_H[lr * 32 + int(lane)];
+                    for (int r = int(sgi >> 1u); r < tgp_bm; r += 4) {
+                      float v = G_ep[r * 64 + int(col_half * 32u + lane)];
                       #pragma clang loop unroll(full)
                       for (ushort st = 1; st < 32; st <<= 1) {
                         float o = simd_shuffle_xor(v, st);
                         v = (lane & st) ? (o - v) : (v + o);
                       }
-                      y[(size_t)(y_row + int(tm) + lr) * N + gcol] = \(outType)(v * 0.17677669529663687f);
+                      y[(size_t)(y_row + r) * N + gcol] = \(outType)(v * 0.17677669529663687f);
                     }
                   }
                 }
@@ -359,18 +378,35 @@ enum JANGTPrefillInt8Kernel {
         } else if fused {
             epilogue = """
                 \(gateOutlSetup)
-                if (sg_active) {
-                  const float lim_v = lim[0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
+                if (!is_up && sg_active) {
                   #pragma clang loop unroll(full)
-                  for (uint16_t i = 0; i < accG.get_capacity(); ++i) {
-                    auto idx2 = accG.get_multidimensional_index(i);
+                  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    auto idx2 = acc.get_multidimensional_index(i);
                     const int col = int(tn) + int(idx2[0]);
                     const int row = int(tm) + int(idx2[1]);
                     if (row < tgp_bm && col < tgp_bn) {
                       const float xsc = \(rowScaleExpr) * \(weightInvScale)f;
-                      float gv = float(accG[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
-                      float uv = float(accU[i]) * (xsc * su[(size_t)index * N + (y_col + col)]);
-                      \(gateOutlAdd)
+                      float gv = float(acc[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
+                      \(gateOutlAddGate)
+                      G_ep[row * 64 + col] = gv;
+                    }
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_up && sg_active) {
+                  const float lim_v = lim[0];
+                  #pragma clang loop unroll(full)
+                  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    auto idx2 = acc.get_multidimensional_index(i);
+                    const int col = int(tn) + int(idx2[0]);
+                    const int row = int(tm) + int(idx2[1]);
+                    if (row < tgp_bm && col < tgp_bn) {
+                      const float xsc = \(rowScaleExpr) * \(weightInvScale)f;
+                      const float gv = G_ep[row * 64 + col];
+                      float uv = float(acc[i]) * (xsc * su[(size_t)index * N + (y_col + col)]);
+                      \(gateOutlAddUp)
                       y[(size_t)(y_row + row) * N + (y_col + col)] = \(outType)(jt_act(gv, uv, lim_v));
                     }
                   }
@@ -381,13 +417,13 @@ enum JANGTPrefillInt8Kernel {
                 \(downOutlSetup)
                 if (sg_active) {
                   #pragma clang loop unroll(full)
-                  for (uint16_t i = 0; i < accG.get_capacity(); ++i) {
-                    auto idx2 = accG.get_multidimensional_index(i);
+                  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    auto idx2 = acc.get_multidimensional_index(i);
                     const int col = int(tn) + int(idx2[0]);
                     const int row = int(tm) + int(idx2[1]);
                     if (row < tgp_bm && col < tgp_bn) {
                       const float xsc = \(rowScaleExpr) * \(weightInvScale)f;
-                      float val = float(accG[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
+                      float val = float(acc[i]) * (xsc * sg[(size_t)index * N + (y_col + col)]);
                       \(downOutlAdd)
                       y[(size_t)(y_row + row) * N + (y_col + col)] = \(outType)(val);
                     }
@@ -396,8 +432,43 @@ enum JANGTPrefillInt8Kernel {
                 """
         }
 
+        let decodeSetup: String
+        let sgMapping: String
+        let tWExpr: String
+        if fused {
+            decodeSetup = """
+                const bool is_up = (sgi >= 4u);
+                const uint sub_tid = ltid & 127u;
+                const uint bi = sub_tid >> 1u;
+                const uint hf = sub_tid & 1u;
+                const bool w_ok = int(bi) < tgp_bn;
+                const device uint32_t* rw = w_ok ? ((is_up ? wu : wg) + ((size_t)index * N + (y_col + bi)) * \(words)u) : wg;
+                threadgroup int8_t* W_dst = (is_up ? Wu : Wg) + bi * PAD + hf * 32u;
+                """
+            sgMapping = """
+                const uint sub_sgi = sgi & 3u;
+                const uint tm = (sub_sgi / 2u) * 32u;
+                const uint tn = (sub_sgi % 2u) * 32u;
+                """
+            tWExpr = "(is_up ? Wu : Wg) + tn * PAD"
+        } else {
+            decodeSetup = """
+                const uint bi = ltid >> 1u;
+                const uint hf = ltid & 1u;
+                const bool w_ok = int(bi) < tgp_bn;
+                const device uint32_t* rw = w_ok ? (wg + ((size_t)index * N + (y_col + bi)) * \(words)u) : wg;
+                threadgroup int8_t* W_dst = Wg + bi * PAD + hf * 32u;
+                """
+            sgMapping = """
+                const uint tm = (sgi / 2u) * 32u;
+                const uint tn = (sgi % 2u) * 32u;
+                """
+            tWExpr = "Wg + tn * PAD"
+        }
+
+        let tgThreads = fused ? 256 : 128
         return """
-            constexpr int BM = 64, BN = 64, BK = 64, PAD = 80;
+            constexpr int BM = 64, BN = \(bn), BK = 64, PAD = 80;
             const int M = meta[0], N = meta[1], K = meta[2], EXPERTS = meta[3], SEGMENTS = meta[4];
             const uint3 tid = threadgroup_position_in_grid;
             const uint sgi = simdgroup_index_in_threadgroup;
@@ -418,62 +489,40 @@ enum JANGTPrefillInt8Kernel {
             const uint index = indices[y_row];
 
             if (index >= uint(EXPERTS)) {
-              for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 128) {
+              for (int q = int(ltid); q < tgp_bm * tgp_bn; q += \(tgThreads)) {
                 y[(size_t)(y_row + q / tgp_bn) * N + (y_col + q % tgp_bn)] = \(outType)(as_type<float>(0x7fc00000u));
               }
               return;
             }
 
             \(smemDecl)
-
-            const uint bi = ltid >> 1u;
-            const uint hf = ltid & 1u;
-            const bool w_ok = int(bi) < tgp_bn;
-            const device uint32_t* rg = w_ok ? (wg + ((size_t)index * N + (y_col + bi)) * \(words)u) : wg;
-            const device uint32_t* ru = (w_ok && \(fused ? "true" : "false")) ? (wu + ((size_t)index * N + (y_col + bi)) * \(words)u) : wu;
-
-            const uint tm = (sgi / 2u) * 32u;
-            const uint tn = (sgi % 2u) * 32u;
+            \(decodeSetup)
+            \(sgMapping)
             const bool sg_active = (int(tm) < tgp_bm) && (int(tn) < tgp_bn);
             \(xPrep)
 
             constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
             matmul2d<desc, execution_simdgroup> op;
             \(tADecl)
-            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tG(Wg + tn * PAD, dextents<int32_t, 2>(PAD, 32));
-            auto accG = op.template get_destination_cooperative_tensor<\(tAType), decltype(tG), int32_t>();
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tW(\(tWExpr), dextents<int32_t, 2>(PAD, 32));
+            auto acc = op.template get_destination_cooperative_tensor<\(tAType), decltype(tW), int32_t>();
             #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < accG.get_capacity(); ++i) accG[i] = 0;
-            \(fused ? """
-            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tU(Wu + tn * PAD, dextents<int32_t, 2>(PAD, 32));
-            auto accU = op.template get_destination_cooperative_tensor<\(tAType), decltype(tU), int32_t>();
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < accU.get_capacity(); ++i) accU[i] = 0;
-            """ : "")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
 
             uint bp = hf * \(2 * pl16)u;
             for (int k0 = 0; k0 < K; k0 += BK) {
               \(xLoadInLoop)
               if (w_ok) {
-                jt_dec16_i8(rg, bp, Wg + bi * PAD + hf * 32u);
-                jt_dec16_i8(rg, bp + \(pl16)u, Wg + bi * PAD + hf * 32u + 16u);
-                \(fused ? """
-                jt_dec16_i8(ru, bp, Wu + bi * PAD + hf * 32u);
-                jt_dec16_i8(ru, bp + \(pl16)u, Wu + bi * PAD + hf * 32u + 16u);
-                """ : "")
+                jt_dec16_i8(rw, bp, W_dst);
+                jt_dec16_i8(rw, bp + \(pl16)u, W_dst + 16u);
               } else {
-                threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(Wg + bi * PAD + hf * 32u);
-                wg8[0] = 0ul; wg8[1] = 0ul; wg8[2] = 0ul; wg8[3] = 0ul;
-                \(fused ? """
-                threadgroup ulong* wu8 = reinterpret_cast<threadgroup ulong*>(Wu + bi * PAD + hf * 32u);
-                wu8[0] = 0ul; wu8[1] = 0ul; wu8[2] = 0ul; wu8[3] = 0ul;
-                """ : "")
+                threadgroup ulong* w8 = reinterpret_cast<threadgroup ulong*>(W_dst);
+                w8[0] = 0ul; w8[1] = 0ul; w8[2] = 0ul; w8[3] = 0ul;
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
               if (sg_active) {
                 \(tAInLoop)
-                op.run(tA, tG, accG);
-                \(fused ? "op.run(tA, tU, accU);" : "")
+                op.run(tA, tW, acc);
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
               bp += \(4 * pl16)u;
@@ -489,7 +538,7 @@ enum JANGTPrefillInt8Kernel {
     ) -> MLXFast.MLXFastKernel {
         let outType = JANGTKernels.metalType(outDType)
         let act = fused ? activation : .silu
-        let name = "vmlx_jt_pf_i8_v2_K\(JANGTKernels.kname(k))_w\(words)_\(outType)_f\(fused ? 1 : 0)_sr\(hasSrcRows ? 1 : 0)_go\(gateOutliers)_do\(downOutliers)_r\(rotateH32 ? 1 : 0)\(act.nameTag)"
+        let name = "vmlx_jt_pf_i8_v3_K\(JANGTKernels.kname(k))_w\(words)_\(outType)_f\(fused ? 1 : 0)_sr\(hasSrcRows ? 1 : 0)_go\(gateOutliers)_do\(downOutliers)_r\(rotateH32 ? 1 : 0)\(act.nameTag)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -554,8 +603,8 @@ enum JANGTPrefillInt8Kernel {
         }
         return k(
             inputs,
-            grid: (((n + 63) / 64) * 128, (m + 63) / 64 + plan.segments, 1),
-            threadGroup: (128, 1, 1),
+            grid: (((n + 63) / 64) * 256, (m + 63) / 64 + plan.segments, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [outputDType])[0]
     }

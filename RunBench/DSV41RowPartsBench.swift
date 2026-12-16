@@ -76,6 +76,8 @@ func runDSV41RowParts(modelPath: String) async throws {
         let ids = MLXArray((0 ..< rows).map { Int32(100 + 37 * $0) }).reshaped(1, rows)
         // A restore hands the checkpoint's arrays back to the cache, so each repetition takes a fresh one.
         guard var checkpoint = SpeculativeCacheListCheckpoint(cache) else { break }
+        let savedProfile = DeepseekV41PrefillProfile.active
+        DeepseekV41PrefillProfile.active = false
         report("forward", rows, median {
             let capturing = session?.beginVerifyCapture(cache: cache) ?? false
             eval(model(LMInput.Text(tokens: ids), cache: cache, state: nil).logits)
@@ -83,11 +85,73 @@ func runDSV41RowParts(modelPath: String) async throws {
             checkpoint.restore()
             checkpoint = SpeculativeCacheListCheckpoint(cache)!
         })
+        // Forward-only (excluding checkpoint capture/restore and verify capture):
+        do {
+            for _ in 0 ..< 2 {
+                eval(model(LMInput.Text(tokens: ids), cache: cache, state: nil).logits)
+                checkpoint.restore()
+                checkpoint = SpeculativeCacheListCheckpoint(cache)!
+            }
+            var times: [Double] = []
+            for _ in 0 ..< reps {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                eval(model(LMInput.Text(tokens: ids), cache: cache, state: nil).logits)
+                times.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                checkpoint.restore()
+                checkpoint = SpeculativeCacheListCheckpoint(cache)!
+            }
+            report("forward_pure", rows, times.sorted()[times.count / 2])
+        }
+        if savedProfile {
+            DeepseekV41PrefillProfile.active = true
+            DeepseekV41PrefillProfile.reset()
+            let capturing = session?.beginVerifyCapture(cache: cache) ?? false
+            eval(model(LMInput.Text(tokens: ids), cache: cache, state: nil).logits)
+            if capturing { session?.endVerifyCapture(cache: cache) }
+            checkpoint.restore()
+            checkpoint = SpeculativeCacheListCheckpoint(cache)!
+            DeepseekV41PrefillProfile.active = false
+            var byPart: [String: Double] = [:]
+            for (k, v) in DeepseekV41PrefillProfile.seconds {
+                let p = k.split(separator: "/").last.map(String.init) ?? k
+                byPart[p, default: 0] += v * 1000.0
+            }
+            let total = byPart.values.reduce(0, +)
+            print(String(format: "[ROWPARTS_PROF] rows=%d sum_ms=%.2f", rows, total))
+            for (p, ms) in byPart.sorted(by: { $0.value > $1.value }) {
+                print(String(format: "[ROWPARTS_PROF]   rows=%d %-18@ %.2f ms (%.1f%%)", rows, p as NSString, ms, 100 * ms / max(total, 1e-6)))
+            }
+        }
+        DeepseekV41PrefillProfile.active = savedProfile
         for name in ["wq_a", "wq_b", "wkv", "wo_b"] {
             let mods = (0 ..< layers).compactMap { modules["model.layers.\($0).self_attn.\(name)"] as? UnaryLayer }
             guard let first = mods.first as? Module, let k = inputs(of: first) else { continue }
             let x = MLXRandom.normal([1, rows, k]).asType(.bfloat16)
             report(name, rows, median { eval(mods.map { $0(x) }) })
+        }
+        let woAs = (0 ..< layers).compactMap { modules["model.layers.\($0).self_attn.wo_a"] as? QuantizedLinear }
+        if let first = woAs.first {
+            let k = first.scales.dim(-1) * first.groupSize
+            let oGroups = 64
+            let oLora = first.weight.dim(0) / oGroups
+            let x = MLXRandom.normal([oGroups, 1, rows, k]).asType(.bfloat16)
+            let prepped = woAs.map { q in
+                (
+                    q.weight.reshaped(oGroups, oLora, -1).expandedDimensions(axis: 1),
+                    q.scales.reshaped(oGroups, oLora, -1).expandedDimensions(axis: 1),
+                    q.biases?.reshaped(oGroups, oLora, -1).expandedDimensions(axis: 1),
+                    q.groupSize, q.bits, q.mode
+                )
+            }
+            report("wo_a", rows, median {
+                eval(prepped.map { w, s, b, gs, bits, mode in
+                    MLX.quantizedMM(x, w, scales: s, biases: b, transpose: true, groupSize: gs, bits: bits, mode: mode)
+                })
+            })
+        }
+        if let head = modules["lm_head"] as? UnaryLayer, let first = modules["lm_head"], let k = inputs(of: first) {
+            let x = MLXRandom.normal([1, rows, k]).asType(.bfloat16)
+            report("lm_head", rows, median { eval(head(x)) })
         }
         let shared = (0 ..< layers).compactMap { modules["model.layers.\($0).mlp.shared_experts"] as? UnaryLayer }
         if let first = modules["model.layers.0.mlp.shared_experts.gate_proj"], let k = inputs(of: first) {

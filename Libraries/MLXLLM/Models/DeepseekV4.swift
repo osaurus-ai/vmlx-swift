@@ -301,13 +301,31 @@ class DeepseekV4Attention: Module {
         }
     }
 
+    func computeQResidual(_ x: MLXArray) -> MLXArray {
+        qNorm(DeepseekV41FP8Rows.apply(wqA, x))
+    }
+
+    func computeKV(_ x: MLXArray, startOffset: Int) -> MLXArray {
+        let (cosT, sinT) = rope.cosSin(offset: startOffset, length: x.dim(1))
+        return kvMath(x, cosT: cosT, sinT: sinT)
+    }
+
+    func applyWoB(_ oA: MLXArray) -> MLXArray {
+        let out = DeepseekV41FP8Rows.apply(woB, oA)
+        DeepseekV41PrefillProfile.mark("o_proj", [out])
+        return out
+    }
+
     /// Python `_decode_pre_region` math: 3 projections + norms + partial
     /// RoPE + KV QAT kernel. Traced into the compiled pre region at decode;
     /// called raw at prefill. `cosT`/`sinT` arrive as arrays so per-token
     /// position changes never retrace.
     private func preMath(
-        _ x: MLXArray, cosT: MLXArray, sinT: MLXArray
-    ) -> (qResidual: MLXArray, q: MLXArray, kv: MLXArray) {
+        _ x: MLXArray, cosT: MLXArray, sinT: MLXArray,
+        keepQSHD: Bool = false,
+        precomputedQResidual: MLXArray? = nil,
+        precomputedKV: MLXArray? = nil
+    ) -> (qResidual: MLXArray, q: MLXArray, kv: MLXArray, qIsSHD: Bool) {
         let B = x.dim(0)
         let L = x.dim(1)
 
@@ -315,10 +333,17 @@ class DeepseekV4Attention: Module {
         // wq_a(x): (B, L, qLoraRank) → q_norm on qLoraRank → wq_b:
         // (B, L, numHeads*headDim). Keep the post-qnorm residual — the
         // Indexer uses it as its own Q source.
-        let qResidual = qNorm(DeepseekV41FP8Rows.apply(wqA, x))
+        let qResidual = precomputedQResidual ?? qNorm(DeepseekV41FP8Rows.apply(wqA, x))
         let qRaw = DeepseekV41FP8Rows.apply(wqB, qResidual)
         var q: MLXArray
-        if !config.engramLayerIds.isEmpty,
+        var qIsSHD = false
+        if keepQSHD, !config.engramLayerIds.isEmpty,
+            let fusedQSHD = DeepseekV41RoPE.qApplySHD(
+                qRaw, cos: cosT, sin: sinT, b: B, l: L, h: numHeads, d: headDim, ropeDim: ropeDim)
+        {
+            q = fusedQSHD
+            qIsSHD = true
+        } else if !config.engramLayerIds.isEmpty,
             let fusedQ = DeepseekV41RoPE.qTransposeAndApply(
                 qRaw, cos: cosT, sin: sinT, b: B, l: L, h: numHeads, d: headDim, ropeDim: ropeDim)
         {
@@ -342,7 +367,7 @@ class DeepseekV4Attention: Module {
         }
         DeepseekV41PrefillProfile.mark("q_proj", [qResidual, q])
 
-        return (qResidual, q, kvMath(x, cosT: cosT, sinT: sinT))
+        return (qResidual, q, precomputedKV ?? kvMath(x, cosT: cosT, sinT: sinT), qIsSHD)
     }
 
     /// The single latent KV head as the cache stores it: `kv_norm(wkv(x))`, partial RoPE, then the
@@ -411,7 +436,10 @@ class DeepseekV4Attention: Module {
 
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
-        compressShare: DSV41CompressShare? = nil
+        compressShare: DSV41CompressShare? = nil,
+        precomputedQResidual: MLXArray? = nil,
+        precomputedKV: MLXArray? = nil,
+        deferWoB: Bool = false
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -422,12 +450,20 @@ class DeepseekV4Attention: Module {
         // decode-only, off under the stage profiler (which wants eager
         // stage boundaries), never nested inside another region's trace.
         let useRegions =
-            DeepseekV4Math.compileRegionsEnabled && L == 1
+            DeepseekV4Math.compileRegionsEnabled && L == 1 && !deferWoB
+            && precomputedQResidual == nil && precomputedKV == nil
             && !deepseekV4StageProfileEnabled && !CompiledDecodeTrace.isActive
+
+        let wantNAXV4SHD =
+            config.isDeepseekV41 && B == 1 && L > DSV41IndexedAttentionNAX.minRows
+            && DSV41IndexedAttentionNAX.enabled && DSV41IndexedAttentionNAX.available
+            && !DSV41IndexedAttentionNAX.fp32Probabilities && config.useAttnSink
+            && compressRatio > 0 && numHeads % 32 == 0 && headDim == 512
 
         var qResidual: MLXArray
         var q: MLXArray
         var kv: MLXArray
+        var qIsSHD = false
         if useRegions {
             let region = deepseekV4CachedRegion(regionLock, &preDecodeRegion) {
                 vmlxTrustedCompile { [unowned self] (args: [MLXArray]) -> [MLXArray] in
@@ -443,10 +479,14 @@ class DeepseekV4Attention: Module {
                 q = outs[1]
                 kv = outs[2]
             } else {
-                (qResidual, q, kv) = preMath(x, cosT: cosT, sinT: sinT)
+                (qResidual, q, kv, qIsSHD) = preMath(
+                    x, cosT: cosT, sinT: sinT, keepQSHD: wantNAXV4SHD,
+                    precomputedQResidual: precomputedQResidual, precomputedKV: precomputedKV)
             }
         } else {
-            (qResidual, q, kv) = preMath(x, cosT: cosT, sinT: sinT)
+            (qResidual, q, kv, qIsSHD) = preMath(
+                x, cosT: cosT, sinT: sinT, keepQSHD: wantNAXV4SHD,
+                precomputedQResidual: precomputedQResidual, precomputedKV: precomputedKV)
         }
 
         // dSpark verify capture: this layer's cache inputs, so a verified prefix can be committed
@@ -489,6 +529,14 @@ class DeepseekV4Attention: Module {
         var dsv4PrefillMask: MLXArray? = nil
         var poolEntries: Int = 0
         var tiledPoolOut: MLXArray? = nil
+        var tiledPoolOutIsSHD = false
+        func qBHLD() -> MLXArray {
+            if qIsSHD {
+                q = q.transposed(0, 2, 1, 3)
+                qIsSHD = false
+            }
+            return q
+        }
         if compressRatio > 0 {
             let v4Cache = cache as? DeepseekV4Cache
             if v4Cache != nil || L >= compressRatio {
@@ -574,39 +622,48 @@ class DeepseekV4Attention: Module {
                         // 4-bit pool takes the split-by-keys kernels first
                         // (`VMLX_DSV41_ATTN_SPLIT`, default on; with no indexer selection yet, every
                         // visible pool row); nil keeps the path below.
-                        if isV41, L >= 64, DSV41IndexedAttentionNAX.enabled,
-                            config.useAttnSink, let densePool = compressShare?.densePoolForPrefill(from: pooledView),
-                            let nax = DSV41IndexedAttentionNAX.attend(
-                                q: q, kv2d: fullKV.reshaped(fullKV.dim(2), headDim), pool2d: densePool,
-                                topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
-                                sinks: attnSink, offset: offset, window: config.slidingWindow,
-                                ratio: compressRatio, scale: scale)
-                        {
-                            // Prefill fast path: 4-bit slab dequantized ONCE per KV-source group (<= 32 MB transient)
-                            // so all 6 layers in the group read contiguous BF16 vec4_t with zero nibble unpacking.
-                            tiledPoolOut = nax
-                        } else if isV41, L > DSV41IndexedAttentionNAX.minRows, DSV41IndexedAttentionNAX.enabled,
+                        if qIsSHD, isV41, L > DSV41IndexedAttentionNAX.minRows, DSV41IndexedAttentionNAX.enabled,
                             config.useAttnSink, let slab = pooledView.nibbleSlab,
-                            let nax = DSV41IndexedAttentionNAX.attendSlab(
-                                q: q, kv2d: fullKV.reshaped(fullKV.dim(2), headDim), codes: slab.codes,
+                            let nax = DSV41IndexedAttentionNAX.attendSlabSHD(
+                                qSHD: q, kv2d: fullKV.reshaped(fullKV.dim(2), headDim), codes: slab.codes,
                                 scales: slab.scales, biases: slab.biases, groupSize: slab.groupSize,
                                 poolRows: W, topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
                                 sinks: attnSink, offset: offset, window: config.slidingWindow,
                                 ratio: compressRatio, scale: scale)
                         {
-                            // M5 NAX indexed/full-slab attention (verify R=2..8 and >32k prefill chunks):
-                            // reads and dequantizes the 4-bit slab in place with zero gather copy.
+                            // NAX v4 direct 4-bit slab in contiguous [1, S, H, 512] layout (1.68 ms vs 3.33/4.83 ms,
+                            // 4x less random-gather DRAM traffic, zero dense-pool dequantization, zero Q/O transpose).
+                            tiledPoolOut = nax
+                            tiledPoolOutIsSHD = true
+                        } else if isV41, L >= 64, DSV41IndexedAttentionNAX.enabled,
+                            config.useAttnSink, let densePool = compressShare?.densePoolForPrefill(from: pooledView),
+                            let nax = DSV41IndexedAttentionNAX.attend(
+                                q: qBHLD(), kv2d: fullKV.reshaped(fullKV.dim(2), headDim), pool2d: densePool,
+                                topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
+                                sinks: attnSink, offset: offset, window: config.slidingWindow,
+                                ratio: compressRatio, scale: scale)
+                        {
+                            tiledPoolOut = nax
+                        } else if isV41, L > DSV41IndexedAttentionNAX.minRows, DSV41IndexedAttentionNAX.enabled,
+                            config.useAttnSink, let slab = pooledView.nibbleSlab,
+                            let nax = DSV41IndexedAttentionNAX.attendSlab(
+                                q: qBHLD(), kv2d: fullKV.reshaped(fullKV.dim(2), headDim), codes: slab.codes,
+                                scales: slab.scales, biases: slab.biases, groupSize: slab.groupSize,
+                                poolRows: W, topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
+                                sinks: attnSink, offset: offset, window: config.slidingWindow,
+                                ratio: compressRatio, scale: scale)
+                        {
                             tiledPoolOut = nax
                         } else if isV41,
                             let split = DeepseekV41SplitAttention.attend(
-                                queries: q, localKV: fullKV, pooled: pooledView, topK: topK,
+                                queries: qBHLD(), localKV: fullKV, pooled: pooledView, topK: topK,
                                 offset: offset, window: config.slidingWindow, ratio: compressRatio,
                                 scale: scale, sinks: config.useAttnSink ? attnSink : nil)
                         {
                             tiledPoolOut = split
                         } else {
                             tiledPoolOut = DeepseekV4Math.tiledPoolAttention(
-                                queries: q,
+                                queries: qBHLD(),
                                 localKV: fullKV,
                                 pooled: pooledView,
                                 offset: offset,
@@ -648,12 +705,27 @@ class DeepseekV4Attention: Module {
                             // `dsv4_heads16_prefill_attention`). Otherwise
                             // flat pool, mask carries visibility.
                             var heads16Out: MLXArray? = nil
-                            if isV41, config.useAttnSink, L > DSV41IndexedAttentionNAX.minRows,
+                            if qIsSHD, isV41, config.useAttnSink, L > DSV41IndexedAttentionNAX.minRows,
+                                DSV41IndexedAttentionNAX.enabled
+                            {
+                                let rows = fullKV.dim(2)
+                                if let v4 = DSV41IndexedAttentionNAX.attendSHD(
+                                    qSHD: q, kv2d: fullKV.reshaped(rows, headDim),
+                                    pool2d: pooled.reshaped(pooled.dim(1), headDim),
+                                    topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) }, sinks: attnSink,
+                                    offset: offset, window: config.slidingWindow, ratio: compressRatio,
+                                    scale: scale)
+                                {
+                                    heads16Out = v4
+                                    tiledPoolOutIsSHD = true
+                                }
+                            }
+                            if heads16Out == nil, isV41, config.useAttnSink, L > DSV41IndexedAttentionNAX.minRows,
                                 DSV41IndexedAttentionNAX.enabled
                             {
                                 let rows = fullKV.dim(2)
                                 heads16Out = DSV41IndexedAttentionNAX.attend(
-                                    q: q, kv2d: fullKV.reshaped(rows, headDim),
+                                    q: qBHLD(), kv2d: fullKV.reshaped(rows, headDim),
                                     pool2d: pooled.reshaped(pooled.dim(1), headDim),
                                     topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) }, sinks: attnSink,
                                     offset: offset, window: config.slidingWindow, ratio: compressRatio,
@@ -662,7 +734,7 @@ class DeepseekV4Attention: Module {
                             if heads16Out == nil, let tk = topK {
                                 heads16Out =
                                     DeepseekV4Math.heads16PrefillAttention(
-                                        queries: q,
+                                        queries: qBHLD(),
                                         localKV: fullKV,
                                         pooled: pooled,
                                         topK: tk,
@@ -759,12 +831,12 @@ class DeepseekV4Attention: Module {
             sdpaOut = tiled
         } else {
             sdpaOut = MLXFast.scaledDotProductAttention(
-                queries: q, keys: fullKV, values: fullKV,
+                queries: qBHLD(), keys: fullKV, values: fullKV,
                 scale: scale, mask: adjustedMask,
                 sinks: config.useAttnSink ? attnSink.asType(q.dtype) : nil)
         }
         DeepseekV41PrefillProfile.mark("attn_core", [sdpaOut])
-        // sdpaOut shape: (B, numHeads, L, headDim)
+        // sdpaOut shape: (B, numHeads, L, headDim) or (B, L, numHeads, headDim) when tiledPoolOutIsSHD.
         if useRegions {
             let region = deepseekV4CachedRegion(regionLock, &outDecodeRegion) {
                 vmlxTrustedCompile { [unowned self] (args: [MLXArray]) -> [MLXArray] in
@@ -778,7 +850,7 @@ class DeepseekV4Attention: Module {
             }
             // Failed compiled evaluation — fall through to eager.
         }
-        let out = outMath(sdpaOut, cosT: cosT, sinT: sinT)
+        let out = outMath(sdpaOut, cosT: cosT, sinT: sinT, isSHD: tiledPoolOutIsSHD, deferWoB: deferWoB)
         DeepseekV41PrefillProfile.mark("o_proj", [out])
         return out
     }
@@ -814,23 +886,29 @@ class DeepseekV4Attention: Module {
     /// Python `_decode_out_math`: inverse RoPE + grouped o-proj + wo_b.
     /// Traced into the compiled out region at decode; raw at prefill.
     private func outMath(
-        _ sdpaOut: MLXArray, cosT: MLXArray, sinT: MLXArray
+        _ sdpaOut: MLXArray, cosT: MLXArray, sinT: MLXArray,
+        isSHD: Bool = false, deferWoB: Bool = false
     ) -> MLXArray {
         let B = sdpaOut.dim(0)
-        let L = sdpaOut.dim(2)
+        let L = isSHD ? sdpaOut.dim(1) : sdpaOut.dim(2)
         let groupFeat = (numHeads * headDim) / oGroups
         let oA: MLXArray
         if let qwo = woA as? QuantizedLinear {
             let xGrouped: MLXArray
-            if let fusedO = DeepseekV41RoPE.oInverseRoPEAndGroup(
+            if isSHD, let fusedOSHD = DeepseekV41RoPE.oInverseRoPEAndGroupSHD(
+                sdpaOut, cos: cosT, sin: sinT, groups: oGroups, ropeDim: ropeDim)
+            {
+                xGrouped = fusedOSHD  // [oGroups, B*L, groupFeat]
+            } else if !isSHD, let fusedO = DeepseekV41RoPE.oInverseRoPEAndGroup(
                 sdpaOut, cos: cosT, sin: sinT, groups: oGroups, ropeDim: ropeDim)
             {
                 xGrouped = fusedO  // [oGroups, B*L, groupFeat]
             } else {
+                let bhld = isSHD ? sdpaOut.transposed(0, 2, 1, 3) : sdpaOut
                 let cosI = cosT.expandedDimensions(axes: [0, 1])
                 let sinI = sinT.expandedDimensions(axes: [0, 1])
                 var output = DeepseekV4Math.applyPartialRoPE(
-                    sdpaOut, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
+                    bhld, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
                 output = output.transposed(0, 2, 1, 3).reshaped(B, L, numHeads * headDim)
                 xGrouped = output.reshaped(B, L, oGroups, groupFeat).transposed(2, 0, 1, 3)
                     .reshaped(oGroups, B * L, groupFeat)
@@ -844,7 +922,7 @@ class DeepseekV4Attention: Module {
             // mode: mxfp8 for DeepSeek-V4.1 JANGHT (the release FP8 repacked byte-exact, no biases); affine otherwise.
             // A few mxfp8 rows (dSpark verify): the multi-row QMV, each group's weights read once for all rows.
             let rowsOut = qwo.mode == .mxfp8 && wBiases == nil
-                ? DeepseekV41FP8Rows.rows(
+                ? DeepseekV41FP8Rows.applyGrouped(
                     xGrouped,
                     weight: qwo.weight.reshaped(oGroups, oLoraRank, -1),
                     scales: qwo.scales.reshaped(oGroups, oLoraRank, -1))
@@ -855,10 +933,11 @@ class DeepseekV4Attention: Module {
             oA = outQ.transposed(1, 2, 0, 3).reshaped(
                 B, L, oGroups * oLoraRank)
         } else {
+            let bhld = isSHD ? sdpaOut.transposed(0, 2, 1, 3) : sdpaOut
             let cosI = cosT.expandedDimensions(axes: [0, 1])
             let sinI = sinT.expandedDimensions(axes: [0, 1])
             var output = DeepseekV4Math.applyPartialRoPE(
-                sdpaOut, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
+                bhld, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
             output = output.transposed(0, 2, 1, 3).reshaped(B, L, numHeads * headDim)
             let oReshape = output.reshaped(B, L, oGroups, groupFeat)
             // Non-quantized path: keep the einsum.
@@ -868,7 +947,7 @@ class DeepseekV4Attention: Module {
             oA = einsum("bsgd,grd->bsgr", oReshape, woaW)
                 .reshaped(B, L, oGroups * oLoraRank)
         }
-        return DeepseekV41FP8Rows.apply(woB, oA)
+        return deferWoB ? oA : DeepseekV41FP8Rows.apply(woB, oA)
     }
 }
 
@@ -1483,6 +1562,8 @@ class DeepseekV4DecoderLayer: Module {
         }
     }
 
+    typealias PreppedSublayer = (normed: MLXArray, pre: MLXArray, post: MLXArray, comb: MLXArray)
+
     /// DeepSeek-V4.1 STAGGERED-mHC forward (ref jang_tools/dsv41/model.py `Block.__call__`). Threads
     /// `preMix` (the previous sublayer's hc pre): attention collapses the hc copies with the INCOMING
     /// `preMix`, the FFN collapses with THIS attention's own `aPre`, and the returned `fPre` feeds the
@@ -1497,77 +1578,128 @@ class DeepseekV4DecoderLayer: Module {
         preMix: MLXArray,
         compressShare: DSV41CompressShare? = nil,
         imageMask: MLXArray? = nil,
-        attnPieces: [Int]? = nil
-    ) -> (h: MLXArray, ffnPre: MLXArray) {
+        attnPieces: [Int]? = nil,
+        preppedAttn: PreppedSublayer? = nil,
+        nextAttnPrep: (norm: RMSNorm, hc: DeepseekV4HyperConnection)? = nil
+    ) -> (h: MLXArray, ffnPre: MLXArray, preppedNext: PreppedSublayer?) {
         // Decode (one token): the fused hc stage kernels (`DeepseekV41HCStage`, bit-identical and admitted
         // per shape against the statements below; `VMLX_DSV41_HC_STAGE=0` keeps them).
-        if h.dim(1) == 1, imageMask == nil,
-            let a = DeepseekV41HCStage.apply(h: h, cpre: preMix, hc: attnHC, norm: inputLayerNorm)
-        {
-            let attnOut = selfAttn(a.normed, mask: mask, cache: cache, compressShare: compressShare)
-            if let f = DeepseekV41HCStage.apply(
-                h: h, y: attnOut, post: a.post, comb: a.comb, cpre: a.pre, hc: ffnHC,
-                norm: postAttentionLayerNorm), let hA = f.stream
-            {
-                let ffnOut = mlp(f.normed, inputIds: inputIds, imageMask: nil)
-                let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: f.post, comb: f.comb)
-                return (h: hF, ffnPre: f.pre)
+        // Also consumes `preppedAttn` from the previous layer's fused FFN->Attention HC handoff and
+        // fuses FFN hcPost + next layer's Attention HC prep whenever `nextAttnPrep` is supplied.
+        if h.dim(1) == 1, imageMask == nil {
+            let aOpt: (normed: MLXArray, pre: MLXArray, post: MLXArray, comb: MLXArray)?
+            if let prepped = preppedAttn {
+                aOpt = prepped
+            } else if let s = DeepseekV41HCStage.apply(h: h, cpre: preMix, hc: attnHC, norm: inputLayerNorm) {
+                aOpt = (s.normed, s.pre, s.post, s.comb)
+            } else {
+                aOpt = nil
             }
-            let hA = attnHC.expand(blockOut: attnOut, residual: h, post: a.post, comb: a.comb)
-            let (fPre, fPost, fComb) = ffnHC.mixes(hA)
-            let normedF = postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: a.pre))
-            let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: nil)
-            let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: fPost, comb: fComb)
-            return (h: hF, ffnPre: fPre)
+            if let a = aOpt {
+                let attnOut = selfAttn(a.normed, mask: mask, cache: cache, compressShare: compressShare)
+                if let f = DeepseekV41HCStage.apply(
+                    h: h, y: attnOut, post: a.post, comb: a.comb, cpre: a.pre, hc: ffnHC,
+                    norm: postAttentionLayerNorm), let hA = f.stream
+                {
+                    let ffnOut = mlp(f.normed, inputIds: inputIds, imageMask: nil)
+                    if let nextPrep = nextAttnPrep,
+                        let nextF = DeepseekV41HCStage.apply(
+                            h: hA, y: ffnOut, post: f.post, comb: f.comb, cpre: f.pre,
+                            hc: nextPrep.hc, norm: nextPrep.norm),
+                        let hF = nextF.stream
+                    {
+                        return (h: hF, ffnPre: f.pre, preppedNext: (nextF.normed, nextF.pre, nextF.post, nextF.comb))
+                    }
+                    let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: f.post, comb: f.comb)
+                    return (h: hF, ffnPre: f.pre, preppedNext: nil)
+                }
+                let hA = attnHC.expand(blockOut: attnOut, residual: h, post: a.post, comb: a.comb)
+                let (fPre, fPost, fComb) = ffnHC.mixes(hA)
+                let normedF = postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: a.pre))
+                let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: nil)
+                let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: fPost, comb: fComb)
+                return (h: hF, ffnPre: fPre, preppedNext: nil)
+            }
         }
         // Verify (2-8 rows): the rows kernels (`DeepseekV41HCRows`), each row computed as in its 1-row decode. A
         // prefill chunk cut into attention pieces keeps the statements below.
-        if h.dim(1) > 1, imageMask == nil, (attnPieces?.count ?? 1) <= 1,
-            let a = DeepseekV41HCRows.apply(h: h, cpre: preMix, hc: attnHC, norm: inputLayerNorm)
-        {
-            let attnOut = selfAttn(a.normed, mask: mask, cache: cache, compressShare: compressShare)
-            if let f = DeepseekV41HCRows.apply(
-                h: h, y: attnOut, post: a.post, comb: a.comb, cpre: a.pre, hc: ffnHC,
-                norm: postAttentionLayerNorm), let hA = f.stream
-            {
-                let ffnOut = mlp(f.normed, inputIds: inputIds, imageMask: nil)
-                let hF = DeepseekV4Math.hcPostRows(blockOut: ffnOut, residual: hA, post: f.post, comb: f.comb)
-                return (h: hF, ffnPre: f.pre)
+        if h.dim(1) > 1, imageMask == nil, (attnPieces?.count ?? 1) <= 1 {
+            let aOpt: (normed: MLXArray, pre: MLXArray, post: MLXArray, comb: MLXArray)?
+            if let prepped = preppedAttn, h.dim(1) <= 8 {
+                aOpt = prepped
+            } else if let s = DeepseekV41HCRows.apply(h: h, cpre: preMix, hc: attnHC, norm: inputLayerNorm) {
+                aOpt = (s.normed, s.pre, s.post, s.comb)
+            } else {
+                aOpt = nil
             }
-            let hA = attnHC.expand(blockOut: attnOut, residual: h, post: a.post, comb: a.comb)
-            let (fPre, fPost, fComb) = ffnHC.mixes(hA)
-            let normedF = postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: a.pre))
-            let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: nil)
-            let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: fPost, comb: fComb)
-            return (h: hF, ffnPre: fPre)
+            if let a = aOpt {
+                let attnOut = selfAttn(a.normed, mask: mask, cache: cache, compressShare: compressShare)
+                if let f = DeepseekV41HCRows.apply(
+                    h: h, y: attnOut, post: a.post, comb: a.comb, cpre: a.pre, hc: ffnHC,
+                    norm: postAttentionLayerNorm), let hA = f.stream
+                {
+                    let ffnOut = mlp(f.normed, inputIds: inputIds, imageMask: nil)
+                    if let nextPrep = nextAttnPrep,
+                        let nextF = DeepseekV41HCRows.apply(
+                            h: hA, y: ffnOut, post: f.post, comb: f.comb, cpre: f.pre,
+                            hc: nextPrep.hc, norm: nextPrep.norm),
+                        let hF = nextF.stream
+                    {
+                        return (h: hF, ffnPre: f.pre, preppedNext: (nextF.normed, nextF.pre, nextF.post, nextF.comb))
+                    }
+                    let hF = DeepseekV4Math.hcPostRows(blockOut: ffnOut, residual: hA, post: f.post, comb: f.comb)
+                    return (h: hF, ffnPre: f.pre, preppedNext: nil)
+                }
+                let hA = attnHC.expand(blockOut: attnOut, residual: h, post: a.post, comb: a.comb)
+                let (fPre, fPost, fComb) = ffnHC.mixes(hA)
+                let normedF = postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: a.pre))
+                let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: nil)
+                let hF = ffnHC.expand(blockOut: ffnOut, residual: hA, post: fPost, comb: fComb)
+                return (h: hF, ffnPre: fPre, preppedNext: nil)
+            }
         }
-        // ---- Attention HC (collapse with INCOMING preMix) ----
+        // ---- Attention HC (collapse with INCOMING preMix; reuse fused prep from previous layer's FFN when available) ----
         let residualA = h
-        let (aPre, aPost, aComb) = DeepseekV41HCPrefill.mixes(
-            h, fn: attnHC.fn, scale: attnHC.scale, base: attnHC.base,
-            hcMult: attnHC.hcMult, hiddenSize: attnHC.hiddenSize,
-            iters: attnHC.hcIters, eps: attnHC.hcEps, normEps: attnHC.hcNormEps) ?? attnHC.mixes(h)
-        let normedA = DeepseekV41HCPrefill.collapseAndRMSNorm(h, pre: preMix, norm: inputLayerNorm)
-            ?? inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
-        DeepseekV41PrefillProfile.mark("hc_norm", [aPre, aPost, aComb, normedA])
+        let aPre: MLXArray, aPost: MLXArray, aComb: MLXArray, normedA: MLXArray
+        if let prepped = preppedAttn {
+            (normedA, aPre, aPost, aComb) = prepped
+        } else {
+            (aPre, aPost, aComb) = DeepseekV41HCPrefill.mixes(
+                h, fn: attnHC.fn, scale: attnHC.scale, base: attnHC.base,
+                hcMult: attnHC.hcMult, hiddenSize: attnHC.hiddenSize,
+                iters: attnHC.hcIters, eps: attnHC.hcEps, normEps: attnHC.hcNormEps) ?? attnHC.mixes(h)
+            normedA = DeepseekV41HCPrefill.collapseAndRMSNorm(h, pre: preMix, norm: inputLayerNorm)
+                ?? inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
+            DeepseekV41PrefillProfile.mark("hc_norm", [aPre, aPost, aComb, normedA])
+        }
         let attnOut: MLXArray
         let sub = DeepseekV4Math.attnSubchunkTokens
+        let hoistWoB = DeepseekV4Math.hasAmpleWorkingSetHeadroom
         if let cache, let attnPieces, attnPieces.count > 1 {
-            // Prompt-suffix pruning: the kept rows run in the forward's own sub-chunk partition
-            // (the first piece may be the tail of a sub-chunk), so every piece ends where an
-            // unpruned layer's sub-chunk ends and finds its selection / candidates.
+            // Prompt-suffix pruning: hoist wq_a and wkv (and wo_b on 180 GB+ Macs where transient RAM is ample).
+            let qResAll = selfAttn.computeQResidual(normedA)
+            let kvAll = selfAttn.computeKV(normedA, startOffset: cache.offset)
             var outs: [MLXArray] = []
             var s = 0
             for n in attnPieces {
-                let xs = normedA[0..., s ..< (s + n)]
+                let e = s + n
+                let xs = normedA[0..., s ..< e]
                 let subMask = createAttentionMask(h: xs, cache: cache)
-                outs.append(selfAttn(xs, mask: subMask, cache: cache, compressShare: compressShare))
-                s += n
+                outs.append(selfAttn(
+                    xs, mask: subMask, cache: cache, compressShare: compressShare,
+                    precomputedQResidual: qResAll[0..., s ..< e],
+                    precomputedKV: kvAll[0..., 0..., s ..< e],
+                    deferWoB: hoistWoB))
+                s = e
             }
-            attnOut = concatenated(outs, axis: 1)
+            let joined = concatenated(outs, axis: 1)
+            attnOut = hoistWoB ? selfAttn.applyWoB(joined) : joined
         } else if attnPieces != nil {
             attnOut = selfAttn(normedA, mask: mask, cache: cache, compressShare: compressShare)
         } else if let cache, sub > 0, normedA.dim(1) >= 2 * sub {
+            // Sub-chunked attention: hoist wq_a and wkv (and wo_b on 180 GB+ Macs).
+            let qResAll = selfAttn.computeQResidual(normedA)
+            let kvAll = selfAttn.computeKV(normedA, startOffset: cache.offset)
             var outs: [MLXArray] = []
             var s = 0
             let chunkLen = normedA.dim(1)
@@ -1575,29 +1707,57 @@ class DeepseekV4DecoderLayer: Module {
                 let e = min(s + sub, chunkLen)
                 let xs = normedA[0..., s ..< e]
                 let subMask = createAttentionMask(h: xs, cache: cache)
-                outs.append(selfAttn(xs, mask: subMask, cache: cache, compressShare: compressShare))
+                outs.append(selfAttn(
+                    xs, mask: subMask, cache: cache, compressShare: compressShare,
+                    precomputedQResidual: qResAll[0..., s ..< e],
+                    precomputedKV: kvAll[0..., 0..., s ..< e],
+                    deferWoB: hoistWoB))
                 s = e
             }
-            attnOut = concatenated(outs, axis: 1)
+            let joined = concatenated(outs, axis: 1)
+            attnOut = hoistWoB ? selfAttn.applyWoB(joined) : joined
         } else {
             attnOut = selfAttn(normedA, mask: mask, cache: cache, compressShare: compressShare)
         }
-        let hA = DeepseekV41HCPrefill.post(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
-            ?? attnHC.expand(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
-        // ---- FFN HC (collapse with THIS attention's aPre) ----
+        // ---- Fused Attention hcPost + FFN HC prep (1 DRAM pass over h instead of 3) ----
+        let hA: MLXArray
+        let fPre: MLXArray, fPost: MLXArray, fComb: MLXArray, normedF: MLXArray
+        if let fused = DeepseekV41HCPrefill.postAndPrepNext(
+            blockOut: attnOut, residual: residualA, post: aPost, comb: aComb,
+            collapsePre: aPre, nextNorm: postAttentionLayerNorm, nextHC: ffnHC)
+        {
+            (hA, normedF, fPre, fPost, fComb) = fused
+            DeepseekV41PrefillProfile.mark("hc_norm", [hA, fPre, fPost, fComb, normedF])
+        } else {
+            hA = DeepseekV41HCPrefill.post(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
+                ?? attnHC.expand(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
+            (fPre, fPost, fComb) = DeepseekV41HCPrefill.mixes(
+                hA, fn: ffnHC.fn, scale: ffnHC.scale, base: ffnHC.base,
+                hcMult: ffnHC.hcMult, hiddenSize: ffnHC.hiddenSize,
+                iters: ffnHC.hcIters, eps: ffnHC.hcEps, normEps: ffnHC.hcNormEps) ?? ffnHC.mixes(hA)
+            normedF = DeepseekV41HCPrefill.collapseAndRMSNorm(hA, pre: aPre, norm: postAttentionLayerNorm)
+                ?? postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: aPre))
+            DeepseekV41PrefillProfile.mark("hc_norm", [hA, fPre, fPost, fComb, normedF])
+        }
         let residualF = hA
-        let (fPre, fPost, fComb) = DeepseekV41HCPrefill.mixes(
-            hA, fn: ffnHC.fn, scale: ffnHC.scale, base: ffnHC.base,
-            hcMult: ffnHC.hcMult, hiddenSize: ffnHC.hiddenSize,
-            iters: ffnHC.hcIters, eps: ffnHC.hcEps, normEps: ffnHC.hcNormEps) ?? ffnHC.mixes(hA)
-        let normedF = DeepseekV41HCPrefill.collapseAndRMSNorm(hA, pre: aPre, norm: postAttentionLayerNorm)
-            ?? postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: aPre))
-        DeepseekV41PrefillProfile.mark("hc_norm", [hA, fPre, fPost, fComb, normedF])
         let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: imageMask)
+        // ---- Fused FFN hcPost + next layer's Attention HC prep (when next layer has no engram/prune change) ----
+        if let nextPrep = nextAttnPrep,
+            let fusedNext = DeepseekV41HCPrefill.postAndPrepNext(
+                blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb,
+                collapsePre: fPre, nextNorm: nextPrep.norm, nextHC: nextPrep.hc)
+        {
+            DeepseekV41PrefillProfile.mark(
+                "hc_norm", [fusedNext.h, fusedNext.normed, fusedNext.pre, fusedNext.post, fusedNext.comb])
+            return (
+                h: fusedNext.h,
+                ffnPre: fPre,
+                preppedNext: (fusedNext.normed, fusedNext.pre, fusedNext.post, fusedNext.comb))
+        }
         let hF = DeepseekV41HCPrefill.post(blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb)
             ?? ffnHC.expand(blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb)
         DeepseekV41PrefillProfile.mark("hc_norm", [hF])
-        return (h: hF, ffnPre: fPre)
+        return (h: hF, ffnPre: fPre, preppedNext: nil)
     }
 
     /// The cache writes of an unpruned ``callStaggered(_:mask:cache:inputIds:preMix:compressShare:imageMask:attnPieces:)``
@@ -2058,6 +2218,7 @@ public class DeepseekV4ModelInner: Module {
             // dSpark tail: the target layers' rows for the last `dsparkTailCapacity` positions,
             // with their absolute start (pruned layers may hold fewer rows than the forward).
             var tailRows: [Int: (rows: MLXArray, start: Int)] = [:]
+            var preppedAttn: DeepseekV4DecoderLayer.PreppedSublayer? = nil
             for (i, layer) in layers.enumerated() {
                 if DeepseekV41PrefillProfile.active {
                     let split = suffixPruneFrom ?? layers.count
@@ -2089,6 +2250,7 @@ public class DeepseekV4ModelInner: Module {
                         preMix = preMix[0..., (cur - n)..., 0...]
                         layerInputs = layerInputs[0..., (cur - n)...]
                         layerImageMask = layerImageMask.map { $0[0..., (cur - n)...] }
+                        preppedAttn = nil
                         cur = n
                     }
                     attnPieces = Self.suffixPrunePieces(from: L - n, length: L, unit: attnUnit)
@@ -2109,6 +2271,7 @@ public class DeepseekV4ModelInner: Module {
                     }
                     DeepseekV41PrefillProfile.mark("engram_rows", [rows])
                     h = eng(h, rows: rows, textMask: vision?.textMask)
+                    preppedAttn = nil
                     DeepseekV41PrefillProfile.mark("engram", [h])
                     if i == lastEngramLayer {
                         // This forward's reads are done: request the next chunk's rows now,
@@ -2138,14 +2301,43 @@ public class DeepseekV4ModelInner: Module {
                     kvSourceTrimmedForwards += 1
                     break
                 }
+                // Fuse this layer's FFN hcPost with next layer's Attention HC prep when the next layer
+                // will consume the exact same unpruned, non-engram stream `h` (decode L=1, verify L=2..8, and prefill L>=64).
+                let nextPrep: (norm: RMSNorm, hc: DeepseekV4HyperConnection)?
+                if (cur <= 8 || cur >= 64), layerImageMask == nil, (attnPieces?.count ?? 1) <= 1,
+                    i + 1 < layers.count, i + 1 < pruneFrom, layers[i + 1].engram == nil,
+                    !(i + 1 == pruneFrom - 1 && kvSourceTrimEnabled && promptEnd != nil)
+                {
+                    nextPrep = (layers[i + 1].inputLayerNorm, layers[i + 1].attnHC)
+                } else {
+                    nextPrep = nil
+                }
                 let r = layer.callStaggered(
                     h, mask: layerMask, cache: cache?[i], inputIds: layerInputs, preMix: preMix,
                     compressShare: compressShare, imageMask: layerImageMask,
-                    attnPieces: attnPieces)
+                    attnPieces: attnPieces, preppedAttn: preppedAttn, nextAttnPrep: nextPrep)
                 h = r.h
                 preMix = r.ffnPre
+                preppedAttn = r.preppedNext
                 if Self.layerSubmit, chunkTokens <= Self.layerSubmitMaxRows, i < layers.count - 1 {
-                    asyncEval(h, preMix)
+                    if let prepped = preppedAttn {
+                        asyncEval(h, preMix, prepped.normed, prepped.pre, prepped.post, prepped.comb)
+                    } else {
+                        asyncEval(h, preMix)
+                    }
+                } else if chunkTokens >= 512, !DeepseekV4Math.hasAmpleWorkingSetHeadroom,
+                    (i + 1) % 10 == 0, i < layers.count - 1
+                {
+                    // On tight-headroom setups (128 GB + JANGHT1.4, 256 GB + JANGHT3.0), synchronously
+                    // drain + recycle transient buffers every 10 layers (3 syncs/chunk = ~1 ms) so peak
+                    // stays ~0.8 GiB lower, preventing Metal working-set cliff thrashing and macOS
+                    // eviction of the engram SSD file cache.
+                    if let prepped = preppedAttn {
+                        MLX.eval(h, preMix, prepped.normed, prepped.pre, prepped.post, prepped.comb)
+                    } else {
+                        MLX.eval(h, preMix)
+                    }
+                    Memory.clearCache()
                 }
                 if layerwisePrefill { MLX.eval(h) }
                 layerStats.append(contentsOf: DeepseekV4Math.layerStat("layer\(i)", h).map { [$0] } ?? [])
@@ -2491,6 +2683,21 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             left -= step
         }
         let pruneEnd = suffixPruneEnd(cache: cache, consumed: consumed)
+        // On tight-headroom hosts (e.g. 95 GiB JANGHT1.4 on 128 GB M5 Max or 195 GiB JANGHT3.0 on
+        // 256 GB M5 Ultra), temporarily cap MLX's freed-buffer cache during multi-chunk prefill so
+        // host apps with a 2-8 GiB decode pool (like Osaurus.app) don't hoard 6+ GiB of freed prefill
+        // buffers past Metal's ~75% working-set cliff (103 GB vs 97 GB -> +60% in-app prefill!).
+        let savedCacheLimit = Memory.cacheLimit
+        let capPrefillCache = !DeepseekV4Math.hasAmpleWorkingSetHeadroom && flatTokens.size > prefillStepSize
+        if capPrefillCache {
+            Memory.cacheLimit = min(savedCacheLimit, 256 * 1024 * 1024)
+            Memory.clearCache()
+        }
+        defer {
+            if capPrefillCache {
+                Memory.cacheLimit = savedCacheLimit
+            }
+        }
         while flatTokens.size > prefillStepSize {
             try Task.checkCancellation()
             // Always leave >= 1 token so the caller's final forward yields
@@ -2553,15 +2760,20 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         if let explicit = env["DSV4_PREFILL_OUTER_CHUNK"].flatMap(Int.init) {
             return (requestedStep, max(requestedStep, explicit))
         }
+        let mem = ProcessInfo.processInfo.physicalMemory
+        let hwOuter: Int
+        if DeepseekV4Math.hasAmpleWorkingSetHeadroom {
+            hwOuter = 8192
+        } else if mem >= 120 * 1024 * 1024 * 1024 {
+            hwOuter = 4096
+        } else {
+            hwOuter = dsparkHeadResident ? 1024 : HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+        }
         if dsparkHeadResident {
-            // JANGHT dSpark head is 2.6 GiB (down from 8.3 GiB affine) and fused HC/unsort keeps
-            // 4096-token outer chunk (with 1024 attn sub-chunk) transient RAM under ~0.8 GiB on 128 GB+ Macs.
-            let defaultCap = ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024 ? 4096 : 1024
-            let cap = max(1, env["VMLX_DSV41_DSPARK_PREFILL_STEP"].flatMap(Int.init) ?? defaultCap)
+            let cap = max(1, env["VMLX_DSV41_DSPARK_PREFILL_STEP"].flatMap(Int.init) ?? hwOuter)
             return (min(requestedStep, cap), cap)
         }
-        let defaultOuter = HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
-        return (requestedStep, max(requestedStep, defaultOuter))
+        return (requestedStep, max(requestedStep, hwOuter))
     }
 
     /// DeepSeek-V4.1 image prefill (engine `SingleBatchGenerator._prefill` + `_model_call`): the

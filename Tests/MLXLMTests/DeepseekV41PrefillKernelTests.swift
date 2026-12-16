@@ -605,7 +605,33 @@ final class DeepseekV41PrefillKernelPerfTests: XCTestCase {
                 groupSize: seg.groupSize, poolRows: p, topk2d: topk.reshaped(s, k), sinks: sinks, offset: offset,
                 window: 128, ratio: 2, scale: scale)!
         }
-        interleaved([("heads16 kernel", h16), ("nax indexed", nax), ("nax indexed, 4-bit slab", slab)])
+        let qSHD = contiguous(q.transposed(0, 2, 1, 3))
+        eval(qSHD)
+        let naxV4 = {
+            DSV41IndexedAttentionNAX.attendSHD(
+                qSHD: qSHD, kv2d: kv.reshaped(r, 512), pool2d: pool.reshaped(p, 512), topk2d: topk.reshaped(s, k),
+                sinks: sinks, offset: offset, window: 128, ratio: 2, scale: scale)!
+        }
+        let naxV4Slab = {
+            DSV41IndexedAttentionNAX.attendSlabSHD(
+                qSHD: qSHD, kv2d: kv.reshaped(r, 512), codes: seg.codes, scales: seg.scales, biases: seg.biases,
+                groupSize: seg.groupSize, poolRows: p, topk2d: topk.reshaped(s, k), sinks: sinks, offset: offset,
+                window: 128, ratio: 2, scale: scale)!
+        }
+        let c4 = naxV4().transposed(0, 2, 1, 3).asType(.float32)
+        let rel4 = (MLX.abs(a - c4).max() / MLX.abs(a).max()).item(Float.self)
+        let c4s = naxV4Slab().transposed(0, 2, 1, 3).asType(.float32)
+        let cs = slab().asType(.float32)
+        let rel4s = (MLX.abs(cs - c4s).max() / MLX.abs(cs).max()).item(Float.self)
+        print(String(format: "DSV41_KERNEL_PERF naxV4 diff %.3e, naxV4Slab vs v1Slab diff %.3e", rel4, rel4s))
+        XCTAssertLessThan(rel4, 0.02)
+        XCTAssertLessThan(rel4s, 0.02)
+        interleaved([
+            ("nax v1 dense", nax),
+            ("nax v4 dense", naxV4),
+            ("nax v1 slab", slab),
+            ("nax v4 slab", naxV4Slab),
+        ])
     }
 
     func testRoutedPrefillTimingAtDSV41Shapes() throws {
@@ -648,6 +674,65 @@ final class DeepseekV41PrefillKernelPerfTests: XCTestCase {
         print("DSV41_KERNEL_PERF routed layer real dims: aligned == row-tiled bitwise \(same), max |diff| \(diff)")
         interleaved([("routed layer 1024x6 row-tiled", arm("0")), ("routed layer 1024x6 expert-aligned", arm("1"))])
         unsetenv("VMLX_JANGT_EXPERT_TILES")
+    }
+
+    func testWave4RoutedAndFP8RowsBreakdown() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DSV41_PERF"] == "1" && JANGTPrefillKernel.available)
+        // 1. Measure wq_b (K=1280, N=32768) and wo_b (K=8192, N=5120) across R=1,2,4,6: FP8Rows vs stock quantizedMM.
+        for (label, k, n) in [("wq_b_1280x32768", 1280, 32768), ("wo_b_8192x5120", 8192, 5120)] {
+            let wf = (MLXRandom.normal([n, k], key: MLXRandom.key(11)) * 0.2).asType(.bfloat16)
+            let (wq, ws, _) = MLX.quantized(wf, groupSize: 32, bits: 8, mode: .mxfp8)
+            eval(wq, ws)
+            for rows in [1, 2, 4, 6] {
+                let x = (MLXRandom.normal([1, rows, k], key: MLXRandom.key(UInt64(rows + 20))) * 0.5).asType(.bfloat16)
+                eval(x)
+                let stock: () -> MLXArray = {
+                    MLX.quantizedMM(x, wq, scales: ws, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+                }
+                if let _ = DeepseekV41FP8Rows.rows(x, weight: wq, scales: ws) {
+                    let fp8: () -> MLXArray = { DeepseekV41FP8Rows.rows(x, weight: wq, scales: ws)! }
+                    interleaved([("\(label) R=\(rows) stock", stock), ("\(label) R=\(rows) fp8rows", fp8)], rounds: 9)
+                } else {
+                    interleaved([("\(label) R=\(rows) stock", stock)], rounds: 9)
+                }
+            }
+        }
+        // 2. Measure routed_experts sub-steps at 4096 tokens x 6 routes = 24,576 rows across 384 experts.
+        let experts = 384, topK = 6, hidden = 5_120, inter = 2_304, tokens = 4_096
+        let ks = MLXRandom.split(key: MLXRandom.key(77), into: 4)
+        func mkProj(_ kbits: Double, out: Int, inp: Int, k: MLXArray) throws -> JANGTProjection {
+            let w = JANGTCode.wordsPerRow(inputs: inp, k: kbits)
+            return try JANGTProjection(
+                k: kbits, packed: MLXRandom.randInt(low: 0, high: Int32.max, [experts, out, w], key: k).asType(.uint32),
+                scale: MLXArray.ones([experts, out]) * 0.01, signs: MLXArray.ones([inp]),
+                outlierColumnIndices: MLXArray.zeros([experts, 1], dtype: .int32) - MLXArray(Int32(1)),
+                outlierWeights: MLXArray.zeros([experts, out, 1], dtype: .float16), columnScales: nil)
+        }
+        let gate = try mkProj(1.5, out: inter, inp: hidden, k: ks[0])
+        let up = try mkProj(1.5, out: inter, inp: hidden, k: ks[1])
+        let down = try mkProj(2.0, out: hidden, inp: inter, k: ks[2])
+        let logits = MLXRandom.gumbel([tokens, experts], key: ks[3])
+        let ids = argPartition(-logits, kth: topK - 1, axis: -1)[0..., ..<topK]
+        let scores = MLXRandom.uniform(low: 0.05, high: 1, [tokens, topK])
+        let x = (MLXRandom.normal([tokens, hidden]) * 0.5).asType(.bfloat16)
+        let flat = ids.flattened()
+        let order = argSort(flat)
+        let sortedIDs = take(flat, order).asType(.uint32)
+        let srcRows = JANGTRoutedExpertLayer.sourceRows(order, routes: topK)
+        let plan = JANGTPrefillKernel.expertTilePlan(sortedIndices: sortedIDs, experts: experts)
+        let hid = (MLXRandom.normal([tokens * topK, inter]) * 0.5).asType(.bfloat16)
+        eval(gate.packed, up.packed, down.packed, ids, scores, x, sortedIDs, srcRows, plan.starts, plan.tiles, hid)
+        interleaved([
+            ("routed4k gateUpInt8", {
+                JANGTPrefillInt8Kernel.projectGateUp(
+                    x, signs: gate.signs, sourceRows: srcRows, gate: gate, up: up,
+                    sortedIDs: sortedIDs, plan: plan, limit: 10, outputDType: .bfloat16)!
+            }),
+            ("routed4k downInt8", {
+                JANGTPrefillInt8Kernel.projectDown(
+                    hid, signs: down.signs, projection: down, sortedIDs: sortedIDs, plan: plan, outputDType: .bfloat16)!
+            }),
+        ], rounds: 5)
     }
 }
 

@@ -24,22 +24,29 @@ enum DeepseekV41FP8Rows {
         return !["0", "false", "off", "no"].contains(raw)
     }()
 
-    /// (output rows per simdgroup, simdgroups per threadgroup, x registers in the input dtype) per row count; none
-    /// changes a row's arithmetic, only register pressure. At 2 rows MLX's wide QMV is as fast and at 8 rows every
-    /// configuration measured slower (Python sweep), so those keep the stock kernel.
+    /// On M5+ NAX GPUs, MLX's native `fp_qmm_t_nax` beats scalar multi-row QMV across all DeepSeek-V4.1
+    /// verify row counts (M5 Ultra ROWPARTS: R=4 forward 41.97 -> 32.70 ms [-9.27 ms], R=6 forward
+    /// 42.00 -> 38.58 ms [-3.42 ms]). Honor explicit `VMLX_FP8_ROWS_QMV=1` if requested, and keep
+    /// `rows(_:weight:scales:)` itself active for bit-exact callers (MiniMaxM3Verify, tests) and
+    /// non-NAX Metal 3 GPUs (M1-M4).
+    static let preferNativeNAX: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_FP8_ROWS_QMV"]?.lowercased(),
+            ["1", "true", "on", "yes"].contains(raw)
+        {
+            return false
+        }
+        return DSV41IndexedAttentionNAX.available
+    }()
+
+    /// (output rows per simdgroup, simdgroups per threadgroup, stage x in threadgroup SRAM).
+    /// Staging x_block[ROWS][256] in 3-4 KB of TG SRAM shared across 4 simdgroups eliminates
+    /// the x_thread[6][8] register spill that previously made wq_b (K=1280, N=32768) explode
+    /// from 3.88 ms (R=4) to 10.51 ms (R=6) on M5 Max, while staying bit-identical to M=1 QMV.
     static func configuration(rows: Int, k: Int = 0, n: Int = 0) -> (rps: Int, nsg: Int, nativeX: Bool)? {
         switch rows {
-        case 3, 4: return (2, 2, false)
-        case 5: return (2, 2, true)
-        case 6, 7:
-            // On M5 NAX, wide-K matrices like wo_b (K=8192, N=5120) run faster in MLX's
-            // fp_qmm_t_nax (~2.4-3.3 ms) than scalar FP8 rows (~4.24 ms).
-            if DSV41IndexedAttentionNAX.available && k >= 4096 && n <= 8192 {
-                return nil
-            }
-            return (2, 2, true)
+        case 3, 4: return (1, 4, true)
+        case 5, 6, 7: return (1, 4, true)
         case 8:
-            // Cover tall-N wq_b (K=1280, N=32768) at R=8 where fp_qmm_t_nax blows up to ~8.95 ms.
             if n >= 16384 && k <= 2048 {
                 return (1, 4, true)
             }
@@ -52,12 +59,19 @@ enum DeepseekV41FP8Rows {
     nonisolated(unsafe) private static var admitted: [String: Bool] = [:]
 
     /// `linear(x)`, through the multi-row kernel when `linear` is a bias-free mxfp8 `QuantizedLinear` and `x` holds
-    /// an admitted number of rows.
+    /// an admitted number of rows (on non-NAX Metal 3 GPUs where MLX lacks `fp_qmm_t_nax`).
     static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray {
-        guard requested, let q = linear as? QuantizedLinear, q.mode == .mxfp8, q.bias == nil,
+        guard requested, !preferNativeNAX, let q = linear as? QuantizedLinear, q.mode == .mxfp8, q.bias == nil,
             let y = rows(x, weight: q.weight, scales: q.scales)
         else { return linear(x) }
         return y
+    }
+
+    /// Grouped mxfp8 projection (`[G, M, K]` × `[G, N, K/4]`), using the multi-row kernel only on
+    /// non-NAX GPUs (M5+ NAX uses MLX's native `fp_qmm_t_nax`).
+    static func applyGrouped(_ x: MLXArray, weight: MLXArray, scales: MLXArray) -> MLXArray? {
+        guard requested, !preferNativeNAX else { return nil }
+        return rows(x, weight: weight, scales: scales)
     }
 
     /// `x` `[..., M, K]` through the mxfp8 weight `[N, K/4]` (scales `[N, K/32]`), or batched weights `[B, N, K/4]`
@@ -174,47 +188,69 @@ enum DeepseekV41FP8Rows {
           const uint3 tid = threadgroup_position_in_grid;
           const uint simd_gid = simdgroup_index_in_threadgroup;
           const uint simd_lid = thread_index_in_simdgroup;
+          const uint ltid = simd_gid * 32u + simd_lid;
+          constexpr uint n_threads = uint(NSG) * 32u;
           const uint b = tid.z;
 
           const device uint8_t* ws = (const device uint8_t*)w + (WBATCH ? (size_t)b * N * K : 0);
           const device uint8_t* sc = scales + (WBATCH ? (size_t)b * N * (K / group_size) : 0);
-          const int out_row = tid.y * (NSG * RPS) + simd_gid * RPS;
+          const int out_row = int(tid.y) * (NSG * RPS) + int(simd_gid) * RPS;
           ws += (size_t)out_row * K + simd_lid * values_per_thread;
           sc += (size_t)out_row * (K / group_size) + simd_lid / (group_size / values_per_thread);
-          const device T* xs = x + (size_t)b * ROWS * K + simd_lid * values_per_thread;
+          const device T* x_base = x + (size_t)b * ROWS * K;
 
-          XT x_thread[ROWS][values_per_thread];
+          // Stage x[0..ROWS-1][k..k+255] in TG SRAM (3-4 KB) shared across all NSG simdgroups:
+          // eliminates the x_thread[ROWS][8] register spill while preserving bit-exact M=1 order.
+          threadgroup XT x_tg[ROWS][block_size];
           float result[ROWS][RPS];
+          #pragma clang loop unroll(full)
           for (int r = 0; r < ROWS; r++)
+            #pragma clang loop unroll(full)
             for (int row = 0; row < RPS; row++) result[r][row] = 0.0f;
 
           for (int k = 0; k < K; k += block_size) {
-            for (int r = 0; r < ROWS; r++) {
-              for (int i = 0; i < values_per_thread; i++) x_thread[r][i] = xs[r * K + i];
+            for (uint idx = ltid; idx < uint(ROWS * block_size); idx += n_threads) {
+              const uint rr = idx >> 8u;
+              const uint cc = idx & 255u;
+              x_tg[rr][cc] = static_cast<XT>(x_base[(size_t)rr * K + uint(k) + cc]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint xoff = simd_lid * values_per_thread;
             for (int row = 0; row < RPS; row++) {
-              const device uint8_t* wl = ws + row * K;
-              float s = vmlx_e8m0_value(sc[row * (K / group_size)]);
+              const device uint8_t* wl = ws + (size_t)row * K;
+              const uint2 packed = *reinterpret_cast<const device uint2*>(wl);
+              const float s = vmlx_e8m0_value(sc[(size_t)row * (K / group_size)]);
               float wv[values_per_thread];
-              for (int i = 0; i < values_per_thread; i++) wv[i] = vmlx_e4m3_value(wl[i]);
+              wv[0] = vmlx_e4m3_value(packed.x & 0xFFu);
+              wv[1] = vmlx_e4m3_value((packed.x >> 8u) & 0xFFu);
+              wv[2] = vmlx_e4m3_value((packed.x >> 16u) & 0xFFu);
+              wv[3] = vmlx_e4m3_value((packed.x >> 24u) & 0xFFu);
+              wv[4] = vmlx_e4m3_value(packed.y & 0xFFu);
+              wv[5] = vmlx_e4m3_value((packed.y >> 8u) & 0xFFu);
+              wv[6] = vmlx_e4m3_value((packed.y >> 16u) & 0xFFu);
+              wv[7] = vmlx_e4m3_value((packed.y >> 24u) & 0xFFu);
+              #pragma clang loop unroll(full)
               for (int r = 0; r < ROWS; r++) {
                 float accum = 0.0f;
-                for (int i = 0; i < values_per_thread; i++) accum += float(x_thread[r][i]) * wv[i];
+                const threadgroup XT* xp = &x_tg[r][xoff];
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < values_per_thread; i++) accum += float(xp[i]) * wv[i];
                 result[r][row] += s * accum;
               }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             ws += block_size;
             sc += block_size / group_size;
-            xs += block_size;
           }
-            for (int r = 0; r < ROWS; r++) {
-              for (int row = 0; row < RPS; row++) {
-                float v = simd_sum(result[r][row]);
-                if (simd_lid == 0) {
-                  y[((size_t)b * ROWS + r) * N + out_row + row] = static_cast<T>(v);
-                }
+          for (int r = 0; r < ROWS; r++) {
+            for (int row = 0; row < RPS; row++) {
+              float v = simd_sum(result[r][row]);
+              if (simd_lid == 0) {
+                y[((size_t)b * ROWS + r) * N + out_row + row] = static_cast<T>(v);
               }
             }
+          }
           """
 
     // MARK: - Fused 1-launch MXFP8 multi-row gate + up + clamped SwiGLU (R = 1...8, M1-M5)
@@ -226,7 +262,7 @@ enum DeepseekV41FP8Rows {
     ) -> MLXArray? {
         // On M5 NAX, MLX's fp_qmm_t_nax + silu beats this 2-weight scalar QMV (at R=6: 3.80 ms vs 8.32 ms).
         // Keep the 1-launch fused gate+up+SwiGLU for non-NAX Metal 3 GPUs (M1-M4).
-        guard requested, !DSV41IndexedAttentionNAX.available,
+        guard requested, !preferNativeNAX,
             Device.defaultDevice().deviceType == .gpu,
             let qg = gate as? QuantizedLinear, let qu = up as? QuantizedLinear,
             qg.mode == .mxfp8, qu.mode == .mxfp8, qg.bias == nil, qu.bias == nil,
