@@ -3022,13 +3022,19 @@ public actor BatchEngine {
                     // snapshot that exact state, then run the final token through
                     // the ordinary prepare path. A later exact replay restores the
                     // N-1 disk entry and performs only this one-token prefill.
+                    let lastTokenIsMedia = slot.cachePromptTokenIds.last.map {
+                        slot.originalInput.cacheHitSuffixContainsMediaPlaceholder([$0])
+                    } ?? true
+                    let mediaCompatibleForDiskSeed =
+                        !slot.originalInput.hasMediaContent
+                        || (cacheRequiresPrefillCapturedDiskSeed(slot.cache) && !lastTokenIsMedia)
                     let shouldCaptureDiskSeed =
                         slot.originalInput.cachePromptIntent != .auxiliary
                         && cacheCoordinator?.canPersistBoundaries == true
                         && slot.diskSeedSnapshot == nil
                         && (cacheRequiresPrefillCapturedDiskSeed(slot.cache)
                             || cacheHasStandaloneRotatingWindowState(slot.cache))
-                        && !slot.originalInput.hasMediaContent
+                        && mediaCompatibleForDiskSeed
                         && !slot.originalInput.requiresPostPrepareCacheKey
                         && !shouldSkipDiskBackedToolPromptSeedBoundary(for: slot)
                         && totalPromptUnits > 1
@@ -4664,9 +4670,46 @@ public actor BatchEngine {
                     requestSalt: slot.mediaSalt, chainId: slot.parameters.cacheChainId)
             }
             } else {
-                Self.logger.debug(
-                    "Slot \(slot.id.description, privacy: .public): skipped cache store because no new prompt-boundary snapshot was retained"
-                )
+                // Even if no prompt-boundary snapshot was retained (e.g., an image
+                // spanning the final prompt token on a hybrid pool model), still
+                // persist the completed post-answer boundary when it covers the
+                // full turn so multi-turn follow-ups hit the cache.
+                let generatedBoundaryTokens = promptTokens + slot.generatedTokenIds
+                    + (slot.forwardedEOSTokenID.map { [$0] } ?? [])
+                if slot.originalInput.cachePromptIntent != .reusablePrefixWarmup,
+                   reason == .stop,
+                   !slot.disablesGeneratedCacheBoundary,
+                   !containsUnprovenZayaTurboQuantDiskState(slot.cache),
+                   !slot.generatedTokenIds.isEmpty,
+                   cacheCoversTokenCount(generatedBoundaryTokens.count, cache: slot.cache),
+                   CacheStoreBudget.canStore(slot.cache)
+                {
+                    let requiresDiskBackedRestore =
+                        cacheRequiresDiskBackedCoordinatorRestore(slot.cache)
+                    let perLayerData = requiresDiskBackedRestore
+                        ? []
+                        : extractLayerData(from: slot.cache)
+                    let diskStoreCache = makeDiskStoreCache(
+                        fromPromptBoundary: slot.cache,
+                        kvBits: slot.parameters.kvBits,
+                        kvGroupSize: slot.parameters.kvGroupSize,
+                        quantizedKVStart: slot.parameters.quantizedKVStart,
+                        kvMode: slot.parameters.kvMode)
+                    coordinator.storeAfterGeneration(
+                        promptTokens: generatedBoundaryTokens,
+                        perLayerData: perLayerData,
+                        ssmStates: coordinator.isHybrid ? extractSSMStates(from: slot.cache) : nil,
+                        cache: diskStoreCache,
+                        mediaSalt: slot.cacheSalt(forBoundary: generatedBoundaryTokens.count),
+                        chainId: slot.parameters.cacheChainId,
+                        isStableRoot: false,
+                        isResumeBoundary: false,
+                        isPostAnswer: true)
+                } else {
+                    Self.logger.debug(
+                        "Slot \(slot.id.description, privacy: .public): skipped cache store because no new prompt-boundary snapshot was retained"
+                    )
+                }
             }
         }
 

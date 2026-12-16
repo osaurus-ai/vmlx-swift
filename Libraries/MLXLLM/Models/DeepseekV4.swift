@@ -316,26 +316,30 @@ class DeepseekV4Attention: Module {
         // (B, L, numHeads*headDim). Keep the post-qnorm residual — the
         // Indexer uses it as its own Q source.
         let qResidual = qNorm(DeepseekV41FP8Rows.apply(wqA, x))
-        var q = DeepseekV41FP8Rows.apply(wqB, qResidual)
-        q = q.reshaped(B, L, numHeads, headDim)
-        // DSV4 applies a per-head unit-weight RMSNorm to Q here (mirrors its Python
-        // `mx.fast.rms_norm(q, ones, eps)`). DeepSeek-V4.1 does NOT — its reference only q_norms the
-        // LoRA-rank `qr` then projects via wq_b and ropes (inference/model.py Attention.forward +
-        // jang_tools/dsv41 `Attention.__call__`). Applying it on V4.1 unit-normalizes every head's Q,
-        // collapsing the per-head score variance -> a flattened attention-weight distribution across
-        // the 64 heads -> wrong o-proj mix -> compounding garbage. Skip it for V4.1.
-        if config.engramLayerIds.isEmpty {
-            q = MLXFast.rmsNorm(
-                q,
-                weight: DeepseekV4Math.qNormOnes(headDim: headDim, dtype: q.dtype),
-                eps: config.rmsNormEps)
-        }
-        q = q.transposed(0, 2, 1, 3)
+        let qRaw = DeepseekV41FP8Rows.apply(wqB, qResidual)
+        var q: MLXArray
+        if !config.engramLayerIds.isEmpty,
+            let fusedQ = DeepseekV41RoPE.qTransposeAndApply(
+                qRaw, cos: cosT, sin: sinT, b: B, l: L, h: numHeads, d: headDim, ropeDim: ropeDim)
+        {
+            q = fusedQ
+        } else {
+            q = qRaw.reshaped(B, L, numHeads, headDim)
+            // DSV4 applies a per-head unit-weight RMSNorm to Q here (mirrors its Python
+            // `mx.fast.rms_norm(q, ones, eps)`). DeepSeek-V4.1 does NOT.
+            if config.engramLayerIds.isEmpty {
+                q = MLXFast.rmsNorm(
+                    q,
+                    weight: DeepseekV4Math.qNormOnes(headDim: headDim, dtype: q.dtype),
+                    eps: config.rmsNormEps)
+            }
+            q = q.transposed(0, 2, 1, 3)
 
-        // --- Partial RoPE on last ropeDim dims of Q (K: `kvMath`) ---
-        let cosQ = cosT.expandedDimensions(axes: [0, 1])
-        let sinQ = sinT.expandedDimensions(axes: [0, 1])
-        q = DeepseekV4Math.applyPartialRoPE(q, cos: cosQ, sin: sinQ, ropeDim: ropeDim)
+            // --- Partial RoPE on last ropeDim dims of Q (K: `kvMath`) ---
+            let cosQ = cosT.expandedDimensions(axes: [0, 1])
+            let sinQ = sinT.expandedDimensions(axes: [0, 1])
+            q = DeepseekV4Math.applyPartialRoPE(q, cos: cosQ, sin: sinQ, ropeDim: ropeDim)
+        }
         DeepseekV41PrefillProfile.mark("q_proj", [qResidual, q])
 
         return (qResidual, q, kvMath(x, cosT: cosT, sinT: sinT))
@@ -570,16 +574,28 @@ class DeepseekV4Attention: Module {
                         // 4-bit pool takes the split-by-keys kernels first
                         // (`VMLX_DSV41_ATTN_SPLIT`, default on; with no indexer selection yet, every
                         // visible pool row); nil keeps the path below.
-                        if isV41, L > DSV41IndexedAttentionNAX.minRows, DSV41IndexedAttentionNAX.enabled,
-                            let tk = topK, config.useAttnSink, let slab = pooledView.nibbleSlab,
+                        if isV41, L >= 64, DSV41IndexedAttentionNAX.enabled,
+                            config.useAttnSink, let densePool = compressShare?.densePoolForPrefill(from: pooledView),
+                            let nax = DSV41IndexedAttentionNAX.attend(
+                                q: q, kv2d: fullKV.reshaped(fullKV.dim(2), headDim), pool2d: densePool,
+                                topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
+                                sinks: attnSink, offset: offset, window: config.slidingWindow,
+                                ratio: compressRatio, scale: scale)
+                        {
+                            // Prefill fast path: 4-bit slab dequantized ONCE per KV-source group (<= 32 MB transient)
+                            // so all 6 layers in the group read contiguous BF16 vec4_t with zero nibble unpacking.
+                            tiledPoolOut = nax
+                        } else if isV41, L > DSV41IndexedAttentionNAX.minRows, DSV41IndexedAttentionNAX.enabled,
+                            config.useAttnSink, let slab = pooledView.nibbleSlab,
                             let nax = DSV41IndexedAttentionNAX.attendSlab(
                                 q: q, kv2d: fullKV.reshaped(fullKV.dim(2), headDim), codes: slab.codes,
                                 scales: slab.scales, biases: slab.biases, groupSize: slab.groupSize,
-                                poolRows: W, topk2d: tk.reshaped(tk.dim(1), tk.dim(2)), sinks: attnSink,
-                                offset: offset, window: config.slidingWindow, ratio: compressRatio, scale: scale)
+                                poolRows: W, topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) },
+                                sinks: attnSink, offset: offset, window: config.slidingWindow,
+                                ratio: compressRatio, scale: scale)
                         {
-                            // Opt-in (VMLX_DSV41_ATTN_NAX=1), prompt chunks over the 4-bit slab (long context):
-                            // the indexed NAX kernel dequantizes the picked rows in place.
+                            // M5 NAX indexed/full-slab attention (verify R=2..8 and >32k prefill chunks):
+                            // reads and dequantizes the 4-bit slab in place with zero gather copy.
                             tiledPoolOut = nax
                         } else if isV41,
                             let split = DeepseekV41SplitAttention.attend(
@@ -632,17 +648,14 @@ class DeepseekV4Attention: Module {
                             // `dsv4_heads16_prefill_attention`). Otherwise
                             // flat pool, mask carries visibility.
                             var heads16Out: MLXArray? = nil
-                            if isV41, let tk = topK, config.useAttnSink, L > DSV41IndexedAttentionNAX.minRows,
+                            if isV41, config.useAttnSink, L > DSV41IndexedAttentionNAX.minRows,
                                 DSV41IndexedAttentionNAX.enabled
                             {
-                                // Opt-in (VMLX_DSV41_ATTN_NAX=1): the same attention on the matrix units, keys
-                                // read in place by index; not bit-identical to the heads-16 kernel. Prompt
-                                // chunks only: a dSpark verify (<= 8 rows) keeps the heads-16 kernel.
                                 let rows = fullKV.dim(2)
                                 heads16Out = DSV41IndexedAttentionNAX.attend(
                                     q: q, kv2d: fullKV.reshaped(rows, headDim),
                                     pool2d: pooled.reshaped(pooled.dim(1), headDim),
-                                    topk2d: tk.reshaped(tk.dim(1), tk.dim(2)), sinks: attnSink,
+                                    topk2d: topK.map { $0.reshaped($0.dim(1), $0.dim(2)) }, sinks: attnSink,
                                     offset: offset, window: config.slidingWindow, ratio: compressRatio,
                                     scale: scale)
                             }
@@ -805,36 +818,23 @@ class DeepseekV4Attention: Module {
     ) -> MLXArray {
         let B = sdpaOut.dim(0)
         let L = sdpaOut.dim(2)
-        var output = sdpaOut
-
-        // --- Inverse RoPE on the output's head-major layout ---
-        let cosI = cosT.expandedDimensions(axes: [0, 1])
-        let sinI = sinT.expandedDimensions(axes: [0, 1])
-        output = DeepseekV4Math.applyPartialRoPE(
-            output, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
-        output = output.transposed(0, 2, 1, 3)  // (B, L, numHeads, headDim)
-            .reshaped(B, L, numHeads * headDim)
-
-        // --- Grouped low-rank O projection ---
-        // Reshape to (B, L, oGroups, groupFeat) then per-group matmul
-        // through `wo_a`, producing (B, L, oGroups, oLoraRank) → concat
-        // groups → wo_b. Mirrors Python `_grouped_output_projection`
-        // (mlx_model.py:700) — separate dispatch for QuantizedLinear vs
-        // plain Linear because the quantized packed weight cannot be
-        // reshaped element-wise.
         let groupFeat = (numHeads * headDim) / oGroups
-        let oReshape = output.reshaped(B, L, oGroups, groupFeat)
         let oA: MLXArray
         if let qwo = woA as? QuantizedLinear {
-            // Python ref:
-            //   out = out.transpose(2, 0, 1, 3)               # (oGroups, B, L, gf)
-            //   weight  = wo_a.weight.reshape(oGroups, oLoraRank, -1)[:, None]
-            //   scales  = wo_a.scales.reshape(oGroups, oLoraRank, -1)[:, None]
-            //   biases  = wo_a.biases.reshape(oGroups, oLoraRank, -1)[:, None]
-            //   out = mx.quantized_matmul(out, weight, scales, biases,
-            //                              transpose=True, group_size, bits, mode)
-            //   out = out.transpose(1, 2, 0, 3).reshape(B, L, oGroups*oLoraRank)
-            let xT = oReshape.transposed(2, 0, 1, 3)
+            let xGrouped: MLXArray
+            if let fusedO = DeepseekV41RoPE.oInverseRoPEAndGroup(
+                sdpaOut, cos: cosT, sin: sinT, groups: oGroups, ropeDim: ropeDim)
+            {
+                xGrouped = fusedO  // [oGroups, B*L, groupFeat]
+            } else {
+                let cosI = cosT.expandedDimensions(axes: [0, 1])
+                let sinI = sinT.expandedDimensions(axes: [0, 1])
+                var output = DeepseekV4Math.applyPartialRoPE(
+                    sdpaOut, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
+                output = output.transposed(0, 2, 1, 3).reshaped(B, L, numHeads * headDim)
+                xGrouped = output.reshaped(B, L, oGroups, groupFeat).transposed(2, 0, 1, 3)
+                    .reshaped(oGroups, B * L, groupFeat)
+            }
             let wPacked = qwo.weight.reshaped(oGroups, oLoraRank, -1)
                 .expandedDimensions(axis: 1)
             let wScales = qwo.scales.reshaped(oGroups, oLoraRank, -1)
@@ -845,16 +845,22 @@ class DeepseekV4Attention: Module {
             // A few mxfp8 rows (dSpark verify): the multi-row QMV, each group's weights read once for all rows.
             let rowsOut = qwo.mode == .mxfp8 && wBiases == nil
                 ? DeepseekV41FP8Rows.rows(
-                    xT.reshaped(oGroups, B * L, groupFeat),
+                    xGrouped,
                     weight: qwo.weight.reshaped(oGroups, oLoraRank, -1),
                     scales: qwo.scales.reshaped(oGroups, oLoraRank, -1))
                 : nil
             let outQ = rowsOut?.reshaped(oGroups, B, L, oLoraRank) ?? MLX.quantizedMM(
-                xT, wPacked, scales: wScales, biases: wBiases,
+                xGrouped.reshaped(oGroups, B, L, groupFeat), wPacked, scales: wScales, biases: wBiases,
                 transpose: true, groupSize: qwo.groupSize, bits: qwo.bits, mode: qwo.mode)
             oA = outQ.transposed(1, 2, 0, 3).reshaped(
                 B, L, oGroups * oLoraRank)
         } else {
+            let cosI = cosT.expandedDimensions(axes: [0, 1])
+            let sinI = sinT.expandedDimensions(axes: [0, 1])
+            var output = DeepseekV4Math.applyPartialRoPE(
+                sdpaOut, cos: cosI, sin: sinI, ropeDim: ropeDim, inverse: true)
+            output = output.transposed(0, 2, 1, 3).reshaped(B, L, numHeads * headDim)
+            let oReshape = output.reshaped(B, L, oGroups, groupFeat)
             // Non-quantized path: keep the einsum.
             // wo_a.weight has shape (oGroups*oLoraRank, groupFeat) per
             // MLX Linear convention (out, in).
@@ -1254,6 +1260,9 @@ class DeepseekV4MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let act = DeepseekV41FP8Rows.gateUpSwiGLU(x, gate: gateProj, up: upProj, limit: swigluLimit) {
+            return DeepseekV41FP8Rows.apply(downProj, act)
+        }
         let g = DeepseekV41FP8Rows.apply(gateProj, x)
         let u = DeepseekV41FP8Rows.apply(upProj, x)
         return DeepseekV41FP8Rows.apply(downProj, DeepseekV4Math.dsv4SwiGLU(gate: g, up: u, limit: swigluLimit))
@@ -1534,8 +1543,12 @@ class DeepseekV4DecoderLayer: Module {
         }
         // ---- Attention HC (collapse with INCOMING preMix) ----
         let residualA = h
-        let (aPre, aPost, aComb) = attnHC.mixes(h)
-        let normedA = inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
+        let (aPre, aPost, aComb) = DeepseekV41HCPrefill.mixes(
+            h, fn: attnHC.fn, scale: attnHC.scale, base: attnHC.base,
+            hcMult: attnHC.hcMult, hiddenSize: attnHC.hiddenSize,
+            iters: attnHC.hcIters, eps: attnHC.hcEps, normEps: attnHC.hcNormEps) ?? attnHC.mixes(h)
+        let normedA = DeepseekV41HCPrefill.collapseAndRMSNorm(h, pre: preMix, norm: inputLayerNorm)
+            ?? inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
         DeepseekV41PrefillProfile.mark("hc_norm", [aPre, aPost, aComb, normedA])
         let attnOut: MLXArray
         let sub = DeepseekV4Math.attnSubchunkTokens
@@ -1569,14 +1582,20 @@ class DeepseekV4DecoderLayer: Module {
         } else {
             attnOut = selfAttn(normedA, mask: mask, cache: cache, compressShare: compressShare)
         }
-        let hA = attnHC.expand(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
+        let hA = DeepseekV41HCPrefill.post(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
+            ?? attnHC.expand(blockOut: attnOut, residual: residualA, post: aPost, comb: aComb)
         // ---- FFN HC (collapse with THIS attention's aPre) ----
         let residualF = hA
-        let (fPre, fPost, fComb) = ffnHC.mixes(hA)
-        let normedF = postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: aPre))
+        let (fPre, fPost, fComb) = DeepseekV41HCPrefill.mixes(
+            hA, fn: ffnHC.fn, scale: ffnHC.scale, base: ffnHC.base,
+            hcMult: ffnHC.hcMult, hiddenSize: ffnHC.hiddenSize,
+            iters: ffnHC.hcIters, eps: ffnHC.hcEps, normEps: ffnHC.hcNormEps) ?? ffnHC.mixes(hA)
+        let normedF = DeepseekV41HCPrefill.collapseAndRMSNorm(hA, pre: aPre, norm: postAttentionLayerNorm)
+            ?? postAttentionLayerNorm(DeepseekV4Math.hcCollapse(hA, pre: aPre))
         DeepseekV41PrefillProfile.mark("hc_norm", [hA, fPre, fPost, fComb, normedF])
         let ffnOut = mlp(normedF, inputIds: inputIds, imageMask: imageMask)
-        let hF = ffnHC.expand(blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb)
+        let hF = DeepseekV41HCPrefill.post(blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb)
+            ?? ffnHC.expand(blockOut: ffnOut, residual: residualF, post: fPost, comb: fComb)
         DeepseekV41PrefillProfile.mark("hc_norm", [hF])
         return (h: hF, ffnPre: fPre)
     }
@@ -1587,7 +1606,8 @@ class DeepseekV4DecoderLayer: Module {
     /// as the full layer, so every cache row comes from the same calls on the same rows. No query side, attention,
     /// output projection or MoE, and no output: the caller reads nothing of this layer but its cache.
     func updateCacheOnly(_ h: MLXArray, cache: KVCache, preMix: MLXArray) {
-        let normedA = inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
+        let normedA = DeepseekV41HCPrefill.collapseAndRMSNorm(h, pre: preMix, norm: inputLayerNorm)
+            ?? inputLayerNorm(DeepseekV4Math.hcCollapse(h, pre: preMix))
         DeepseekV41PrefillProfile.mark("hc_norm", [normedA])
         let sub = DeepseekV4Math.attnSubchunkTokens
         let rows = normedA.dim(1)
@@ -2534,7 +2554,10 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             return (requestedStep, max(requestedStep, explicit))
         }
         if dsparkHeadResident {
-            let cap = max(1, env["VMLX_DSV41_DSPARK_PREFILL_STEP"].flatMap(Int.init) ?? 1024)
+            // JANGHT dSpark head is 2.6 GiB (down from 8.3 GiB affine) and fused HC/unsort keeps
+            // 4096-token outer chunk (with 1024 attn sub-chunk) transient RAM under ~0.8 GiB on 128 GB+ Macs.
+            let defaultCap = ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024 ? 4096 : 1024
+            let cap = max(1, env["VMLX_DSV41_DSPARK_PREFILL_STEP"].flatMap(Int.init) ?? defaultCap)
             return (min(requestedStep, cap), cap)
         }
         let defaultOuter = HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)

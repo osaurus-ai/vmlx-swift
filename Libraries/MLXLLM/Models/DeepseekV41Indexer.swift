@@ -32,7 +32,34 @@ import MLXNN
 /// Per-forward state the V4.1 attention layers hand down the stack (reference `Shared`).
 final class DSV41CompressShare {
     /// Most recent kv-source layer's compressed-KV pool.
-    var pool: DeepseekV4PoolView?
+    var pool: DeepseekV4PoolView? {
+        didSet {
+            cachedDensePool = nil
+            cachedDensePoolRows = 0
+        }
+    }
+    /// Transient BF16 dequantized view of `pool` shared across all layers of the same KV-source group
+    /// during prefill (`L >= 64`, `W <= 32768`, <= 32 MB). Released when this forward returns (`0 B` retained).
+    private var cachedDensePoolRows: Int = 0
+    private var cachedDensePool: MLXArray?
+
+    private static let groupDensePoolEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["VMLX_DSV41_GROUP_DENSE_POOL"]?.lowercased() ?? "1"
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    func densePoolForPrefill(from view: DeepseekV4PoolView) -> MLXArray? {
+        guard Self.groupDensePoolEnabled, view.nibbleSlab != nil else { return nil }
+        let w = view.rowCount
+        guard w > 0, w <= 32768 else { return nil }
+        if cachedDensePoolRows == w, let cached = cachedDensePool { return cached }
+        let dense = view.materialized()
+        guard dense.ndim == 3, dense.dim(0) == 1, dense.dim(1) == w else { return nil }
+        let flat = dense.reshaped(w, dense.dim(2))
+        cachedDensePoolRows = w
+        cachedDensePool = flat
+        return flat
+    }
     /// Most recent owner layer's index-key pool.
     var indexK: DeepseekV4PoolView?
     /// Most recent index-source layer's selection per query sub-chunk (keyed by the sub-chunk's

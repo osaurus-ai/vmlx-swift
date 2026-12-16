@@ -470,7 +470,9 @@ public enum DeepseekV4Math {
     public static let attnSubchunkTokens: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DSV4_ATTN_SUBCHUNK"],
             let v = Int(raw)
-        else { return 512 }
+        else {
+            return ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024 ? 1024 : 512
+        }
         return max(0, v)
     }()
 
@@ -512,7 +514,7 @@ public enum DeepseekV4Math {
         if chunkTokens < minTokens { return false }
         let explicit = env["DSV4_LAYERWISE_PREFILL"] != nil
         if !explicit && attnSubchunkTokens > 0 {
-            let auto = env["DSV4_LAYERWISE_PREFILL_AUTO_TOKENS"].flatMap(Int.init) ?? 24576
+            let auto = env["DSV4_LAYERWISE_PREFILL_AUTO_TOKENS"].flatMap(Int.init) ?? 65536
             if auto > 0 && finalContextTokens <= auto { return false }
         }
         return true
@@ -1130,15 +1132,22 @@ public enum DeepseekV4Math {
     static let lmHeadMode: String =
         (ProcessInfo.processInfo.environment["VMLX_DSV4_LM_HEAD_MODE"] ?? "qmm").lowercased()
 
+    private static let lmHeadBF16Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["VMLX_DSV4_LM_HEAD_BF16"]?.lowercased() ?? "0"
+        return ["1", "true", "on", "yes"].contains(raw)
+    }()
+
     public static func lmHeadFp32(_ h: MLXArray, lmHead: Linear) -> MLXArray {
         if let q = lmHead as? QuantizedLinear {
             if lmHeadMode != "exact" {
-                let hF32 = h.asType(.float32)
+                let hIn = (lmHeadBF16Enabled && [.bfloat16, .float16].contains(h.dtype))
+                    ? h : h.asType(.float32)
                 var out = MLX.quantizedMM(
-                    hF32, q.weight, scales: q.scales, biases: q.biases,
+                    hIn, q.weight, scales: q.scales, biases: q.biases,
                     transpose: true,
                     groupSize: q.groupSize, bits: q.bits, mode: q.mode
                 )
+                if out.dtype != .float32 { out = out.asType(.float32) }
                 if let b = q.bias {
                     out = out + b.asType(.float32)
                 }

@@ -30,6 +30,7 @@
 #endif
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -508,10 +509,88 @@ final class EngramModule: Module {
         self._kWeight.wrappedValue = MLXArray.ones([config.hcMult, config.hiddenSize])
     }
 
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu at call site.
+    // Fuses Engram's key/value slicing, RMS-normalized dot-product gate, and residual add into 1 launch
+    // reading BF16/FP16 h + kv in registers (eliminates ~320 MB/chunk of transient FP32 buffers).
+    private static let fusedGateResidualKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_engram_gate_residual",
+        inputNames: ["h", "kv", "qw", "kw", "text_mask", "eps_arr"],
+        outputNames: ["out"],
+        source: """
+            constexpr int VPT = D / 256;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint c = threadgroup_position_in_grid.z;
+            if (row >= uint(S) || c >= uint(HC)) return;
+
+            const device T* hr = h + ((size_t)row * uint(HC) + c) * uint(D);
+            const device T* kvr = kv + (size_t)row * uint((HC + 1) * D);
+            const device T* kr = kvr + (size_t)c * uint(D);
+            const device T* vr = kvr + (size_t)HC * uint(D);
+            const device T* qwr = qw + (size_t)c * uint(D);
+            const device T* kwr = kw + (size_t)c * uint(D);
+
+            float h_sq = 0.0f, k_sq = 0.0f, dot_acc = 0.0f;
+            float hv[VPT];
+            for (int i = 0; i < VPT; ++i) {
+              const uint col = uint(i) * 256u + tid;
+              const float xh = float(hr[col]);
+              const float xk = float(kr[col]);
+              const float w = float(qwr[col]) * float(kwr[col]);
+              hv[i] = xh;
+              h_sq = fma(xh, xh, h_sq);
+              k_sq = fma(xk, xk, k_sq);
+              dot_acc = fma(xh * w, xk, dot_acc);
+            }
+
+            threadgroup float sg_h[8], sg_k[8], sg_d[8];
+            float sh = simd_sum(h_sq), sk = simd_sum(k_sq), sd = simd_sum(dot_acc);
+            if (lane == 0u) { sg_h[sg] = sh; sg_k[sg] = sk; sg_d[sg] = sd; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float th = 0.0f, tk = 0.0f, td = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int s = 0; s < 8; ++s) { th += sg_h[s]; tk += sg_k[s]; td += sg_d[s]; }
+            const float invD = 1.0f / float(D);
+            const float eps = eps_arr[0];
+            const float rstd = metal::rsqrt(th * invD + eps) * metal::rsqrt(tk * invD + eps);
+            const float dot = td * rstd * metal::rsqrt(float(D));
+            const float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
+            const float mag = metal::sqrt(metal::max(metal::abs(dot), 1e-6f));
+            float gate = 1.0f / (1.0f + metal::exp(-(sgn * mag)));
+            if (HAS_MASK) gate *= float(text_mask[row]);
+
+            device T* dst = out + ((size_t)row * uint(HC) + c) * uint(D);
+            for (int i = 0; i < VPT; ++i) {
+              const uint col = uint(i) * 256u + tid;
+              dst[col] = static_cast<T>(fma(gate, float(vr[col]), hv[i]));
+            }
+            """,
+        ensureRowContiguous: true)
+
     /// h [1,S,hc,D]; rows [1,S,cols,headDim] bf16. textMask [1,S] optional (0 on image tokens).
     func callAsFunction(_ h: MLXArray, rows: MLXArray, textMask: MLXArray? = nil) -> MLXArray {
         let S = rows.dim(1)
         let kv = wkv(rows.reshaped(1, S, -1))                       // [1,S, D*(hc+1)]
+        if Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16].contains(h.dtype),
+            dim % 256 == 0, dim / 256 <= 32, S > 0
+        {
+            let maskArg = textMask?.reshaped(S).asType(.float32) ?? MLXArray([Float(1.0)])
+            return Self.fusedGateResidualKernel(
+                [h.reshaped(S, hc, dim), kv.asType(h.dtype).reshaped(S, (hc + 1) * dim),
+                 qWeight.asType(h.dtype), kWeight.asType(h.dtype), maskArg, MLXArray([eps])],
+                template: [
+                    ("T", h.dtype), ("S", S), ("HC", hc), ("D", dim),
+                    ("HAS_MASK", textMask != nil ? 1 : 0),
+                ],
+                grid: (256, S, hc),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[1, S, hc, dim]],
+                outputDTypes: [h.dtype])[0]
+        }
         let key = kv[0..., 0..., 0 ..< (hc * dim)].asType(.float32).reshaped(1, S, hc, dim)
         let value = kv[0..., 0..., (hc * dim)...].asType(.float32)  // [1,S,D]
         let weight = qWeight.asType(.float32) * kWeight.asType(.float32)   // [hc,D]

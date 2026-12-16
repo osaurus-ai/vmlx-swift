@@ -19,6 +19,7 @@
 import Foundation
 import MLX
 import MLXFast
+import MLXLMCommon
 
 enum DeepseekV41SplitAttention {
     /// `VMLX_DSV41_ATTN_SPLIT=0` (or false/off/no) keeps the stock gather + online-softmax path.
@@ -36,7 +37,8 @@ enum DeepseekV41SplitAttention {
     /// where this was never measured.
     static let maxRows: Int = {
         let raw = ProcessInfo.processInfo.environment["VMLX_DSV41_ATTN_SPLIT_MAX_ROWS"].flatMap(Int.init)
-        return min(kernelMaxRows, max(1, raw ?? 1))
+        let defaultMax = DSV41IndexedAttentionNAX.available ? 1 : kernelMaxRows
+        return min(kernelMaxRows, max(1, raw ?? defaultMax))
     }()
     static let kernelMaxRows = 8
     /// Key chunks of 16 per (row, head): the window (<= 128 + verify rows) and the indexer's picks (<= 512).
