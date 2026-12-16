@@ -3205,8 +3205,11 @@ final class DSV41WeakKeyMap<Value: AnyObject> {
 // MARK: - Prefix-cache invariants (DeepSeek-V4.1)
 
 extension DeepseekV4Model: PrefixCacheInvariantModel {
-    /// Not claimed: the V4.1 vision lane has no proof of media-independent pre-image state here.
-    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { false }
+    /// DeepSeek-V4.1 uses strictly causal attention, 1D RoPE (no M-RoPE), and causal Engram
+    /// n-grams, and `prepareImages` splices vision features + `bias_vl` strictly at image
+    /// placeholder positions. Every KV, compressor, pool, and Engram state before the first image
+    /// token is bit-identical to a text-only prefill of those tokens. DSV4-0731 is not claimed.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { config.isDeepseekV41 }
 
     /// DeepSeek-V4.1: every stored boundary is taken where a prefill ENDED there (the
     /// prompt-minus-one seed, and the structural boundaries split off as their own prompts), with
@@ -3217,6 +3220,27 @@ extension DeepseekV4Model: PrefixCacheInvariantModel {
     /// selection therefore keeps the ordinary longest-prefix restore instead of a full prefill.
     /// DSV4-0731 is not claimed.
     public var exactPrefixRestoreIsSuffixIndependent: Bool { config.isDeepseekV41 }
+}
+
+extension DeepseekV4Model: MediaItemPrefixCacheModel {
+    public func mediaItemSpans(in input: LMInput, tokenIds: [Int]) -> [MediaItemSpan]? {
+        guard config.isDeepseekV41,
+              let vision = v41Vision,
+              let image = input.image,
+              let frames = image.frames, !frames.isEmpty,
+              let grids = try? DeepseekV41VisionLayout.grids(frames: frames, config: vision.config),
+              let spans = try? DeepseekV41VisionLayout.spans(
+                  tokens: tokenIds, imageTokenId: vision.config.imageTokenId, grids: grids),
+              !spans.isEmpty
+        else { return nil }
+        return spans.map { span in
+            MediaItemSpan(
+                kind: .image,
+                tokenRange: span.start ..< span.end,
+                pixelRows: span.patchRows,
+                frameIndex: span.imageIndex)
+        }
+    }
 }
 
 extension DeepseekV4Model: PrunedPromptPrefillModel {

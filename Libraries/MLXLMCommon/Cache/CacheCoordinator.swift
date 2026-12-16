@@ -1047,17 +1047,30 @@ public final class CacheCoordinator: @unchecked Sendable {
         // by `DiskCache.fetch(tokens:)`, so same-length entries from other
         // models/media/prompts remain false-positive safe.
         if let diskCache {
-            func diskHit(boundary: Int) -> CacheFetchResult? {
+            func diskHit(
+                boundary: Int,
+                precomputedHashes: [String?: [Int: String]]? = nil
+            ) -> CacheFetchResult? {
                 guard boundary > 0, boundary <= tokens.count else { return nil }
-                let prefix = boundary == tokens.count ? tokens : Array(tokens.prefix(boundary))
+                let prefixSlice = tokens.prefix(boundary)
                 for probeSalt in saltsToProbe(boundary: boundary) {
-                    if let hit = diskHit(boundary: boundary, prefix: prefix, probeSalt: probeSalt) {
+                    if let hit = diskHit(
+                        boundary: boundary,
+                        prefixSlice: prefixSlice,
+                        probeSalt: probeSalt,
+                        precomputedHash: precomputedHashes?[probeSalt]?[boundary])
+                    {
                         return hit
                     }
                 }
                 return nil
             }
-            func diskHit(boundary: Int, prefix: [Int], probeSalt: String?) -> CacheFetchResult? {
+            func diskHit(
+                boundary: Int,
+                prefixSlice: ArraySlice<Int>,
+                probeSalt: String?,
+                precomputedHash: String? = nil
+            ) -> CacheFetchResult? {
                 let saltTag = probeSalt == mediaSalt ? "" : " salt=text-only"
                 // A deserializable KV payload is only a candidate until
                 // architecture-specific companion state is validated below.
@@ -1065,7 +1078,9 @@ public final class CacheCoordinator: @unchecked Sendable {
                 // touch and no hit until one is accepted.
                 let arrays: [String: MLXArray]
                 let source: DiskCache.FetchSource
-                switch diskCache.fetchCandidate(tokens: prefix, mediaSalt: probeSalt) {
+                switch diskCache.fetchCandidate(
+                    tokens: prefixSlice, mediaSalt: probeSalt, precomputedHash: precomputedHash)
+                {
                 case .arrays(let found, let from):
                     arrays = found
                     source = from
@@ -1085,6 +1100,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ftrace("probe boundary=\(boundary) skipped: restore was rejected earlier\(saltTag)")
                     return nil
                 }
+                let prefix = boundary == tokens.count ? tokens : Array(prefixSlice)
                 // When the v2 payload carries recurrent state natively in-file
                 // (`mamba_{i}_state0/1`, ZAYA CCA) and no separate sidecar is
                 // required, skip the `SSMStateCache` / `SSMCompanionDiskStore`
@@ -1180,6 +1196,25 @@ public final class CacheCoordinator: @unchecked Sendable {
                     + preferredDiskBoundaries
                     + preferredSafeSeeds
             ).sorted(by: >)
+            // Compute all candidate prefix hashes in a single O(N) streaming SHA256 pass
+            // per distinct salt instead of O(K * N) full re-hashing + array slicing.
+            var boundariesBySalt: [String?: [Int]] = [:]
+            for boundary in candidateBoundaries {
+                guard boundary > 0, boundary <= tokens.count else { continue }
+                guard !skipExactDiskBoundary || boundary != tokens.count else { continue }
+                guard !tried.contains(boundary) else { continue }
+                for salt in saltsToProbe(boundary: boundary) {
+                    boundariesBySalt[salt, default: []].append(boundary)
+                }
+            }
+            var precomputedHashes: [String?: [Int: String]] = [:]
+            for (salt, list) in boundariesBySalt where list.count >= 2 {
+                precomputedHashes[salt] = DiskCache.hashTokenPrefixes(
+                    tokens,
+                    boundaries: list,
+                    modelKey: diskCache.modelKey,
+                    mediaSalt: salt)
+            }
             for boundary in candidateBoundaries {
                 // `skipExactDiskBoundary` is a correctness requirement for
                 // path-dependent hybrid caches, not merely a preference for
@@ -1193,7 +1228,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                     continue
                 }
                 guard tried.insert(boundary).inserted else { continue }
-                if let hit = diskHit(boundary: boundary) {
+                if let hit = diskHit(boundary: boundary, precomputedHashes: precomputedHashes) {
                     return hit
                 }
             }

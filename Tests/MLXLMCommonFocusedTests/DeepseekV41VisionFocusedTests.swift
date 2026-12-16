@@ -815,13 +815,23 @@ struct DeepseekV41VisionFocusedTests {
             #expect(computeMediaSalt(for: red1) != nil && computeMediaSalt(for: textOnly) == nil)
             #expect(computeMediaSalt(for: red1) != computeMediaSalt(for: blue))
             #expect(sRed1 != computeCacheSalt(for: textOnly, parameters: params))
-            // DeepseekV4Model makes no pre-media promise: every boundary keeps the media salt, so a
-            // different image misses even the text before it (the engine's whole-request salt).
+            // DeepSeek-V4.1 proves pre-media state independence (`statesBeforeFirstMediaTokenAreMediaIndependent`),
+            // so boundaries at or before the first image placeholder reuse the text-only salt while
+            // boundaries past the image keep the media salt. DSV4-0731 stays conservatively whole-request salted.
             let model = DeepseekV4Model(Self.tinyBackboneConfig(vision: true))
             let plan = CacheBoundarySaltPlan.make(
                 requestSalt: sRed1, input: red1, lookupTokenIds: turn1, model: model, parameters: params)
-            #expect(plan.mediaIndependentPrefix == nil)
-            #expect(plan.salt(forBoundary: 1) == sRed1 && plan.salt(forBoundary: turn1.count) == sRed1)
+            let textSalt = computeCacheSalt(for: textOnly, parameters: params)
+            #expect(plan.mediaIndependentPrefix?.tokenCount == 2)
+            #expect(plan.mediaIndependentPrefix?.salt == textSalt)
+            #expect(plan.salt(forBoundary: 1) == textSalt)
+            #expect(plan.salt(forBoundary: 2) == textSalt)
+            #expect(plan.salt(forBoundary: turn1.count) == sRed1)
+            let v40 = DeepseekV4Model(DeepseekV41DSparkFocusedTests.tinyConfig(v41: false))
+            let v40Plan = CacheBoundarySaltPlan.make(
+                requestSalt: sRed1, input: red1, lookupTokenIds: turn1, model: v40, parameters: params)
+            #expect(v40Plan.mediaIndependentPrefix == nil)
+            #expect(v40Plan.salt(forBoundary: 1) == sRed1 && v40Plan.salt(forBoundary: turn1.count) == sRed1)
             // A boundary after the image keeps the image with the head (stored with its pixels); a
             // boundary inside the span is refused; a suffix past the span needs no media.
             #expect(red2.inputForCacheBoundary(tokens: turn1, fullPromptTokenIds: turn2)?.image != nil)
@@ -831,7 +841,7 @@ struct DeepseekV41VisionFocusedTests {
         }
     }
 
-    @Test("dSpark is decided on the prefilled input (text-only tail after an image-covering hit)")
+    @Test("dSpark allows post-media prefill only when the target declares dsparkSupportsPostMediaPrefill")
     func dsparkTailGateSource() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -839,6 +849,6 @@ struct DeepseekV41VisionFocusedTests {
                 .appendingPathComponent("Libraries/MLXLMCommon/Evaluate.swift"),
             encoding: .utf8)
         #expect(source.contains("setupDSpark(\n                input: inputForPrepare,"))
-        #expect(source.contains("if state != nil || input.image != nil || input.video != nil { return \"media inputs\" }"))
+        #expect(source.contains("!target.dsparkSupportsPostMediaPrefill"))
     }
 }

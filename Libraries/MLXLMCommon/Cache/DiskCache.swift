@@ -2140,7 +2140,7 @@ public final class DiskCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _fetchLocked(
-            hash: hash, url: url, tokens: tokens, mediaSalt: mediaSalt,
+            hash: hash, url: url, tokens: tokens[...], mediaSalt: mediaSalt,
             touchRecency: touchRecency, countHit: countHit)
     }
 
@@ -2178,7 +2178,25 @@ public final class DiskCache: @unchecked Sendable {
     /// for the candidate it accepts — that also passes over an entry whose
     /// restore was refused (``markRestoreRejected(tokens:mediaSalt:)``).
     func fetchCandidate(tokens: [Int], mediaSalt: String?) -> CandidateFetch {
-        guard let (hash, url) = entryKey(tokens: tokens, mediaSalt: mediaSalt) else { return .miss }
+        fetchCandidate(tokens: tokens[...], mediaSalt: mediaSalt, precomputedHash: nil)
+    }
+
+    func fetchCandidate(
+        tokens: ArraySlice<Int>,
+        mediaSalt: String?,
+        precomputedHash: String?
+    ) -> CandidateFetch {
+        let hash: String
+        let url: URL
+        if let precomputedHash {
+            guard let resolvedURL = safetensorsURL(for: precomputedHash) else { return .miss }
+            hash = precomputedHash
+            url = resolvedURL
+        } else {
+            guard let resolved = entryKey(tokens: tokens, mediaSalt: mediaSalt) else { return .miss }
+            hash = resolved.hash
+            url = resolved.url
+        }
 
         MLXDiskCacheIOLock.shared.lock()
         defer { MLXDiskCacheIOLock.shared.unlock() }
@@ -2260,7 +2278,7 @@ public final class DiskCache: @unchecked Sendable {
 
     /// Caller holds ``MLXDiskCacheIOLock`` and `lock`.
     private func _fetchLocked(
-        hash: String, url: URL, tokens: [Int], mediaSalt: String?,
+        hash: String, url: URL, tokens: ArraySlice<Int>, mediaSalt: String?,
         touchRecency: Bool, countHit: Bool
     ) -> [String: MLXArray]? {
         lastFetchSource = .file
@@ -2320,11 +2338,12 @@ public final class DiskCache: @unchecked Sendable {
                    storedHash != hash
                 {
                     var index = 0
-                    while index < tokens.count, stored[index] == tokens[index] {
+                    let start = tokens.startIndex
+                    while index < tokens.count, stored[index] == tokens[start + index] {
                         index += 1
                     }
                     let storedID = index < stored.count ? String(stored[index]) : "end"
-                    let requestedID = index < tokens.count ? String(tokens[index]) : "end"
+                    let requestedID = index < tokens.count ? String(tokens[start + index]) : "end"
                     RuntimeDiagnostics.write(Data(
                         ("[vmlx][cache/key-divergence] count=\(tokens.count) "
                             + "storedHash=\(storedHash.prefix(12)) fetchHash=\(hash.prefix(12)) "
@@ -4252,8 +4271,30 @@ public final class DiskCache: @unchecked Sendable {
     ///   - tokens: The token IDs to hash.
     ///   - modelKey: Optional model identifier for cache isolation.
     /// - Returns: A 32-character lowercase hex string.
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static func hexPrefix32(_ digest: SHA256.Digest) -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        var outIndex = 0
+        for byte in digest {
+            if outIndex >= 32 { break }
+            bytes[outIndex] = hexDigits[Int(byte >> 4)]
+            bytes[outIndex + 1] = hexDigits[Int(byte & 0x0F)]
+            outIndex += 2
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     public static func hashTokens(
         _ tokens: [Int],
+        modelKey: String? = nil,
+        mediaSalt: String? = nil
+    ) -> String {
+        hashTokens(tokens[...], modelKey: modelKey, mediaSalt: mediaSalt)
+    }
+
+    static func hashTokens(
+        _ tokens: ArraySlice<Int>,
         modelKey: String? = nil,
         mediaSalt: String? = nil
     ) -> String {
@@ -4272,9 +4313,46 @@ public final class DiskCache: @unchecked Sendable {
             let rawBuffer = UnsafeRawBufferPointer(buffer)
             hasher.update(bufferPointer: rawBuffer)
         }
-        let digest = hasher.finalize()
-        let fullHex = digest.map { String(format: "%02x", $0) }.joined()
-        return String(fullHex.prefix(32))
+        return hexPrefix32(hasher.finalize())
+    }
+
+    /// Compute content-addressed hashes for multiple prefix boundaries in a single O(N)
+    /// streaming pass over `tokens` using `SHA256` value-type snapshots. Byte-for-byte
+    /// identical to calling `hashTokens(Array(tokens.prefix(b)), ...)` for each boundary.
+    static func hashTokenPrefixes(
+        _ tokens: [Int],
+        boundaries: [Int],
+        modelKey: String? = nil,
+        mediaSalt: String? = nil
+    ) -> [Int: String] {
+        let sortedUnique = Array(Set(boundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
+        guard !sortedUnique.isEmpty else { return [:] }
+        var hasher = SHA256()
+        if let modelKey {
+            hasher.update(data: Data(modelKey.utf8))
+        }
+        if let mediaSalt {
+            hasher.update(data: Data("|media:".utf8))
+            hasher.update(data: Data(mediaSalt.utf8))
+        }
+        var result: [Int: String] = Dictionary(minimumCapacity: sortedUnique.count)
+        var cursor = 0
+        tokens.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            let stride = MemoryLayout<Int>.stride
+            for boundary in sortedUnique {
+                if boundary > cursor {
+                    let raw = UnsafeRawBufferPointer(
+                        start: UnsafeRawPointer(base.advanced(by: cursor)),
+                        count: (boundary - cursor) * stride)
+                    hasher.update(bufferPointer: raw)
+                    cursor = boundary
+                }
+                var snap = hasher
+                result[boundary] = hexPrefix32(snap.finalize())
+            }
+        }
+        return result
     }
 
     // MARK: - Private Helpers
@@ -4305,6 +4383,10 @@ public final class DiskCache: @unchecked Sendable {
     /// construction, which DEBUG builds assert; a build in which that
     /// stopped being true would miss, not build a path from the value.
     private func entryKey(tokens: [Int], mediaSalt: String?) -> (hash: String, url: URL)? {
+        entryKey(tokens: tokens[...], mediaSalt: mediaSalt)
+    }
+
+    private func entryKey(tokens: ArraySlice<Int>, mediaSalt: String?) -> (hash: String, url: URL)? {
         let hash = DiskCache.hashTokens(tokens, modelKey: modelKey, mediaSalt: mediaSalt)
         let url = safetensorsURL(for: hash)
         assert(url != nil, "hashTokens produced \(hash), which is not a payload hash")
