@@ -27,10 +27,23 @@ enum DeepseekV41FP8Rows {
     /// (output rows per simdgroup, simdgroups per threadgroup, x registers in the input dtype) per row count; none
     /// changes a row's arithmetic, only register pressure. At 2 rows MLX's wide QMV is as fast and at 8 rows every
     /// configuration measured slower (Python sweep), so those keep the stock kernel.
-    static func configuration(rows: Int) -> (rps: Int, nsg: Int, nativeX: Bool)? {
+    static func configuration(rows: Int, k: Int = 0, n: Int = 0) -> (rps: Int, nsg: Int, nativeX: Bool)? {
         switch rows {
         case 3, 4: return (2, 2, false)
-        case 5, 6, 7: return (2, 2, true)
+        case 5: return (2, 2, true)
+        case 6, 7:
+            // On M5 NAX, wide-K matrices like wo_b (K=8192, N=5120) run faster in MLX's
+            // fp_qmm_t_nax (~2.4-3.3 ms) than scalar FP8 rows (~4.24 ms).
+            if DSV41IndexedAttentionNAX.available && k >= 4096 && n <= 8192 {
+                return nil
+            }
+            return (2, 2, true)
+        case 8:
+            // Cover tall-N wq_b (K=1280, N=32768) at R=8 where fp_qmm_t_nax blows up to ~8.95 ms.
+            if n >= 16384 && k <= 2048 {
+                return (1, 4, true)
+            }
+            return nil
         default: return nil
         }
     }
@@ -56,7 +69,8 @@ enum DeepseekV41FP8Rows {
         else { return nil }
         let m = x.dim(-2)
         let k = x.dim(-1)
-        guard let config = configuration(rows: m) else { return nil }
+        let n = weight.dim(-2)
+        guard let config = configuration(rows: m, k: k, n: n) else { return nil }
         let batched = weight.ndim == 3
         let lead = Array(x.shape.dropLast(2))
         let x3: MLXArray
@@ -72,7 +86,6 @@ enum DeepseekV41FP8Rows {
             scales.dtype == .uint8, k % 256 == 0, weight.dim(-1) * 4 == k, scales.dim(-1) * 32 == k,
             scales.dim(-2) == weight.dim(-2)
         else { return nil }
-        let n = weight.dim(-2)
         let key = "\(k)x\(n)r\(m)\(x3.dtype)\(batched)"
         guard admit(key, x3: x3, weight: weight, scales: scales, batched: batched, config: config) else {
             return nil
@@ -194,13 +207,126 @@ enum DeepseekV41FP8Rows {
             sc += block_size / group_size;
             xs += block_size;
           }
-          for (int r = 0; r < ROWS; r++) {
-            for (int row = 0; row < RPS; row++) {
-              float v = simd_sum(result[r][row]);
-              if (simd_lid == 0) {
-                y[((size_t)b * ROWS + r) * N + out_row + row] = static_cast<T>(v);
+            for (int r = 0; r < ROWS; r++) {
+              for (int row = 0; row < RPS; row++) {
+                float v = simd_sum(result[r][row]);
+                if (simd_lid == 0) {
+                  y[((size_t)b * ROWS + r) * N + out_row + row] = static_cast<T>(v);
+                }
               }
             }
-          }
-        """
+          """
+
+    // MARK: - Fused 1-launch MXFP8 multi-row gate + up + clamped SwiGLU (R = 1...8, M1-M5)
+
+    /// Fuses `gate(x)`, `up(x)`, and `dsv4SwiGLU(gate, up, limit:)` into a single Metal launch
+    /// for bias-free MXFP8 shared experts (`R = 1...8`, reading `x` once for both projections).
+    static func gateUpSwiGLU(
+        _ x: MLXArray, gate: Linear, up: Linear, limit: Float?
+    ) -> MLXArray? {
+        // On M5 NAX, MLX's fp_qmm_t_nax + silu beats this 2-weight scalar QMV (at R=6: 3.80 ms vs 8.32 ms).
+        // Keep the 1-launch fused gate+up+SwiGLU for non-NAX Metal 3 GPUs (M1-M4).
+        guard requested, !DSV41IndexedAttentionNAX.available,
+            Device.defaultDevice().deviceType == .gpu,
+            let qg = gate as? QuantizedLinear, let qu = up as? QuantizedLinear,
+            qg.mode == .mxfp8, qu.mode == .mxfp8, qg.bias == nil, qu.bias == nil,
+            x.ndim >= 2
+        else { return nil }
+        let m = x.dim(-2), k = x.dim(-1)
+        let lead = Array(x.shape.dropLast(2))
+        guard (1 ... 8).contains(m), lead.reduce(1, *) == 1,
+            [DType.bfloat16, .float16, .float32].contains(x.dtype),
+            qg.weight.dtype == .uint32, qu.weight.dtype == .uint32,
+            qg.scales.dtype == .uint8, qu.scales.dtype == .uint8,
+            k % 256 == 0, qg.weight.ndim == 2, qu.weight.ndim == 2,
+            qg.weight.shape == qu.weight.shape, qg.scales.shape == qu.scales.shape,
+            qg.weight.dim(1) * 4 == k, qg.scales.dim(1) * 32 == k
+        else { return nil }
+        let n = qg.weight.dim(0)
+        let nsg = (n % 4 == 0) ? 4 : ((n % 2 == 0) ? 2 : 1)
+        let nativeX = m >= 5 && x.dtype != .float32
+        let lim = (limit != nil && limit! > 0) ? limit! : 0.0
+        let x2 = x.reshaped(m, k)
+        let y = gateUpSwiGLUKernel(
+            [x2, qg.weight, qg.scales, qu.weight, qu.scales, MLXArray([lim])],
+            template: [
+                ("T", x.dtype), ("XT", nativeX ? x.dtype : .float32),
+                ("K", k), ("N", n), ("ROWS", m), ("NSG", nsg),
+            ],
+            grid: (32, n, 1),
+            threadGroup: (32, nsg, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [x.dtype])[0]
+        return y.reshaped(lead + [m, n])
+    }
+
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu above.
+    private static let gateUpSwiGLUKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_fp8_rows_gate_up_swiglu",
+        inputNames: ["x", "wg", "sg", "wu", "su", "lim_arr"],
+        outputNames: ["y"],
+        source: """
+            constexpr int values_per_thread = 8;
+            constexpr int block_size = values_per_thread * 32;
+            constexpr int group_size = 32;
+            const uint3 tid = threadgroup_position_in_grid;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const int out_row = int(tid.y) * NSG + int(simd_gid);
+            if (out_row >= N) return;
+
+            const device uint8_t* wgl = (const device uint8_t*)wg + (size_t)out_row * K + simd_lid * values_per_thread;
+            const device uint8_t* sgl = sg + (size_t)out_row * (K / group_size) + simd_lid / (group_size / values_per_thread);
+            const device uint8_t* wul = (const device uint8_t*)wu + (size_t)out_row * K + simd_lid * values_per_thread;
+            const device uint8_t* sul = su + (size_t)out_row * (K / group_size) + simd_lid / (group_size / values_per_thread);
+            const device T* xs = x + simd_lid * values_per_thread;
+
+            XT x_thread[ROWS][values_per_thread];
+            float acc_g[ROWS];
+            float acc_u[ROWS];
+            for (int r = 0; r < ROWS; r++) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
+            for (int k = 0; k < K; k += block_size) {
+              for (int r = 0; r < ROWS; r++) {
+                for (int i = 0; i < values_per_thread; i++) x_thread[r][i] = xs[r * K + i];
+              }
+              const float gs = vmlx_e8m0_value(sgl[0]);
+              const float us = vmlx_e8m0_value(sul[0]);
+              float wgv[values_per_thread];
+              float wuv[values_per_thread];
+              for (int i = 0; i < values_per_thread; i++) {
+                wgv[i] = vmlx_e4m3_value(wgl[i]);
+                wuv[i] = vmlx_e4m3_value(wul[i]);
+              }
+              for (int r = 0; r < ROWS; r++) {
+                float ag = 0.0f, au = 0.0f;
+                for (int i = 0; i < values_per_thread; i++) {
+                  const float xv = float(x_thread[r][i]);
+                  ag += xv * wgv[i];
+                  au += xv * wuv[i];
+                }
+                acc_g[r] += gs * ag;
+                acc_u[r] += us * au;
+              }
+              wgl += block_size; sgl += block_size / group_size;
+              wul += block_size; sul += block_size / group_size;
+              xs += block_size;
+            }
+            const float lim = lim_arr[0];
+            for (int r = 0; r < ROWS; r++) {
+              float g = simd_sum(acc_g[r]);
+              float u = simd_sum(acc_u[r]);
+              if (simd_lid == 0) {
+                g = float(static_cast<T>(g));
+                u = float(static_cast<T>(u));
+                if (lim > 0.0f) {
+                  g = metal::min(g, lim);
+                  u = metal::clamp(u, -lim, lim);
+                }
+                const float out_v = (g / (1.0f + metal::fast::exp(-g))) * u;
+                y[(size_t)r * N + out_row] = static_cast<T>(out_v);
+              }
+            }
+            """,
+        header: header)
 }

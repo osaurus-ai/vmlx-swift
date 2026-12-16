@@ -112,6 +112,11 @@ enum DSparkRope {
     static func apply(
         _ x: MLXArray, positions: MLXArray, invFreq: MLXArray, dim: Int, inverse: Bool
     ) -> MLXArray {
+        if let fused = DeepseekV41RoPE.applyWithPositions(
+            x, positions: positions, invFreq: invFreq, ropeDim: dim, inverse: inverse)
+        {
+            return fused
+        }
         let half = dim / 2
         let ang = positions.asType(.float32).reshaped(-1, 1) * invFreq.reshaped(1, half)  // [L, half]
         var cos = MLX.cos(ang)
@@ -281,13 +286,17 @@ final class DSparkV41MoE: Module {
         } else {  // JANGT: the kernels apply the route weights and reduce (input dtype)
             y = (switchMLP as! any WeightedRoutedExpertLayer).callRouted(xf, indices: idx, scores: w).asType(.float32)
         }
-        var sg = DeepseekV41FP8Rows.apply(sw1, xf).asType(.float32)
-        var su = DeepseekV41FP8Rows.apply(sw3, xf).asType(.float32)
-        if lim > 0 {
-            su = clip(su, min: -lim, max: lim)
-            sg = minimum(sg, MLXArray(lim))
+        if let act = DeepseekV41FP8Rows.gateUpSwiGLU(xf, gate: sw1, up: sw3, limit: lim) {
+            y = y + DeepseekV41FP8Rows.apply(sw2, act.asType(.bfloat16)).asType(.float32)
+        } else {
+            var sg = DeepseekV41FP8Rows.apply(sw1, xf).asType(.float32)
+            var su = DeepseekV41FP8Rows.apply(sw3, xf).asType(.float32)
+            if lim > 0 {
+                su = clip(su, min: -lim, max: lim)
+                sg = minimum(sg, MLXArray(lim))
+            }
+            y = y + DeepseekV41FP8Rows.apply(sw2, (MLXNN.silu(sg) * su).asType(.bfloat16)).asType(.float32)
         }
-        y = y + DeepseekV41FP8Rows.apply(sw2, (MLXNN.silu(sg) * su).asType(.bfloat16)).asType(.float32)
         return y.asType(x.dtype).reshaped(B, S, D)
     }
 }
@@ -335,10 +344,18 @@ final class DSparkV41Stage: Module {
     }
 
     private func mixes(_ x: MLXArray, attention: Bool) -> (pre: MLXArray, post: MLXArray, comb: MLXArray) {
-        DeepseekV4Math.hcMixes(
-            x, fn: attention ? hcAttnFn : hcFfnFn,
-            scale: attention ? hcAttnScale : hcFfnScale,
-            base: attention ? hcAttnBase : hcFfnBase,
+        let fn = attention ? hcAttnFn : hcFfnFn
+        let scale = attention ? hcAttnScale : hcFfnScale
+        let base = attention ? hcAttnBase : hcFfnBase
+        if let fused = DeepseekV41HCPrefill.mixes(
+            x, fn: fn, scale: scale, base: base,
+            hcMult: cfg.hcMult, hiddenSize: cfg.hiddenSize, iters: cfg.hcSinkhornIters,
+            eps: cfg.hcEps, normEps: cfg.rmsNormEps)
+        {
+            return fused
+        }
+        return DeepseekV4Math.hcMixes(
+            x, fn: fn, scale: scale, base: base,
             hcMult: cfg.hcMult, hiddenSize: cfg.hiddenSize, iters: cfg.hcSinkhornIters,
             eps: cfg.hcEps, normEps: cfg.rmsNormEps)
     }
@@ -349,13 +366,17 @@ final class DSparkV41Stage: Module {
     ) -> (MLXArray, MLXArray) {
         let residualA = x
         let (aPre, aPost, aComb) = mixes(x, attention: true)
-        var h = attn.attend(
-            attnNorm(DeepseekV4Math.hcCollapse(x, pre: preMix)), positions: positions,
-            window: window)
-        let xa = DeepseekV4Math.hcPost(blockOut: h, residual: residualA, post: aPost, comb: aComb)
+        let normA = DeepseekV41HCPrefill.collapseAndRMSNorm(x, pre: preMix, norm: attnNorm)
+            ?? attnNorm(DeepseekV4Math.hcCollapse(x, pre: preMix))
+        var h = attn.attend(normA, positions: positions, window: window)
+        let xa = DeepseekV41HCPrefill.post(blockOut: h, residual: residualA, post: aPost, comb: aComb)
+            ?? DeepseekV4Math.hcPost(blockOut: h, residual: residualA, post: aPost, comb: aComb)
         let (fPre, fPost, fComb) = mixes(xa, attention: false)
-        h = moe(ffnNorm(DeepseekV4Math.hcCollapse(xa, pre: aPre)))
-        let xf = DeepseekV4Math.hcPost(blockOut: h, residual: xa, post: fPost, comb: fComb)
+        let normF = DeepseekV41HCPrefill.collapseAndRMSNorm(xa, pre: aPre, norm: ffnNorm)
+            ?? ffnNorm(DeepseekV4Math.hcCollapse(xa, pre: aPre))
+        h = moe(normF)
+        let xf = DeepseekV41HCPrefill.post(blockOut: h, residual: xa, post: fPost, comb: fComb)
+            ?? DeepseekV4Math.hcPost(blockOut: h, residual: xa, post: fPost, comb: fComb)
         return (xf, fPre)
     }
 }
@@ -782,6 +803,10 @@ final class DSparkV41Session: DSparkDraftSession {
     }
 
     var vocabularySize: Int? { head.config.vocabSize }
+
+    /// `dsparkCommitPrefix` replays row 0 (`keep = 1`) in place from the verify capture's saved
+    /// local-window KV + compressor inputs without running a second backbone forward.
+    var commitsAnyPrefix: Bool { model != nil }
 }
 
 // MARK: - DeepseekV4Model conformance
@@ -816,7 +841,42 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
             "VMLX DSV4.1 dSpark head attached from \(directory.path): \(cfg.nStages) stages, block "
                 + "\(cfg.blockSize), targets \(cfg.targetLayerIds), "
                 + String(format: "%.1f s", Date().timeIntervalSince(start)))
+        prewarmDSparkAtLoadIfEligible(blockSize: cfg.blockSize)
         return true
+    }
+
+    /// Pre-admits and compiles Metal pipelines for AR (R=1), DSpark verify (R=2...blockSize+1),
+    /// and 1 draft round on a tiny scratch cache at attach time so Turn 1 runs at full speed with
+    /// zero 5-second cold-start ramp-up. Opt-out via `VMLX_DSV41_PREWARM=0`.
+    private func prewarmDSparkAtLoadIfEligible(blockSize: Int) {
+        let env = ProcessInfo.processInfo.environment
+        if ["0", "false", "off", "no"].contains((env["VMLX_DSV41_PREWARM"] ?? "1").lowercased()) {
+            return
+        }
+        guard config.isDeepseekV41, config.numHiddenLayers >= 8,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let t0 = Date()
+        let scratchCache = newCache(parameters: nil)
+        let seedIds = MLXArray([Int32](repeating: Int32(100), count: 8)).reshaped(1, 8)
+        eval(self(LMInput.Text(tokens: seedIds), cache: scratchCache, state: nil).logits)
+        // Warm draft session + verify widths R = 1 ... blockSize + 1 (all fused kernel admissions + PSOs).
+        if let session = dsparkHead.map({ h -> DSparkV41Session in
+            let s = DSparkV41Session(head: h); s.model = self; return s
+        }) {
+            _ = session.draft(seed: 100, cache: scratchCache)
+            let maxW = min(6, blockSize + 1)
+            for w in 1 ... maxW {
+                guard let cp = SpeculativeCacheListCheckpoint(scratchCache) else { break }
+                let rowIds = MLXArray((0 ..< w).map { Int32(100 + $0) }).reshaped(1, w)
+                eval(self(LMInput.Text(tokens: rowIds), cache: scratchCache, state: nil).logits)
+                cp.restore()
+            }
+        }
+        MLX.Memory.clearCache()
+        NSLog(
+            "VMLX DSV4.1 dSpark prewarm complete (R=1...\(min(6, blockSize + 1)) + draft): "
+                + String(format: "%.2f s", Date().timeIntervalSince(t0)))
     }
 
     public func makeDSparkDraftSession() -> (any DSparkDraftSession)? {

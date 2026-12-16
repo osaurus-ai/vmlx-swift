@@ -47,35 +47,55 @@ enum JANGTPrefillKernel {
         for j in 0 ..< 8 {
             let ex = JANGTKernelSource.stepExtract(so[j], l: JANGTCode.stateBits)
             steps.append(
-                "{ uint s = (\(ex)) & \(mask)u; half2 v = as_type<half2>(((s * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u);"
-                    + " d[\(2 * j)] = T(fma(float(v.x), sc0, bs0));"
-                    + " d[\(2 * j + 1)] = T(fma(float(v.y), sc1, bs1)); }")
+                "{ uint s = (\(ex)) & \(mask)u; half2 v = fma(as_type<half2>(((s * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u), hsc, hbs);"
+                    + " d[\(2 * j)] = T(v.x); d[\(2 * j + 1)] = T(v.y); }")
         }
         return """
 
             template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size>
             struct JTBlockLoader {
-              static_assert(BCOLS == 64 && tgp_size == 128, "JANGT loader: 64-column tiles, 128 threads");
-              const short thread_idx; const short bi; const short hf;
-              threadgroup T* dst; const device uint32_t* src; float sc0; float bs0; float sc1; float bs1; uint bitpos;
+              static_assert(BCOLS == 64 && (tgp_size == 128 || tgp_size == 64), "JANGT loader: 64-column tiles, 64 or 128 threads");
+              static constant constexpr short RPT = (BROWS * 2) / tgp_size;
+              const short thread_idx; const short bi0; const short hf;
+              threadgroup T* dst; const device uint32_t* src;
+              half2 hsc[RPT]; half2 hbs[RPT]; uint bitpos;
               JTBlockLoader(const device uint32_t* src_, const device float* scales_, const int src_ld_,
                             threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id, short valid_rows)
-                  : thread_idx(simd_group_id * 32 + simd_lane_id), bi(thread_idx / 2), hf(thread_idx % 2),
-                    dst(dst_ + bi * dst_ld + hf * 32), src(src_ + size_t(bi) * \(words)), bitpos(uint(hf) * \(2 * pl16)u) {
-                float s_row = (bi < valid_rows) ? scales_[bi] : 0.0f;
-                sc0 = \(isd0) * s_row; bs0 = -(\(mu0)) * sc0;
-                sc1 = \(isd1) * s_row; bs1 = -(\(mu1)) * sc1;
+                  : thread_idx(simd_group_id * 32 + simd_lane_id), bi0((thread_idx / 2) * RPT), hf(thread_idx % 2),
+                    dst(dst_ + bi0 * dst_ld + hf * 32), src(src_ + size_t(bi0) * \(words)), bitpos(uint(hf) * \(2 * pl16)u) {
+                for (short ri = 0; ri < RPT; ++ri) {
+                  const short bi = bi0 + ri;
+                  float s_row = (bi < valid_rows) ? scales_[bi] : 0.0f;
+                  float sc0 = \(isd0) * s_row, bs0 = -(\(mu0)) * sc0;
+                  float sc1 = \(isd1) * s_row, bs1 = -(\(mu1)) * sc1;
+                  hsc[ri] = half2(half(sc0), half(sc1));
+                  hbs[ri] = half2(half(bs0), half(bs1));
+                }
               }
-              METAL_FUNC void sub_(uint b, threadgroup T* d) const {
-                const device uint32_t* r = src; uint wi = b >> 5; uint sh = b & 31u; (void)sh;
+              METAL_FUNC void sub_(const device uint32_t* r, uint b, threadgroup T* d, half2 hsc, half2 hbs) const {
+                uint wi = b >> 5; uint sh = b & 31u; (void)sh;
                 \(load)
                 \(steps.joined(separator: " "))
               }
-              void load_unsafe() const { if (bi >= BROWS) return; sub_(bitpos, dst); sub_(bitpos + \(pl16)u, dst + 16); }
+              void load_unsafe() const {
+                for (short ri = 0; ri < RPT; ++ri) {
+                  if (bi0 + ri >= BROWS) return;
+                  const device uint32_t* r = src + size_t(ri) * \(words);
+                  threadgroup T* d = dst + ri * dst_ld;
+                  sub_(r, bitpos, d, hsc[ri], hbs[ri]);
+                  sub_(r, bitpos + \(pl16)u, d + 16, hsc[ri], hbs[ri]);
+                }
+              }
               void load_safe(short2 src_tile_dim) const {
-                if (bi >= BROWS) return;
-                if (bi >= src_tile_dim.y) { for (short i = 0; i < 32; i++) dst[i] = T(0); return; }
-                sub_(bitpos, dst); sub_(bitpos + \(pl16)u, dst + 16);
+                for (short ri = 0; ri < RPT; ++ri) {
+                  const short bi = bi0 + ri;
+                  if (bi >= BROWS) return;
+                  threadgroup T* d = dst + ri * dst_ld;
+                  if (bi >= src_tile_dim.y) { for (short i = 0; i < 32; i++) d[i] = T(0); continue; }
+                  const device uint32_t* r = src + size_t(ri) * \(words);
+                  sub_(r, bitpos, d, hsc[ri], hbs[ri]);
+                  sub_(r, bitpos + \(pl16)u, d + 16, hsc[ri], hbs[ri]);
+                }
               }
               void next() { bitpos += \(4 * pl16)u; }
             };
@@ -168,6 +188,8 @@ enum JANGTPrefillKernel {
         if expertAligned { s = expertAlignedSource(s) }
         let replacements: [(String, String)] = [
             ("METAL_FUNC float tq_act(", "METAL_FUNC float jt_act("),
+            ("constexpr int BM = BM_, BK = 64, BN = 64, WM = BM_ == 64 ? 2 : 1, WN = 2;",
+             "constexpr int BM = BM_, BK = 64, BN = 64, WM = BM_ >= 32 ? 2 : 1, WN = 2;"),
             ("METAL_FUNC void tq_gather_qmm_nax(", "METAL_FUNC void jt_gather_qmm_nax("),
             ("const device uint32_t* wg, const device half* sg, const device uint32_t* wu, const device half* su,",
              "const device uint32_t* wg, const device float* sg, const device uint32_t* wu, const device float* su,"),
@@ -271,11 +293,25 @@ enum JANGTPrefillKernel {
             """)
     #endif
 
+    /// Optimal NAX `BM` tile height for expert-sorted prefill (`VMLX_JANGT_PREFILL_BM` overrides with 16, 32, or 64).
+    /// Sparse-expert MoEs like DeepSeek-V4.1 (384 experts, ~16 rows/expert per 1024-token chunk) waste 75% of a
+    /// 64-row NAX tile; BM=16 or BM=32 matches the expert segment size with zero idle simdgroups.
+    public static func preferredNAXTileRows(rows: Int, experts: Int) -> Int {
+        guard usesNAX else { return 16 }
+        if let raw = getenv("VMLX_JANGT_PREFILL_BM"), let v = Int(String(cString: raw)),
+            v == 16 || v == 32 || v == 64
+        {
+            return v
+        }
+        // BM=64 (WM=2, WN=2, tgp=128) measured fastest on DSV4.1 2048/4096 prefill; VMLX_JANGT_PREFILL_BM overrides.
+        return 64
+    }
+
     public static func expertTilePlan(sortedIndices: MLXArray, experts: Int, tileRows: Int? = nil) -> ExpertTilePlan {
-        let bm = tileRows ?? (usesNAX ? 64 : 16)
-        let shift: Int32 = bm == 16 ? 4 : 6
         let ids = sortedIndices.reshaped(-1).asType(.uint32)
         let m = ids.dim(0)
+        let bm = tileRows ?? preferredNAXTileRows(rows: m, experts: experts)
+        let shift: Int32 = bm == 16 ? 4 : (bm == 32 ? 5 : 6)
         var starts: MLXArray
         #if canImport(Metal)
         if Device.defaultDevice().deviceType == .gpu, experts >= 8, m > 0 {
@@ -548,13 +584,14 @@ enum JANGTPrefillKernel {
     private static func kernel(k: Double, words: Int, dtype: DType, fused: Bool, rotate: Bool,
                                outliers: Int = 0, downOutliers: Int = 0,
                                activation: JANGTActivation = .silu, expertAligned: Bool = false,
-                               floatOutput: Bool = false, steel: Bool = false)
+                               floatOutput: Bool = false, steel: Bool = false, bm: Int = 64)
         -> MLXFast.MLXFastKernel
     {
         let type = dtype == .bfloat16 ? "bfloat16_t" : "half"
         // Only the fused epilogue applies the activation: single-weight tiles share the SiLU source and name.
         let activation = fused ? activation : .silu
-        let name = "jangt_prefill_\(steel ? "steel_" : "")K\(JANGTKernels.kname(k))_w\(words)_\(type)_f\(fused ? 1 : 0)_r\(rotate ? 1 : 0)_o\(outliers)_do\(downOutliers)"
+        let bmTag = (!steel && bm != 64) ? "_bm\(bm)" : ""
+        let name = "jangt_prefill_\(steel ? "steel_" : "")K\(JANGTKernels.kname(k))_w\(words)_\(type)_f\(fused ? 1 : 0)_r\(rotate ? 1 : 0)_o\(outliers)_do\(downOutliers)\(bmTag)"
             + activation.nameTag + (expertAligned ? "_et" : "") + (floatOutput ? "_fp32out" : "")
         lock.lock()
         defer { lock.unlock() }
@@ -579,7 +616,7 @@ enum JANGTPrefillKernel {
             constexpr int PAD = 64 + 16 / sizeof(\(type));
             threadgroup \(type) Wg[64 * PAD];
             threadgroup \(type) Wu[\(fused ? 64 : 1) * PAD];
-            jt_gather_qmm_nax<\(type), 2, 2, \(fused), \(rotate), 64>(
+            jt_gather_qmm_nax<\(type), 2, 2, \(fused), \(rotate), \(bm)>(
                 x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0],\(expertAligned ? " expert_offsets, tile_offsets, meta[4]," : "")\(outliers > 0 ? " xo, wog, wou," : (downOutliers > 0 ? " h_raw, ocol, wout," : "")) Wg, Wu,
                 threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """
@@ -604,8 +641,9 @@ enum JANGTPrefillKernel {
     ) -> MLXArray {
         let m = x.dim(0), kin = x.dim(1), n = projection.outputs
         let steel = !usesNAX
-        let bm = steel ? 16 : 64
+        let bm = steel ? 16 : (plan?.tileRows ?? preferredNAXTileRows(rows: m, experts: projection.experts))
         let bn = steel ? 32 : 64
+        let tgp = (steel || bm >= 32) ? 128 : 64
         precondition(available && [.bfloat16, .float16].contains(x.dtype) && kin == projection.inputs
                      && kin % 64 == 0 && indices.size == m && (up == nil || up!.k == projection.k)
                      && (!rotateOutput || n % 32 == 0), "JANGT prefill: unsupported geometry")
@@ -618,11 +656,12 @@ enum JANGTPrefillKernel {
             + (activePlan.map { [Int32($0.segments)] } ?? []))
         let u = up ?? projection
         return kernel(k: projection.k, words: projection.words, dtype: x.dtype, fused: up != nil, rotate: rotateOutput,
-                      activation: activation, expertAligned: activePlan != nil, floatOutput: floatOutput, steel: steel)(
+                      activation: activation, expertAligned: activePlan != nil, floatOutput: floatOutput,
+                      steel: steel, bm: bm)(
             [contiguous(x), projection.packed, projection.scale, u.packed, u.scale, contiguous(idx.asType(.uint32)),
              meta, MLXArray([limit])] + (activePlan.map { [$0.starts, $0.tiles] } ?? []),
-            grid: (((n + bn - 1) / bn) * 128, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
-            threadGroup: (128, 1, 1),
+            grid: (((n + bn - 1) / bn) * tgp, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
+            threadGroup: (tgp, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [floatOutput ? .float32 : x.dtype])[0]
     }
 
@@ -638,8 +677,9 @@ enum JANGTPrefillKernel {
         }
         let m = xr.dim(0), kin = xr.dim(1), n = projection.outputs
         let steel = !usesNAX
-        let bm = steel ? 16 : 64
+        let bm = steel ? 16 : (plan?.tileRows ?? preferredNAXTileRows(rows: m, experts: projection.experts))
         let bn = steel ? 32 : 64
+        let tgp = (steel || bm >= 32) ? 128 : 64
         let idx = indices.size < 8
             ? concatenated([indices, broadcast(indices[(indices.size - 1)...], to: [8 - indices.size])])
             : indices
@@ -647,13 +687,14 @@ enum JANGTPrefillKernel {
         let meta = MLXArray([Int32(m), Int32(n), Int32(kin), Int32(projection.experts)]
             + (activePlan.map { [Int32($0.segments)] } ?? []))
         return kernel(k: projection.k, words: projection.words, dtype: xr.dtype, fused: false, rotate: false,
-                      downOutliers: count, expertAligned: activePlan != nil, floatOutput: floatOutput, steel: steel)(
+                      downOutliers: count, expertAligned: activePlan != nil, floatOutput: floatOutput,
+                      steel: steel, bm: bm)(
             [contiguous(xr), projection.packed, projection.scale, projection.packed, projection.scale,
              contiguous(idx.asType(.uint32)), meta, MLXArray([Float(0)]),
              contiguous(rawRows.asType(xr.dtype)), projection.outlierColumnIndices.asType(.int32),
              projection.outlierWeights] + (activePlan.map { [$0.starts, $0.tiles] } ?? []),
-            grid: (((n + bn - 1) / bn) * 128, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
-            threadGroup: (128, 1, 1),
+            grid: (((n + bn - 1) / bn) * tgp, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
+            threadGroup: (tgp, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [floatOutput ? .float32 : xr.dtype])[0]
     }
 
@@ -675,8 +716,9 @@ enum JANGTPrefillKernel {
     ) -> MLXArray {
         let m = xr.dim(0), kin = xr.dim(1), n = gate.outputs
         let steel = !usesNAX
-        let bm = steel ? 16 : 64
+        let bm = steel ? 16 : (plan?.tileRows ?? preferredNAXTileRows(rows: m, experts: gate.experts))
         let bn = steel ? 32 : 64
+        let tgp = (steel || bm >= 32) ? 128 : 64
         precondition(available && [.bfloat16, .float16].contains(xr.dtype) && kin == gate.inputs && kin % 64 == 0
                      && indices.size == m && up.k == gate.k && count == gate.outlierColumns
                      && count == up.outlierColumns && outlierRows.shape == [m, count] && outlierRows.dtype == .float32
@@ -689,12 +731,12 @@ enum JANGTPrefillKernel {
         let meta = MLXArray([Int32(m), Int32(n), Int32(kin), Int32(gate.experts)]
             + (activePlan.map { [Int32($0.segments)] } ?? []))
         return kernel(k: gate.k, words: gate.words, dtype: xr.dtype, fused: true, rotate: rotateOutput,
-                      outliers: count, activation: activation, expertAligned: activePlan != nil, steel: steel)(
+                      outliers: count, activation: activation, expertAligned: activePlan != nil, steel: steel, bm: bm)(
             [contiguous(xr), gate.packed, gate.scale, up.packed, up.scale, contiguous(idx.asType(.uint32)),
              meta, MLXArray([limit]), contiguous(outlierRows), gate.outlierWeights, up.outlierWeights]
                 + (activePlan.map { [$0.starts, $0.tiles] } ?? []),
-            grid: (((n + bn - 1) / bn) * 128, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
-            threadGroup: (128, 1, 1),
+            grid: (((n + bn - 1) / bn) * tgp, (m + bm - 1) / bm + (activePlan?.segments ?? 0), 1),
+            threadGroup: (tgp, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [xr.dtype])[0]
     }
 

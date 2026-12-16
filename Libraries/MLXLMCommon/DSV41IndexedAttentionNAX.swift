@@ -26,9 +26,15 @@ public enum DSV41IndexedAttentionNAX {
     /// NAX (M5-class GPUs) only.
     public static var available: Bool { JANGHPrefillKernel.nativeBackend == .nax }
 
-    /// The model routes calls of more than this many query rows here (prompt chunks), so a dSpark verify (<= 8 rows)
-    /// computes exactly what it computes with the switch off.
-    public static let minRows = 8
+    /// The model routes calls of more than this many query rows here (`VMLX_DSV41_ATTN_NAX_MIN_ROWS`,
+    /// default 1 so both DSpark verify `R = 2...8` and prefill chunks run on M5 NAX instead of falling
+    /// back to multi-dispatch `tiledPoolAttention`).
+    public static var minRows: Int {
+        if let raw = getenv("VMLX_DSV41_ATTN_NAX_MIN_ROWS"), let v = Int(String(cString: raw)) {
+            return max(0, v)
+        }
+        return 1
+    }
 
     /// `VMLX_DSV41_ATTN_NAX=0` disables (default ON when NAX matrix units are available).
     /// Read per call (getenv) for in-process A/B.
@@ -36,6 +42,13 @@ public enum DSV41IndexedAttentionNAX {
         guard available else { return false }
         guard let raw = getenv("VMLX_DSV41_ATTN_NAX") else { return true }
         return String(cString: raw) != "0"
+    }
+
+    /// `VMLX_DSV41_ATTN_NAX_FP32_P=1` keeps FP32 probabilities in P.V (slower float x bfloat NAX MMA).
+    /// Default casts softmax P in [0, 1] to T (bfloat/half) so P.V runs native T x T -> float NAX MMA.
+    public static var fp32Probabilities: Bool {
+        guard let raw = getenv("VMLX_DSV41_ATTN_NAX_FP32_P") else { return false }
+        return String(cString: raw) == "1"
     }
 
     static let source = """
@@ -88,22 +101,30 @@ public enum DSV41IndexedAttentionNAX {
         threadgroup int rows_tg[BK];
         threadgroup float s_xchg[2][WN][TK * kEPF * 32];
 
+        // Keep NAX Q.K^T and P.V cooperative tensors live across inner K/ik loops (zero redundant ct_c copies).
+        constexpr auto d_qk = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        constexpr auto d_pv = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, 16, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<d_qk, metal::execution_simdgroup> op_qk;
+        mpp::tensor_ops::matmul2d<d_pv, metal::execution_simdgroup> op_pv;
+
         const int n_win = (window + BK - 1) / BK;
         const int n_blocks = n_win + (K + BK - 1) / BK;
-        const device int* trow = topk + size_t(t) * K;
         for (int kb = 0; kb < n_blocks; kb++) {
+          const bool is_win = (kb < n_win);
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if (tid < uint(BK)) {
             int row = -1;
             const int r = int(tid);
-            if (kb < n_win) {
+            if (is_win) {
               const int c = kb * BK + r;
               const int j = t + R - S - (window - 1) + c;
               if (c < window && j >= 0) row = j;
             } else {
               const int i = (kb - n_win) * BK + r;
               if (i < K) {
-                const int idx = trow[i];
+                const int idx = HAS_TOPK ? topk[size_t(t) * K + i] : i;
                 if (idx >= 0 && idx < P && (idx + 1) * ratio <= qpos + 1) row = R + idx;
               }
             }
@@ -118,27 +139,37 @@ public enum DSV41IndexedAttentionNAX {
           int krid[TK][2];
           for (short ik = 0; ik < TK; ik++)
             for (short i = 0; i < 2; i++) krid[ik][i] = rows_tg[ik * kU + sm + i * 8];
-          // 4 consecutive elements of key row `row` at column c (c a multiple of 4): window rows and dense pool rows
-          // are one 8-byte load; 4-bit slab rows are one 2-byte load of 4 nibbles plus the group's scale and bias.
-          auto load4 = [&](int row, int c) -> vec4_t {
+          VMLX_POOL_PREFETCH
+          // Uniform branch on `is_win` avoids per-load `row < R` divergence.
+          auto load4 = [&](int row, int c, short ik, short i, short grp_half) -> vec4_t {
             if (row < 0) return vec4_t(0);
-            if (row < R) return *(const device vec4_t*)(kv + size_t(row) * D + c);
+            if (is_win) return *(const device vec4_t*)(kv + size_t(row) * D + c);
             VMLX_POOL_LOAD4
           };
 
-          // S = Q . K^T over this D group's 128 columns (2 x 16 keys).
-          stile_t Stile; Stile.clear();
-          for (short id = 0; id < TDh; id++) {
-            frag_t k0, k1;
-            const int c = col0 + id * kU + sn;
-            for (short i = 0; i < 2; i++) {
-              // 4 consecutive elements = one 8-byte load (c is a multiple of 4; rows are 1 KiB apart).
-              const vec4_t a = load4(krid[0][i], c);
-              const vec4_t b = load4(krid[1][i], c);
-              for (short j = 0; j < 4; j++) { k0[i * 4 + j] = a[j]; k1[i * 4 + j] = b[j]; }
+          // S = Q . K^T over this D group's 128 columns (2 x 16 keys), keeping cc live across all 8 id steps.
+          stile_t Stile;
+          {
+            auto ca = op_qk.template get_left_input_cooperative_tensor<T, T, float>();
+            auto cb = op_qk.template get_right_input_cooperative_tensor<T, T, float>();
+            auto cc = op_qk.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+            for (short e = 0; e < 2 * kEPF; e++) cc[e] = 0.0f;
+            for (short id = 0; id < TDh; id++) {
+              const int c = col0 + id * kU + sn;
+              const short gh = id >> 2;
+              for (short e = 0; e < kEPF; e++) ca[e] = Qf[id][e];
+              for (short i = 0; i < 2; i++) {
+                const vec4_t a = load4(krid[0][i], c, 0, i, gh);
+                const vec4_t b = load4(krid[1][i], c, 1, i, gh);
+                for (short j = 0; j < 4; j++) { cb[i * 4 + j] = a[j]; cb[kEPF + i * 4 + j] = b[j]; }
+              }
+              op_qk.run(ca, cb, cc);
             }
-            BaseNAXFrag::mma(Stile.frag_at(0, 0), Stile.frag_at(0, 1), Qf[id], metal::false_type{}, k0, k1,
-                             metal::true_type{});
+            for (short e = 0; e < kEPF; e++) {
+              Stile.frag_at(0, 0)[e] = cc[e];
+              Stile.frag_at(0, 1)[e] = cc[kEPF + e];
+            }
           }
 
           // Partial scores of the 4 D groups, summed in a fixed order (group 0, 1, 2, 3).
@@ -197,18 +228,50 @@ public enum DSV41IndexedAttentionNAX {
             for (short i = 0; i < 2; i++)
               for (short j = 0; j < 4; j++) Otile.frag_at(0, f)[i * 4 + j] *= factor[i];
 
-          // O += P . V (V == K rows), this D group's 128 columns, 16 keys x 32 columns per MMA.
-          for (short id = 0; id < TDh; id += 2) {
-            for (short ik = 0; ik < TK; ik++) {
-              frag_t v0, v1;
+          // O += P . V (V == K rows), keeping pc live across ik=0 and ik=1 (halving Otile register copies).
+          if (BF16_P) {
+            frag_t Pt[TK];
+            for (short ik = 0; ik < TK; ik++)
+              for (short e = 0; e < kEPF; e++) Pt[ik][e] = T(Stile.frag_at(0, ik)[e]);
+            for (short id = 0; id < TDh; id += 2) {
+              const short gh = id >> 2;
               const int c = col0 + id * kU + sn;
-              for (short i = 0; i < 2; i++) {
-                const vec4_t a = load4(krid[ik][i], c);
-                const vec4_t b = load4(krid[ik][i], c + kU);
-                for (short j = 0; j < 4; j++) { v0[i * 4 + j] = a[j]; v1[i * 4 + j] = b[j]; }
+              auto pa = op_pv.template get_left_input_cooperative_tensor<T, T, float>();
+              auto pb = op_pv.template get_right_input_cooperative_tensor<T, T, float>();
+              auto pc = op_pv.template get_destination_cooperative_tensor<
+                  metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
+              for (short e = 0; e < kEPF; e++) {
+                pc[e] = Otile.frag_at(0, id)[e];
+                pc[kEPF + e] = Otile.frag_at(0, id + 1)[e];
               }
-              BaseNAXFrag::mma(Otile.frag_at(0, id), Otile.frag_at(0, id + 1), Stile.frag_at(0, ik),
-                               metal::false_type{}, v0, v1, metal::false_type{});
+              for (short ik = 0; ik < TK; ik++) {
+                for (short e = 0; e < kEPF; e++) pa[e] = Pt[ik][e];
+                for (short i = 0; i < 2; i++) {
+                  const vec4_t a = load4(krid[ik][i], c, ik, i, gh);
+                  const vec4_t b = load4(krid[ik][i], c + kU, ik, i, gh);
+                  for (short j = 0; j < 4; j++) { pb[i * 4 + j] = a[j]; pb[kEPF + i * 4 + j] = b[j]; }
+                }
+                op_pv.run(pa, pb, pc);
+              }
+              for (short e = 0; e < kEPF; e++) {
+                Otile.frag_at(0, id)[e] = pc[e];
+                Otile.frag_at(0, id + 1)[e] = pc[kEPF + e];
+              }
+            }
+          } else {
+            for (short id = 0; id < TDh; id += 2) {
+              const short gh = id >> 2;
+              for (short ik = 0; ik < TK; ik++) {
+                frag_t v0, v1;
+                const int c = col0 + id * kU + sn;
+                for (short i = 0; i < 2; i++) {
+                  const vec4_t a = load4(krid[ik][i], c, ik, i, gh);
+                  const vec4_t b = load4(krid[ik][i], c + kU, ik, i, gh);
+                  for (short j = 0; j < 4; j++) { v0[i * 4 + j] = a[j]; v1[i * 4 + j] = b[j]; }
+                }
+                BaseNAXFrag::mma(Otile.frag_at(0, id), Otile.frag_at(0, id + 1), Stile.frag_at(0, ik),
+                                 metal::false_type{}, v0, v1, metal::false_type{});
+              }
             }
           }
         }
@@ -223,17 +286,47 @@ public enum DSV41IndexedAttentionNAX {
           }
         """
 
-    static let densePoolLoad = "return *(const device vec4_t*)(pool + size_t(row - R) * D + c);"
+    static let densePoolPrefetch = ""
+    static let densePoolLoad = "(void)ik; (void)i; (void)grp_half; return *(const device vec4_t*)(pool + size_t(row - R) * D + c);"
+
+    /// Hoist the 2 group scales/biases per key row (when GS == 64, 128 columns = exactly 2 groups)
+    /// once per 32-key block instead of reloading them 16x across Q.K^T and P.V.
+    static let slabPoolPrefetch = """
+        float slab_sc[TK][2][2];
+        float slab_bi[TK][2][2];
+        if (GS == 64) {
+          const int g_base = col0 / 64;
+          for (short ik = 0; ik < TK; ik++) {
+            for (short i = 0; i < 2; i++) {
+              const int row = krid[ik][i];
+              if (row >= R) {
+                const size_t p = size_t(row - R);
+                const size_t g0 = p * (D / 64) + g_base;
+                slab_sc[ik][i][0] = float(scales[g0]);
+                slab_bi[ik][i][0] = float(biases[g0]);
+                slab_sc[ik][i][1] = float(scales[g0 + 1]);
+                slab_bi[ik][i][1] = float(biases[g0 + 1]);
+              }
+            }
+          }
+        }
+        """
+
     /// The 4-bit contiguous pool slab (`DeepseekV4PoolStorage.nibbleSlab`): row p is D / 2 code bytes, element e of a
-    /// 4-element run in nibble e of one 16-bit word; scale / bias per GS columns. Dequantized as the dense view is
-    /// (`DeepseekV4PoolStorage.dequantize`: fp32 code * scale + bias, then the pool dtype).
+    /// 4-element run in nibble e of one 16-bit word; scale / bias per GS columns.
     static let slabPoolLoad = """
         { const size_t p = size_t(row - R);
                       const ushort w = ((const device ushort*)codes)[p * (D / 4) + c / 4];
-                      const size_t g = p * (D / GS) + c / GS;
-                      const float sc = float(scales[g]), bi = float(biases[g]);
+                      float sc_v, bi_v;
+                      if (GS == 64) {
+                        sc_v = slab_sc[ik][i][grp_half];
+                        bi_v = slab_bi[ik][i][grp_half];
+                      } else {
+                        const size_t g = p * (D / GS) + c / GS;
+                        sc_v = float(scales[g]); bi_v = float(biases[g]);
+                      }
                       vec4_t o;
-                      for (short e = 0; e < 4; e++) o[e] = T(float((w >> (4 * e)) & 0xFu) * sc + bi);
+                      for (short e = 0; e < 4; e++) o[e] = T(fma(float((w >> (4 * e)) & 0xFu), sc_v, bi_v));
                       return o; }
         """
 
@@ -241,7 +334,9 @@ public enum DSV41IndexedAttentionNAX {
         name: "vmlx_dsv41_indexed_attention_nax",
         inputNames: ["q", "kv", "pool", "topk", "sinks", "fscale", "params"],
         outputNames: ["out"],
-        source: source.replacingOccurrences(of: "VMLX_POOL_LOAD4", with: densePoolLoad),
+        source: source
+            .replacingOccurrences(of: "VMLX_POOL_PREFETCH", with: densePoolPrefetch)
+            .replacingOccurrences(of: "VMLX_POOL_LOAD4", with: densePoolLoad),
         header: JANGHPrefillHeaders.nax,
         ensureRowContiguous: true)
 
@@ -249,56 +344,71 @@ public enum DSV41IndexedAttentionNAX {
         name: "vmlx_dsv41_indexed_attention_nax_slab4",
         inputNames: ["q", "kv", "codes", "scales", "biases", "topk", "sinks", "fscale", "params"],
         outputNames: ["out"],
-        source: source.replacingOccurrences(of: "VMLX_POOL_LOAD4", with: slabPoolLoad),
+        source: source
+            .replacingOccurrences(of: "VMLX_POOL_PREFETCH", with: slabPoolPrefetch)
+            .replacingOccurrences(of: "VMLX_POOL_LOAD4", with: slabPoolLoad),
         header: JANGHPrefillHeaders.nax,
         ensureRowContiguous: true)
 
     /// As `attend` with the pool read from its 4-bit slab (`codes` (P, 256) uint8, `scales` / `biases` (P, 512 / GS)),
     /// the long-context form (pool rows past the dense-view cap), `poolRows` rows visible.
+    /// When `topk2d` is nil (short/medium context where `poolRows <= index_topk`), attends over all `0 ..< poolRows`.
     public static func attendSlab(
         q: MLXArray, kv2d: MLXArray, codes: MLXArray, scales: MLXArray, biases: MLXArray, groupSize: Int,
-        poolRows: Int, topk2d: MLXArray, sinks: MLXArray, offset: Int, window: Int, ratio: Int, scale: Float
+        poolRows: Int, topk2d: MLXArray?, sinks: MLXArray, offset: Int, window: Int, ratio: Int, scale: Float
     ) -> MLXArray? {
+        let hasTopK = topk2d != nil
+        let kCount = topk2d?.dim(1) ?? poolRows
         guard available, q.ndim == 4, q.dim(0) == 1, q.dim(1) % 32 == 0, q.dim(3) == 512,
-            [.bfloat16, .float16].contains(q.dtype), kv2d.ndim == 2, kv2d.dim(1) == 512, topk2d.ndim == 2,
-            topk2d.dim(0) == q.dim(2), topk2d.dim(1) > 0, kv2d.dim(0) >= q.dim(2), window > 0, ratio > 0,
+            [.bfloat16, .float16].contains(q.dtype), kv2d.ndim == 2, kv2d.dim(1) == 512,
+            (!hasTopK || (topk2d!.ndim == 2 && topk2d!.dim(0) == q.dim(2))),
+            kCount > 0, kv2d.dim(0) >= q.dim(2), window > 0, ratio > 0,
             groupSize > 0, 512 % groupSize == 0, groupSize % 4 == 0, codes.dtype == .uint8, poolRows > 0,
             codes.size >= poolRows * 256, scales.size >= poolRows * (512 / groupSize), scales.shape == biases.shape
         else { return nil }
         let heads = q.dim(1), s = q.dim(2)
         let params = MLXArray([
-            Int32(s), Int32(kv2d.dim(0)), Int32(poolRows), Int32(topk2d.dim(1)), Int32(offset), Int32(window),
+            Int32(s), Int32(kv2d.dim(0)), Int32(poolRows), Int32(kCount), Int32(offset), Int32(window),
             Int32(ratio),
         ])
+        let tkArg = topk2d?.asType(.int32) ?? MLXArray([Int32(0)])
         return slabKernel(
             [q, kv2d.asType(q.dtype), codes.reshaped(-1), scales.reshaped(-1), biases.reshaped(-1),
-             topk2d.asType(.int32), sinks.asType(.float32), MLXArray([scale]), params],
-            template: [("T", q.dtype), ("GS", groupSize)],
+             tkArg, sinks.asType(.float32), MLXArray([scale]), params],
+            template: [
+                ("T", q.dtype), ("GS", groupSize), ("HAS_TOPK", hasTopK ? 1 : 0),
+                ("BF16_P", fp32Probabilities ? 0 : 1),
+            ],
             grid: (256 * s, heads / 32, 1), threadGroup: (256, 1, 1),
             outputShapes: [[1, heads, s, 512]], outputDTypes: [q.dtype])[0]
     }
 
     /// q (1, H, S, 512) bf16 / fp16 with H % 32 == 0; window rows `kv2d` (R, 512) whose last S rows are this forward's;
-    /// dense pool `pool2d` (P, 512); picks `topk2d` (S, K) int32; `sinks` (H,) fp32. Returns (1, H, S, 512) in q's dtype,
-    /// or nil off NAX or for another geometry.
+    /// dense pool `pool2d` (P, 512); picks `topk2d` (S, K) int32 (or nil for all `0 ..< P`); `sinks` (H,) fp32.
     public static func attend(
-        q: MLXArray, kv2d: MLXArray, pool2d: MLXArray, topk2d: MLXArray, sinks: MLXArray,
+        q: MLXArray, kv2d: MLXArray, pool2d: MLXArray, topk2d: MLXArray?, sinks: MLXArray,
         offset: Int, window: Int, ratio: Int, scale: Float
     ) -> MLXArray? {
+        let hasTopK = topk2d != nil
+        let kCount = topk2d?.dim(1) ?? pool2d.dim(0)
         guard available, q.ndim == 4, q.dim(0) == 1, q.dim(1) % 32 == 0, q.dim(3) == 512,
             [.bfloat16, .float16].contains(q.dtype), kv2d.ndim == 2, kv2d.dim(1) == 512, pool2d.ndim == 2,
-            pool2d.dim(1) == 512, topk2d.ndim == 2, topk2d.dim(0) == q.dim(2), topk2d.dim(1) > 0,
-            kv2d.dim(0) >= q.dim(2), window > 0, ratio > 0
+            pool2d.dim(1) == 512, (!hasTopK || (topk2d!.ndim == 2 && topk2d!.dim(0) == q.dim(2))),
+            kCount > 0, kv2d.dim(0) >= q.dim(2), window > 0, ratio > 0
         else { return nil }
         let heads = q.dim(1), s = q.dim(2)
         let params = MLXArray([
-            Int32(s), Int32(kv2d.dim(0)), Int32(pool2d.dim(0)), Int32(topk2d.dim(1)), Int32(offset), Int32(window),
+            Int32(s), Int32(kv2d.dim(0)), Int32(pool2d.dim(0)), Int32(kCount), Int32(offset), Int32(window),
             Int32(ratio),
         ])
+        let tkArg = topk2d?.asType(.int32) ?? MLXArray([Int32(0)])
         return kernel(
-            [q, kv2d.asType(q.dtype), pool2d.asType(q.dtype), topk2d.asType(.int32), sinks.asType(.float32),
+            [q, kv2d.asType(q.dtype), pool2d.asType(q.dtype), tkArg, sinks.asType(.float32),
              MLXArray([scale]), params],
-            template: [("T", q.dtype)],
+            template: [
+                ("T", q.dtype), ("HAS_TOPK", hasTopK ? 1 : 0),
+                ("BF16_P", fp32Probabilities ? 0 : 1),
+            ],
             grid: (256 * s, heads / 32, 1), threadGroup: (256, 1, 1),
             outputShapes: [[1, heads, s, 512]], outputDTypes: [q.dtype])[0]
     }

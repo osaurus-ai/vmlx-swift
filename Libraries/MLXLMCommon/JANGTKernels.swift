@@ -597,9 +597,12 @@ enum JANGTKernelSource {
             """
     }
 
-    /// out[r] = H128_blockwise(x[r] * s) in f32; s shared (K) or per-row expert signs s[sidx[r]] (E, K).
-    static func rotateRows(width: Int, perRowSigns: Bool) -> String {
+    /// out[r] = H128_blockwise(x[r] * s) in `outType`; s shared (K) or per-row expert signs s[sidx[r]] (E, K).
+    static func rotateRows(width: Int, perRowSigns: Bool, outType: String = "float") -> String {
         let sidx = perRowSigns ? "sidx[r]" : "0u"
+        let store = outType == "float"
+            ? "v[i] * 0.08838834764831845f"
+            : "\(outType)(v[i] * 0.08838834764831845f)"
         return """
             uint lane = thread_index_in_simdgroup; uint blk = threadgroup_position_in_grid.x; uint r = threadgroup_position_in_grid.y;
             size_t base = (size_t)r * \(width)u + blk * 128u + lane * 4u;
@@ -612,7 +615,7 @@ enum JANGTKernelSource {
               bool upper = (lane & d) != 0u;
               for (uint i = 0; i < 4u; i++) { float o = simd_shuffle_xor(v[i], d); v[i] = upper ? (o - v[i]) : (v[i] + o); }
             }
-            for (uint i = 0; i < 4u; i++) out[base + i] = v[i] * 0.08838834764831845f;
+            for (uint i = 0; i < 4u; i++) out[base + i] = \(store);
             """
     }
 }
@@ -643,18 +646,22 @@ enum JANGTKernels {
 
     static func kname(_ k: Double) -> String { String(k).replacingOccurrences(of: ".", with: "p") }
 
-    /// x (R, K) -> f32 H128(x * s); s (K,) or (E, K) with `rowExperts` (R,) selecting the signs row.
-    static func rotateRows(_ x: MLXArray, signs: MLXArray, rowExperts: MLXArray? = nil) -> MLXArray {
+    /// x (R, K) -> `outputDType` H128(x * s); s (K,) or (E, K) with `rowExperts` (R,) selecting the signs row.
+    static func rotateRows(
+        _ x: MLXArray, signs: MLXArray, rowExperts: MLXArray? = nil, outputDType: DType = .float32
+    ) -> MLXArray {
         let rows = x.dim(0), width = x.dim(1)
         let perRow = rowExperts != nil
-        let name = "jt_rotrows_k\(width)_\(metalType(x.dtype))_\(perRow ? 1 : 0)"
+        let outType = metalType(outputDType)
+        let suffix = outputDType == .float32 ? "" : "_\(outType)"
+        let name = "jt_rotrows_k\(width)_\(metalType(x.dtype))_\(perRow ? 1 : 0)\(suffix)"
         let k = kernel(name, inputs: perRow ? ["x", "s", "sidx"] : ["x", "s"], outputs: ["out"]) {
-            JANGTKernelSource.rotateRows(width: width, perRowSigns: perRow)
+            JANGTKernelSource.rotateRows(width: width, perRowSigns: perRow, outType: outType)
         }
         var inputs = [contiguous(x), contiguous(signs)]
         if let rowExperts { inputs.append(contiguous(rowExperts.asType(.uint32))) }
         return k(inputs, grid: (32 * (width / 128), rows, 1), threadGroup: (32, 1, 1),
-                 outputShapes: [[rows, width]], outputDTypes: [.float32])[0]
+                 outputShapes: [[rows, width]], outputDTypes: [outputDType])[0]
     }
 
     /// Fused per-128 E4M3FN rounding + JANGT sign multiply + H128 rotation -> `(xq, xr_f32)`.
