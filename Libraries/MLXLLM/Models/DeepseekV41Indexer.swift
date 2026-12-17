@@ -51,7 +51,7 @@ final class DSV41CompressShare {
     func densePoolForPrefill(from view: DeepseekV4PoolView) -> MLXArray? {
         guard Self.groupDensePoolEnabled, view.nibbleSlab != nil else { return nil }
         let w = view.rowCount
-        guard w > 0, w <= 32768 else { return nil }
+        guard w > 0, w <= 4096 else { return nil }
         if cachedDensePoolRows == w, let cached = cachedDensePool { return cached }
         let dense = view.materialized()
         guard dense.ndim == 3, dense.dim(0) == 1, dense.dim(1) == w else { return nil }

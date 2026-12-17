@@ -16,6 +16,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -740,6 +741,83 @@ final class DeepseekV4PoolStorage {
         features > 0 && features % groupSize == 0 ? groupSize : features
     }
 
+    #if canImport(Metal)
+    private static let metalHeader = "#include <metal_stdlib>\nusing namespace metal;\n"
+
+    /// 1-dispatch fused Metal 3 Q4 dequantizer: unpacks 8 4-bit nibbles per thread directly from
+    /// `[1, R, G, GS/2]` uint8 + fp16 scales/biases into native `[1, R, D]` (bf16/f16/f32) with
+    /// zero FP32 intermediate buffers (replaces 8 unfused MLX ops, works on M1–M5).
+    private static let dequantQ4Kernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_dequant_q4_v1",
+        inputNames: ["codes", "scales", "biases", "dims"],
+        outputNames: ["out"],
+        source: """
+            #pragma clang fp contract(off)
+            const uint tid = thread_position_in_grid.x;
+            const uint total_u32 = dims[0];
+            if (tid >= total_u32) return;
+            const uint u32_per_group = dims[1];
+            const uint g_idx = tid / u32_per_group;
+            const float sc = float(scales[g_idx]);
+            const float bi = float(biases[g_idx]);
+            const uint w = reinterpret_cast<const device uint*>(codes)[tid];
+            device T* dst = out + size_t(tid) * 8u;
+            #pragma clang loop unroll(full)
+            for (uint e = 0u; e < 8u; ++e) {
+                const uint q = (w >> (4u * e)) & 0xFu;
+                dst[e] = T(float(q) * sc + bi);
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// 1-dispatch fused Metal 3 Q4 quantizer: 1 simdgroup (32 lanes) per affine group (GS = 32 or 64),
+    /// computing min/max, scale, round-to-nearest-even nibble codes, and packed uint8 output in registers
+    /// with zero FP32 intermediate buffers (replaces 11 unfused MLX ops, works on M1–M5).
+    private static let quantQ4Kernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_quant_q4_v1",
+        inputNames: ["src"],
+        outputNames: ["codes", "scales", "biases"],
+        source: """
+            #pragma clang fp contract(off)
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y;
+            const device T* row = src + size_t(g) * uint(GS);
+            if (GS == 32) {
+                const float v = float(row[lane]);
+                const float lo = simd_min(v);
+                const float hi = simd_max(v);
+                const float raw = (hi - lo) / 15.0f;
+                const float sc = (raw > 1e-8f) ? raw : 1.0f;
+                const uint q = uint(metal::clamp(metal::rint((v - lo) / sc), 0.0f, 15.0f));
+                const uint q_hi = simd_shuffle_xor(q, 1u);
+                if ((lane & 1u) == 0u) {
+                    codes[size_t(g) * 16u + (lane >> 1)] = uchar(q | (q_hi << 4u));
+                }
+                if (lane == 0u) {
+                    scales[g] = half(sc);
+                    biases[g] = half(lo);
+                }
+            } else {
+                const float v0 = float(row[lane * 2u]);
+                const float v1 = float(row[lane * 2u + 1u]);
+                const float lo = simd_min(metal::min(v0, v1));
+                const float hi = simd_max(metal::max(v0, v1));
+                const float raw = (hi - lo) / 15.0f;
+                const float sc = (raw > 1e-8f) ? raw : 1.0f;
+                const uint q0 = uint(metal::clamp(metal::rint((v0 - lo) / sc), 0.0f, 15.0f));
+                const uint q1 = uint(metal::clamp(metal::rint((v1 - lo) / sc), 0.0f, 15.0f));
+                codes[size_t(g) * 32u + lane] = uchar(q0 | (q1 << 4u));
+                if (lane == 0u) {
+                    scales[g] = half(sc);
+                    biases[g] = half(lo);
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+    #endif
+
     static func quantize(
         _ value: MLXArray, bits: Int = DeepseekV4PoolStorage.bits,
         groupSize: Int = DeepseekV4PoolStorage.groupSize
@@ -751,6 +829,38 @@ final class DeepseekV4PoolStorage {
         // Nibble packing needs an even group; an odd fallback group stays 8-bit.
         let bits = (bits == 4 && effectiveGroupSize % 2 != 0) ? 8 : bits
         let groupCount = featureCount / effectiveGroupSize
+        #if canImport(Metal)
+        if bits == 4, Device.defaultDevice().deviceType == .gpu,
+            (effectiveGroupSize == 32 || effectiveGroupSize == 64),
+            shape.count == 3, shape[0] == 1, shape[1] > 0,
+            [DType.bfloat16, .float16, .float32].contains(value.dtype),
+            ProcessInfo.processInfo.environment["VMLX_DSV41_FUSED_POOL_Q4"] != "0"
+        {
+            let rows = shape[1]
+            let totalGroups = rows * groupCount
+            let outs = quantQ4Kernel(
+                [value],
+                template: [("T", value.dtype), ("GS", effectiveGroupSize)],
+                grid: (32, totalGroups, 1),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [1, rows, groupCount, effectiveGroupSize / 2],
+                    [1, rows, groupCount, 1],
+                    [1, rows, groupCount, 1],
+                ],
+                outputDTypes: [.uint8, .float16, .float16])
+            let codes = outs[0], scales = outs[1], biases = outs[2]
+            asyncEval([codes, scales, biases])
+            return HybridPoolQuantizedSegment(
+                codes: codes,
+                scales: scales,
+                biases: biases,
+                originalShape: shape,
+                groupSize: effectiveGroupSize,
+                bits: bits,
+                originalDType: value.dtype)
+        }
+        #endif
         let groupedShape = Array(shape.dropLast()) + [groupCount, effectiveGroupSize]
         let grouped = value.asType(.float32).reshaped(groupedShape)
         let minimums = grouped.min(axis: -1, keepDims: true)
@@ -805,7 +915,37 @@ final class DeepseekV4PoolStorage {
     }
 
     static func dequantize(_ segment: HybridPoolQuantizedSegment) -> MLXArray {
-        (elementCodes(segment.codes, bits: segment.bits).asType(.float32)
+        #if canImport(Metal)
+        if segment.bits == 4, Device.defaultDevice().deviceType == .gpu,
+            segment.originalShape.count == 3, segment.originalShape[0] == 1,
+            segment.originalShape[1] > 0, segment.originalShape[2] > 0,
+            segment.groupSize >= 8, segment.groupSize % 8 == 0,
+            segment.originalShape[2] % segment.groupSize == 0,
+            segment.codes.dtype == .uint8, segment.scales.dtype == .float16, segment.biases.dtype == .float16,
+            [DType.bfloat16, .float16, .float32].contains(segment.originalDType),
+            ProcessInfo.processInfo.environment["VMLX_DSV41_FUSED_POOL_Q4"] != "0"
+        {
+            let rows = segment.originalShape[1]
+            let features = segment.originalShape[2]
+            let groups = features / segment.groupSize
+            let u32PerGroup = segment.groupSize / 8
+            let totalU32 = rows * groups * u32PerGroup
+            let gridX = ((totalU32 + 255) / 256) * 256
+            return dequantQ4Kernel(
+                [
+                    segment.codes.reshaped(-1),
+                    segment.scales.reshaped(-1),
+                    segment.biases.reshaped(-1),
+                    MLXArray([UInt32(totalU32), UInt32(u32PerGroup)]),
+                ],
+                template: [("T", segment.originalDType)],
+                grid: (gridX, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[1, rows, features]],
+                outputDTypes: [segment.originalDType])[0]
+        }
+        #endif
+        return (elementCodes(segment.codes, bits: segment.bits).asType(.float32)
             * segment.scales.asType(.float32)
             + segment.biases.asType(.float32))
             .reshaped(segment.originalShape)
@@ -1575,7 +1715,7 @@ public final class DeepseekV4Cache: QuantizedHybridPoolCache, CacheRetainedByteC
         {
             return max(0, parsed)
         }
-        return 16384
+        return 4096
     }()
 
     /// Active attention representation for one branch (Python mirror:
@@ -1585,14 +1725,21 @@ public final class DeepseekV4Cache: QuantizedHybridPoolCache, CacheRetainedByteC
     ) -> DeepseekV4PoolView {
         let storage = key == .compressor ? compPool : idxPool
         if storage.contiguous {
-            // DeepSeek-V4.1 (reference `Shared.view`): the owner layer dequantizes
-            // a pool once per forward and its consumer layers share that view.
-            // Index keys are always scored densely; compressed KV is dense for a
-            // bounded prefill and gathered row by row otherwise (decode decodes
-            // only the selected rows).
+            // DeepSeek-V4.1:
+            // - Indexer pool stays storage-backed (lazy): skips dead dequantization when rows <= topK
+            //   and shares one fused Q4 dequantization across layers [20, 24, 28, 32, 36] via
+            //   `DSV41CompressShare.denseIndexK`.
+            // - Compressor pool stays zero-copy packed-Q4 on M5 NAX (`attendSlabSHD` decodes nibbles
+            //   in place with 4x less DRAM traffic and zero BF16 comp_bf copies), on all DSpark verify
+            //   steps (`isPrefill == false` for L <= 8), and on 16k+ prefill (`rows > 4096`) on M1-M4.
             let rows = storage.rowCount
-            if rows > 0,
-               key == .indexer || (isPrefill && rows <= Self.poolPrefillDenseMaxRows),
+            let naxDirectSlab =
+                key == .compressor && storage.bits == 4 && storage.groupSize >= 32
+                && Device.defaultDevice().deviceType == .gpu
+                && DSV41IndexedAttentionNAX.available && DSV41IndexedAttentionNAX.enabled
+                && !DSV41IndexedAttentionNAX.fp32Probabilities
+            if rows > 0, key == .compressor, !naxDirectSlab,
+               isPrefill, rows <= Self.poolPrefillDenseMaxRows,
                let dense = storage.materialized()
             {
                 return DeepseekV4PoolView(dense: dense)
@@ -1965,7 +2112,7 @@ public final class DeepseekV4Compressor: Module {
         let result = advance(
             x, rope: rope, v4Cache: v4Cache,
             startPos: startPos, branch: branch,
-            isPrefill: x.dim(1) > 1,
+            isPrefill: x.dim(1) > 8,
             latentSink: latentSink)
         v4Cache?.notePoolResult(result, branch: branch)
         return result

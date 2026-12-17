@@ -3560,22 +3560,6 @@ public struct TokenIterator: TokenIteratorProtocol {
             let history: [Int]
             if poolCacheCapturesHistoryBoundaries {
                 history = originalInput.cachePrefixTokenCounts.filter { !stable.contains($0) }
-            } else if poolCacheCapturesBoundariesInPrefill,
-                      promptTokenIds.count >= 16_384,
-                      segmentEnd - alreadyConsumed >= 12_288
-            {
-                // Long-context interior recovery checkpoint (1 midpoint rung) so 16k–128k
-                // conversations have a warm mid-history restore point while adding at most one
-                // suffix-prune boundary on cold prefill.
-                let midpoint = alreadyConsumed + (segmentEnd - alreadyConsumed) / 2
-                let interior = originalInput.cachePrefixTokenCounts
-                    .filter {
-                        !stable.contains($0)
-                            && $0 > alreadyConsumed + 4096
-                            && $0 < segmentEnd - 4096
-                    }
-                    .min(by: { abs($0 - midpoint) < abs($1 - midpoint) })
-                history = interior.map { [$0] } ?? []
             } else {
                 history = []
             }
@@ -3586,11 +3570,10 @@ public struct TokenIterator: TokenIteratorProtocol {
                preFinalUser < promptTokenIds.count
             {
                 let nearRows = poolCacheNearCutRows(windowSize: windowSize)
-                let nearPreFinalBudget = Swift.max(nearRows ?? 0, 2560)
+                let nearPreFinalBudget = Swift.max(nearRows ?? 0, 1024)
                 if !poolCacheCapturesBoundariesInPrefill
                     || nearRows == nil
                     || segmentEnd - preFinalUser <= nearPreFinalBudget
-                    || preFinalUser >= 4096
                 {
                     extraBoundaries.append(preFinalUser)
                 }

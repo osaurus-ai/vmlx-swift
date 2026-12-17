@@ -572,7 +572,7 @@ class DeepseekV4Attention: Module {
                     if latentSink != nil {
                         if let v4Cache {
                             compressShare?.indexK = v4Cache.poolView(
-                                .indexer, isPrefill: L > 1,
+                                .indexer, isPrefill: L > 8,
                                 emptyLike: MLXArray.zeros([B, 0, config.indexHeadDim], dtype: x.dtype))
                         } else if !freshIndexK.rows.isEmpty {
                             compressShare?.indexK = DeepseekV4PoolView(

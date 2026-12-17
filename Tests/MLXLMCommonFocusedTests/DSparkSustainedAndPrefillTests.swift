@@ -114,6 +114,59 @@ struct DSparkSustainedAndPrefillTests {
         }
     }
 
+    @Test("Fused Metal 3 Q4 pool quantize/dequantize matches CPU reference bit-for-bit across GS=32/64 and D=128/512")
+    func fusedPoolQ4QuantDequantParity() {
+        #if canImport(Metal)
+        for (rows, dim, gs, dtype) in [
+            (96, 128, 32, DType.bfloat16),
+            (64, 512, 32, DType.bfloat16),
+            (48, 512, 64, DType.float16),
+            (32, 128, 64, DType.float32),
+        ] {
+            let x = DeepseekV41DSparkFocusedTests.random([1, rows, dim], seed: UInt64(5100 + rows + dim + gs), scale: 1.5)
+                .asType(dtype)
+            eval(x)
+
+            let cpuSeg = Device.withDefaultDevice(.cpu) {
+                let s = DeepseekV4PoolStorage.quantize(x, bits: 4, groupSize: gs)
+                eval(s.codes, s.scales, s.biases)
+                return s
+            }
+            let gpuSeg = Device.withDefaultDevice(.gpu) {
+                let s = DeepseekV4PoolStorage.quantize(x, bits: 4, groupSize: gs)
+                eval(s.codes, s.scales, s.biases)
+                return s
+            }
+            #expect(arrayEqual(gpuSeg.scales, cpuSeg.scales).item(Bool.self), "scales mismatch D=\(dim) GS=\(gs)")
+            #expect(arrayEqual(gpuSeg.biases, cpuSeg.biases).item(Bool.self), "biases mismatch D=\(dim) GS=\(gs)")
+            #expect(arrayEqual(gpuSeg.codes, cpuSeg.codes).item(Bool.self), "codes mismatch D=\(dim) GS=\(gs)")
+
+            let cpuDeq = Device.withDefaultDevice(.cpu) {
+                let d = DeepseekV4PoolStorage.dequantize(cpuSeg)
+                eval(d)
+                return d
+            }
+            let gpuDeq = Device.withDefaultDevice(.gpu) {
+                let d = DeepseekV4PoolStorage.dequantize(gpuSeg)
+                eval(d)
+                return d
+            }
+            #expect(arrayEqual(gpuDeq, cpuDeq).item(Bool.self), "dequant mismatch D=\(dim) GS=\(gs) dtype=\(dtype)")
+        }
+
+        // Verify zero-copy storage-backed views for indexer and DSpark verify (isPrefill: false)
+        Device.withDefaultDevice(.gpu) {
+            let cache = DeepseekV41DSparkFocusedTests.v41Cache(slidingWindow: 16, compressRatio: 4, layout: .contiguous)
+            let compRows = DeepseekV41DSparkFocusedTests.random([1, 64, 512], seed: 5301, scale: 0.5).asType(.bfloat16)
+            let idxRows = DeepseekV41DSparkFocusedTests.random([1, 64, 128], seed: 5302, scale: 0.5).asType(.bfloat16)
+            let compVerifyView = cache.appendPooled(.compressor, value: compRows, isPrefill: false)
+            let idxPrefillView = cache.appendPooled(.indexer, value: idxRows, isPrefill: true)
+            #expect(compVerifyView.denseArray == nil && compVerifyView.nibbleSlab != nil)
+            #expect(idxPrefillView.denseArray == nil && idxPrefillView.nibbleSlab != nil)
+        }
+        #endif
+    }
+
     // MARK: 3. Inline Philox-4x32-10 Gumbel + VEC4 full-vocab Markov argmax parity
 
     @Test("dsparkFullVocabArgmaxStep inline Philox + VEC4 matches materialized FastGPUSampler.philoxGumbel bit-for-bit")
