@@ -1204,3 +1204,228 @@ private struct IncrementalByteLevelState {
         return 0
     }
 }
+
+/// Fail-closed, special-token-aligned incremental BPE prefix cache for growing multi-turn chats
+/// and `computeCanonicalChatCacheBoundaries` suffix probes (`VMLX_INCREMENTAL_BPE_CACHE=0` opts out).
+///
+/// Only splits at verified atomic special-token delimiters (e.g. `<｜User｜>`, `<｜Assistant｜>`,
+/// `<｜end▁of▁sentence｜>`) proven by a once-per-tokenizer self-check to be hard BPE boundaries, and
+/// only admits anchors whose UTF-8 occurrence count equals their exact token-ID occurrence count.
+public enum IncrementalBPEPrefixCache {
+    private struct Anchor: Sendable {
+        let byteEnd: Int
+        let tokenEnd: Int
+    }
+
+    private struct Entry: Sendable {
+        let tokenizerKey: String
+        let utf8: [UInt8]
+        let tokens: [Int]
+        let anchors: [Anchor]  // sorted ascending by byteEnd
+    }
+
+    private struct VerifiedDelimiter: Sendable {
+        let bytes: [UInt8]
+        let tokenId: Int
+    }
+
+    private static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["VMLX_INCREMENTAL_BPE_CACHE"]?.lowercased() ?? "1"
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [Entry] = []
+    nonisolated(unsafe) private static var totalBytes = 0
+    nonisolated(unsafe) private static var verifiedByTokenizer: [String: [VerifiedDelimiter]] = [:]
+    private static let maxEntries = 8
+    private static let maxTotalBytes = 4 * 1024 * 1024  // 4 MiB ceiling across cached prompts
+
+    public static func encode(
+        text: String,
+        tokenizerKey: String,
+        delimiters: [String],
+        convertTokenToId: (String) -> Int?,
+        encodeRaw: (String) -> [Int]
+    ) -> [Int] {
+        guard enabled, !delimiters.isEmpty else { return encodeRaw(text) }
+        let utf8 = Array(text.utf8)
+        guard utf8.count >= 512 else { return encodeRaw(text) }
+
+        let verified = verifiedDelimiters(
+            tokenizerKey: tokenizerKey,
+            delimiters: delimiters,
+            convertTokenToId: convertTokenToId,
+            encodeRaw: encodeRaw)
+        guard !verified.isEmpty else { return encodeRaw(text) }
+
+        var matchedPrefixTokens: [Int]?
+        var matchedByteEnd = 0
+        lock.lock()
+        for entry in entries.reversed() where entry.tokenizerKey == tokenizerKey {
+            let maxCommon = Swift.min(utf8.count, entry.utf8.count)
+            guard maxCommon >= 512 else { continue }
+            for anchor in entry.anchors.reversed() {
+                guard anchor.byteEnd <= maxCommon, anchor.byteEnd > matchedByteEnd,
+                      anchor.tokenEnd >= 64
+                else { continue }
+                if prefixBytesEqual(utf8, entry.utf8, count: anchor.byteEnd) {
+                    matchedByteEnd = anchor.byteEnd
+                    matchedPrefixTokens = Array(entry.tokens.prefix(anchor.tokenEnd))
+                    break
+                }
+            }
+        }
+        lock.unlock()
+
+        let result: [Int]
+        if let prefixTokens = matchedPrefixTokens, matchedByteEnd > 0 {
+            if matchedByteEnd == utf8.count {
+                result = prefixTokens
+            } else {
+                let tailText = String(decoding: utf8[matchedByteEnd...], as: UTF8.self)
+                let tailTokens = encodeRaw(tailText)
+                var combined: [Int] = []
+                combined.reserveCapacity(prefixTokens.count + tailTokens.count)
+                combined.append(contentsOf: prefixTokens)
+                combined.append(contentsOf: tailTokens)
+                result = combined
+            }
+        } else {
+            result = encodeRaw(text)
+        }
+
+        if utf8.count <= maxTotalBytes / 2 {
+            let anchors = extractVerifiedAnchors(utf8: utf8, tokens: result, delimiters: verified)
+            if !anchors.isEmpty {
+                store(Entry(tokenizerKey: tokenizerKey, utf8: utf8, tokens: result, anchors: anchors))
+            }
+        }
+        return result
+    }
+
+    private static func verifiedDelimiters(
+        tokenizerKey: String,
+        delimiters: [String],
+        convertTokenToId: (String) -> Int?,
+        encodeRaw: (String) -> [Int]
+    ) -> [VerifiedDelimiter] {
+        lock.lock()
+        if let cached = verifiedByTokenizer[tokenizerKey] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var out: [VerifiedDelimiter] = []
+        for sep in delimiters {
+            guard !sep.isEmpty, let id = convertTokenToId(sep) else { continue }
+            guard encodeRaw(sep) == [id] else { continue }
+            let probe1 = encodeRaw("hello world" + sep + "next turn")
+            let split1 = encodeRaw("hello world" + sep) + encodeRaw("next turn")
+            guard probe1 == split1 else { continue }
+            let probe2 = encodeRaw("abc" + sep + "123")
+            let split2 = encodeRaw("abc") + [id] + encodeRaw("123")
+            guard probe2 == split2 else { continue }
+            out.append(VerifiedDelimiter(bytes: Array(sep.utf8), tokenId: id))
+        }
+
+        lock.lock()
+        verifiedByTokenizer[tokenizerKey] = out
+        lock.unlock()
+        return out
+    }
+
+    private static func prefixBytesEqual(_ a: [UInt8], _ b: [UInt8], count: Int) -> Bool {
+        guard count > 0, a.count >= count, b.count >= count else { return false }
+        if a[count - 1] != b[count - 1] || a[count >> 1] != b[count >> 1] || a[0] != b[0] {
+            return false
+        }
+        return a.prefix(count).elementsEqual(b.prefix(count))
+    }
+
+    private static func extractVerifiedAnchors(
+        utf8: [UInt8], tokens: [Int], delimiters: [VerifiedDelimiter]
+    ) -> [Anchor] {
+        var anchors: [Anchor] = []
+        for delim in delimiters {
+            let byteEnds = findDelimiterByteEnds(in: utf8, pattern: delim.bytes)
+            guard !byteEnds.isEmpty else { continue }
+            var tokenEnds: [Int] = []
+            tokenEnds.reserveCapacity(byteEnds.count)
+            for (idx, tok) in tokens.enumerated() where tok == delim.tokenId {
+                tokenEnds.append(idx + 1)
+            }
+            // Strict 1-to-1 correspondence gate: if counts ever differ (e.g. tokenizer merges or
+            // skips a delimiter inside a weird context), refuse this delimiter for this prompt.
+            guard byteEnds.count == tokenEnds.count else { continue }
+            for i in 0 ..< byteEnds.count {
+                anchors.append(Anchor(byteEnd: byteEnds[i], tokenEnd: tokenEnds[i]))
+            }
+        }
+        anchors.sort { $0.byteEnd < $1.byteEnd }
+        return anchors
+    }
+
+    private static func findDelimiterByteEnds(in haystack: [UInt8], pattern: [UInt8]) -> [Int] {
+        let m = pattern.count
+        let n = haystack.count
+        guard m > 0, n >= m else { return [] }
+        let first = pattern[0]
+        let last = pattern[m - 1]
+        var ends: [Int] = []
+        var i = 0
+        let limit = n - m
+        haystack.withUnsafeBufferPointer { hb in
+            pattern.withUnsafeBufferPointer { pb in
+                let hp = hb.baseAddress!
+                let pp = pb.baseAddress!
+                while i <= limit {
+                    if hp[i] == first && hp[i + m - 1] == last {
+                        var match = true
+                        var j = 1
+                        while j < m - 1 {
+                            if hp[i + j] != pp[j] { match = false; break }
+                            j += 1
+                        }
+                        if match {
+                            i += m
+                            ends.append(i)
+                            continue
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return ends
+    }
+
+    private static func store(_ entry: Entry) {
+        lock.lock()
+        defer { lock.unlock() }
+        // Deduplicate exact-length same-prefix entries for the same tokenizer.
+        if let idx = entries.firstIndex(where: {
+            $0.tokenizerKey == entry.tokenizerKey
+                && $0.utf8.count == entry.utf8.count
+                && prefixBytesEqual($0.utf8, entry.utf8, count: entry.utf8.count)
+        }) {
+            totalBytes -= entries[idx].utf8.count
+            entries.remove(at: idx)
+        }
+        while entries.count >= maxEntries || (totalBytes + entry.utf8.count > maxTotalBytes && !entries.isEmpty) {
+            totalBytes -= entries[0].utf8.count
+            entries.removeFirst()
+        }
+        entries.append(entry)
+        totalBytes += entry.utf8.count
+    }
+
+    static func resetForTesting() {
+        lock.lock()
+        entries.removeAll()
+        totalBytes = 0
+        verifiedByTokenizer.removeAll()
+        lock.unlock()
+    }
+}

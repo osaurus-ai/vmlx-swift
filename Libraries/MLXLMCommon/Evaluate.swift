@@ -2812,13 +2812,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             let promptIds = mediaTokens.isEmpty
                 ? rawPromptIds
                 : rawPromptIds.filter { !mediaTokens.contains($0) }
+            let startOffset = cache.map(\.offset).max() ?? 0
             dspark = DSparkDecoder(
                 session: session, blockSize: blockSize, stopTokenIDs: stopTokenIDs,
                 sampling: DSparkSampling(parameters: parameters),
                 ladderTop: target.dsparkLadderTop, pinnedWidth: target.dsparkPinnedWidth,
                 widthCostPerRow: target.dsparkWidthCostPerRow,
-                initialPromptTokens: promptIds)
-            dsparkStartOffset = cache.map(\.offset).max() ?? 0
+                initialPromptTokens: promptIds,
+                modelKey: ObjectIdentifier(model),
+                contextLength: startOffset)
+            dsparkStartOffset = startOffset
             return nil
         }()
         if let reason {
@@ -3557,27 +3560,6 @@ public struct TokenIterator: TokenIteratorProtocol {
             let history: [Int]
             if poolCacheCapturesHistoryBoundaries {
                 history = originalInput.cachePrefixTokenCounts.filter { !stable.contains($0) }
-            } else if poolCacheCapturesBoundariesInPrefill,
-                      promptTokenIds.count >= 16_384,
-                      segmentEnd - alreadyConsumed >= 12_288
-            {
-                // Long-context interior recovery checkpoints (at most 2, >= 8192 tokens apart) so
-                // 16k–128k conversations have warm mid-history restore points without burdening
-                // short prompts.
-                let interior = originalInput.cachePrefixTokenCounts
-                    .filter {
-                        !stable.contains($0)
-                            && $0 > alreadyConsumed + 4096
-                            && $0 < segmentEnd - 4096
-                    }
-                    .sorted(by: >)
-                var picked: [Int] = []
-                for rung in interior {
-                    if picked.count == 2 { break }
-                    if let prev = picked.last, prev - rung < 8192 { continue }
-                    picked.append(rung)
-                }
-                history = picked
             } else {
                 history = []
             }
@@ -3588,11 +3570,10 @@ public struct TokenIterator: TokenIteratorProtocol {
                preFinalUser < promptTokenIds.count
             {
                 let nearRows = poolCacheNearCutRows(windowSize: windowSize)
-                let nearPreFinalBudget = Swift.max(nearRows ?? 0, 2560)
+                let nearPreFinalBudget = Swift.max(nearRows ?? 0, 1024)
                 if !poolCacheCapturesBoundariesInPrefill
                     || nearRows == nil
                     || segmentEnd - preFinalUser <= nearPreFinalBudget
-                    || preFinalUser >= 4096
                 {
                     extraBoundaries.append(preFinalUser)
                 }

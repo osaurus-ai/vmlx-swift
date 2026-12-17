@@ -206,22 +206,39 @@ final class DSparkV41Attention: Module {
         rope(kvNorm(DeepseekV41FP8Rows.apply(wkv, mainX)), positions).asType(.bfloat16)
     }
 
+    private static let fusedSDPAEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["VMLX_DSPARK_V41_FUSED_ATTN"]?.lowercased() ?? "1"
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
     /// Queries x `[1, bs, d]` attend to (window ++ own KV), every query to every key (Python
-    /// `attend` + `sparse_attention`, fp32 scores and accumulation with the learned sink).
+    /// `attend` + `sparse_attention`, with the learned sink). Uses single-launch fused SDPA on GPU.
     func attend(_ x: MLXArray, positions: MLXArray, window: MLXArray?) -> MLXArray {
         let bs = x.dim(1)
         let q = rope(DeepseekV41FP8Rows.apply(wqB, qNorm(DeepseekV41FP8Rows.apply(wqA, x))).reshaped(1, bs, nHeads, headDim), positions)
         let kv = rope(kvNorm(DeepseekV41FP8Rows.apply(wkv, x)), positions)  // [1, bs, headDim]
         let full = window.map { concatenated([$0, kv.asType($0.dtype)], axis: 1) } ?? kv
-        let qf = q[0].asType(.float32)  // [bs, H, D]
-        let kf = full[0].asType(.float32)  // [L, D]
-        let scores = matmul(qf, kf.transposed()) * scale  // [bs, H, L]
-        let sink = attnSink.asType(.float32).reshaped(1, nHeads, 1)
-        let m = maximum(scores.max(axis: -1, keepDims: true), sink)
-        let p = exp(scores - m)
-        let denom = p.sum(axis: -1, keepDims: true) + exp(sink - m)
-        var o = matmul(p, kf) / denom  // [bs, H, D] f32
-        o = rope(o.expandedDimensions(axis: 0), positions, inverse: true).asType(.bfloat16)
+        let o: MLXArray
+        if Self.fusedSDPAEnabled, Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16].contains(q.dtype)
+        {
+            let qBHLD = q.transposed(0, 2, 1, 3)
+            let kvBHLD = full.asType(q.dtype).expandedDimensions(axis: 1)
+            let sdpa = MLXFast.scaledDotProductAttention(
+                queries: qBHLD, keys: kvBHLD, values: kvBHLD,
+                scale: scale, mask: .none, sinks: attnSink.asType(q.dtype))
+            o = rope(sdpa.transposed(0, 2, 1, 3), positions, inverse: true).asType(.bfloat16)
+        } else {
+            let qf = q[0].asType(.float32)  // [bs, H, D]
+            let kf = full[0].asType(.float32)  // [L, D]
+            let scores = matmul(qf, kf.transposed()) * scale  // [bs, H, L]
+            let sink = attnSink.asType(.float32).reshaped(1, nHeads, 1)
+            let m = maximum(scores.max(axis: -1, keepDims: true), sink)
+            let p = exp(scores - m)
+            let denom = p.sum(axis: -1, keepDims: true) + exp(sink - m)
+            let o32 = matmul(p, kf) / denom  // [bs, H, D] f32
+            o = rope(o32.expandedDimensions(axis: 0), positions, inverse: true).asType(.bfloat16)
+        }
         // [bs, groups, (H/groups)*D] x wo_a [groups, r, (H/groups)*D] -> [bs, groups, r]
         let og = o.reshaped(bs, nGroups, -1).transposed(1, 0, 2)  // [g, bs, gd]
         let lowRank: MLXArray
@@ -455,7 +472,7 @@ final class DSparkV41Head: @unchecked Sendable {
     /// `noise` `[bs, vocab]` + `inverseTemperature`: coupled sampled drafting (``markovChain``).
     func draft(
         seed: Int, startPos: Int, windows: [MLXArray?], count: Int? = nil, noise: MLXArray? = nil,
-        inverseTemperature: Float = 1
+        inverseTemperature: Float = 1, philoxSeed: UInt64? = nil, firstPosition: UInt64 = 0
     ) -> [Int] {
         let cfg = config
         let bs = cfg.blockSize
@@ -482,7 +499,7 @@ final class DSparkV41Head: @unchecked Sendable {
         let noiseSlice = noise.map { $0.dim(0) > needed ? $0[0 ..< needed] : $0 }
         let drafted = Self.markovChain(
             logits: logits, markovEmbed: markovEmbed, headT: markovHeadT, seed: seed, noise: noiseSlice,
-            inverseTemperature: inverseTemperature)
+            inverseTemperature: inverseTemperature, philoxSeed: philoxSeed, firstPosition: firstPosition)
         eval(drafted)
         return drafted.asArray(Int32.self).map(Int.init)
     }
@@ -490,12 +507,13 @@ final class DSparkV41Head: @unchecked Sendable {
     /// Markov-biased greedy chain over a drafted block, kept on the device (Python
     /// `markov_chain`): step i adds the Markov bias of the previous token (the seed for i = 0).
     /// logits `[bs, vocab]` f32, headT `[rank, vocab]` f32. Returns `[bs]` int32, unevaluated.
-    /// `noise` `[bs, vocab]` (sampled speculation): step i proposes
-    /// argmax(score * inverseTemperature + noise[i]) with the Gumbel noise the target samples that
-    /// position with (coupled drafting).
+    /// `noise` `[bs, vocab]` or `(philoxSeed, firstPosition)` (sampled speculation): step i proposes
+    /// argmax(score * inverseTemperature + gumbel[i]) with the exact Gumbel noise the target samples
+    /// that position with (coupled drafting).
     static func markovChain(
         logits: MLXArray, markovEmbed: MLXArray, headT: MLXArray, seed: Int,
-        noise: MLXArray? = nil, inverseTemperature: Float = 1
+        noise: MLXArray? = nil, inverseTemperature: Float = 1,
+        philoxSeed: UInt64? = nil, firstPosition: UInt64 = 0
     ) -> MLXArray {
         let count = logits.dim(0)
         // Zero-copy view back to row-major `[vocab, rank]` for 2-stage fused full-vocab Metal 3 argmax
@@ -516,7 +534,9 @@ final class DSparkV41Head: @unchecked Sendable {
                     w2: headRowMajor,
                     previousId: tok,
                     noiseRow: noise.map { $0[i] },
-                    inverseTemperature: inverseTemperature)
+                    inverseTemperature: inverseTemperature,
+                    philoxSeed: noise == nil ? philoxSeed : nil,
+                    philoxPosition: firstPosition &+ UInt64(i))
                 {
                     tok = next
                     toks.append(next)
@@ -829,6 +849,22 @@ final class DSparkV41Session: DSparkDraftSession {
         return head.draft(
             seed: seed, startPos: end - 1, windows: windows, count: count, noise: noise,
             inverseTemperature: inverseTemperature)
+    }
+
+    func draft(
+        seed: Int, cache: [KVCache], count: Int,
+        philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
+    ) -> [Int]? {
+        guard Device.defaultDevice().deviceType == .gpu,
+            ProcessInfo.processInfo.environment["VMLX_DSPARK_FUSED_MARKOV"] != "0"
+        else { return nil }
+        let holder = Self.tailHolder(cache)
+        let end = holder?.offset ?? (cache.first?.offset ?? 0)
+        sync(end: end, tail: holder?.auxiliaryHiddenTail)
+        return head.draft(
+            seed: seed, startPos: end - 1, windows: windows, count: count, noise: nil,
+            inverseTemperature: inverseTemperature, philoxSeed: philoxSeed,
+            firstPosition: firstPosition)
     }
 
     var vocabularySize: Int? { head.config.vocabSize }
