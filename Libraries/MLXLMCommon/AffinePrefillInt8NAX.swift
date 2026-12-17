@@ -43,11 +43,14 @@ public enum AffinePrefillInt8NAX {
         RuntimeEnvironment.value("VMLX_BONSAI_PREFILL_INT8_MIN_ROWS").flatMap(Int.init) ?? 64
     }
 
+    /// Opt-in (`VMLX_AFFINE_MOE_PREFILL_INT8=1`). Cmlx's sorted `gather_qmm_rhs_nax` (`sortedIndices: true`)
+    /// beats per-row quantized `routedMatmul` (`0.99 ms` vs `1.23 ms` on Qwen4-35B-A3B 4b g64, plus zero
+    /// per-row quantize launches), so keep default OFF until routed INT8 beats sorted `gather_qmm_rhs_nax`.
     public static var routedEnabled: Bool {
         #if canImport(Metal)
         guard enabled else { return false }
-        guard let raw = RuntimeEnvironment.value("VMLX_AFFINE_MOE_PREFILL_INT8") else { return true }
-        return !["0", "false", "off", "no"].contains(raw.lowercased())
+        guard let raw = RuntimeEnvironment.value("VMLX_AFFINE_MOE_PREFILL_INT8") else { return false }
+        return ["1", "true", "on", "yes"].contains(raw.lowercased())
         #else
         return false
         #endif
