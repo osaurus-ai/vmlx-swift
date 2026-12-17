@@ -4636,12 +4636,11 @@ public struct TokenIterator: TokenIteratorProtocol {
         guard !isReusablePrefixWarmup,
             includeGeneratedBoundary, !generatedTokenIds.isEmpty
         else { return }
-        let skipsPostAnswerForLegacyAffine: Bool = {
-            if kvBits != nil { return true }
-            if case .affine = kvMode { return true }
+        let skipsPostAnswerForLegacyKVBits: Bool = {
+            if kvMode == .none, kvBits != nil { return true }
             return false
         }()
-        guard !skipsPostAnswerForLegacyAffine else { return }
+        guard !skipsPostAnswerForLegacyKVBits else { return }
         guard !containsUnprovenZayaTurboQuantDiskState(cache) else { return }
         // Aligned prefill (MiniMax-M3): a restore never reuses rows past the producing request's store boundary
         // (`AlignedPrefill.alignRestoredPrefix`: decoded rows and the final piece are not what a cold prefill makes), so
