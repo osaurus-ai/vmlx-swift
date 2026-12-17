@@ -149,9 +149,11 @@ public struct DSparkPricedWidth: Sendable, Equatable {
     public static let environmentKey = "VMLX_DSPARK_PRICED_WIDTH"
     /// Python's default when a bundle stamps no `cost_per_row`.
     public static let defaultCostPerRow = 0.12
-    /// Minimum / maximum bounds for live measured per-row verify cost adaptation.
+    /// Minimum / maximum bounds for live measured marginal per-row verify cost adaptation.
     public static let minMeasuredCostPerRow = 0.06
-    public static let maxMeasuredCostPerRow = 0.35
+    public static let maxMeasuredCostPerRow = 0.25
+    /// Default fixed speculative step overhead relative to AR (draft + verify launch base).
+    public static let defaultBaseOverhead = 1.22
 
     public static var enabledByEnvironment: Bool {
         let raw = (ProcessInfo.processInfo.environment[environmentKey] ?? "1").trimmingCharacters(in: .whitespaces)
@@ -161,9 +163,11 @@ public struct DSparkPricedWidth: Sendable, Equatable {
 
     public let ladderTop: Int
     public private(set) var costPerRow: Double
+    public private(set) var baseOverhead: Double = defaultBaseOverhead
     public let alpha: Double
     /// p_j for j = 1 ... ladderTop (index j - 1).
     public private(set) var acceptance: [Double]
+    private var widthSeconds: [Int: Double] = [:]
     private var costObservations = 0
 
     public init(ladderTop: Int, costPerRow: Double = defaultCostPerRow, alpha: Double = 0.3, prior: Double = 0.7) {
@@ -194,30 +198,57 @@ public struct DSparkPricedWidth: Sendable, Equatable {
         }
     }
 
-    /// Adapt `costPerRow` online from real measured `(drafts, seconds)` against the hardware's
-    /// measured `arStep` seconds, so M5 Max, M5 Ultra, Metal 3 Macs, and 2k vs 64k contexts all
-    /// converge to their true verify slope instead of staying on a single hardcoded constant.
+    /// Adapt `(baseOverhead, costPerRow)` online from real measured `(drafts, seconds)` against the
+    /// hardware's measured `arStep` seconds. Uses pair-difference marginal slopes across distinct
+    /// observed widths when available (and subtracts fixed draft+verify overhead otherwise) so narrow
+    /// widths never attribute fixed draft overhead to per-row marginal cost.
     public mutating func observeCost(drafts: Int, seconds: Double, arStep: Double?) {
         guard drafts > 0, let arStep, arStep > 0.0005, seconds.isFinite, seconds > 0 else { return }
-        let rawSlope = (seconds / arStep - 1.0) / Double(drafts)
+        if let old = widthSeconds[drafts] {
+            let clampedS = Swift.min(Swift.max(seconds, 0.7 * old), 1.5 * old)
+            widthSeconds[drafts] = 0.85 * old + 0.15 * clampedS
+        } else {
+            widthSeconds[drafts] = seconds
+        }
+        let rawSlope: Double
+        let keys = widthSeconds.keys.sorted()
+        if keys.count >= 2, let lo = keys.first, let hi = keys.last, hi > lo,
+            let tLo = widthSeconds[lo], let tHi = widthSeconds[hi]
+        {
+            rawSlope = ((tHi - tLo) / Double(hi - lo)) / arStep
+            let clampedForBase = Swift.min(Self.maxMeasuredCostPerRow, Swift.max(Self.minMeasuredCostPerRow, rawSlope))
+            let impliedBase = (tLo / arStep) - clampedForBase * Double(lo)
+            if impliedBase.isFinite {
+                let clampedBase = Swift.min(1.80, Swift.max(1.0, impliedBase))
+                baseOverhead = 0.85 * baseOverhead + 0.15 * clampedBase
+            }
+        } else {
+            guard drafts >= 2 else { return }
+            rawSlope = (seconds / arStep - baseOverhead) / Double(drafts)
+        }
         guard rawSlope.isFinite else { return }
         let clamped = Swift.min(Self.maxMeasuredCostPerRow, Swift.max(Self.minMeasuredCostPerRow, rawSlope))
         costObservations += 1
-        // Smooth EMA (0.12) resists one-off OS/memory stalls while converging in ~10 steps.
         let beta = costObservations <= 4 ? 0.20 : 0.10
         costPerRow = (1.0 - beta) * costPerRow + beta * clamped
     }
 
     /// The next round's drafts.
-    public var width: Int { Self.choose(acceptance, ladderTop: ladderTop, costPerRow: costPerRow) }
+    public var width: Int {
+        Self.choose(
+            acceptance, ladderTop: ladderTop, costPerRow: costPerRow,
+            baseCost: costObservations > 0 ? baseOverhead : 1.0)
+    }
 
     /// The first k with the most expected tokens per priced round.
-    public static func choose(_ acceptance: [Double], ladderTop: Int, costPerRow: Double) -> Int {
+    public static func choose(
+        _ acceptance: [Double], ladderTop: Int, costPerRow: Double, baseCost: Double = 1.0
+    ) -> Int {
         var best = 0.0, bestK = 1, run = 1.0, expected = 1.0
         for k in stride(from: 1, through: Swift.min(ladderTop, acceptance.count), by: 1) {
             run *= acceptance[k - 1]
             expected += run
-            let value = expected / (1 + costPerRow * Double(k))
+            let value = expected / (baseCost + costPerRow * Double(k))
             if value > best {
                 best = value
                 bestK = k

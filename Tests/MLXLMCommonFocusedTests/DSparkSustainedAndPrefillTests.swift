@@ -170,25 +170,33 @@ struct DSparkSustainedAndPrefillTests {
 
     // MARK: 5. DSparkPricedWidth online cost adaptation & fast prose->code recovery
 
-    @Test("DSparkPricedWidth.observeCost adapts to measured hardware slope and clamps safely")
+    @Test("DSparkPricedWidth.observeCost adapts affine (baseOverhead, marginal slope) without narrow-width spiral")
     func pricedWidthOnlineCostAdaptation() {
-        var wLow = DSparkPricedWidth(ladderTop: 5, costPerRow: 0.18)
-        // Simulate M5 Max low slope (~0.09 per draft row: verify(4) = 1.36 * AR).
-        for _ in 0 ..< 30 {
-            wLow.observeCost(drafts: 4, seconds: 0.0408, arStep: 0.030)
+        // Real M5 Max MoE curve: AR=32ms, fixed draft+verify overhead ~1.22x AR, marginal ~0.12x AR per row.
+        var wM5 = DSparkPricedWidth(ladderTop: 5, costPerRow: 0.18)
+        for _ in 0 ..< 25 {
+            wM5.observeCost(drafts: 1, seconds: 0.043, arStep: 0.032)
+            wM5.observeCost(drafts: 5, seconds: 0.058, arStep: 0.032)
         }
-        #expect(wLow.costPerRow < 0.12 && wLow.costPerRow >= DSparkPricedWidth.minMeasuredCostPerRow)
+        #expect(wM5.costPerRow < 0.14 && wM5.costPerRow >= DSparkPricedWidth.minMeasuredCostPerRow)
+        #expect(wM5.baseOverhead >= 1.15 && wM5.baseOverhead <= 1.35)
+        // High-acceptance code must still reach full block width (5), not get crushed by fixed overhead.
+        for _ in 0 ..< 10 { wM5.observe(drafts: 5, accepted: 5) }
+        #expect(wM5.width == 5)
 
+        // Heavy-context / steeper hardware marginal slope (~0.23x AR per row).
         var wHigh = DSparkPricedWidth(ladderTop: 5, costPerRow: 0.12)
-        // Simulate heavy context / slower hardware slope (~0.28 per draft row).
-        for _ in 0 ..< 30 {
-            wHigh.observeCost(drafts: 4, seconds: 0.0636, arStep: 0.030)
+        for _ in 0 ..< 25 {
+            wHigh.observeCost(drafts: 2, seconds: 0.050, arStep: 0.030)
+            wHigh.observeCost(drafts: 5, seconds: 0.071, arStep: 0.030)
         }
-        #expect(wHigh.costPerRow > 0.22 && wHigh.costPerRow <= DSparkPricedWidth.maxMeasuredCostPerRow)
+        #expect(wHigh.costPerRow > 0.19 && wHigh.costPerRow <= DSparkPricedWidth.maxMeasuredCostPerRow)
 
-        // Outlier and invalid values are clamped / ignored.
+        // Outlier and invalid values are clamped / ignored; narrow drafts=1 alone never spirals costPerRow.
         var wClamp = DSparkPricedWidth(ladderTop: 5, costPerRow: 0.18)
-        for _ in 0 ..< 50 { wClamp.observeCost(drafts: 4, seconds: 0.020, arStep: 0.030) }
+        for _ in 0 ..< 10 { wClamp.observeCost(drafts: 1, seconds: 0.045, arStep: 0.030) }
+        #expect(wClamp.costPerRow == 0.18)
+        for _ in 0 ..< 30 { wClamp.observeCost(drafts: 4, seconds: 0.020, arStep: 0.030) }
         #expect(wClamp.costPerRow >= DSparkPricedWidth.minMeasuredCostPerRow)
         let saved = wClamp.costPerRow
         wClamp.observeCost(drafts: 4, seconds: .nan, arStep: 0.030)

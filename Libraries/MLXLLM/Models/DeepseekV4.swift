@@ -1675,10 +1675,7 @@ class DeepseekV4DecoderLayer: Module {
         }
         let attnOut: MLXArray
         let sub = DeepseekV4Math.attnSubchunkTokens
-        let hoistWoB =
-            ProcessInfo.processInfo.environment["VMLX_DSV41_HOIST_WOB"] != "0"
-            && (DeepseekV4Math.hasAmpleWorkingSetHeadroom
-                || ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024)
+        let hoistWoB = DeepseekV4Math.hasAmpleWorkingSetHeadroom
         if let cache, let attnPieces, attnPieces.count > 1 {
             // Prompt-suffix pruning: hoist wq_a and wkv (and wo_b on 180 GB+ Macs where transient RAM is ample).
             let qResAll = selfAttn.computeQResidual(normedA)
@@ -2692,7 +2689,7 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         // host apps with a 2-8 GiB decode pool (like Osaurus.app) don't hoard 6+ GiB of freed prefill
         // buffers past Metal's ~75% working-set cliff (103 GB vs 97 GB -> +60% in-app prefill!).
         let savedCacheLimit = Memory.cacheLimit
-        let capPrefillCache = !DeepseekV4Math.hasAmpleWorkingSetHeadroom && flatTokens.size >= 2048
+        let capPrefillCache = !DeepseekV4Math.hasAmpleWorkingSetHeadroom && flatTokens.size > prefillStepSize
         if capPrefillCache {
             Memory.cacheLimit = min(savedCacheLimit, 256 * 1024 * 1024)
             Memory.clearCache()
@@ -2740,9 +2737,7 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             cpuTokenCursor += step
             if let m = flatMask { flatMask = m[step...] }
             PrefillProgressReporter.reportCompletedUnits(input.text.tokens.size - flatTokens.size)
-            if step >= 1024 || capPrefillCache {
-                Memory.clearCache()
-            }
+            Memory.clearCache()
         }
 
         if Self.kvBytesLogEnabled {

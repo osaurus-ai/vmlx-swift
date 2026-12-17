@@ -1014,9 +1014,6 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
             holder.auxiliaryHiddenTail = tail
         }
         holder.dsparkVerifyCapture = nil
-        // Queue the lightweight in-place cache updates onto the GPU stream immediately so they
-        // overlap with token streaming to the caller before the next draft step begins.
-        asyncEval(cache.flatMap(\.state))
         return true
     }
 
