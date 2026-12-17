@@ -422,6 +422,151 @@ private enum Qwen4ExpCompiledMHC {
         return (1 ... 16).contains(sequenceLength)
     }
 
+    private static let fusedUpMixEnabled: Bool =
+        RuntimeEnvironment.value("VMLX_QWEN4_HC_FUSED_UP_MIX") != "0"
+
+    private static let fusedDownActEnabled: Bool =
+        RuntimeEnvironment.value("VMLX_QWEN4_HC_FUSED_DOWN_ACT") != "0"
+
+    #if canImport(Metal)
+    // Pure Metal 3 (M1-M5 universal): fuses `downWeight @ normalized -> split -> silu(/HC),
+    // 2*sigmoid(/HC)` across S = 1..16 rows in a single launch (2 SGs = 64 threads/TG, K_TILE = 256),
+    // reading `downWeight` ONCE across all S rows with coalesced `vec<bfloat, 4>` loads and eliminating
+    // the BF16 GEMM M-tile padding overhead on Metal 3 plus 4 elementwise dispatches on all 80 mixers.
+    private static let fusedDownActKernel = MLXFast.metalKernel(
+        name: "vmlx_qwen4_hc_down_act_v1",
+        inputNames: ["normed", "down_w"],
+        outputNames: ["activated", "injection"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * 32u + lane;
+            const uint n = threadgroup_position_in_grid.x * 2u + sg;
+            const bool valid_n = (n < uint(N_OUT));
+            const device bfloat* w_row = valid_n ? (down_w + (size_t)n * uint(FULL_W)) : down_w;
+
+            threadgroup bfloat x_sh[S * 256];
+            float dot_acc[S];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < uint(S); ++r) dot_acc[r] = 0.0f;
+
+            constexpr uint TOTAL_VEC4 = uint(S) * 64u;
+            for (uint k_base = 0u; k_base < uint(FULL_W); k_base += 256u) {
+                for (uint v = tid; v < TOTAL_VEC4; v += 64u) {
+                    const uint r = v >> 6u;
+                    const uint c4 = (v & 63u) << 2u;
+                    *(threadgroup vec<bfloat, 4>*)(x_sh + r * 256u + c4) =
+                        *(const device vec<bfloat, 4>*)(normed + (size_t)r * uint(FULL_W) + k_base + c4);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (valid_n) {
+                    #pragma clang loop unroll(full)
+                    for (uint sub = 0u; sub < 2u; ++sub) {
+                        const uint k_off = sub * 128u + lane * 4u;
+                        const vec<bfloat, 4> w4 = *(const device vec<bfloat, 4>*)(w_row + k_base + k_off);
+                        const float wx = float(w4.x), wy = float(w4.y), wz = float(w4.z), ww = float(w4.w);
+                        #pragma clang loop unroll(full)
+                        for (uint r = 0u; r < uint(S); ++r) {
+                            const vec<bfloat, 4> x4 =
+                                *(const threadgroup vec<bfloat, 4>*)(x_sh + r * 256u + k_off);
+                            dot_acc[r] = fma(wx, float(x4.x),
+                                         fma(wy, float(x4.y),
+                                         fma(wz, float(x4.z),
+                                         fma(ww, float(x4.w), dot_acc[r]))));
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (valid_n) {
+                const float inv_hc = 1.0f / float(HC);
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(S); ++r) {
+                    const float proj = simd_sum(dot_acc[r]);
+                    if (lane == 0u) {
+                        const float s_bf = float(bfloat(float(bfloat(proj)) * inv_hc));
+                        if (n < uint(RLOW)) {
+                            activated[(size_t)r * uint(RLOW) + n] =
+                                bfloat(s_bf / (1.0f + metal::fast::exp(-s_bf)));
+                        } else {
+                            injection[(size_t)r * uint(HC) + (n - uint(RLOW))] =
+                                bfloat(2.0f / (1.0f + metal::fast::exp(-s_bf)));
+                        }
+                    }
+                }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    // Pure Metal 3 (M1-M5 universal): fuses `upWeight @ activated -> sigmoid -> * normalized -> mean(HC)`
+    // across S = 1..16 rows in a single launch, reading `upWeight` ONCE across all S rows with
+    // coalesced `vec<bfloat, 4>` loads and eliminating the `[1, S, HC * HIDDEN]` DRAM round-trip
+    // + 4 elementwise dispatches on all 81 hyper-connection mixers per forward step.
+    private static let fusedUpMixKernel = MLXFast.metalKernel(
+        name: "vmlx_qwen4_hc_up_mix_v1",
+        inputNames: ["activated", "up_w", "normed"],
+        outputNames: ["mixed"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * 32u + lane;
+            const uint c = threadgroup_position_in_grid.x * 4u + sg;
+            constexpr uint TOTAL_ACT = uint(S) * uint(RLOW);
+            threadgroup bfloat act_sh[S * RLOW];
+            for (uint idx4 = tid * 4u; idx4 < TOTAL_ACT; idx4 += 512u) {
+                *(threadgroup vec<bfloat, 4>*)(act_sh + idx4) =
+                    *(const device vec<bfloat, 4>*)(activated + idx4);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (c >= uint(HIDDEN)) return;
+
+            float mix_acc[S];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < uint(S); ++r) mix_acc[r] = 0.0f;
+
+            constexpr uint FULL_W = uint(HC) * uint(HIDDEN);
+            for (uint s = 0u; s < uint(HC); ++s) {
+                const device bfloat* w_row = up_w + ((size_t)s * uint(HIDDEN) + c) * uint(RLOW);
+                float dot_acc[S];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(S); ++r) dot_acc[r] = 0.0f;
+
+                for (uint k0 = lane * 4u; k0 < uint(RLOW); k0 += 128u) {
+                    const vec<bfloat, 4> w4 = *(const device vec<bfloat, 4>*)(w_row + k0);
+                    const float wx = float(w4.x), wy = float(w4.y), wz = float(w4.z), ww = float(w4.w);
+                    #pragma clang loop unroll(full)
+                    for (uint r = 0u; r < uint(S); ++r) {
+                        const vec<bfloat, 4> a4 =
+                            *(const threadgroup vec<bfloat, 4>*)(act_sh + r * uint(RLOW) + k0);
+                        dot_acc[r] = fma(wx, float(a4.x),
+                                     fma(wy, float(a4.y),
+                                     fma(wz, float(a4.z),
+                                     fma(ww, float(a4.w), dot_acc[r]))));
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(S); ++r) {
+                    const float proj = simd_sum(dot_acc[r]);
+                    if (lane == 0u) {
+                        const float p_bf = float(bfloat(proj));
+                        const float sig = float(bfloat(1.0f / (1.0f + metal::fast::exp(-p_bf))));
+                        const float nv = float(normed[(size_t)r * FULL_W + s * uint(HIDDEN) + c]);
+                        mix_acc[r] = fma(sig, nv, mix_acc[r]);
+                    }
+                }
+            }
+            if (lane == 0u) {
+                const float inv_hc = 1.0f / float(HC);
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(S); ++r) {
+                    mixed[(size_t)r * uint(HIDDEN) + c] = bfloat(mix_acc[r] * inv_hc);
+                }
+            }
+            """,
+        ensureRowContiguous: true)
+    #endif
+
     static func callDense(
         hyper: MLXArray,
         normalizedInput: MLXArray? = nil,
@@ -440,43 +585,126 @@ private enum Qwen4ExpCompiledMHC {
             upWeight.dtype == .bfloat16
         else { return nil }
 
-        // Capture only the mode, never a generation-owned tensor in the cache.
+        let seqLen = hyper.dim(-2)
         let hasNormalizedInput = normalizedInput != nil
+        #if canImport(Metal)
+        let useFusedUpMix = fusedUpMixEnabled
+            && Device.defaultDevice().deviceType == .gpu
+            && (1 ... 16).contains(seqLen)
+            && hcCount >= 1 && hcCount <= 8
+            && hiddenSize % 4 == 0
+            && downOutputSize % 128 == 0
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcup")
+        let fullWidth = hcCount * hiddenSize
+        let nOut = downWeight.dim(0)
+        if useFusedUpMix, fusedDownActEnabled, let normalized = normalizedInput,
+            fullWidth % 256 == 0,
+            nOut == downOutputSize + hcCount,
+            downWeight.dim(1) == fullWidth
+        {
+            let gridX = ((nOut + 1) / 2) * 64
+            let downOuts = fusedDownActKernel(
+                [normalized, downWeight],
+                template: [
+                    ("S", seqLen), ("HC", hcCount),
+                    ("FULL_W", fullWidth), ("RLOW", downOutputSize), ("N_OUT", nOut),
+                ],
+                grid: (gridX, 1, 1),
+                threadGroup: (64, 1, 1),
+                outputShapes: [[1, seqLen, downOutputSize], [1, seqLen, hcCount]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            guard downOuts.count == 2 else { return nil }
+            let mixedOuts = fusedUpMixKernel(
+                [downOuts[0], upWeight, normalized],
+                template: [
+                    ("S", seqLen), ("HC", hcCount),
+                    ("HIDDEN", hiddenSize), ("RLOW", downOutputSize),
+                ],
+                grid: (hiddenSize * 32, 1, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[1, seqLen, hiddenSize]],
+                outputDTypes: [.bfloat16])
+            guard let mixed = mixedOuts.first else { return nil }
+            return (mixed, downOuts[1])
+        }
+        #else
+        let useFusedUpMix = false
+        #endif
+
+        // Capture only the mode, never a generation-owned tensor in the cache.
         let key = [
-            "dense", String(hcCount), String(hiddenSize), String(eps),
-            String(downOutputSize), "S\(hyper.dim(-2))", "normalized=\(hasNormalizedInput)",
+            useFusedUpMix ? "dense_down" : "dense",
+            String(hcCount), String(hiddenSize), String(eps),
+            String(downOutputSize), "S\(seqLen)", "normalized=\(hasNormalizedInput)",
         ].joined(separator: "|")
 
         lock.lock()
         var region = regions[key]
         if region == nil {
-            region = vmlxTrustedCompile { (args: [MLXArray]) -> [MLXArray] in
-                let hyper = args[0]
-                let original = hyper.shape
-                let grouped = hyper.reshaped(
-                    Array(original.dropLast()) + [-1, hiddenSize])
-                let normalized = hasNormalizedInput ? hyper : (
-                    MLXFast.rmsNorm(grouped, weight: MLXArray.mlxNone, eps: eps)
-                        .reshaped(original) * args[1]
-                )
-                let combined = matmul(normalized, args[2].transposed())
-                let parts = MLX.split(combined, indices: [downOutputSize], axis: -1)
-                let activated = silu(parts[0] / Float(hcCount))
-                let projected = matmul(activated, args[3].transposed())
-                let weights = sigmoid(projected).reshaped(
-                    Array(projected.shape.dropLast()) + [hcCount, hiddenSize])
-                let normalizedGroups = normalized.reshaped(
-                    Array(normalized.shape.dropLast()) + [hcCount, hiddenSize])
-                let mixed = (weights * normalizedGroups).mean(axis: -2)
-                    .asType(hyper.dtype)
-                let injection = (2 * sigmoid(parts[1] / Float(hcCount)))
-                    .asType(hyper.dtype)
-                return [mixed, injection]
+            if useFusedUpMix {
+                region = vmlxTrustedCompile { (args: [MLXArray]) -> [MLXArray] in
+                    let hyper = args[0]
+                    let original = hyper.shape
+                    let grouped = hyper.reshaped(
+                        Array(original.dropLast()) + [-1, hiddenSize])
+                    let normalized = hasNormalizedInput ? hyper : (
+                        MLXFast.rmsNorm(grouped, weight: MLXArray.mlxNone, eps: eps)
+                            .reshaped(original) * args[1]
+                    )
+                    let combined = matmul(normalized, args[2].transposed())
+                    let parts = MLX.split(combined, indices: [downOutputSize], axis: -1)
+                    let activated = silu(parts[0] / Float(hcCount)).asType(hyper.dtype)
+                    let injection = (2 * sigmoid(parts[1] / Float(hcCount))).asType(hyper.dtype)
+                    return [activated, injection, normalized]
+                }
+            } else {
+                region = vmlxTrustedCompile { (args: [MLXArray]) -> [MLXArray] in
+                    let hyper = args[0]
+                    let original = hyper.shape
+                    let grouped = hyper.reshaped(
+                        Array(original.dropLast()) + [-1, hiddenSize])
+                    let normalized = hasNormalizedInput ? hyper : (
+                        MLXFast.rmsNorm(grouped, weight: MLXArray.mlxNone, eps: eps)
+                            .reshaped(original) * args[1]
+                    )
+                    let combined = matmul(normalized, args[2].transposed())
+                    let parts = MLX.split(combined, indices: [downOutputSize], axis: -1)
+                    let activated = silu(parts[0] / Float(hcCount))
+                    let projected = matmul(activated, args[3].transposed())
+                    let weights = sigmoid(projected).reshaped(
+                        Array(projected.shape.dropLast()) + [hcCount, hiddenSize])
+                    let normalizedGroups = normalized.reshaped(
+                        Array(normalized.shape.dropLast()) + [hcCount, hiddenSize])
+                    let mixed = (weights * normalizedGroups).mean(axis: -2)
+                        .asType(hyper.dtype)
+                    let injection = (2 * sigmoid(parts[1] / Float(hcCount)))
+                        .asType(hyper.dtype)
+                    return [mixed, injection]
+                }
             }
             regions[key] = region
         }
         reportLocked()
         lock.unlock()
+
+        #if canImport(Metal)
+        if useFusedUpMix {
+            let outputs = region!([normalizedInput ?? hyper, normWeight, downWeight])
+            guard outputs.count == 3 else { return nil }
+            let mixedOuts = fusedUpMixKernel(
+                [outputs[0], upWeight, outputs[2]],
+                template: [
+                    ("S", seqLen), ("HC", hcCount),
+                    ("HIDDEN", hiddenSize), ("RLOW", downOutputSize),
+                ],
+                grid: (hiddenSize * 32, 1, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[1, seqLen, hiddenSize]],
+                outputDTypes: [.bfloat16])
+            guard let mixed = mixedOuts.first else { return nil }
+            return (mixed, outputs[1])
+        }
+        #endif
 
         let outputs = region!([normalizedInput ?? hyper, normWeight, downWeight, upWeight])
         guard outputs.count == 2 else { return nil }
@@ -4371,6 +4599,74 @@ private final class Qwen4ExpAttention: Module {
             """,
         ensureRowContiguous: true)
 
+    /// Single-launch pure Metal 3 (M1-M5 universal) fusion of `split(rawQueryGate -> q, gate) +
+    /// qNorm + kNorm + transpose + partial NeoX RoPE` across both DFlash2 tree verify and sequential
+    /// AR/prefill. Replaces 7 dispatches and 4 full `[1, S, HQ*2*D]` DRAM copies per QSA layer
+    /// (-60 dispatches/verify step and ~1.0 GB DRAM traffic per 2K prefill chunk).
+    private static let fusedQKNormRopeKernel = MLXFast.metalKernel(
+        name: "vmlx_qwen4_qsa_qknorm_rope_v1",
+        inputNames: ["raw_qg", "raw_k", "q_norm_w", "k_norm_w", "positions", "inv_freq"],
+        outputNames: ["q_out", "k_out", "gate_out"],
+        source: """
+            threadgroup float sg_ss[16];
+            threadgroup float inv_sh[1];
+            threadgroup float normed_sh[HEAD_D];
+            const uint d = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint s = thread_position_in_grid.z;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            constexpr uint NSG = uint(HEAD_D) / 32u;
+            const bool is_k = (h >= uint(HQ));
+            const uint lh = is_k ? (h - uint(HQ)) : h;
+            const size_t seq = size_t(raw_qg_shape[1]);
+
+            float x_val;
+            float w_val;
+            if (!is_k) {
+                const size_t qg_base = ((size_t)s * uint(HQ) + lh) * (2u * uint(HEAD_D));
+                x_val = float(raw_qg[qg_base + d]);
+                gate_out[((size_t)s * uint(HQ) + lh) * uint(HEAD_D) + d] = raw_qg[qg_base + uint(HEAD_D) + d];
+                w_val = float(q_norm_w[d]);
+            } else {
+                x_val = float(raw_k[((size_t)s * uint(HK) + lh) * uint(HEAD_D) + d]);
+                w_val = float(k_norm_w[d]);
+            }
+            float ss = simd_sum(x_val * x_val);
+            if (lane == 0u) sg_ss[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float t_ss = (lane < NSG) ? sg_ss[lane] : 0.0f;
+                t_ss = simd_sum(t_ss);
+                if (lane == 0u) {
+                    const float eps = as_type<float>(uint(EPS_BITS));
+                    inv_sh[0] = metal::precise::rsqrt(t_ss / float(HEAD_D) + eps);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const T normed = T(x_val * inv_sh[0] * w_val);
+            normed_sh[d] = float(normed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const size_t out_base = ((size_t)lh * seq + (size_t)s) * uint(HEAD_D);
+            device T* dst = is_k ? (k_out + out_base) : (q_out + out_base);
+            if (d >= uint(ROTARY_D)) {
+                dst[d] = normed;
+                return;
+            }
+            constexpr uint HALF = uint(ROTARY_D) / 2u;
+            const uint pair = (d < HALF) ? d : (d - HALF);
+            const int pos = USE_SEQ_POS ? (positions[0] + int(s)) : positions[s];
+            const float angle = float(pos) * inv_freq[pair];
+            const float c = metal::cos(angle);
+            const float sn = metal::sin(angle);
+            const float x0 = normed_sh[pair];
+            const float x1 = normed_sh[pair + HALF];
+            const float y = (d < HALF) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+            dst[d] = T(y);
+            """,
+        ensureRowContiguous: true)
+
     /// Single-launch per-node NeoX partial RoPE over BOTH `query` and `key` in DFlash2 tree mode:
     /// replaces 24 MLX ops per QSA layer (240 launches/forward) with 1 Metal dispatch per layer.
     private static let treeRopeKernel = MLXFast.metalKernel(
@@ -4603,10 +4899,6 @@ private final class Qwen4ExpAttention: Module {
         } else {
             rawQueryGate = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(qProj, $0) }
         }
-        let qg = rawQueryGate.reshaped(B, S, text.attentionHeads, headDim * 2)
-            .split(parts: 2, axis: -1)
-        var query = qNorm(qg[0]).transposed(0, 2, 1, 3)
-        let gate = qg[1].reshaped(B, S, -1)
         let rawKey: MLXArray
         let rawValue: MLXArray
         if sharedXSum == nil,
@@ -4632,7 +4924,6 @@ private final class Qwen4ExpAttention: Module {
                 rawValue = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(vProj, $0) }
             }
         }
-        var key = kNorm(rawKey.reshaped(B, S, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
         let value = rawValue.reshaped(B, S, text.kvHeads, headDim).transposed(0, 2, 1, 3)
         let captureLayer = Qwen4ExpRowExactCapture.currentLayer
         Qwen4ExpRowExactCapture.part(captureLayer, "attn.q_gate_raw", rawQueryGate)
@@ -4640,76 +4931,138 @@ private final class Qwen4ExpAttention: Module {
         Qwen4ExpRowExactCapture.part(captureLayer, "attn.v_raw", rawValue)
         let treeScope = (B == 1 && cache != nil && DFlash2TreeScope.current?.plan.rows == S)
             ? DFlash2TreeScope.current : nil
-        // Media prefill passes explicit 3-channel M-RoPE positions from
-        // getRopeIndex; decode after media continues from past + ropeDelta.
-        // Text-only keeps the sequential cache-offset positions (offset 0), where
-        // all 3 M-RoPE channels are identical and reduce exactly to fused `MLXFast.RoPE`.
-        if let treeScope {
-            let positions = MLXArray(
-                treeScope.plan.depths.map { Int32(past + positionOffset + $0) }
-            )
+        var query: MLXArray
+        var key: MLXArray
+        let gate: MLXArray
+        #if canImport(Metal)
+        let canFuseQKNormRope = B == 1
+            && !CompiledDecodeTrace.isActive
+            && !Qwen4ExpRowExactCapture.enabled
+            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
+            && Device.defaultDevice().deviceType == .gpu
+            && (treeScope != nil || explicitPositions == nil)
+            && headDim >= 32 && headDim <= 512 && headDim % 32 == 0
+            && rotaryDim > 0 && rotaryDim <= headDim && rotaryDim % 2 == 0
+            && rawQueryGate.dtype == rawKey.dtype
+            && (rawQueryGate.dtype == .bfloat16 || rawQueryGate.dtype == .float16)
+            && qNorm.weight.dtype == kNorm.weight.dtype
+            && text.rmsNormEps > 0
+            && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_QKNORM_ROPE") != "0"
+            && (treeScope != nil
+                ? RuntimeEnvironment.value("VMLX_QWEN4_TREE_ROPE") != "0"
+                : RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0")
+        #else
+        let canFuseQKNormRope = false
+        #endif
+        if canFuseQKNormRope {
             #if canImport(Metal)
-            if !CompiledDecodeTrace.isActive,
-                Device.defaultDevice().deviceType == .gpu,
-                rotaryDim > 0, rotaryDim <= headDim, rotaryDim % 2 == 0,
-                headDim <= 512, query.dtype == key.dtype,
-                (query.dtype == .bfloat16 || query.dtype == .float16),
-                RuntimeEnvironment.value("VMLX_QWEN4_TREE_ROPE") != "0"
-            {
-                let invFreq = Self.cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: text.ropeTheta)
-                let roped = Self.treeRopeKernel(
-                    [query, key, positions, invFreq],
-                    template: [
-                        ("T", query.dtype),
-                        ("HQ", text.attentionHeads),
-                        ("HEAD_D", headDim),
-                        ("ROTARY_D", rotaryDim),
-                    ],
-                    grid: (headDim, text.attentionHeads + text.kvHeads, S),
-                    threadGroup: (headDim, 1, 1),
-                    outputShapes: [query.shape, key.shape],
-                    outputDTypes: [query.dtype, key.dtype])
-                query = roped[0]
-                key = roped[1]
-            } else {
+            let useSeqPos = treeScope == nil
+            let positions: MLXArray = treeScope.map { scope in
+                MLXArray(scope.plan.depths.map { Int32(past + positionOffset + $0) })
+            } ?? MLXArray([Int32(past + positionOffset)])
+            let invFreq = Self.cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: text.ropeTheta)
+            let fused = Self.fusedQKNormRopeKernel(
+                [rawQueryGate, rawKey, qNorm.weight, kNorm.weight, positions, invFreq],
+                template: [
+                    ("T", rawQueryGate.dtype),
+                    ("HQ", text.attentionHeads),
+                    ("HK", text.kvHeads),
+                    ("HEAD_D", headDim),
+                    ("ROTARY_D", rotaryDim),
+                    ("EPS_BITS", Int(text.rmsNormEps.bitPattern)),
+                    ("USE_SEQ_POS", useSeqPos ? 1 : 0),
+                ],
+                grid: (headDim, text.attentionHeads + text.kvHeads, S),
+                threadGroup: (headDim, 1, 1),
+                outputShapes: [
+                    [1, text.attentionHeads, S, headDim],
+                    [1, text.kvHeads, S, headDim],
+                    [1, S, text.attentionHeads * headDim],
+                ],
+                outputDTypes: [rawQueryGate.dtype, rawQueryGate.dtype, rawQueryGate.dtype])
+            query = fused[0]
+            key = fused[1]
+            gate = fused[2]
+            #else
+            fatalError("unreachable")
+            #endif
+        } else {
+            let qg = rawQueryGate.reshaped(B, S, text.attentionHeads, headDim * 2)
+                .split(parts: 2, axis: -1)
+            query = qNorm(qg[0]).transposed(0, 2, 1, 3)
+            gate = qg[1].reshaped(B, S, -1)
+            key = kNorm(rawKey.reshaped(B, S, text.kvHeads, headDim)).transposed(0, 2, 1, 3)
+            // Media prefill passes explicit 3-channel M-RoPE positions from
+            // getRopeIndex; decode after media continues from past + ropeDelta.
+            // Text-only keeps the sequential cache-offset positions (offset 0), where
+            // all 3 M-RoPE channels are identical and reduce exactly to fused `MLXFast.RoPE`.
+            if let treeScope {
+                let positions = MLXArray(
+                    treeScope.plan.depths.map { Int32(past + positionOffset + $0) }
+                )
+                #if canImport(Metal)
+                if !CompiledDecodeTrace.isActive,
+                    Device.defaultDevice().deviceType == .gpu,
+                    rotaryDim > 0, rotaryDim <= headDim, rotaryDim % 2 == 0,
+                    headDim <= 512, query.dtype == key.dtype,
+                    (query.dtype == .bfloat16 || query.dtype == .float16),
+                    RuntimeEnvironment.value("VMLX_QWEN4_TREE_ROPE") != "0"
+                {
+                    let invFreq = Self.cachedInvFreq(rotaryDim: rotaryDim, ropeTheta: text.ropeTheta)
+                    let roped = Self.treeRopeKernel(
+                        [query, key, positions, invFreq],
+                        template: [
+                            ("T", query.dtype),
+                            ("HQ", text.attentionHeads),
+                            ("HEAD_D", headDim),
+                            ("ROTARY_D", rotaryDim),
+                        ],
+                        grid: (headDim, text.attentionHeads + text.kvHeads, S),
+                        threadGroup: (headDim, 1, 1),
+                        outputShapes: [query.shape, key.shape],
+                        outputDTypes: [query.dtype, key.dtype])
+                    query = roped[0]
+                    key = roped[1]
+                } else {
+                    let (cos, sin) = rotary(x: value, positionIds: positions.reshaped(1, S))
+                    (query, key) = Qwen35Language.applyMultimodalRotaryPosEmb(
+                        q: query, k: key, cos: cos, sin: sin)
+                }
+                #else
                 let (cos, sin) = rotary(x: value, positionIds: positions.reshaped(1, S))
                 (query, key) = Qwen35Language.applyMultimodalRotaryPosEmb(
                     q: query, k: key, cos: cos, sin: sin)
-            }
-            #else
-            let (cos, sin) = rotary(x: value, positionIds: positions.reshaped(1, S))
-            (query, key) = Qwen35Language.applyMultimodalRotaryPosEmb(
-                q: query, k: key, cos: cos, sin: sin)
-            #endif
-        } else if explicitPositions == nil, !CompiledDecodeTrace.isActive,
-            RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
-        {
-            // Verify rows take this path too: the AR step uses it, and MLX's one-row and multi-row RoPE kernels
-            // compute each row identically (same inverse frequency, position and fast cos/sin), so a chain verify
-            // row is bitwise the AR step. The cos/sin tables below round after each op and are not.
-            let rotaryDim = Int(Float(headDim) * text.partialRotaryFactor)
-            let ropeOffset = past + positionOffset
-            query = MLXFast.RoPE(
-                query, dimensions: rotaryDim, traditional: false,
-                base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
-            key = MLXFast.RoPE(
-                key, dimensions: rotaryDim, traditional: false,
-                base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
-        } else {
-            let factors: (MLXArray, MLXArray)
-            if explicitPositions == nil, let rotaryContext {
-                factors = rotaryContext.factors(
-                    rotary: rotary, like: value,
-                    start: past + positionOffset, end: past + positionOffset + S)
+                #endif
+            } else if explicitPositions == nil, !CompiledDecodeTrace.isActive,
+                RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
+            {
+                // Verify rows take this path too: the AR step uses it, and MLX's one-row and multi-row RoPE kernels
+                // compute each row identically (same inverse frequency, position and fast cos/sin), so a chain verify
+                // row is bitwise the AR step. The cos/sin tables below round after each op and are not.
+                let rotaryDim = Int(Float(headDim) * text.partialRotaryFactor)
+                let ropeOffset = past + positionOffset
+                query = MLXFast.RoPE(
+                    query, dimensions: rotaryDim, traditional: false,
+                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
+                key = MLXFast.RoPE(
+                    key, dimensions: rotaryDim, traditional: false,
+                    base: text.ropeTheta, scale: 1.0, offset: ropeOffset)
             } else {
-                let positions = explicitPositions
-                    ?? MLXArray((past + positionOffset) ..< (past + positionOffset + S))
-                        .asType(.int32).reshaped(1, S)
-                factors = rotary(x: value, positionIds: positions)
+                let factors: (MLXArray, MLXArray)
+                if explicitPositions == nil, let rotaryContext {
+                    factors = rotaryContext.factors(
+                        rotary: rotary, like: value,
+                        start: past + positionOffset, end: past + positionOffset + S)
+                } else {
+                    let positions = explicitPositions
+                        ?? MLXArray((past + positionOffset) ..< (past + positionOffset + S))
+                            .asType(.int32).reshaped(1, S)
+                    factors = rotary(x: value, positionIds: positions)
+                }
+                let (cos, sin) = factors
+                (query, key) = Qwen35Language.applyMultimodalRotaryPosEmb(
+                    q: query, k: key, cos: cos, sin: sin)
             }
-            let (cos, sin) = factors
-            (query, key) = Qwen35Language.applyMultimodalRotaryPosEmb(
-                q: query, k: key, cos: cos, sin: sin)
         }
 
         // Pass an explicit pre-update causal mask. Falling through to
@@ -6124,7 +6477,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                         beganWithEmptyCache: beganWithEmptyCache)
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(offset)
-                    MLX.Memory.clearCache()
+                    if MLX.Memory.cacheMemory > 2_147_483_648 {
+                        MLX.Memory.clearCache()
+                    }
                     currentStep = chunker?.nextChunkSize(
                         pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
                 }
@@ -6402,6 +6757,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     }
 
     public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public var dflash2PrefillSeparatesFinalToken: Bool { false }
 
     public func embed(_ tokenIds: MLXArray) -> MLXArray {
         let raw = textModel.embedding(tokenIds)
@@ -7438,8 +7795,134 @@ extension Qwen4Exp: DFlash2TreeVerifyModel {
 /// easy_code on M5 Ultra; +4.7-5.4 tok/s on prose). On M5+ NAX, 4-bit resident affine bundles use
 /// `[16]` because `Qwen4ExpGroupedAffineMoE` makes 16-row verify beat 12-row on every probe across
 /// both M5 Max and M5 Ultra; 6-bit uses `[8, 12]`. Non-NAX (M1-M4) keeps an adaptive ladder.
+extension Qwen4Exp: DFlash2FastPrefillModel {
+    private final class DFlash2PrefillPLESession {
+        let pleLayers: [(Int, Qwen4ExpPLE)]
+        let hostTokens: [Int64]
+        let preferBFloat16: Bool
+        var priors: [Int: [Int64]]
+        var pendingRange: Range<Int>?
+        var pendingPrefetches: [Int: Qwen4ExpPLE.Prefetch]?
+
+        init(
+            pleLayers: [(Int, Qwen4ExpPLE)],
+            hostTokens: [Int64],
+            preferBFloat16: Bool,
+            priors: [Int: [Int64]]
+        ) {
+            self.pleLayers = pleLayers
+            self.hostTokens = hostTokens
+            self.preferBFloat16 = preferBFloat16
+            self.priors = priors
+        }
+
+        func startPrefetch(for range: Range<Int>, priors: [Int: [Int64]]) -> [Int: Qwen4ExpPLE.Prefetch] {
+            var out: [Int: Qwen4ExpPLE.Prefetch] = [:]
+            out.reserveCapacity(pleLayers.count)
+            let slice = hostTokens[range]
+            for (layerIdx, ple) in pleLayers {
+                if let prior = priors[layerIdx] {
+                    out[layerIdx] = ple.prefetchHostChunk(
+                        tokens: slice, prior: prior, preferBFloat16: preferBFloat16)
+                }
+            }
+            return out
+        }
+
+        func advancePriors(for range: Range<Int>) -> [Int: [Int64]] {
+            var next: [Int: [Int64]] = [:]
+            next.reserveCapacity(pleLayers.count)
+            let slice = hostTokens[range]
+            for (layerIdx, ple) in pleLayers {
+                let prev = priors[layerIdx] ?? []
+                if slice.count >= ple.contextLength {
+                    next[layerIdx] = Array(slice.suffix(ple.contextLength))
+                } else {
+                    next[layerIdx] = Array((prev + slice).suffix(ple.contextLength))
+                }
+            }
+            return next
+        }
+    }
+
+    public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? {
+        let pleLayers: [(Int, Qwen4ExpPLE)] = textModel.layers.enumerated().compactMap { idx, l in
+            l.ple.map { (idx, $0) }
+        }
+        guard !pleLayers.isEmpty else { return nil }
+        let eos = Int64(config.base.eosTokenId?.first ?? 248_044)
+        var priors: [Int: [Int64]] = [:]
+        priors.reserveCapacity(pleLayers.count)
+        for (layerIdx, ple) in pleLayers {
+            let mamba = layerIdx < cache.count ? (cache[layerIdx] as? MambaCache) : nil
+            if let mirrored = mamba?.pleHostHistory, mirrored.count == ple.contextLength {
+                priors[layerIdx] = mirrored.map(Int64.init)
+            } else if let gpuPrior = mamba?[2] {
+                let host = gpuPrior.asArray(Int32.self)
+                mamba?.pleHostHistory = host
+                priors[layerIdx] = host.map(Int64.init)
+            } else {
+                priors[layerIdx] = [Int64](repeating: eos, count: ple.contextLength)
+            }
+        }
+        return DFlash2PrefillPLESession(
+            pleLayers: pleLayers,
+            hostTokens: tokens.map(Int64.init),
+            preferBFloat16: config.declaredComputeDType == .bfloat16,
+            priors: priors)
+    }
+
+    public func dflash2PrefillChunk(
+        session: AnyObject?,
+        tokens: [Int],
+        range: Range<Int>,
+        nextRange: Range<Int>?,
+        cache: [KVCache],
+        captureLayerIDs: Set<Int>,
+        needsLastLogits: Bool
+    ) -> (lastLogits: MLXArray?, capturedHiddenStates: [Int: MLXArray]) {
+        var activePLEPrefetches: [Int: Qwen4ExpPLE.Prefetch]?
+        if let pleSession = session as? DFlash2PrefillPLESession {
+            if pleSession.pendingRange == range, let pending = pleSession.pendingPrefetches {
+                activePLEPrefetches = pending
+            } else {
+                activePLEPrefetches = pleSession.startPrefetch(for: range, priors: pleSession.priors)
+            }
+            let nextPriors = pleSession.advancePriors(for: range)
+            pleSession.priors = nextPriors
+            if let nextRange {
+                pleSession.pendingRange = nextRange
+                pleSession.pendingPrefetches = pleSession.startPrefetch(
+                    for: nextRange, priors: nextPriors)
+            } else {
+                pleSession.pendingRange = nil
+                pleSession.pendingPrefetches = nil
+            }
+        }
+        let take = range.count
+        let chunk = MLXArray(tokens[range].map { Int32($0) }).reshaped(1, take)
+        let forward = textModel.forward(
+            chunk, cache: cache,
+            precomputedPLEPrefetches: activePLEPrefetches,
+            recordPrefixCommitStates: false,
+            positionOffset: ropeDelta(for: cache),
+            autoregressive: take == 1,
+            captureLayerIDs: captureLayerIDs)
+        let lastLogits: MLXArray?
+        if needsLastLogits {
+            let tailHidden = take > 1
+                ? forward.mixed[0..., (take - 1)..., 0...]
+                : forward.mixed
+            lastLogits = projectToLogits(tailHidden)
+        } else {
+            lastLogits = nil
+        }
+        return (lastLogits, forward.capturedHiddenStates)
+    }
+}
+
 extension Qwen4Exp: DFlash2WidthLadderPolicy {
-    public var dflash2TreeLatticeMaxBlockSize: Int? { nil }
+    public var dflash2TreeLatticeMaxBlockSize: Int? { 12 }
     public var dflash2WidthLadder: [Int] {
         if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" {
             return [5, 8]
@@ -7453,9 +7936,9 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
             .compactMap { $0.1 as? QuantizedSwitchLinear }
             .first?.bits ?? 4
         if !hasNAX {
-            return bits <= 4 ? [4, 8, 12] : [4, 8]
+            return bits <= 6 ? [4, 8, 12] : [4, 8]
         }
-        return bits <= 4 ? [4, 8, 12, 16] : [8, 12]
+        return bits <= 6 ? [4, 8, 12, 16] : [8, 12]
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }

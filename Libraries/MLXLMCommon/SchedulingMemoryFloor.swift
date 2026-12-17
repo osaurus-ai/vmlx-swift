@@ -61,6 +61,8 @@ public enum SchedulingMemoryFloor {
         return target > limit ? target : nil
     }
 
+    private static let cachedDefaultCeiling: Int = nativeCeiling()
+
     /// Raise MLX's scheduling limit to the live working set + headroom when it sits below. Cheap (two allocator
     /// reads); called once per decode step / scheduler step.
     @discardableResult
@@ -68,7 +70,7 @@ public enum SchedulingMemoryFloor {
         guard isEnabled else { return false }
         let limit = MLX.Memory.memoryLimit
         guard let target = raisedLimit(
-            active: MLX.Memory.activeMemory, limit: limit, ceiling: nativeCeiling())
+            active: MLX.Memory.activeMemory, limit: limit, ceiling: cachedDefaultCeiling)
         else { return false }
         MLX.Memory.memoryLimit = target
         let first: Bool = lock.withLock {

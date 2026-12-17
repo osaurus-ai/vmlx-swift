@@ -1274,6 +1274,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             for layer in cache {
                 (layer as? KVCacheSimple)?.reserveRows(until: totalReservedRows)
             }
+            let fastPrefillTarget = target as? DFlash2FastPrefillModel
+            let fastPrefillSession = fastPrefillTarget?.dflash2MakePrefillSession(
+                tokens: tokens, cache: cache)
             var start = 0
             while start < tokens.count {
                 try Task.checkCancellation()
@@ -1294,8 +1297,6 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     take = nextBoundary - start
                 }
                 let end = start + take
-                let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
-                    .reshaped(1, take)
                 // Skip capturing hidden layers on early chunks of a long prompt when every row in
                 // this chunk would be immediately evicted by `hiddenLimit` before any boundary/end.
                 let needCapture: Bool = {
@@ -1305,11 +1306,43 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     }
                     return (tokens.count - end) <= limit
                 }()
-                let (chunkLogits, captured) = target.callAsFunction(
-                    chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
-                    recordPrefixCommitStates: false)
-                try error.check()
-                logits = chunkLogits
+                let captured: [Int: MLXArray]
+                if let fastPrefillTarget {
+                    let nextRange: Range<Int>? = {
+                        guard end < tokens.count else { return nil }
+                        let remNext = tokens.count - end
+                        let stepNext = chunker.nextChunkSize(pastTokens: initialOffset + end)
+                        var takeNext = target.dflash2PrefillSeparatesFinalToken
+                            ? (remNext == 1 ? 1 : Swift.min(stepNext, remNext - 1))
+                            : Swift.min(stepNext, remNext)
+                        if let nb = sortedBoundaries.first(where: { $0 > end && $0 < end + takeNext }) {
+                            takeNext = nb - end
+                        }
+                        return end ..< (end + takeNext)
+                    }()
+                    let out = fastPrefillTarget.dflash2PrefillChunk(
+                        session: fastPrefillSession,
+                        tokens: tokens,
+                        range: start ..< end,
+                        nextRange: nextRange,
+                        cache: cache,
+                        captureLayerIDs: needCapture ? captureLayerIDs : [],
+                        needsLastLogits: end == tokens.count)
+                    try error.check()
+                    if let lastRowLogits = out.lastLogits {
+                        logits = lastRowLogits
+                    }
+                    captured = out.capturedHiddenStates
+                } else {
+                    let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
+                        .reshaped(1, take)
+                    let out = target.callAsFunction(
+                        chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
+                        recordPrefixCommitStates: false)
+                    try error.check()
+                    logits = out.logits
+                    captured = out.capturedHiddenStates
+                }
                 if needCapture {
                     let rawHidden = extractContextFeature(
                         captured: captured, targetLayerIDs: orderedLayerIDs)
@@ -1326,19 +1359,33 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 }
                 if boundarySet.contains(end) {
                     try Task.checkCancellation()
-                    MLX.eval(cache)
+                    if let retained {
+                        MLX.eval(cache.flatMap(\.state) + [retained])
+                    } else {
+                        MLX.eval(cache)
+                    }
                     try error.check()
                     capturedBoundaries[end] = (cache.map { $0.copy() }, conditioning)
                 }
                 if end < tokens.count {
                     try Task.checkCancellation()
-                    MLX.eval(cache)
-                    if let retained { MLX.eval(retained) }
+                    if !boundarySet.contains(end) {
+                        if let retained {
+                            MLX.eval(cache.flatMap(\.state) + [retained])
+                        } else {
+                            MLX.eval(cache)
+                        }
+                    }
                     try error.check()
                     chunker.observe(
                         chunkTokens: take,
                         elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
-                    Memory.clearCache()
+                    // Only purge the MLX buffer pool when it actually grows large (>2 GiB)
+                    // so consecutive 2K prefill chunks reuse warm Metal buffers instead of
+                    // thrashing OS page allocation on every chunk.
+                    if Memory.cacheMemory > 2_147_483_648 {
+                        Memory.clearCache()
+                    }
                     progressHandler?(end)
                 }
                 start = end
@@ -1347,7 +1394,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             guard let logits, let retained else {
                 throw DFlash2RuntimeError.emptyPrompt
             }
-            let lastLogits = logits[0..., (logits.dim(1) - 1)..., 0...]
+            let lastLogits = logits.dim(1) == 1
+                ? logits
+                : logits[0..., (logits.dim(1) - 1)..., 0...]
             try Task.checkCancellation()
             MLX.eval(lastLogits, retained)
             try error.check()

@@ -684,15 +684,6 @@ public enum Qwen4ExpFusedAffineMoE {
                 return nil
             }
 
-            if (isSpeculativeDFlash2 || isBatchedDecode),
-                shape == ornith35Shape,
-                rows >= ornith35SwitchGLUMinRows,
-                RuntimeEnvironment.value("VMLX_QWEN4_GROUPED_AFFINE_MOE") != "1",
-                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe")
-            {
-                return nil
-            }
-
             if (isSpeculativeDFlash2 || isBatchedDecode), rows >= 2,
                 !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
                 let grouped = Qwen4ExpGroupedAffineMoE.reduce(
@@ -705,10 +696,18 @@ public enum Qwen4ExpFusedAffineMoE {
                     downBits: downBits, downGroupSize: downGroupSize,
                     inputDim: shape.inputDimensions, expertDim: shape.expertDimensions,
                     routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray,
-                    minNAXRows: isBatchedDecode ? 8 : 12)
+                    minNAXRows: 8)
             {
                 reportActivation(shape: shape, rows: rows)
                 return grouped
+            }
+
+            if (isSpeculativeDFlash2 || isBatchedDecode),
+                shape == ornith35Shape,
+                rows >= ornith35SwitchGLUMinRows,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe")
+            {
+                return nil
             }
 
             let pairShape =

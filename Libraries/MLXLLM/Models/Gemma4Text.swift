@@ -856,6 +856,9 @@ public class Gemma4TextModel: Module, LLMModel {
                     count: max(0, config.numHiddenLayers - c.count))
         }
         var out = model(inputs, cache: cacheArray)
+        if PrefillLastRowLogitsScope.isActive, out.ndim >= 2, out.dim(1) > 1 {
+            out = out[0..., (out.dim(1) - 1)..., 0...]
+        }
 
         if let lmHead {
             out = lmHead(out)

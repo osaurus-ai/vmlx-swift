@@ -2650,7 +2650,17 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-        let h = model(inputs, cache: cache)
+        let lastRowOnly = PrefillLastRowLogitsScope.isActive && inputs.ndim >= 2 && inputs.dim(1) > 1
+        let pruneEnd: Int? = (lastRowOnly && config.isDeepseekV41)
+            ? cache.flatMap { suffixPruneEnd(cache: $0, consumed: inputs.dim(1)) }
+            : nil
+        var h = model(inputs, cache: cache, vision: nil, promptEnd: pruneEnd)
+        if lastRowOnly {
+            if config.isDeepseekV41, let cache { Self.compactSlidingWindows(cache) }
+            if h.dim(1) > 1 {
+                h = h[0..., (h.dim(1) - 1)..., 0...]
+            }
+        }
         DeepseekV41PrefillProfile.mark("collapse_norm", [h])
         let logits = DeepseekV4Math.lmHeadFp32(h, lmHead: lmHead)
         DeepseekV41PrefillProfile.mark("head", [logits])

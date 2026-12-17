@@ -110,20 +110,20 @@ enum Qwen4ExpGroupedAffineMoE {
             float Cg[16], Cu[16];
             for (int i = 0; i < 16; ++i) { Cg[i] = 0.0f; Cu[i] = 0.0f; }
 
+            const bool need_hi = (count > 8u);
             const int g_begin = (sg * KG) / SK;
             const int g_end = ((sg + 1) * KG) / SK;
             for (int g = g_begin; g < g_end; ++g) {
               for (uint m = 0u; m < count; ++m) {
                 const size_t xoff = (size_t)tok_sh[m] * \(inputDim)u + uint(g) * 64u + lane * 2u;
-                const bfloat v0 = x[xoff], v1 = x[xoff + 1u];
-                X_sh[sg][m * 64u + lane * 2u] = v0;
-                X_sh[sg][m * 64u + lane * 2u + 1u] = v1;
-                const float ssum = simd_sum(float(v0) + float(v1));
+                const bfloat2 v2 = *(const device bfloat2*)(x + xoff);
+                *(threadgroup bfloat2*)(X_sh[sg] + m * 64u + lane * 2u) = v2;
+                const float ssum = simd_sum(float(v2.x) + float(v2.y));
                 if (lane == 0u) xs_sh[sg][m] = ssum;
               }
               simdgroup_barrier(mem_flags::mem_threadgroup);
               const float xs0 = xs_sh[sg][fm];
-              const float xs1 = xs_sh[sg][fm + 8];
+              const float xs1 = need_hi ? xs_sh[sg][fm + 8] : 0.0f;
               const uint sg_idx = uint(g\(scaleShift));
               // Gate
               {
@@ -136,11 +136,14 @@ enum Qwen4ExpGroupedAffineMoE {
                     const size_t so = ((size_t)e * \(expertDim)u + uint(n0 + f * 16 + fn + j)) * KSG + sg_idx;
                     sc[j] = float(gs[so]); bi[j] = float(gb[so]);
                   }
-                  for (int r = 0; r < 2; ++r) {
-                    const float xsv = r ? xs1 : xs0;
+                  for (int j = 0; j < 4; ++j) {
+                    const int idx0 = f * 8 + j;
+                    Cg[idx0] = fma(sc[j], Pg[idx0], fma(bi[j], xs0, Cg[idx0]));
+                  }
+                  if (need_hi) {
                     for (int j = 0; j < 4; ++j) {
-                      const int idx = f * 8 + r * 4 + j;
-                      Cg[idx] = fma(sc[j], Pg[idx], fma(bi[j], xsv, Cg[idx]));
+                      const int idx1 = f * 8 + 4 + j;
+                      Cg[idx1] = fma(sc[j], Pg[idx1], fma(bi[j], xs1, Cg[idx1]));
                     }
                   }
                 }
@@ -156,39 +159,81 @@ enum Qwen4ExpGroupedAffineMoE {
                     const size_t so = ((size_t)e * \(expertDim)u + uint(n0 + f * 16 + fn + j)) * KSG + sg_idx;
                     sc[j] = float(us[so]); bi[j] = float(ub[so]);
                   }
-                  for (int r = 0; r < 2; ++r) {
-                    const float xsv = r ? xs1 : xs0;
+                  for (int j = 0; j < 4; ++j) {
+                    const int idx0 = f * 8 + j;
+                    Cu[idx0] = fma(sc[j], Pu[idx0], fma(bi[j], xs0, Cu[idx0]));
+                  }
+                  if (need_hi) {
                     for (int j = 0; j < 4; ++j) {
-                      const int idx = f * 8 + r * 4 + j;
-                      Cu[idx] = fma(sc[j], Pu[idx], fma(bi[j], xsv, Cu[idx]));
+                      const int idx1 = f * 8 + 4 + j;
+                      Cu[idx1] = fma(sc[j], Pu[idx1], fma(bi[j], xs1, Cu[idx1]));
                     }
                   }
                 }
               }
             }
 
-            // Reduce Cg then Cu sequentially across SK=4 SGs reusing 6 KB `part`.
+            // Reduce Cg & Cu across SK=4 SGs reusing 6 KB `part`:
+            // When `count <= 8` (>99% of active experts), both Cg[0..3,8..11] and Cu[0..3,8..11]
+            // fit in `part` simultaneously -> 1 barrier instead of 3!
             threadgroup float part[(SK - 1) * 16 * 32];
-            if (sg > 0) for (int i = 0; i < 16; ++i) part[((sg - 1) * 16 + i) * 32 + lane] = Cg[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) for (int s2 = 1; s2 < SK; ++s2) for (int i = 0; i < 16; ++i) Cg[i] += part[((s2 - 1) * 16 + i) * 32 + lane];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg > 0) for (int i = 0; i < 16; ++i) part[((sg - 1) * 16 + i) * 32 + lane] = Cu[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              for (int s2 = 1; s2 < SK; ++s2) for (int i = 0; i < 16; ++i) Cu[i] += part[((s2 - 1) * 16 + i) * 32 + lane];
-              for (int r = 0; r < 2; ++r) {
-                const int m = fm + 8 * r;
-                if (m < int(count)) {
-                  const size_t row_out = ((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(expertDim)u + uint(n0);
+            if (!need_hi) {
+              if (sg > 0) {
+                for (int f = 0; f < 2; ++f) {
+                  for (int j = 0; j < 4; ++j) {
+                    const int slot = f * 4 + j;
+                    part[((sg - 1) * 16 + slot) * 32 + lane] = Cg[f * 8 + j];
+                    part[((sg - 1) * 16 + 8 + slot) * 32 + lane] = Cu[f * 8 + j];
+                  }
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0) {
+                for (int s2 = 1; s2 < SK; ++s2) {
                   for (int f = 0; f < 2; ++f) {
                     for (int j = 0; j < 4; ++j) {
-                      const int idx = f * 8 + r * 4 + j;
+                      const int slot = f * 4 + j;
+                      Cg[f * 8 + j] += part[((s2 - 1) * 16 + slot) * 32 + lane];
+                      Cu[f * 8 + j] += part[((s2 - 1) * 16 + 8 + slot) * 32 + lane];
+                    }
+                  }
+                }
+                if (fm < int(count)) {
+                  const size_t row_out = ((size_t)tok_sh[fm] * \(routes)u + slot_sh[fm]) * \(expertDim)u + uint(n0);
+                  for (int f = 0; f < 2; ++f) {
+                    for (int j = 0; j < 4; ++j) {
+                      const int idx = f * 8 + j;
                       float gv = float(bfloat(Cg[idx]));
                       float uv = float(bfloat(Cu[idx]));
                       \(clampSrc)
                       const float activated = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
                       act[row_out + uint(f * 16 + fn + j)] = bfloat(activated);
+                    }
+                  }
+                }
+              }
+            } else {
+              if (sg > 0) for (int i = 0; i < 16; ++i) part[((sg - 1) * 16 + i) * 32 + lane] = Cg[i];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0) for (int s2 = 1; s2 < SK; ++s2) for (int i = 0; i < 16; ++i) Cg[i] += part[((s2 - 1) * 16 + i) * 32 + lane];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg > 0) for (int i = 0; i < 16; ++i) part[((sg - 1) * 16 + i) * 32 + lane] = Cu[i];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0) {
+                for (int s2 = 1; s2 < SK; ++s2) for (int i = 0; i < 16; ++i) Cu[i] += part[((s2 - 1) * 16 + i) * 32 + lane];
+                for (int r = 0; r < 2; ++r) {
+                  const int m = fm + 8 * r;
+                  if (m < int(count)) {
+                    const size_t row_out = ((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(expertDim)u + uint(n0);
+                    for (int f = 0; f < 2; ++f) {
+                      for (int j = 0; j < 4; ++j) {
+                        const int idx = f * 8 + r * 4 + j;
+                        float gv = float(bfloat(Cg[idx]));
+                        float uv = float(bfloat(Cu[idx]));
+                        \(clampSrc)
+                        const float activated = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
+                        act[row_out + uint(f * 16 + fn + j)] = bfloat(activated);
+                      }
                     }
                   }
                 }
@@ -248,20 +293,20 @@ enum Qwen4ExpGroupedAffineMoE {
             float C[16];
             for (int i = 0; i < 16; ++i) C[i] = 0.0f;
 
+            const bool need_hi = (count > 8u);
             const int g_begin = (sg * KG) / SK;
             const int g_end = ((sg + 1) * KG) / SK;
             for (int g = g_begin; g < g_end; ++g) {
               for (uint m = 0u; m < count; ++m) {
                 const size_t aoff = ((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(expertDim)u + uint(g) * 64u + lane * 2u;
-                const bfloat v0 = act[aoff], v1 = act[aoff + 1u];
-                A_sh[sg][m * 64u + lane * 2u] = v0;
-                A_sh[sg][m * 64u + lane * 2u + 1u] = v1;
-                const float ssum = simd_sum(float(v0) + float(v1));
+                const bfloat2 v2 = *(const device bfloat2*)(act + aoff);
+                *(threadgroup bfloat2*)(A_sh[sg] + m * 64u + lane * 2u) = v2;
+                const float ssum = simd_sum(float(v2.x) + float(v2.y));
                 if (lane == 0u) xs_sh[sg][m] = ssum;
               }
               simdgroup_barrier(mem_flags::mem_threadgroup);
               const float xs0 = xs_sh[sg][fm];
-              const float xs1 = xs_sh[sg][fm + 8];
+              const float xs1 = need_hi ? xs_sh[sg][fm + 8] : 0.0f;
               const uint sg_idx = uint(g\(scaleShift));
               auto bd = tBd.slice(g * 64, 0);
               auto P = op.template get_destination_cooperative_tensor<decltype(tA), decltype(bd), float>();
@@ -272,29 +317,53 @@ enum Qwen4ExpGroupedAffineMoE {
                   const size_t so = ((size_t)e * \(inputDim)u + uint(n0 + f * 16 + fn + j)) * KSG + sg_idx;
                   sc[j] = float(ds[so]); bi[j] = float(db[so]);
                 }
-                for (int r = 0; r < 2; ++r) {
-                  const float xsv = r ? xs1 : xs0;
+                for (int j = 0; j < 4; ++j) {
+                  const int idx0 = f * 8 + j;
+                  C[idx0] = fma(sc[j], P[idx0], fma(bi[j], xs0, C[idx0]));
+                }
+                if (need_hi) {
                   for (int j = 0; j < 4; ++j) {
-                    const int idx = f * 8 + r * 4 + j;
-                    C[idx] = fma(sc[j], P[idx], fma(bi[j], xsv, C[idx]));
+                    const int idx1 = f * 8 + 4 + j;
+                    C[idx1] = fma(sc[j], P[idx1], fma(bi[j], xs1, C[idx1]));
                   }
                 }
               }
             }
 
             threadgroup float part[16 * 32];
-            if (sg == 1) for (int i = 0; i < 16; ++i) part[i * 32 + lane] = C[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              for (int i = 0; i < 16; ++i) C[i] += part[i * 32 + lane];
-              for (int r = 0; r < 2; ++r) {
-                const int m = fm + 8 * r;
-                if (m < int(count)) {
-                  const float rwt = sc_sh[m];
-                  const size_t row_out = ((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(inputDim)u + uint(n0);
-                  for (int f = 0; f < 2; ++f) {
-                    for (int j = 0; j < 4; ++j) {
-                      slot_out[row_out + uint(f * 16 + fn + j)] = rwt * C[f * 8 + r * 4 + j];
+            if (!need_hi) {
+              if (sg == 1) {
+                for (int f = 0; f < 2; ++f) {
+                  for (int j = 0; j < 4; ++j) {
+                    part[(f * 4 + j) * 32 + lane] = C[f * 8 + j];
+                  }
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0 && fm < int(count)) {
+                const float rwt = sc_sh[fm];
+                const size_t row_out = ((size_t)tok_sh[fm] * \(routes)u + slot_sh[fm]) * \(inputDim)u + uint(n0);
+                for (int f = 0; f < 2; ++f) {
+                  for (int j = 0; j < 4; ++j) {
+                    const float sum = C[f * 8 + j] + part[(f * 4 + j) * 32 + lane];
+                    slot_out[row_out + uint(f * 16 + fn + j)] = rwt * sum;
+                  }
+                }
+              }
+            } else {
+              if (sg == 1) for (int i = 0; i < 16; ++i) part[i * 32 + lane] = C[i];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (sg == 0) {
+                for (int i = 0; i < 16; ++i) C[i] += part[i * 32 + lane];
+                for (int r = 0; r < 2; ++r) {
+                  const int m = fm + 8 * r;
+                  if (m < int(count)) {
+                    const float rwt = sc_sh[m];
+                    const size_t row_out = ((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(inputDim)u + uint(n0);
+                    for (int f = 0; f < 2; ++f) {
+                      for (int j = 0; j < 4; ++j) {
+                        slot_out[row_out + uint(f * 16 + fn + j)] = rwt * C[f * 8 + r * 4 + j];
+                      }
                     }
                   }
                 }
@@ -590,12 +659,14 @@ enum Qwen4ExpGroupedAffineMoE {
         guard (2 ... 16).contains(rows), experts <= 512 else { return nil }
         let pairUseNAX = LaneQMM.available() && (gateBits == 4 || gateBits == 8) && (gateGroupSize == 64 || gateGroupSize == 128)
         let downUseNAX = LaneQMM.available() && (downBits == 4 || downBits == 8) && (downGroupSize == 64 || downGroupSize == 128)
-        // Empirical default gate: NAX zero-TG-staging 4/8-bit grouped MoE wins cleanly at rows >= 12
-        // (-2.0 to -2.7 ms on M5 Max R=16; -21% GPU power and +10-40% tok/s on M5 Ultra JANG_4M).
-        // Below 12 rows or on non-NAX/2-3-5-6-bit paths where ungrouped SwitchGLU is faster, fall
-        // back unless explicitly forced via `VMLX_QWEN4_GROUPED_AFFINE_MOE=1` (or unit tests).
+        // Empirical default gate:
+        // - M5+ NAX zero-TG-staging 4/8-bit grouped MoE wins cleanly at rows >= minNAXRows (8 on
+        //   Qwen4-35B-A3B: -1.73 ms @ R=8, -2.07 ms @ R=12, -3.44 ms @ R=16).
+        // - Universal Metal 3 6-bit grouped MoE (`m3PairSource + m3DownSource`) beats ungrouped
+        //   SwitchGLU by -6.70 ms @ R=8, -10.50 ms @ R=12, and -16.07 ms @ R=16 across M1-M5!
+        let m3SixBitWins = gateBits == 6 && downBits == 6 && rows >= 8
         if !(forceAll || forceAllConfigs) {
-            guard pairUseNAX && downUseNAX && rows >= minNAXRows else { return nil }
+            guard (pairUseNAX && downUseNAX && rows >= minNAXRows) || m3SixBitWins else { return nil }
         }
         guard let plan = MoEExpertBucketizer.bucketize(indices.reshaped(rows, routes), experts: experts)
         else { return nil }

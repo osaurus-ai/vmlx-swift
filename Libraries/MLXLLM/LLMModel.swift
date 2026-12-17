@@ -82,7 +82,9 @@ extension LLMModel {
                 let chunkTokens = flatTokens[..<currentStep][.newAxis, 0...]
                 let chunkMask = flatMask.map { $0[..<currentStep] }
                 let chunkText = LMInput.Text(tokens: chunkTokens, mask: chunkMask)
-                _ = self(chunkText, cache: cache.isEmpty ? nil : cache, state: nil)
+                _ = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                    self(chunkText, cache: cache.isEmpty ? nil : cache, state: nil)
+                }
                 try error.check()
                 MLX.eval(cache)
                 try error.check()
@@ -94,7 +96,9 @@ extension LLMModel {
                 PrefillProgressReporter.reportCompletedUnits(
                     input.text.tokens.size - flatTokens.size)
                 try error.check()
-                Memory.clearCache()
+                if Memory.cacheMemory > 2_147_483_648 {
+                    Memory.clearCache()
+                }
                 currentStep = chunker.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
             }

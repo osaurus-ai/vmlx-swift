@@ -6235,7 +6235,7 @@ enum Qwen35Language {
             // receive just the final chunk's rows and read the last one): the LM head over every row
             // of a 2,048-row chunk is ~3 TFLOP and a [rows, 248k] logits buffer for nothing. A prompt
             // that fits one window keeps full-prompt logits (Qwen35MediaPrefillTests contract).
-            if lastRowLogits, out.dim(1) > 1 {
+            if (lastRowLogits || PrefillLastRowLogitsScope.isActive), out.dim(1) > 1 {
                 out = out[0..., (out.dim(1) - 1)..., 0...]
             }
 
@@ -6922,7 +6922,9 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                     elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                MLX.Memory.clearCache()
+                if MLX.Memory.cacheMemory > 2_147_483_648 {
+                    MLX.Memory.clearCache()
+                }
                 currentPrefillStep = prefillChunker?.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
             }

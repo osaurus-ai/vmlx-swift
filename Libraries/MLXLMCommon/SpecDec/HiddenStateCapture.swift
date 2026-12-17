@@ -85,6 +85,23 @@ public protocol HiddenStateCaptureModel: LanguageModel {
     var dflash2PrefillSeparatesFinalToken: Bool { get }
 }
 
+/// Optional chunked text prefill protocol for `DFlash2TokenIterator`.
+/// Lets hybrid/PLE targets (e.g. Qwen4Exp) skip `lm_head` on intermediate chunks,
+/// project only the final row `[1, 1, V]` on the last chunk, and overlap chunk `k+1`'s
+/// host/SSD PLE prefetch with chunk `k`'s GPU forward pass.
+public protocol DFlash2FastPrefillModel: HiddenStateCaptureModel {
+    func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject?
+    func dflash2PrefillChunk(
+        session: AnyObject?,
+        tokens: [Int],
+        range: Range<Int>,
+        nextRange: Range<Int>?,
+        cache: [KVCache],
+        captureLayerIDs: Set<Int>,
+        needsLastLogits: Bool
+    ) -> (lastLogits: MLXArray?, capturedHiddenStates: [Int: MLXArray])
+}
+
 extension HiddenStateCaptureModel {
     /// Default: calls the capturing forward with an empty set.
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

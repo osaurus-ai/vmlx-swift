@@ -7,6 +7,16 @@ import MLXNN
     import os
 #endif
 
+/// Active strictly during `TokenIterator.prepareRemainder`'s final prefill forward, where only
+/// the last token's logits row (`logits[0..., -1, 0...]`) is sampled and all earlier rows are
+/// discarded. Models that opt in (e.g. `DeepseekV4Model`) can apply suffix pruning and slice the
+/// final hidden row before `lm_head`, avoiding 250 MB-1 GB of discarded FP32 logits on cold
+/// prefill and warm multi-turn follow-ups while leaving `DSpark` multi-row verify and direct
+/// `model(tokens)` callers 100% untouched.
+public enum PrefillLastRowLogitsScope {
+    @TaskLocal public static var isActive = false
+}
+
 /// A `LogitSampler` is responsible for sampling `logits` produced by
 /// a ``LanguageModel`` to produce a token.
 ///
@@ -3674,7 +3684,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         // preserve their first synchronous error before inspecting that array.
         let prepared = try withError { error in
             let result = try MLXPressGenerationProfile.time("prompt.model_prepare") {
-                try model.prepare(input, cache: cache, windowSize: windowSize)
+                try PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                    try model.prepare(input, cache: cache, windowSize: windowSize)
+                }
             }
             try error.check()
             if case .logits(let output) = result {
@@ -3689,7 +3701,9 @@ public struct TokenIterator: TokenIteratorProtocol {
 
             // evaluate the remainder of the prompt -- this primes the pump
             let result = try withError { error in
-                let result = forwardUncompiled(previous: y)
+                let result = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                    forwardUncompiled(previous: y)
+                }
                 // The remainder projection is part of preparation too. Check
                 // its originating MLX error before indexing its output array.
                 try error.check()
@@ -6225,8 +6239,10 @@ private func generateLoopTask<Handler: TokenLoopHandler>(
     let makeIterator = SendableBox(makeIterator)
     let handler = SendableBox(handler)
 
-    // Launch a Task to perform iteration asynchronously.
-    let task = Task {
+    // Pin to `.userInitiated` so requests dispatched from low-QoS HTTP event loops or background
+    // tasks in host apps (e.g. Osaurus.app) schedule MLX graph construction and Metal command
+    // encoding onto Apple Silicon P-cores rather than E-cores.
+    let task = Task(priority: .userInitiated) {
         // Cover deferred prefill and the final cache/GPU drains, not merely
         // visible token emission. Cancellation/error paths also release it.
         let activity = GenerationActivity()
@@ -6314,6 +6330,7 @@ private func generateLoopTask<Handler: TokenLoopHandler>(
                 modelConfiguration: modelConfiguration,
                 tokenizer: tokenizer
             )
+            let unknownTokenId = tokenizer.unknownTokenId
 
             // The prompt is resident now; keep MLX's scheduling limit above it (SchedulingMemoryFloor).
             SchedulingMemoryFloor.observe()
@@ -6361,9 +6378,9 @@ private func generateLoopTask<Handler: TokenLoopHandler>(
                 }
 
                 // Check for end-of-sequence tokens
-                if token == tokenizer.unknownTokenId || stopTokenIds.contains(token) {
+                if token == unknownTokenId || stopTokenIds.contains(token) {
                     streamTiming?.recordTermination(
-                        token == tokenizer.unknownTokenId ? "unknown_token:\(token)" : "stop_token:\(token)")
+                        token == unknownTokenId ? "unknown_token:\(token)" : "stop_token:\(token)")
                     if includeStopToken {
                         tokenCount += 1
                         streamTiming?.record()
