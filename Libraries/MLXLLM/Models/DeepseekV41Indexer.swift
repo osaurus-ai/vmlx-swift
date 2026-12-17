@@ -428,12 +428,41 @@ final class DeepseekV41Indexer: Module {
                     headW: wi.asType(.bfloat16).expandedDimensions(axis: 0),
                     scale: 1.0)?[0]
             }
+            if fusedScores == nil, (2 ... 8).contains(L), rows >= 32,
+                DeepseekV41FusedIndexScores.enabled, Device.defaultDevice().deviceType == .gpu
+            {
+                // Metal 3 (M1-M4 / non-NAX) DSpark verify fast path: fused simdgroup-matrix index
+                // scoring with shared dense indexK cache (zero [L, H, T] DRAM intermediate and 5x
+                // fewer 4-bit dequantizations across layers [20, 24, 28, 32, 36]).
+                let keys: MLXArray
+                if let share = compressShare {
+                    keys = share.denseIndexK(from: indexK, rows: rows, dtype: .float32)
+                } else {
+                    var keyTiles: [MLXArray] = []
+                    indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
+                        guard start < rows else { return }
+                        keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+                    }
+                    keys = (keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1))
+                        .asType(.bfloat16).asType(.float32)
+                }
+                fusedScores = DeepseekV41FusedIndexScores.poolIndexScores(
+                    q: qi.asType(.bfloat16).asType(.float32).expandedDimensions(axis: 0),
+                    poolKeys: keys,
+                    headW: wi.asType(.bfloat16).asType(.float32).expandedDimensions(axis: 0),
+                    scale: 1.0)?[0]
+            }
             if fusedScores == nil {
-                indexK.forEachDequantizedTile(maxRows: tileRows) { start, tile in
-                    guard start < rows else { return }
-                    let end = min(rows, start + tile.dim(1))
-                    tiles.append(DeepseekV41IndexerMath.scores(
-                        q: qi, k: tile[0, 0 ..< (end - start)], w: wi))
+                if let share = compressShare, rows <= tileRows {
+                    let cachedK = share.denseIndexK(from: indexK, rows: rows, dtype: .bfloat16)[0]
+                    tiles.append(DeepseekV41IndexerMath.scores(q: qi, k: cachedK, w: wi))
+                } else {
+                    indexK.forEachDequantizedTile(maxRows: tileRows) { start, tile in
+                        guard start < rows else { return }
+                        let end = min(rows, start + tile.dim(1))
+                        tiles.append(DeepseekV41IndexerMath.scores(
+                            q: qi, k: tile[0, 0 ..< (end - start)], w: wi))
+                    }
                 }
             }
             var sc = fusedScores

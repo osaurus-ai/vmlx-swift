@@ -59,6 +59,29 @@ struct DSparkSustainedAndPrefillTests {
         }
     }
 
+    @Test("Non-NAX Metal 3 fused index scores match CPU FP64 reference across DSpark verify L = 2, 4, 6, 8")
+    func metal3FusedVerifyIndexScoresParity() throws {
+        #if canImport(Metal)
+        try Device.withDefaultDevice(.gpu) {
+            for L in [2, 4, 6, 8] {
+                let inp = DeepseekV41MPPIndexScoresFocusedTests.inputs(
+                    S: L, P: 300, H: 32, D: 128, seed: UInt64(9500 + L * 17))
+                let out = try #require(
+                    DeepseekV41FusedIndexScores.poolIndexScores(
+                        q: inp.q.asType(.float32),
+                        poolKeys: inp.k.asType(.float32),
+                        headW: inp.w.asType(.float32),
+                        scale: 1.0))
+                eval(out)
+                #expect(out.shape == [1, L, 300])
+                let ref = DeepseekV41MPPIndexScoresFocusedTests.reference64(inp, scale: 1.0)
+                let rel = DeepseekV41MPPIndexScoresFocusedTests.maxRel(out, ref)
+                #expect(rel < 1e-4, "Metal3 fused L=\(L) maxRel=\(rel)")
+            }
+        }
+        #endif
+    }
+
     // MARK: 2. DSV41CompressShare.denseIndexK cross-layer cache & invalidation
 
     @Test("DSV41CompressShare.denseIndexK caches shared 4-bit indexK across layers and invalidates on update")
