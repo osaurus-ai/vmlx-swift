@@ -928,7 +928,7 @@ public actor BatchEngine {
         // user-visible TTFT. Keep the store serialized on the actor, but consume
         // and detokenize its stream on an independent executor.
         let structuredOutput = parameters.jsonSchema != nil
-        Task.detached {
+        Task.detached(priority: .userInitiated) {
             var detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
             let activeToolSchemas = toolSchemas?.isEmpty == false ? toolSchemas : nil
             let toolCallProcessor: ToolCallProcessor? = {

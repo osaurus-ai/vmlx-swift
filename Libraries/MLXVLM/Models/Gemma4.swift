@@ -1074,9 +1074,13 @@ private class G4LanguageModel: Module {
     }
     func callAsFunction(
         _ inputs: MLXArray?, inputEmbedding: MLXArray? = nil, cache: [KVCache?]? = nil,
-        prefixShape: [Int]? = nil
+        prefixShape: [Int]? = nil, lastRowLogits: Bool = false, skipLogits: Bool = false
     ) -> MLXArray {
         var o = model(inputs, inputEmbedding: inputEmbedding, cache: cache, prefixShape: prefixShape)
+        if skipLogits { return o }
+        if (lastRowLogits || PrefillLastRowLogitsScope.isActive), o.ndim >= 2, o.dim(1) > 1 {
+            o = o[0..., (o.dim(1) - 1)..., 0...]
+        }
         if let lh = lmHead { o = lh(o) } else { o = model.emb.asLinear(o) }
         if let cap = cfg.finalLogitSoftcapping, cap > 0 { o = compiledLogitSoftcap(o, MLXArray(cap)) }
         return o
@@ -1448,23 +1452,29 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
                 let end = offset + currentStep
                 let tokenChunk = llmTokens[0..., offset ..< end]
                 let embeddingChunk = emb[0..., offset ..< end, 0...]
-                _ = languageModel(tokenChunk, inputEmbedding: embeddingChunk, cache: paddedCache)
+                _ = languageModel(
+                    tokenChunk, inputEmbedding: embeddingChunk, cache: paddedCache, skipLogits: true)
                 MLX.eval(cache)
                 chunker?.observe(
                     chunkTokens: currentStep,
                     elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                MLX.Memory.clearCache()
+                if MLX.Memory.cacheMemory > 2_147_483_648 {
+                    MLX.Memory.clearCache()
+                }
                 currentStep = chunker?.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
             }
             out = languageModel(
                 llmTokens[0..., offset...],
                 inputEmbedding: emb[0..., offset..., 0...],
-                cache: paddedCache)
+                cache: paddedCache,
+                lastRowLogits: true)
         } else {
-            out = languageModel(llmTokens, inputEmbedding: emb, cache: paddedCache)
+            out = languageModel(
+                llmTokens, inputEmbedding: emb, cache: paddedCache,
+                lastRowLogits: PrefillLastRowLogitsScope.isActive)
         }
         return .logits(.init(logits: out))
     }
