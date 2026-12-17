@@ -326,141 +326,200 @@ public enum QuantizedFlashDecodeAttention {
     }
 
     #if canImport(Metal)
+        private static let scaleCacheLock = NSLock()
+        nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
+        nonisolated(unsafe) private static let dummyWindowBits = MLXArray([UInt32(0)])
+
+        private static func cachedScale(_ scale: Float) -> MLXArray {
+            let key = scale.bitPattern
+            scaleCacheLock.lock()
+            defer { scaleCacheLock.unlock() }
+            if let existing = scaleCache[key] { return existing }
+            let arr = MLXArray([scale])
+            scaleCache[key] = arr
+            return arr
+        }
+
         private static let pass1Header = """
             template <int D, int BITS>
-            METAL_FUNC float qkv_dot_row(
+            struct QKVPackedWord {
+                uint w0;
+                uint w1;
+            };
+
+            template <int D, int BITS>
+            METAL_FUNC QKVPackedWord<D, BITS> qkv_load_row(
                 const device uint* row,
-                int lane,
+                int lane
+            ) {
+                QKVPackedWord<D, BITS> r;
+                r.w1 = 0u;
+                if (BITS == 4) {
+                    if (D == 64) {
+                        r.w0 = uint(((const device uchar*)row)[lane]);
+                    } else if (D == 128) {
+                        r.w0 = uint(((const device ushort*)row)[lane]);
+                    } else {
+                        r.w0 = row[lane];
+                    }
+                } else {
+                    if (D == 64) {
+                        r.w0 = uint(((const device ushort*)row)[lane]);
+                    } else if (D == 128) {
+                        r.w0 = row[lane];
+                    } else {
+                        const uint2 v = reinterpret_cast<const device uint2*>(row)[lane];
+                        r.w0 = v.x;
+                        r.w1 = v.y;
+                    }
+                }
+                return r;
+            }
+
+            template <int D, int BITS>
+            METAL_FUNC float qkv_dot_loaded(
+                QKVPackedWord<D, BITS> p,
                 thread const float* q_reg
             ) {
                 constexpr int E = D / 32;
                 float raw_dot = 0.0f;
                 if (BITS == 4) {
-                    uint packed;
-                    if (D == 64) {
-                        packed = uint(((const device uchar*)row)[lane]);
-                    } else if (D == 128) {
-                        packed = uint(((const device ushort*)row)[lane]);
-                    } else {
-                        packed = row[lane];
-                    }
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < E; j++) {
-                        raw_dot = fma(q_reg[j], float((packed >> (4 * j)) & 0xFu), raw_dot);
+                        raw_dot = fma(q_reg[j], float((p.w0 >> (4 * j)) & 0xFu), raw_dot);
                     }
+                } else if (D == 128) {
+                    uchar4 b = as_type<uchar4>(p.w0);
+                    raw_dot = fma(q_reg[0], float(b.x),
+                              fma(q_reg[1], float(b.y),
+                              fma(q_reg[2], float(b.z), q_reg[3] * float(b.w))));
+                } else if (D == 256) {
+                    uchar4 b0 = as_type<uchar4>(p.w0);
+                    uchar4 b1 = as_type<uchar4>(p.w1);
+                    raw_dot = fma(q_reg[0], float(b0.x),
+                              fma(q_reg[1], float(b0.y),
+                              fma(q_reg[2], float(b0.z),
+                              fma(q_reg[3], float(b0.w),
+                              fma(q_reg[4], float(b1.x),
+                              fma(q_reg[5], float(b1.y),
+                              fma(q_reg[6], float(b1.z), q_reg[7] * float(b1.w))))))));
                 } else {
-                    uint w0;
-                    uint w1 = 0u;
-                    if (D == 64) {
-                        w0 = uint(((const device ushort*)row)[lane]);
-                    } else if (D == 128) {
-                        w0 = row[lane];
-                    } else {
-                        w0 = row[2 * lane];
-                        w1 = row[2 * lane + 1];
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < E; j++) {
-                        uint word = (j < 4) ? w0 : w1;
-                        raw_dot = fma(q_reg[j], float((word >> (8 * (j & 3))) & 0xFFu), raw_dot);
-                    }
+                    uchar4 b = as_type<uchar4>(p.w0);
+                    raw_dot = fma(q_reg[0], float(b.x), q_reg[1] * float(b.y));
                 }
                 return raw_dot;
             }
 
             template <int D, int BITS>
-            METAL_FUNC void qkv_accum_v_row(
-                const device uint* row,
-                int lane,
+            METAL_FUNC void qkv_accum_loaded(
+                QKVPackedWord<D, BITS> p,
                 float p_vs,
                 thread float* o_reg
             ) {
                 constexpr int E = D / 32;
                 if (BITS == 4) {
-                    uint packed;
-                    if (D == 64) {
-                        packed = uint(((const device uchar*)row)[lane]);
-                    } else if (D == 128) {
-                        packed = uint(((const device ushort*)row)[lane]);
-                    } else {
-                        packed = row[lane];
-                    }
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < E; j++) {
-                        o_reg[j] = fma(p_vs, float((packed >> (4 * j)) & 0xFu), o_reg[j]);
+                        o_reg[j] = fma(p_vs, float((p.w0 >> (4 * j)) & 0xFu), o_reg[j]);
                     }
+                } else if (D == 128) {
+                    uchar4 b = as_type<uchar4>(p.w0);
+                    o_reg[0] = fma(p_vs, float(b.x), o_reg[0]);
+                    o_reg[1] = fma(p_vs, float(b.y), o_reg[1]);
+                    o_reg[2] = fma(p_vs, float(b.z), o_reg[2]);
+                    o_reg[3] = fma(p_vs, float(b.w), o_reg[3]);
+                } else if (D == 256) {
+                    uchar4 b0 = as_type<uchar4>(p.w0);
+                    uchar4 b1 = as_type<uchar4>(p.w1);
+                    o_reg[0] = fma(p_vs, float(b0.x), o_reg[0]);
+                    o_reg[1] = fma(p_vs, float(b0.y), o_reg[1]);
+                    o_reg[2] = fma(p_vs, float(b0.z), o_reg[2]);
+                    o_reg[3] = fma(p_vs, float(b0.w), o_reg[3]);
+                    o_reg[4] = fma(p_vs, float(b1.x), o_reg[4]);
+                    o_reg[5] = fma(p_vs, float(b1.y), o_reg[5]);
+                    o_reg[6] = fma(p_vs, float(b1.z), o_reg[6]);
+                    o_reg[7] = fma(p_vs, float(b1.w), o_reg[7]);
                 } else {
-                    uint w0;
-                    uint w1 = 0u;
-                    if (D == 64) {
-                        w0 = uint(((const device ushort*)row)[lane]);
-                    } else if (D == 128) {
-                        w0 = row[lane];
-                    } else {
-                        w0 = row[2 * lane];
-                        w1 = row[2 * lane + 1];
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < E; j++) {
-                        uint word = (j < 4) ? w0 : w1;
-                        o_reg[j] = fma(p_vs, float((word >> (8 * (j & 3))) & 0xFFu), o_reg[j]);
-                    }
+                    uchar4 b = as_type<uchar4>(p.w0);
+                    o_reg[0] = fma(p_vs, float(b.x), o_reg[0]);
+                    o_reg[1] = fma(p_vs, float(b.y), o_reg[1]);
                 }
             }
         """
 
-        private static let pass1Source = """
+        // Multi-row shared-KV Split-KV FlashDecode Pass 1 (also supports 1-pass direct output
+        // when ONE_PASS == 1 so short contexts pay only 1 launch and zero partial buffers).
+        private static let sharedMultiRowSource = """
             constexpr int E = D / 32;
+            constexpr int GQA = HQ / HKV;
             const int bhkv = int(threadgroup_position_in_grid.x);
             const int blk = int(threadgroup_position_in_grid.y);
             const int nblk = int(threadgroups_per_grid.y);
-            const int pg = int(threadgroup_position_in_grid.z);
+            const int tile_idx = int(threadgroup_position_in_grid.z);
             const uint tid = thread_position_in_threadgroup.x;
             const int sg = int(tid >> 5);
             const int lane = int(tid & 31u);
             const int sg_per_tg = int(threads_per_threadgroup.x >> 5);
 
-            const int H_q = meta[1];
-            const int H_kv = meta[2];
-            const int L = meta[3];
-            const int N = meta[4];
-            const int is_causal = meta[5];
-            const int gqa = H_q / H_kv;
-            const int P = gqa * L;
+            // Tile layout: each TG covers up to sg_per_tg GQA heads for one R_ROWS slice of L.
+            constexpr int L_TILES = (L_DIM + R_ROWS - 1) / R_ROWS;
+            const int l_tile = tile_idx % L_TILES;
+            const int h_tile = tile_idx / L_TILES;
+            const int hq_local = h_tile * sg_per_tg + sg;
+            if (hq_local >= GQA) return;
 
-            const int pair = pg * sg_per_tg + sg;
-            if (pair >= P) return;
-
-            const int b = bhkv / H_kv;
-            const int hkv = bhkv - b * H_kv;
-            const int hq_local = pair / L;
-            const int l_idx = pair - hq_local * L;
-            const int hq = hkv * gqa + hq_local;
-
+            const int l0 = l_tile * R_ROWS;
+            const int b = bhkv / HKV;
+            const int hkv = bhkv - b * HKV;
+            const int hq = hkv * GQA + hq_local;
+            const int N = int(kw_shape[2]);
             const float scale = sc[0];
 
-            // Pre-scale query elements in registers and fold q_sum for 1-multiply K-bias.
-            const size_t q_base = (size_t)b * q_strides[0]
-                + (size_t)hq * q_strides[1]
-                + (size_t)l_idx * q_strides[2]
-                + (size_t)(lane * E) * q_strides[3];
+            // Load up to R_ROWS queries into registers and fold q_sum for 1-FMA K-bias.
             const size_t q_dstride = q_strides[3];
-            float q_reg[E];
-            float q_sum = 0.0f;
+            float q_reg[R_ROWS][E];
+            float q_sum[R_ROWS];
+            uint row_wbits[R_ROWS];
+            int row_valid[R_ROWS];
             _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < E; j++) {
-                float qv = float(q[q_base + (size_t)j * q_dstride]) * scale;
-                q_reg[j] = qv;
-                q_sum += qv;
+            for (int r = 0; r < R_ROWS; r++) {
+                const int lr = l0 + r;
+                row_valid[r] = (lr < L_DIM) ? 1 : 0;
+                q_sum[r] = 0.0f;
+                row_wbits[r] = (USE_WBITS != 0 && lr < L_DIM) ? wbits[lr] : 0u;
+                if (lr < L_DIM) {
+                    const size_t q_base = (size_t)b * q_strides[0]
+                        + (size_t)hq * q_strides[1]
+                        + (size_t)lr * q_strides[2]
+                        + (size_t)(lane * E) * q_dstride;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        float qv = float(q[q_base + (size_t)j * q_dstride]) * scale;
+                        q_reg[r][j] = qv;
+                        q_sum[r] += qv;
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        q_reg[r][j] = 0.0f;
+                    }
+                }
             }
 
-            // Split-KV block bounds (aligned to multiples of 4 when possible).
-            int per = (N + nblk - 1) / nblk;
-            per = ((per + 3) / 4) * 4;
-            const int t0 = blk * per;
-            const int t1 = min(N, t0 + per);
-            const int causal_limit = is_causal != 0 ? (N - L + l_idx + 1) : N;
-            const int row_limit = min(t1, causal_limit);
+            // Split-KV block bounds (aligned to multiples of 4 when nblk > 1).
+            int t0 = 0;
+            int t1 = N;
+            if (ONE_PASS == 0) {
+                int per = (N + nblk - 1) / nblk;
+                per = ((per + 3) / 4) * 4;
+                t0 = blk * per;
+                t1 = min(N, t0 + per);
+            }
+            const int prefix_end = (CAUSAL != 0 || USE_WBITS != 0) ? (N - L_DIM) : N;
+            // All R_ROWS rows see every key in [t0, unmasked_end) unconditionally!
+            const int unmasked_end = min(t1, prefix_end);
+            const int max_l = min(L_DIM - 1, l0 + R_ROWS - 1);
+            const int tail_end = (CAUSAL != 0 && USE_WBITS == 0) ? min(t1, N - L_DIM + max_l + 1) : t1;
 
             const int g = (lane * E) / G;
             const size_t kw_base = (size_t)b * kw_strides[0] + (size_t)hkv * kw_strides[1];
@@ -481,118 +540,225 @@ public enum QuantizedFlashDecodeAttention {
                 + (size_t)g * vb_strides[3];
             const size_t vb_rstride = vb_strides[2];
 
-            float o_reg[E];
+            float o_reg[R_ROWS][E];
+            float m[R_ROWS];
+            float l_sum[R_ROWS];
+            float vb_acc[R_ROWS];
             _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < E; j++) {
-                o_reg[j] = 0.0f;
+            for (int r = 0; r < R_ROWS; r++) {
+                m[r] = -INFINITY;
+                l_sum[r] = 0.0f;
+                vb_acc[r] = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < E; j++) {
+                    o_reg[r][j] = 0.0f;
+                }
             }
-            float m = -INFINITY;
-            float l_sum = 0.0f;
-            float vb_acc = 0.0f;
 
-            // Main 4-key unrolled loop: 4x memory-level parallelism + 1 rescale check per 4 keys.
+            // Fast unmasked 4-key unrolled loop: unpack K once into float4 (hoisted outside R_ROWS!)
+            // then unpack V once into float4 after softmax probs are ready (minimal register pressure).
             int t = t0;
-            const int t_vec_end = row_limit - 3;
+            const int t_vec_end = unmasked_end - 3;
             for (; t < t_vec_end; t += 4) {
-                const size_t k0 = kw_base + (size_t)t * kw_rstride;
-                const size_t k1 = k0 + kw_rstride;
-                const size_t k2 = k1 + kw_rstride;
-                const size_t k3 = k2 + kw_rstride;
+                float p_mat[R_ROWS][4];
+                {
+                    const size_t k0 = kw_base + (size_t)t * kw_rstride;
+                    const auto pk0 = qkv_load_row<D, BITS>(kw + k0, lane);
+                    const auto pk1 = qkv_load_row<D, BITS>(kw + k0 + kw_rstride, lane);
+                    const auto pk2 = qkv_load_row<D, BITS>(kw + k0 + 2 * kw_rstride, lane);
+                    const auto pk3 = qkv_load_row<D, BITS>(kw + k0 + 3 * kw_rstride, lane);
 
-                const size_t ks0 = ks_base + (size_t)t * ks_rstride;
-                const size_t kb0 = kb_base + (size_t)t * kb_rstride;
+                    const size_t ks0 = ks_base + (size_t)t * ks_rstride;
+                    const size_t kb0 = kb_base + (size_t)t * kb_rstride;
+                    const float ks_0 = float(ks[ks0]);
+                    const float ks_1 = float(ks[ks0 + ks_rstride]);
+                    const float ks_2 = float(ks[ks0 + 2 * ks_rstride]);
+                    const float ks_3 = float(ks[ks0 + 3 * ks_rstride]);
+                    const float kb_0 = float(kb[kb0]);
+                    const float kb_1 = float(kb[kb0 + kb_rstride]);
+                    const float kb_2 = float(kb[kb0 + 2 * kb_rstride]);
+                    const float kb_3 = float(kb[kb0 + 3 * kb_rstride]);
 
-                const float d0 = fma(
-                    qkv_dot_row<D, BITS>(kw + k0, lane, q_reg),
-                    float(ks[ks0]),
-                    q_sum * float(kb[kb0]));
-                const float d1 = fma(
-                    qkv_dot_row<D, BITS>(kw + k1, lane, q_reg),
-                    float(ks[ks0 + ks_rstride]),
-                    q_sum * float(kb[kb0 + kb_rstride]));
-                const float d2 = fma(
-                    qkv_dot_row<D, BITS>(kw + k2, lane, q_reg),
-                    float(ks[ks0 + 2 * ks_rstride]),
-                    q_sum * float(kb[kb0 + 2 * kb_rstride]));
-                const float d3 = fma(
-                    qkv_dot_row<D, BITS>(kw + k3, lane, q_reg),
-                    float(ks[ks0 + 3 * ks_rstride]),
-                    q_sum * float(kb[kb0 + 3 * kb_rstride]));
+                    // Pre-unpack 4 keys into float4 once when BITS == 8 && D == 128 && R_ROWS > 1.
+                    if (BITS == 8 && D == 128 && R_ROWS > 1) {
+                        const float4 fk0 = float4(as_type<uchar4>(pk0.w0)) * ks_0;
+                        const float4 fk1 = float4(as_type<uchar4>(pk1.w0)) * ks_1;
+                        const float4 fk2 = float4(as_type<uchar4>(pk2.w0)) * ks_2;
+                        const float4 fk3 = float4(as_type<uchar4>(pk3.w0)) * ks_3;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < R_ROWS; r++) {
+                            if (!row_valid[r]) continue;
+                            const float4 qr = float4(q_reg[r][0], q_reg[r][1], q_reg[r][2], q_reg[r][3]);
+                            const float s0 = simd_sum(fma(q_sum[r], kb_0, dot(fk0, qr)));
+                            const float s1 = simd_sum(fma(q_sum[r], kb_1, dot(fk1, qr)));
+                            const float s2 = simd_sum(fma(q_sum[r], kb_2, dot(fk2, qr)));
+                            const float s3 = simd_sum(fma(q_sum[r], kb_3, dot(fk3, qr)));
 
-                const float s0 = simd_sum(d0);
-                const float s1 = simd_sum(d1);
-                const float s2 = simd_sum(d2);
-                const float s3 = simd_sum(d3);
+                            const float tile_max = max(max(s0, s1), max(s2, s3));
+                            if (tile_max > m[r]) {
+                                const float corr = (m[r] == -INFINITY) ? 0.0f : fast::exp(m[r] - tile_max);
+                                m[r] = tile_max;
+                                l_sum[r] *= corr;
+                                vb_acc[r] *= corr;
+                                o_reg[r][0] *= corr; o_reg[r][1] *= corr;
+                                o_reg[r][2] *= corr; o_reg[r][3] *= corr;
+                            }
+                            const float p0 = fast::exp(s0 - m[r]);
+                            const float p1 = fast::exp(s1 - m[r]);
+                            const float p2 = fast::exp(s2 - m[r]);
+                            const float p3 = fast::exp(s3 - m[r]);
+                            l_sum[r] += (p0 + p1) + (p2 + p3);
+                            p_mat[r][0] = p0; p_mat[r][1] = p1; p_mat[r][2] = p2; p_mat[r][3] = p3;
+                        }
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < R_ROWS; r++) {
+                            if (!row_valid[r]) continue;
+                            const float s0 = simd_sum(fma(qkv_dot_loaded<D, BITS>(pk0, q_reg[r]), ks_0, q_sum[r] * kb_0));
+                            const float s1 = simd_sum(fma(qkv_dot_loaded<D, BITS>(pk1, q_reg[r]), ks_1, q_sum[r] * kb_1));
+                            const float s2 = simd_sum(fma(qkv_dot_loaded<D, BITS>(pk2, q_reg[r]), ks_2, q_sum[r] * kb_2));
+                            const float s3 = simd_sum(fma(qkv_dot_loaded<D, BITS>(pk3, q_reg[r]), ks_3, q_sum[r] * kb_3));
 
-                const float tile_max = max(max(s0, s1), max(s2, s3));
-                if (tile_max > m) {
-                    const float corr = (m == -INFINITY) ? 0.0f : fast::exp(m - tile_max);
-                    m = tile_max;
-                    l_sum *= corr;
-                    vb_acc *= corr;
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < E; j++) {
-                        o_reg[j] *= corr;
+                            const float tile_max = max(max(s0, s1), max(s2, s3));
+                            if (tile_max > m[r]) {
+                                const float corr = (m[r] == -INFINITY) ? 0.0f : fast::exp(m[r] - tile_max);
+                                m[r] = tile_max;
+                                l_sum[r] *= corr;
+                                vb_acc[r] *= corr;
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < E; j++) {
+                                    o_reg[r][j] *= corr;
+                                }
+                            }
+
+                            const float p0 = fast::exp(s0 - m[r]);
+                            const float p1 = fast::exp(s1 - m[r]);
+                            const float p2 = fast::exp(s2 - m[r]);
+                            const float p3 = fast::exp(s3 - m[r]);
+                            l_sum[r] += (p0 + p1) + (p2 + p3);
+                            p_mat[r][0] = p0;
+                            p_mat[r][1] = p1;
+                            p_mat[r][2] = p2;
+                            p_mat[r][3] = p3;
+                        }
                     }
                 }
+                {
+                    const size_t v0 = vw_base + (size_t)t * vw_rstride;
+                    const auto pv0 = qkv_load_row<D, BITS>(vw + v0, lane);
+                    const auto pv1 = qkv_load_row<D, BITS>(vw + v0 + vw_rstride, lane);
+                    const auto pv2 = qkv_load_row<D, BITS>(vw + v0 + 2 * vw_rstride, lane);
+                    const auto pv3 = qkv_load_row<D, BITS>(vw + v0 + 3 * vw_rstride, lane);
 
-                const float p0 = fast::exp(s0 - m);
-                const float p1 = fast::exp(s1 - m);
-                const float p2 = fast::exp(s2 - m);
-                const float p3 = fast::exp(s3 - m);
-                l_sum += (p0 + p1) + (p2 + p3);
+                    const size_t vs0 = vs_base + (size_t)t * vs_rstride;
+                    const size_t vb0 = vb_base + (size_t)t * vb_rstride;
+                    const float vs_0 = float(vs[vs0]);
+                    const float vs_1 = float(vs[vs0 + vs_rstride]);
+                    const float vs_2 = float(vs[vs0 + 2 * vs_rstride]);
+                    const float vs_3 = float(vs[vs0 + 3 * vs_rstride]);
+                    const float vb_0 = float(vb[vb0]);
+                    const float vb_1 = float(vb[vb0 + vb_rstride]);
+                    const float vb_2 = float(vb[vb0 + 2 * vb_rstride]);
+                    const float vb_3 = float(vb[vb0 + 3 * vb_rstride]);
 
-                const size_t vs0 = vs_base + (size_t)t * vs_rstride;
-                const size_t vb0 = vb_base + (size_t)t * vb_rstride;
-                vb_acc = fma(p0, float(vb[vb0]), vb_acc);
-                vb_acc = fma(p1, float(vb[vb0 + vb_rstride]), vb_acc);
-                vb_acc = fma(p2, float(vb[vb0 + 2 * vb_rstride]), vb_acc);
-                vb_acc = fma(p3, float(vb[vb0 + 3 * vb_rstride]), vb_acc);
-
-                const size_t v0 = vw_base + (size_t)t * vw_rstride;
-                qkv_accum_v_row<D, BITS>(vw + v0, lane, p0 * float(vs[vs0]), o_reg);
-                qkv_accum_v_row<D, BITS>(vw + v0 + vw_rstride, lane, p1 * float(vs[vs0 + vs_rstride]), o_reg);
-                qkv_accum_v_row<D, BITS>(vw + v0 + 2 * vw_rstride, lane, p2 * float(vs[vs0 + 2 * vs_rstride]), o_reg);
-                qkv_accum_v_row<D, BITS>(vw + v0 + 3 * vw_rstride, lane, p3 * float(vs[vs0 + 3 * vs_rstride]), o_reg);
+                    if (BITS == 8 && D == 128 && R_ROWS > 1) {
+                        const float4 fv0 = float4(as_type<uchar4>(pv0.w0)) * vs_0;
+                        const float4 fv1 = float4(as_type<uchar4>(pv1.w0)) * vs_1;
+                        const float4 fv2 = float4(as_type<uchar4>(pv2.w0)) * vs_2;
+                        const float4 fv3 = float4(as_type<uchar4>(pv3.w0)) * vs_3;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < R_ROWS; r++) {
+                            if (!row_valid[r]) continue;
+                            vb_acc[r] = fma(p_mat[r][0], vb_0, fma(p_mat[r][1], vb_1, fma(p_mat[r][2], vb_2, fma(p_mat[r][3], vb_3, vb_acc[r]))));
+                            const float4 acc = fma(float4(p_mat[r][0]), fv0,
+                                               fma(float4(p_mat[r][1]), fv1,
+                                               fma(float4(p_mat[r][2]), fv2, float4(p_mat[r][3]) * fv3)));
+                            o_reg[r][0] += acc.x; o_reg[r][1] += acc.y;
+                            o_reg[r][2] += acc.z; o_reg[r][3] += acc.w;
+                        }
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < R_ROWS; r++) {
+                            if (!row_valid[r]) continue;
+                            vb_acc[r] = fma(p_mat[r][0], vb_0, fma(p_mat[r][1], vb_1, fma(p_mat[r][2], vb_2, fma(p_mat[r][3], vb_3, vb_acc[r]))));
+                            qkv_accum_loaded<D, BITS>(pv0, p_mat[r][0] * vs_0, o_reg[r]);
+                            qkv_accum_loaded<D, BITS>(pv1, p_mat[r][1] * vs_1, o_reg[r]);
+                            qkv_accum_loaded<D, BITS>(pv2, p_mat[r][2] * vs_2, o_reg[r]);
+                            qkv_accum_loaded<D, BITS>(pv3, p_mat[r][3] * vs_3, o_reg[r]);
+                        }
+                    }
+                }
             }
 
-            // Scalar tail for remaining 0..3 keys.
-            for (; t < row_limit; t++) {
-                const size_t k_off = kw_base + (size_t)t * kw_rstride;
+            // Scalar tail: remaining prefix keys + causal/tree window keys.
+            for (; t < tail_end; t++) {
+                const auto pk = qkv_load_row<D, BITS>(kw + kw_base + (size_t)t * kw_rstride, lane);
                 const float ks_val = float(ks[ks_base + (size_t)t * ks_rstride]);
                 const float kb_val = float(kb[kb_base + (size_t)t * kb_rstride]);
-                const float lane_dot = fma(
-                    qkv_dot_row<D, BITS>(kw + k_off, lane, q_reg), ks_val, q_sum * kb_val);
-                const float score = simd_sum(lane_dot);
-
-                if (score > m) {
-                    const float corr = (m == -INFINITY) ? 0.0f : fast::exp(m - score);
-                    m = score;
-                    l_sum *= corr;
-                    vb_acc *= corr;
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < E; j++) {
-                        o_reg[j] *= corr;
-                    }
-                }
-                const float p = fast::exp(score - m);
-                l_sum += p;
+                const auto pv = qkv_load_row<D, BITS>(vw + vw_base + (size_t)t * vw_rstride, lane);
                 const float vs_val = float(vs[vs_base + (size_t)t * vs_rstride]);
                 const float vb_val = float(vb[vb_base + (size_t)t * vb_rstride]);
-                vb_acc = fma(p, vb_val, vb_acc);
-                qkv_accum_v_row<D, BITS>(vw + vw_base + (size_t)t * vw_rstride, lane, p * vs_val, o_reg);
+
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R_ROWS; r++) {
+                    if (!row_valid[r]) continue;
+                    const int lr = l0 + r;
+                    if (USE_WBITS != 0) {
+                        if (t >= prefix_end) {
+                            const uint bit = uint(t - prefix_end);
+                            if (bit >= 32u || ((row_wbits[r] >> bit) & 1u) == 0u) continue;
+                        }
+                    } else if (CAUSAL != 0) {
+                        if (t > prefix_end + lr) continue;
+                    }
+                    const float score = simd_sum(fma(qkv_dot_loaded<D, BITS>(pk, q_reg[r]), ks_val, q_sum[r] * kb_val));
+                    if (score > m[r]) {
+                        const float corr = (m[r] == -INFINITY) ? 0.0f : fast::exp(m[r] - score);
+                        m[r] = score;
+                        l_sum[r] *= corr;
+                        vb_acc[r] *= corr;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < E; j++) {
+                            o_reg[r][j] *= corr;
+                        }
+                    }
+                    const float p = fast::exp(score - m[r]);
+                    l_sum[r] += p;
+                    vb_acc[r] = fma(p, vb_val, vb_acc[r]);
+                    qkv_accum_loaded<D, BITS>(pv, p * vs_val, o_reg[r]);
+                }
             }
 
-            const size_t q_row = ((size_t)b * H_q + hq) * L + l_idx;
-            const size_t out_idx = q_row * (size_t)nblk + (size_t)blk;
-            if (lane == 0) {
-                pm[out_idx] = m;
-                pl[out_idx] = l_sum;
-            }
-            const size_t acc_base = out_idx * (size_t)D + (size_t)(lane * E);
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < E; j++) {
-                pacc[acc_base + j] = o_reg[j] + vb_acc;
+            if (ONE_PASS != 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R_ROWS; r++) {
+                    if (!row_valid[r]) continue;
+                    const int lr = l0 + r;
+                    const size_t q_row = ((size_t)b * HQ + hq) * L_DIM + lr;
+                    const size_t out_base = q_row * (size_t)D + (size_t)(lane * E);
+                    const float inv_l = (l_sum[r] > 0.0f) ? (1.0f / l_sum[r]) : 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        out[out_base + j] = T((o_reg[r][j] + vb_acc[r]) * inv_l);
+                    }
+                }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R_ROWS; r++) {
+                    if (!row_valid[r]) continue;
+                    const int lr = l0 + r;
+                    const size_t q_row = ((size_t)b * HQ + hq) * L_DIM + lr;
+                    const size_t out_idx = q_row * (size_t)nblk + (size_t)blk;
+                    if (lane == 0) {
+                        pm[out_idx] = m[r];
+                        pl[out_idx] = l_sum[r];
+                    }
+                    const size_t acc_base = out_idx * (size_t)D + (size_t)(lane * E);
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < E; j++) {
+                        pacc[acc_base + j] = o_reg[r][j] + vb_acc[r];
+                    }
+                }
             }
         """
 
@@ -600,8 +766,8 @@ public enum QuantizedFlashDecodeAttention {
             constexpr int E = D / 32;
             const int q_row = int(threadgroup_position_in_grid.x);
             const int lane = int(thread_position_in_threadgroup.x);
-            const int total_q = meta[0];
-            const int nblk = meta[1];
+            const int total_q = int(pm_shape[0]);
+            const int nblk = int(pm_shape[1]);
             if (q_row >= total_q) return;
 
             const size_t row_off = (size_t)q_row * (size_t)nblk;
@@ -644,23 +810,32 @@ public enum QuantizedFlashDecodeAttention {
             }
         """
 
+        private static let onePassKernel = MLXFast.metalKernel(
+            name: "vmlx_qkv_flash_decode_1pass_v3",
+            inputNames: ["q", "kw", "ks", "kb", "vw", "vs", "vb", "sc", "wbits"],
+            outputNames: ["out", "pm", "pl", "pacc"],
+            source: sharedMultiRowSource,
+            header: pass1Header,
+            ensureRowContiguous: false)
+
         private static let pass1Kernel = MLXFast.metalKernel(
-            name: "vmlx_qkv_flash_decode_pass1_v2",
-            inputNames: ["q", "kw", "ks", "kb", "vw", "vs", "vb", "meta", "sc"],
-            outputNames: ["pm", "pl", "pacc"],
-            source: pass1Source,
+            name: "vmlx_qkv_flash_decode_pass1_v3",
+            inputNames: ["q", "kw", "ks", "kb", "vw", "vs", "vb", "sc", "wbits"],
+            outputNames: ["out", "pm", "pl", "pacc"],
+            source: sharedMultiRowSource,
             header: pass1Header,
             ensureRowContiguous: false)
 
         private static let pass2Kernel = MLXFast.metalKernel(
-            name: "vmlx_qkv_flash_decode_pass2_v2",
-            inputNames: ["pm", "pl", "pacc", "meta"],
+            name: "vmlx_qkv_flash_decode_pass2_v3",
+            inputNames: ["pm", "pl", "pacc"],
             outputNames: ["out"],
             source: pass2Source,
             ensureRowContiguous: false)
     #endif
 
-    /// Execute fused Split-KV quantized FlashDecoding attention.
+    /// Execute fused Split-KV quantized FlashDecoding attention (with 1-pass short-ctx fast path,
+    /// multi-row register-shared K/V loads for SpecDec verify, and optional DFlash2 tree bitmask).
     ///
     /// Caller must verify ``isEligible(queries:quantizedKeys:quantizedValues:mask:groupSize:bits:mode:)``
     /// before invoking.
@@ -671,7 +846,8 @@ public enum QuantizedFlashDecodeAttention {
         scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         groupSize: Int,
-        bits: Int
+        bits: Int,
+        windowBits: MLXArray? = nil
     ) -> MLXArray {
         #if canImport(Metal)
             servedCalls += 1
@@ -682,46 +858,106 @@ public enum QuantizedFlashDecodeAttention {
             let nKVHeads = quantizedKeys.0.dim(1)
             let N = quantizedKeys.0.dim(2)
             let gqa = nQHeads / nKVHeads
-            let P = gqa * L
-            let isCausal: Int32 = {
+            let isCausal: Int = {
                 if case .causal = mask { return 1 }
                 return 0
             }()
+            let useWBits = (windowBits != nil && L <= 32) ? 1 : 0
+            let wbitsArr = windowBits ?? dummyWindowBits
+            let scaleArr = cachedScale(scale)
 
-            let meta = MLXArray([
-                Int32(B), Int32(nQHeads), Int32(nKVHeads),
-                Int32(L), Int32(N), isCausal,
-            ])
-            let scaleArr = MLXArray([scale])
-
-            // Up to 8 simdgroups (256 threads) share one (b, h_kv) head in L1 cache.
-            let sgPerTG = min(8, P)
+            // Share K/V HBM reads across up to R_ROWS query rows in registers per simdgroup.
+            let rRows: Int = {
+                if L <= 1 { return 1 }
+                let cap = D >= 256 ? 2 : 4
+                return min(L, cap)
+            }()
+            let lTiles = (L + rRows - 1) / rRows
+            let sgPerTG = min(8, gqa)
+            let hTiles = (gqa + sgPerTG - 1) / sgPerTG
             let tgThreads = sgPerTG * 32
-            let pairGroups = (P + sgPerTG - 1) / sgPerTG
-            let totalHeadSlots = B * nKVHeads * pairGroups
-            let maxBlocksByN = max(1, (N + 63) / 64)
-            let desiredBlocks = max(1, (320 + totalHeadSlots - 1) / max(1, totalHeadSlots))
-            let nblk = min(128, min(maxBlocksByN, max(desiredBlocks, N >= 32_768 ? 64 : 1)))
+            let zTiles = hTiles * lTiles
+            let totalHeadSlots = B * nKVHeads * zTiles
+
+            // Use 1-pass direct output for short contexts (1 launch, zero partial buffers!).
+            let useOnePass = N <= 512 || (L >= 4 && N <= 1024 && totalHeadSlots >= 16)
+            let nblk: Int
+            if useOnePass {
+                nblk = 1
+            } else {
+                let maxBlocksByN = max(1, (N + 127) / 128)
+                let desiredBlocks = max(1, (256 + totalHeadSlots - 1) / max(1, totalHeadSlots))
+                nblk = min(128, min(maxBlocksByN, max(desiredBlocks, N >= 32_768 ? 64 : 8)))
+            }
 
             let totalQ = B * nQHeads * L
+
+            // For multi-row SpecDec verify (`L >= 4`, non-tree mask) where the compact GQA K+V
+            // tensor fits comfortably in HBM/SLC (<= 64 MiB dequantized, e.g. <= 32K ctx on Qwen-27B
+            // or <= 64K ctx on Qwen4-35B), dequantizing K/V once into native Steel/NAX MMA
+            // `scaledDotProductAttention` beats scalar multi-row FlashDecode by 2-4x on M1-M5.
+            if L >= 4, windowBits == nil, N >= 2048 {
+                let elemBytes = queries.dtype == .float32 ? 4 : 2
+                let dequantBytes = 2 * B * nKVHeads * N * D * elemBytes
+                if dequantBytes <= 160 * 1024 * 1024 {
+                    let dk = dequantized(
+                        quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                        groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
+                    let dv = dequantized(
+                        quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                        groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
+                    return MLXFast.scaledDotProductAttention(
+                        queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
+                }
+            }
+
+            let tmpl: [(String, KernelTemplateArg)] = [
+                ("T", queries.dtype),
+                ("D", D),
+                ("BITS", bits),
+                ("G", groupSize),
+                ("HQ", nQHeads),
+                ("HKV", nKVHeads),
+                ("L_DIM", L),
+                ("R_ROWS", rRows),
+                ("CAUSAL", isCausal),
+                ("USE_WBITS", useWBits),
+                ("ONE_PASS", useOnePass ? 1 : 0),
+            ]
+
+            if useOnePass {
+                let res = onePassKernel(
+                    [
+                        queries,
+                        quantizedKeys.0, quantizedKeys.1, quantizedKeys.2!,
+                        quantizedValues.0, quantizedValues.1, quantizedValues.2!,
+                        scaleArr, wbitsArr,
+                    ],
+                    template: tmpl,
+                    grid: (B * nKVHeads * tgThreads, 1, zTiles),
+                    threadGroup: (tgThreads, 1, 1),
+                    outputShapes: [[B, nQHeads, L, D], [1], [1], [1]],
+                    outputDTypes: [queries.dtype, .float32, .float32, .float32]
+                )
+                return res[0]
+            }
 
             let p1 = pass1Kernel(
                 [
                     queries,
                     quantizedKeys.0, quantizedKeys.1, quantizedKeys.2!,
                     quantizedValues.0, quantizedValues.1, quantizedValues.2!,
-                    meta, scaleArr,
+                    scaleArr, wbitsArr,
                 ],
-                template: [("D", D), ("BITS", bits), ("G", groupSize)],
-                grid: (B * nKVHeads * tgThreads, nblk, pairGroups),
+                template: tmpl,
+                grid: (B * nKVHeads * tgThreads, nblk, zTiles),
                 threadGroup: (tgThreads, 1, 1),
-                outputShapes: [[totalQ, nblk], [totalQ, nblk], [totalQ, nblk, D]],
-                outputDTypes: [.float32, .float32, .float32]
+                outputShapes: [[1], [totalQ, nblk], [totalQ, nblk], [totalQ, nblk, D]],
+                outputDTypes: [queries.dtype, .float32, .float32, .float32]
             )
 
-            let pass2Meta = MLXArray([Int32(totalQ), Int32(nblk)])
             let p2 = pass2Kernel(
-                [p1[0], p1[1], p1[2], pass2Meta],
+                [p1[1], p1[2], p1[3]],
                 template: [("T", queries.dtype), ("D", D)],
                 grid: (totalQ * 32, 1, 1),
                 threadGroup: (32, 1, 1),

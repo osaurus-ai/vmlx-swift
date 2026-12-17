@@ -922,6 +922,7 @@ let package = Package(
                 "MuseGlimmerNormFoldOwnershipTests.swift",
                 "DeepseekV4Step37RuntimeContractsTests.swift",
                 "NAXInt8Metal3RolloutTests.swift",
+                "Qwen4AndInt8KVProfileTests.swift",
                 "DSMLInlineJSONToolFallbackFocusedTests.swift",
                 "MuseGlimmerCapabilityLoadTests.swift",
                 "ModelConstructionModalitiesTests.swift",

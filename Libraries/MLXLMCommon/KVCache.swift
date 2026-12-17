@@ -1787,6 +1787,37 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
 
         offset += numSteps
 
+        // Fast 1-launch Metal 3 Q8 affine append: quantizes K+V and donates all 6 cache
+        // buffers in place (1 launch instead of 8, M1-M5 universal). Drop `self.keys`/`self.values`
+        // before calling so refcount == 1 triggers zero-copy donation unless snapshotted.
+        if mode == .affine, bits == 8, (groupSize == 64 || groupSize == 32),
+            kHeadDim == vHeadDim,
+            (keys.dtype == .bfloat16 || keys.dtype == .float16),
+            keys.dtype == values.dtype,
+            let curK = self.keys, let curV = self.values,
+            let curKB = curK.2, let curVB = curV.2,
+            ProcessInfo.processInfo.environment["VMLX_Q8_KV_FUSED_APPEND"] != "0"
+        {
+            self.keys = nil
+            self.values = nil
+            if let updated = q8KVAppendInPlace(
+                keys: keys, values: values,
+                kw: curK.0, ks: curK.1, kb: curKB,
+                vw: curV.0, vs: curV.1, vb: curVB,
+                prevOffset: prev, groupSize: groupSize)
+            {
+                let newK: (MLXArray, MLXArray, MLXArray?) = (updated.kw, updated.ks, updated.kb)
+                let newV: (MLXArray, MLXArray, MLXArray?) = (updated.vw, updated.vs, updated.vb)
+                self.keys = newK
+                self.values = newV
+                let trimmedKeys = treeMap({ $0[.ellipsis, ..<offset, 0...] }, newK)
+                let trimmedValues = treeMap({ $0[.ellipsis, ..<offset, 0...] }, newV)
+                return (trimmedKeys, trimmedValues)
+            }
+            self.keys = curK
+            self.values = curV
+        }
+
         let quantizedKeys = quantized(keys, groupSize: groupSize, bits: bits, mode: mode)
         let quantizedValues = quantized(values, groupSize: groupSize, bits: bits, mode: mode)
 
@@ -3060,18 +3091,32 @@ public func maybeQuantizeKVCache(
         return
 
     case .affine(let bits, let groupSize):
-        // Affine cache quantization remains limited to top-level simple KV.
-        let firstSimple = cache.first { $0 is KVCacheSimple && !($0 is NonQuantizableKVCache) }
-        guard !cache.contains(where: { $0 is QuantizedKVCache }),
-              let ref = firstSimple, ref.offset > quantizedKVStart
-        else { return }
-
-        for i in 0..<cache.count {
-            if cache[i] is NonQuantizableKVCache { continue }
-            if cache[i] is QSAKVCache { continue }  // osaurus#2525: keep the indexer lane
-            if let simpleCache = cache[i] as? KVCacheSimple {
-                cache[i] = simpleCache.toQuantized(groupSize: groupSize, bits: bits)
+        // Affine cache quantization remains limited to top-level plain KVCacheSimple layers
+        // whose head dim is divisible by `groupSize`. Specialized caches (`QSAKVCache`,
+        // `DeepseekV4Cache`, `MambaCache`, `RotatingKVCache`, `NonQuantizableKVCache`) are skipped.
+        let hasEligibleLayer = cache.contains { layer in
+            if let simple = layer as? KVCacheSimple,
+                type(of: simple) == KVCacheSimple.self,
+                !(layer is NonQuantizableKVCache),
+                !(layer is QSAKVCache),
+                let k = simple.keys, let v = simple.values,
+                k.dim(-1) % groupSize == 0, v.dim(-1) % groupSize == 0
+            {
+                return simple.offset > quantizedKVStart
             }
+            return false
+        }
+        guard hasEligibleLayer else { return }
+
+        for i in 0 ..< cache.count {
+            if cache[i] is NonQuantizableKVCache || cache[i] is QSAKVCache { continue }
+            guard let simpleCache = cache[i] as? KVCacheSimple,
+                type(of: simpleCache) == KVCacheSimple.self,
+                simpleCache.offset > quantizedKVStart,
+                let k = simpleCache.keys, let v = simpleCache.values,
+                k.dim(-1) % groupSize == 0, v.dim(-1) % groupSize == 0
+            else { continue }
+            cache[i] = simpleCache.toQuantized(groupSize: groupSize, bits: bits, mode: .affine)
         }
         return
 

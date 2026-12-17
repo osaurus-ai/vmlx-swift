@@ -319,7 +319,7 @@ struct VMLXServerRuntimeSettingsTests {
         #expect(settings.cache.enableSSMReDerive)
         #expect(settings.cache.defaultMaxKVSize == nil)
         #expect(settings.cache.longPromptMultiplier == 2.0)
-        #expect(settings.cache.defaultKVMode == .none)
+        #expect(settings.cache.defaultKVMode == .affine(bits: 8, groupSize: 64))
         #expect(settings.generation.temperature == nil)
         #expect(settings.generation.topP == nil)
         #expect(settings.generation.topK == nil)
@@ -1173,12 +1173,15 @@ struct VMLXServerRuntimeSettingsTests {
         }
     }
 
-    @Test("engine-selected cache codec keeps TurboQuant KV off by default")
+    @Test("engine-selected cache codec defaults to INT8 KV and keeps TurboQuant KV off")
     func engineSelectedCacheCodecKeepsTurboQuantKVOffByDefault() {
         var settings = VMLXServerRuntimeSettings()
         settings.cache.liveKVCodec = .engineSelected
 
-        #expect(settings.cacheCoordinatorConfig().defaultKVMode == .none)
+        #expect(settings.cacheCoordinatorConfig().defaultKVMode == .affine(bits: 8, groupSize: 64))
+
+        settings.cache.liveKVCodec = .int8
+        #expect(settings.cacheCoordinatorConfig().defaultKVMode == .affine(bits: 8, groupSize: 64))
 
         settings.cache.liveKVCodec = .native
         #expect(settings.cacheCoordinatorConfig().defaultKVMode == .none)
@@ -1211,7 +1214,7 @@ struct VMLXServerRuntimeSettingsTests {
         #expect(config.enableSSMReDerive)
         #expect(config.modelKey == "matrix|reasoning=auto|tools=auto")
         #expect(resolvedPolicy.maxKVSize == nil)
-        #expect(resolvedPolicy.kvMode == .none)
+        #expect(resolvedPolicy.kvMode == .affine(bits: 8, groupSize: 64))
 
         for row in rows {
             #expect(ToolCallFormat.infer(from: row.modelType) == row.tool)
