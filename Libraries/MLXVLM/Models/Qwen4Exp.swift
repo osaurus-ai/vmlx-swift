@@ -2831,9 +2831,11 @@ private final class Qwen4ExpGatedResidual: Module {
         let denseCompiledEligible = !(mixDown is QuantizedLinear) && !(mixUp is QuantizedLinear)
             && Qwen4ExpCompiledMHC.supportsDenseShape(hyper)
         var fused: FusedInputProjection?
+        let prefillDenseFuse = !(mixDown is QuantizedLinear) && !(inject is QuantizedLinear)
+            && hyper.ndim == 3 && hyper.dim(1) > 16
         if Self.fuseDecodeInputs, combines,
             (Qwen4ExpCompiledMHC.supportsShape(hyper) || denseCompiledEligible
-                || joinedVerifyProjection || affineVerifyRows),
+                || joinedVerifyProjection || affineVerifyRows || prefillDenseFuse),
             !CompiledDecodeTrace.isActive
         {
             fused = fusedProjection(for: hyper)

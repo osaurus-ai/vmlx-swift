@@ -1521,20 +1521,22 @@ public struct VMLXServerCacheSettings: Codable, Sendable, Equatable {
     }
 
     public var defaultKVMode: KVQuantizationMode {
-        guard allowsCompressedLiveKV else {
-            return .none
-        }
         switch liveKVCodec {
-        case .engineSelected:
-            // Engine-selected is the safe native FP16 default. Compressed KV (FP8 / TurboQuant)
-            // is strictly an explicit opt-in when In-RAM Cache is enabled.
-            return .none
+        case .engineSelected, .int8:
+            // Default INT8 affine KV (bits=8, groupSize=64) across eligible standard-KV models
+            // (M1-M5 universal via 1-launch Q8 append + QuantizedFlashDecodeAttention).
+            // Works identically for BOTH SSD-backed (1.88x smaller/faster per-tool-call wait
+            // save/restore) and In-RAM (`keepCacheInRAM`) caching; DeepSeek/Mamba/Rotating/QSA
+            // caches are skipped automatically.
+            return .affine(bits: 8, groupSize: 64)
         case .native, .none:
             return .none
         case .fp8:
+            guard allowsCompressedLiveKV else { return .none }
             return .fp8
         case .turboQuant:
-            guard let keyBits = turboQuantKeyBits,
+            guard allowsCompressedLiveKV,
+                  let keyBits = turboQuantKeyBits,
                   let valueBits = turboQuantValueBits
             else {
                 return .none
@@ -1670,6 +1672,7 @@ public struct VMLXPagedKVCacheSettings: Codable, Sendable, Equatable {
 
 public enum VMLXKVCacheCodec: String, Codable, Sendable, Equatable, CaseIterable {
     case engineSelected = "engine_selected"
+    case int8
     case native
     case fp8
     case turboQuant = "turboquant"

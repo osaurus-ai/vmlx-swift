@@ -1,0 +1,310 @@
+// Copyright 2026 Osaurus AI. All rights reserved.
+// SPDX-License-Identifier: MIT
+#include "include/mlx/c/q8_kv_append.h"
+
+#ifdef _METAL_
+
+#include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/utils.h"
+#include "mlx/c/private/array.h"
+#include "mlx/c/private/stream.h"
+#include "mlx/ops.h"
+#include "mlx/primitives.h"
+#include "mlx/utils.h"
+
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace mlx::core;
+
+constexpr const char* kQ8KVAppendMetalSource = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+template <typename T, int GS>
+static inline void q8_quantize_one_group(
+    const device T* src_ptr,
+    device uint* dst_w,
+    device T* dst_s,
+    device T* dst_b,
+    uint sub_lane) {
+  // sub_lane in [0, GS/4): each lane processes 4 contiguous elements -> 1 uint32 word.
+  // GS == 64 -> 16 lanes; GS == 32 -> 8 lanes. Zero TG memory, zero barriers.
+  const uint base = sub_lane * 4u;
+  float v0 = float(src_ptr[base + 0u]);
+  float v1 = float(src_ptr[base + 1u]);
+  float v2 = float(src_ptr[base + 2u]);
+  float v3 = float(src_ptr[base + 3u]);
+
+  float mn = min(min(v0, v1), min(v2, v3));
+  float mx = max(max(v0, v1), max(v2, v3));
+
+  mn = min(mn, simd_shuffle_xor(mn, 1));
+  mx = max(mx, simd_shuffle_xor(mx, 1));
+  mn = min(mn, simd_shuffle_xor(mn, 2));
+  mx = max(mx, simd_shuffle_xor(mx, 2));
+  mn = min(mn, simd_shuffle_xor(mn, 4));
+  mx = max(mx, simd_shuffle_xor(mx, 4));
+  if (GS == 64) {
+    mn = min(mn, simd_shuffle_xor(mn, 8));
+    mx = max(mx, simd_shuffle_xor(mx, 8));
+  }
+
+  float scale = (mx - mn) / 255.0f;
+  // Match MLX affine_quantize: zero range uses scale = 1.0 to avoid div-by-zero/NaN.
+  float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+  float out_scale = (scale > 0.0f) ? scale : 1.0f;
+
+  uint q0 = uint(clamp(rint((v0 - mn) * inv_scale), 0.0f, 255.0f));
+  uint q1 = uint(clamp(rint((v1 - mn) * inv_scale), 0.0f, 255.0f));
+  uint q2 = uint(clamp(rint((v2 - mn) * inv_scale), 0.0f, 255.0f));
+  uint q3 = uint(clamp(rint((v3 - mn) * inv_scale), 0.0f, 255.0f));
+
+  dst_w[sub_lane] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+  if (sub_lane == 0u) {
+    dst_s[0] = T(out_scale);
+    dst_b[0] = T(mn);
+  }
+}
+
+template <typename T, int GS>
+static inline void q8_kv_append_impl(
+    const device T* keys,
+    const device T* values,
+    device uint* kw,
+    device T* ks,
+    device T* kb,
+    device uint* vw,
+    device T* vs,
+    device T* vb,
+    constant int& S,
+    constant int& D,
+    constant int& cap,
+    constant int& prev_offset,
+    uint tg_id,
+    uint lane) {
+  // Each threadgroup = 32 lanes (1 simdgroup).
+  // For GS == 64: lanes 0..15 quantize K group, lanes 16..31 quantize V group.
+  // For GS == 32: lanes 0..7 quantize K group, lanes 8..15 quantize V group.
+  constexpr uint HALF_LANES = uint(GS / 4);
+  if (lane >= 2u * HALF_LANES) return;
+  const bool is_v = (lane >= HALF_LANES);
+  const uint sub_lane = is_v ? (lane - HALF_LANES) : lane;
+
+  const uint n_groups = uint(D / GS);
+  const uint g = tg_id % n_groups;
+  const uint row_idx = tg_id / n_groups;
+  const uint s = row_idx % uint(S);
+  const uint bh = row_idx / uint(S);
+
+  const size_t src_off = (size_t(row_idx) * uint(D)) + size_t(g) * uint(GS);
+  const size_t dst_row = size_t(bh) * uint(cap) + size_t(prev_offset + int(s));
+  const size_t w_off = dst_row * size_t(D / 4) + size_t(g) * size_t(HALF_LANES);
+  const size_t sb_off = dst_row * size_t(n_groups) + size_t(g);
+
+  if (!is_v) {
+    q8_quantize_one_group<T, GS>(keys + src_off, kw + w_off, ks + sb_off, kb + sb_off, sub_lane);
+  } else {
+    q8_quantize_one_group<T, GS>(values + src_off, vw + w_off, vs + sb_off, vb + sb_off, sub_lane);
+  }
+}
+
+#define INSTANTIATE_Q8_APPEND(NAME, T, GS) \
+kernel void NAME( \
+    const device T* keys [[buffer(0)]], \
+    const device T* values [[buffer(1)]], \
+    device uint* kw [[buffer(2)]], \
+    device T* ks [[buffer(3)]], \
+    device T* kb [[buffer(4)]], \
+    device uint* vw [[buffer(5)]], \
+    device T* vs [[buffer(6)]], \
+    device T* vb [[buffer(7)]], \
+    constant int& S [[buffer(8)]], \
+    constant int& D [[buffer(9)]], \
+    constant int& cap [[buffer(10)]], \
+    constant int& prev_offset [[buffer(11)]], \
+    uint tg_id [[threadgroup_position_in_grid]], \
+    uint lane [[thread_position_in_threadgroup]]) { \
+  q8_kv_append_impl<T, GS>(keys, values, kw, ks, kb, vw, vs, vb, S, D, cap, prev_offset, tg_id, lane); \
+}
+
+INSTANTIATE_Q8_APPEND(vmlx_q8_kv_append_bf16_g64, bfloat, 64)
+INSTANTIATE_Q8_APPEND(vmlx_q8_kv_append_bf16_g32, bfloat, 32)
+INSTANTIATE_Q8_APPEND(vmlx_q8_kv_append_f16_g64, half, 64)
+INSTANTIATE_Q8_APPEND(vmlx_q8_kv_append_f16_g32, half, 32)
+)METAL";
+
+class Q8KVAppendPrimitive final : public Primitive {
+ public:
+  Q8KVAppendPrimitive(Stream stream, int prev_offset, int group_size)
+      : Primitive(stream), prev_offset_(prev_offset), group_size_(group_size) {}
+
+  const char* name() const override { return "Q8KVAppend"; }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Q8KVAppend requires Metal.");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    const auto& keys_in = inputs[0];
+    const auto& values_in = inputs[1];
+    const auto& s = this->stream();
+
+    // Ensure K/V inputs are row-contiguous temporaries if sliced/transposed.
+    std::vector<array> temps;
+    auto ensure_contig = [&](const array& a) -> const array& {
+      if (a.flags().row_contiguous) {
+        return a;
+      }
+      array c(a.shape(), a.dtype(), nullptr, {});
+      copy_gpu(a, c, CopyType::General, s);
+      temps.push_back(std::move(c));
+      return temps.back();
+    };
+    const array& keys = ensure_contig(keys_in);
+    const array& values = ensure_contig(values_in);
+
+    // Donate the 6 cache buffers in place when refcount == 1 (ZERO copy via CopyType::Vector!),
+    // else safe copy when externally snapshotted or non-contiguous.
+    for (int i = 0; i < 6; ++i) {
+      const auto& buf = inputs[2 + i];
+      CopyType ctype = buf.flags().row_contiguous ? CopyType::Vector : CopyType::General;
+      copy_gpu(buf, outputs[i], ctype, s);
+    }
+
+    const int B = keys.shape(0);
+    const int H = keys.shape(1);
+    const int S = keys.shape(2);
+    const int D = keys.shape(3);
+    const int cap = outputs[0].shape(2);
+    const int n_groups = D / group_size_;
+    const int total_tgs = B * H * S * n_groups;
+    if (total_tgs <= 0) {
+      return;
+    }
+
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("vmlx_q8_kv_append_v1", [] {
+      return std::string(kQ8KVAppendMetalSource);
+    });
+    const char* kname = nullptr;
+    if (keys.dtype() == bfloat16) {
+      kname = (group_size_ == 64) ? "vmlx_q8_kv_append_bf16_g64" : "vmlx_q8_kv_append_bf16_g32";
+    } else {
+      kname = (group_size_ == 64) ? "vmlx_q8_kv_append_f16_g64" : "vmlx_q8_kv_append_f16_g32";
+    }
+    auto* kernel = d.get_kernel(kname, lib);
+    auto& encoder = metal::get_command_encoder(s);
+    for (auto& t : temps) {
+      encoder.add_temporary(t);
+    }
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_input_array(keys, 0);
+    encoder.set_input_array(values, 1);
+    for (int i = 0; i < 6; ++i) {
+      encoder.set_output_array(outputs[i], 2 + i);
+    }
+    encoder.set_bytes(S, 8);
+    encoder.set_bytes(D, 9);
+    encoder.set_bytes(cap, 10);
+    encoder.set_bytes(prev_offset_, 11);
+    encoder.dispatch_threadgroups(MTL::Size(total_tgs, 1, 1), MTL::Size(32, 1, 1));
+  }
+
+ private:
+  int prev_offset_;
+  int group_size_;
+};
+
+} // namespace
+
+extern "C" bool vmlx_q8_kv_append(
+    mlx_array* out_kw,
+    mlx_array* out_ks,
+    mlx_array* out_kb,
+    mlx_array* out_vw,
+    mlx_array* out_vs,
+    mlx_array* out_vb,
+    mlx_array keys_c,
+    mlx_array values_c,
+    mlx_array kw_c,
+    mlx_array ks_c,
+    mlx_array kb_c,
+    mlx_array vw_c,
+    mlx_array vs_c,
+    mlx_array vb_c,
+    int prev_offset,
+    int group_size,
+    mlx_stream requested) {
+  try {
+    using namespace mlx::core;
+    if (group_size != 64 && group_size != 32) return false;
+    auto keys = mlx_array_get_(keys_c);
+    auto values = mlx_array_get_(values_c);
+    auto kw = mlx_array_get_(kw_c);
+    auto ks = mlx_array_get_(ks_c);
+    auto kb = mlx_array_get_(kb_c);
+    auto vw = mlx_array_get_(vw_c);
+    auto vs = mlx_array_get_(vs_c);
+    auto vb = mlx_array_get_(vb_c);
+    const auto stream = mlx_stream_get_(requested);
+    if (stream.device.type != Device::gpu) return false;
+    if (keys.ndim() != 4 || values.ndim() != 4 || keys.shape() != values.shape()) return false;
+    if (keys.dtype() != values.dtype() || (keys.dtype() != bfloat16 && keys.dtype() != float16)) {
+      return false;
+    }
+    const int B = keys.shape(0);
+    const int H = keys.shape(1);
+    const int S = keys.shape(2);
+    const int D = keys.shape(3);
+    if (B <= 0 || H <= 0 || S <= 0 || D <= 0 || (D % group_size) != 0) return false;
+    if (kw.ndim() != 4 || vw.ndim() != 4 || ks.ndim() != 4 || kb.ndim() != 4 ||
+        vs.ndim() != 4 || vb.ndim() != 4) {
+      return false;
+    }
+    const int cap = kw.shape(2);
+    if (prev_offset < 0 || prev_offset + S > cap) return false;
+    if (kw.shape() != Shape{B, H, cap, D / 4} || vw.shape() != Shape{B, H, cap, D / 4}) {
+      return false;
+    }
+    const int n_groups = D / group_size;
+    if (ks.shape() != Shape{B, H, cap, n_groups} || kb.shape() != Shape{B, H, cap, n_groups} ||
+        vs.shape() != Shape{B, H, cap, n_groups} || vb.shape() != Shape{B, H, cap, n_groups}) {
+      return false;
+    }
+    if (kw.dtype() != uint32 || vw.dtype() != uint32 ||
+        ks.dtype() != keys.dtype() || kb.dtype() != keys.dtype() ||
+        vs.dtype() != keys.dtype() || vb.dtype() != keys.dtype()) {
+      return false;
+    }
+
+    auto prim = std::make_shared<Q8KVAppendPrimitive>(stream, prev_offset, group_size);
+    auto outs = array::make_arrays(
+        {kw.shape(), ks.shape(), kb.shape(), vw.shape(), vs.shape(), vb.shape()},
+        {kw.dtype(), ks.dtype(), kb.dtype(), vw.dtype(), vs.dtype(), vb.dtype()},
+        prim,
+        {keys, values, kw, ks, kb, vw, vs, vb});
+    mlx_array_set_(*out_kw, outs[0]);
+    mlx_array_set_(*out_ks, outs[1]);
+    mlx_array_set_(*out_kb, outs[2]);
+    mlx_array_set_(*out_vw, outs[3]);
+    mlx_array_set_(*out_vs, outs[4]);
+    mlx_array_set_(*out_vb, outs[5]);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+#else
+
+extern "C" bool vmlx_q8_kv_append(
+    mlx_array*, mlx_array*, mlx_array*, mlx_array*, mlx_array*, mlx_array*,
+    mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array,
+    int, int, mlx_stream) {
+  return false;
+}
+
+#endif

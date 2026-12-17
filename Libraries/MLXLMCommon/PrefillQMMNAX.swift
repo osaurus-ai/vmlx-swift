@@ -2860,6 +2860,211 @@ public enum PrefillQMMNAX {
     /// `invertPermutation`, `rightShift`, `xSorted` gather copy, and `inv_order` unsort by planning
     /// expert tiles directly in TG SRAM and writing down outputs `[rows, routes, inputDim]` in
     /// original `(row, route)` slot order. Works on M1-M5 with native `float16` or `bfloat16` scales.
+    // Pure-Metal-3 generalized bit-width deduplicated MoE verify (`bits in {2, 3, 4, 5, 6, 8}`,
+    // `groupSize in {32, 64, 128}`, M1-M5 universal): extends `directMoEDedupVerify` beyond Q4
+    // to cover JANG_6M (100% 6-bit experts), JANGHT2.3 (2-bit affine layer), and mixed-bit affine
+    // MoEs, eliminating the 12-launch unfused SwitchGLU fallback on speculative verify rows.
+    private static let dedupPairSwiGLUMixedBitsKernel = MLXFast.metalKernel(
+        name: "vmlx_dedup_moe_pair_swiglu_mixed_v1",
+        inputNames: [
+            "X", "gw", "gs", "gb", "uw", "us", "ub",
+            "tile_expert", "tile_start", "tile_count", "tile_total", "sorted_slots", "lim",
+        ],
+        outputNames: ["act"],
+        source: """
+            const uint tile = threadgroup_position_in_grid.y;
+            if (tile >= tile_total[0]) return;
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            const int col = int(threadgroup_position_in_grid.x) * 8 + int(sg);
+            if (col >= N) return;
+            const uint e = tile_expert[tile];
+            const int r0 = int(tile_start[tile]);
+            const int cnt = int(tile_count[tile]);
+
+            constexpr uint G_VPP = (G_BITS == 3 || G_BITS == 5) ? 8u : (G_BITS == 6 ? 4u : 32u / uint(G_BITS));
+            constexpr uint G_BPP = (G_BITS == 5) ? 5u : ((G_BITS == 3 || G_BITS == 6) ? 3u : 4u);
+            constexpr uint G_PACKS = uint(K) / G_VPP;
+            constexpr uint G_PPG = uint(G_GS) / G_VPP;
+            constexpr ulong G_MASK = (ulong(1) << uint(G_BITS)) - ulong(1);
+
+            constexpr uint U_VPP = (U_BITS == 3 || U_BITS == 5) ? 8u : (U_BITS == 6 ? 4u : 32u / uint(U_BITS));
+            constexpr uint U_BPP = (U_BITS == 5) ? 5u : ((U_BITS == 3 || U_BITS == 6) ? 3u : 4u);
+            constexpr uint U_PACKS = uint(K) / U_VPP;
+            constexpr uint U_PPG = uint(U_GS) / U_VPP;
+            constexpr ulong U_MASK = (ulong(1) << uint(U_BITS)) - ulong(1);
+
+            const size_t rowoff = (size_t)e * (size_t)N + (size_t)col;
+            const device uint8_t* grow = reinterpret_cast<const device uint8_t*>(gw) + rowoff * size_t(G_PACKS) * size_t(G_BPP);
+            const device uint8_t* urow = reinterpret_cast<const device uint8_t*>(uw) + rowoff * size_t(U_PACKS) * size_t(U_BPP);
+            const size_t gsoff = rowoff * size_t(K / G_GS);
+            const size_t usoff = rowoff * size_t(K / U_GS);
+
+            for (int base_t = 0; base_t < cnt; base_t += 4) {
+                const int n_batch = min(4, cnt - base_t);
+                uint slots[4];
+                uint rows[4];
+                float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float uacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int b = 0; b < n_batch; ++b) {
+                    slots[b] = sorted_slots[r0 + base_t + b];
+                    rows[b] = slots[b] / uint(ROUTES);
+                }
+
+                // Stream gate weights ONCE across up to 4 tokens sharing expert `e`.
+                for (uint pidx = lane; pidx < G_PACKS; pidx += 32u) {
+                    const uint grp = pidx / G_PPG;
+                    const float sc = float(gs[gsoff + grp]);
+                    const float bi = float(gb[gsoff + grp]);
+                    const device uint8_t* gp = grow + size_t(pidx) * size_t(G_BPP);
+                    ulong w;
+                    if (G_BITS == 5) {
+                        w = ulong(gp[0]) | (ulong(gp[1]) << 8u) | (ulong(gp[2]) << 16u)
+                          | (ulong(gp[3]) << 24u) | (ulong(gp[4]) << 32u);
+                    } else if (G_BITS == 3 || G_BITS == 6) {
+                        w = ulong(gp[0]) | (ulong(gp[1]) << 8u) | (ulong(gp[2]) << 16u);
+                    } else {
+                        w = ulong(*reinterpret_cast<const device uint32_t*>(gp));
+                    }
+                    const uint xbase = pidx * G_VPP;
+                    float wv[16];
+                    for (uint j = 0; j < G_VPP; ++j) {
+                        wv[j] = fma(float((w >> (uint(G_BITS) * j)) & G_MASK), sc, bi);
+                    }
+                    for (int b = 0; b < n_batch; ++b) {
+                        const device T* xp = X + (size_t)rows[b] * (size_t)K + xbase;
+                        float dot = 0.0f;
+                        for (uint j = 0; j < G_VPP; ++j) {
+                            dot = fma(float(xp[j]), wv[j], dot);
+                        }
+                        gacc[b] += dot;
+                    }
+                }
+
+                // Stream up weights ONCE across up to 4 tokens sharing expert `e`.
+                for (uint pidx = lane; pidx < U_PACKS; pidx += 32u) {
+                    const uint grp = pidx / U_PPG;
+                    const float sc = float(us[usoff + grp]);
+                    const float bi = float(ub[usoff + grp]);
+                    const device uint8_t* up = urow + size_t(pidx) * size_t(U_BPP);
+                    ulong w;
+                    if (U_BITS == 5) {
+                        w = ulong(up[0]) | (ulong(up[1]) << 8u) | (ulong(up[2]) << 16u)
+                          | (ulong(up[3]) << 24u) | (ulong(up[4]) << 32u);
+                    } else if (U_BITS == 3 || U_BITS == 6) {
+                        w = ulong(up[0]) | (ulong(up[1]) << 8u) | (ulong(up[2]) << 16u);
+                    } else {
+                        w = ulong(*reinterpret_cast<const device uint32_t*>(up));
+                    }
+                    const uint xbase = pidx * U_VPP;
+                    float wv[16];
+                    for (uint j = 0; j < U_VPP; ++j) {
+                        wv[j] = fma(float((w >> (uint(U_BITS) * j)) & U_MASK), sc, bi);
+                    }
+                    for (int b = 0; b < n_batch; ++b) {
+                        const device T* xp = X + (size_t)rows[b] * (size_t)K + xbase;
+                        float dot = 0.0f;
+                        for (uint j = 0; j < U_VPP; ++j) {
+                            dot = fma(float(xp[j]), wv[j], dot);
+                        }
+                        uacc[b] += dot;
+                    }
+                }
+
+                for (int b = 0; b < n_batch; ++b) {
+                    float g = simd_sum(gacc[b]);
+                    float u = simd_sum(uacc[b]);
+                    if (lane == 0u) {
+                        g = float(T(g));
+                        u = float(T(u));
+                        if (CLAMP) {
+                            float L = float(lim[0]);
+                            g = metal::min(g, L);
+                            u = metal::clamp(u, -L, L);
+                        }
+                        float activated = (g / (1.0f + metal::fast::exp(-g))) * u;
+                        act[(size_t)slots[b] * (size_t)N + (size_t)col] = T(activated);
+                    }
+                }
+            }
+        """,
+        ensureRowContiguous: true)
+
+    private static let dedupDownMixedBitsKernel = MLXFast.metalKernel(
+        name: "vmlx_dedup_moe_down_mixed_v1",
+        inputNames: [
+            "act", "dw", "ds", "db",
+            "tile_expert", "tile_start", "tile_count", "tile_total", "sorted_slots",
+        ],
+        outputNames: ["out"],
+        source: """
+            const uint tile = threadgroup_position_in_grid.y;
+            if (tile >= tile_total[0]) return;
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            const int col = int(threadgroup_position_in_grid.x) * 8 + int(sg);
+            if (col >= N) return;
+            const uint e = tile_expert[tile];
+            const int r0 = int(tile_start[tile]);
+            const int cnt = int(tile_count[tile]);
+
+            constexpr uint D_VPP = (BITS == 3 || BITS == 5) ? 8u : (BITS == 6 ? 4u : 32u / uint(BITS));
+            constexpr uint D_BPP = (BITS == 5) ? 5u : ((BITS == 3 || BITS == 6) ? 3u : 4u);
+            constexpr uint D_PACKS = uint(K) / D_VPP;
+            constexpr uint D_PPG = uint(GS) / D_VPP;
+            constexpr ulong D_MASK = (ulong(1) << uint(BITS)) - ulong(1);
+
+            const size_t rowoff = (size_t)e * (size_t)N + (size_t)col;
+            const device uint8_t* drow = reinterpret_cast<const device uint8_t*>(dw) + rowoff * size_t(D_PACKS) * size_t(D_BPP);
+            const size_t dsoff = rowoff * size_t(K / GS);
+
+            for (int base_t = 0; base_t < cnt; base_t += 4) {
+                const int n_batch = min(4, cnt - base_t);
+                uint slots[4];
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int b = 0; b < n_batch; ++b) {
+                    slots[b] = sorted_slots[r0 + base_t + b];
+                }
+
+                for (uint pidx = lane; pidx < D_PACKS; pidx += 32u) {
+                    const uint grp = pidx / D_PPG;
+                    const float sc = float(ds[dsoff + grp]);
+                    const float bi = float(db[dsoff + grp]);
+                    const device uint8_t* dp = drow + size_t(pidx) * size_t(D_BPP);
+                    ulong w;
+                    if (BITS == 5) {
+                        w = ulong(dp[0]) | (ulong(dp[1]) << 8u) | (ulong(dp[2]) << 16u)
+                          | (ulong(dp[3]) << 24u) | (ulong(dp[4]) << 32u);
+                    } else if (BITS == 3 || BITS == 6) {
+                        w = ulong(dp[0]) | (ulong(dp[1]) << 8u) | (ulong(dp[2]) << 16u);
+                    } else {
+                        w = ulong(*reinterpret_cast<const device uint32_t*>(dp));
+                    }
+                    const uint xbase = pidx * D_VPP;
+                    float wv[16];
+                    for (uint j = 0; j < D_VPP; ++j) {
+                        wv[j] = fma(float((w >> (uint(BITS) * j)) & D_MASK), sc, bi);
+                    }
+                    for (int b = 0; b < n_batch; ++b) {
+                        const device T* xp = act + (size_t)slots[b] * (size_t)K + xbase;
+                        float dot = 0.0f;
+                        for (uint j = 0; j < D_VPP; ++j) {
+                            dot = fma(float(xp[j]), wv[j], dot);
+                        }
+                        acc[b] += dot;
+                    }
+                }
+
+                for (int b = 0; b < n_batch; ++b) {
+                    float v = simd_sum(acc[b]);
+                    if (lane == 0u) {
+                        out[(size_t)slots[b] * (size_t)N + (size_t)col] = T(v);
+                    }
+                }
+            }
+        """,
+        ensureRowContiguous: true)
+
     public static func directMoEDedupVerify(
         x: MLXArray,
         indices: MLXArray,
@@ -2869,6 +3074,8 @@ public enum PrefillQMMNAX {
         swigluLimit: Float? = nil
     ) -> MLXArray? {
         #if canImport(Metal)
+        let validBits: Set<Int> = [2, 3, 4, 5, 6, 8]
+        let validGS: Set<Int> = [32, 64, 128]
         guard isEnabled, dedupMoEVerifyEnabled, directDedupMoEVerifyEnabled,
             !CompiledDecodeTrace.isActive,
             Device.defaultDevice().deviceType == .gpu,
@@ -2876,10 +3083,8 @@ public enum PrefillQMMNAX {
             (indices.dtype == .uint32 || indices.dtype == .int32),
             gate.mode == .affine, up.mode == .affine, down.mode == .affine,
             gate.bias == nil, up.bias == nil, down.bias == nil,
-            gate.bits == 4, up.bits == 4, down.bits == 4,
-            (gate.groupSize == 64 || gate.groupSize == 128),
-            up.groupSize == gate.groupSize,
-            (down.groupSize == 64 || down.groupSize == 128),
+            validBits.contains(gate.bits), validBits.contains(up.bits), validBits.contains(down.bits),
+            validGS.contains(gate.groupSize), validGS.contains(up.groupSize), validGS.contains(down.groupSize),
             gate.weight.dtype == .uint32, up.weight.dtype == .uint32, down.weight.dtype == .uint32,
             (gate.scales.dtype == .float16 || gate.scales.dtype == .bfloat16),
             up.scales.dtype == gate.scales.dtype,
@@ -2890,7 +3095,13 @@ public enum PrefillQMMNAX {
         let inputDim = gate.inputDims
         let expertDim = gate.outputDims
         let numExperts = gate.weight.dim(0)
-        guard inputDim % 512 == 0, expertDim % 512 == 0,
+        let isPureQ4Fast = gate.bits == 4 && up.bits == 4 && down.bits == 4
+            && (gate.groupSize == 64 || gate.groupSize == 128)
+            && up.groupSize == gate.groupSize
+            && (down.groupSize == 64 || down.groupSize == 128)
+            && inputDim % 512 == 0 && expertDim % 512 == 0
+        guard (isPureQ4Fast || (inputDim % gate.groupSize == 0 && inputDim % up.groupSize == 0
+            && expertDim % down.groupSize == 0 && inputDim % 64 == 0 && expertDim % 64 == 0)),
             numExperts > 0, numExperts <= 512
         else { return nil }
         let routes = indices.dim(-1)
@@ -2913,41 +3124,85 @@ public enum PrefillQMMNAX {
             outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
 
         let lim = swigluLimit.map { MLXArray([$0]).asType(.float32) } ?? zeroLimitF32
-        let pairGridX = ((expertDim + 15) / 16) * 256
-        let act = dedupPairSwiGLUQ4V3Kernel(
-            [
-                x2, gate.weight, gate.scales, gb, up.weight, up.scales, ub,
-                plan[0], plan[1], plan[2], plan[3], plan[4], lim,
-            ],
-            template: [
-                ("T", x.dtype),
-                ("K", inputDim),
-                ("N", expertDim),
-                ("GS", gate.groupSize),
-                ("ROUTES", routes),
-                ("CLAMP", swigluLimit != nil ? 1 : 0),
-            ],
-            grid: (pairGridX, maxTiles, 1),
-            threadGroup: (256, 1, 1),
-            outputShapes: [[nTok, expertDim]],
-            outputDTypes: [x.dtype])[0]
+        let act: MLXArray
+        let downSlots: MLXArray
+        if isPureQ4Fast {
+            let pairGridX = ((expertDim + 15) / 16) * 256
+            act = dedupPairSwiGLUQ4V3Kernel(
+                [
+                    x2, gate.weight, gate.scales, gb, up.weight, up.scales, ub,
+                    plan[0], plan[1], plan[2], plan[3], plan[4], lim,
+                ],
+                template: [
+                    ("T", x.dtype),
+                    ("K", inputDim),
+                    ("N", expertDim),
+                    ("GS", gate.groupSize),
+                    ("ROUTES", routes),
+                    ("CLAMP", swigluLimit != nil ? 1 : 0),
+                ],
+                grid: (pairGridX, maxTiles, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[nTok, expertDim]],
+                outputDTypes: [x.dtype])[0]
 
-        let downGridX = ((inputDim + 31) / 32) * 256
-        let downSlots = dedupDownQ4V3Kernel(
-            [
-                act, down.weight, down.scales, db,
-                plan[0], plan[1], plan[2], plan[3], plan[4],
-            ],
-            template: [
-                ("T", x.dtype),
-                ("K", expertDim),
-                ("N", inputDim),
-                ("GS", down.groupSize),
-            ],
-            grid: (downGridX, maxTiles, 1),
-            threadGroup: (256, 1, 1),
-            outputShapes: [[nTok, inputDim]],
-            outputDTypes: [x.dtype])[0]
+            let downGridX = ((inputDim + 31) / 32) * 256
+            downSlots = dedupDownQ4V3Kernel(
+                [
+                    act, down.weight, down.scales, db,
+                    plan[0], plan[1], plan[2], plan[3], plan[4],
+                ],
+                template: [
+                    ("T", x.dtype),
+                    ("K", expertDim),
+                    ("N", inputDim),
+                    ("GS", down.groupSize),
+                ],
+                grid: (downGridX, maxTiles, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[nTok, inputDim]],
+                outputDTypes: [x.dtype])[0]
+        } else {
+            let pairGridX = ((expertDim + 7) / 8) * 256
+            act = dedupPairSwiGLUMixedBitsKernel(
+                [
+                    x2, gate.weight, gate.scales, gb, up.weight, up.scales, ub,
+                    plan[0], plan[1], plan[2], plan[3], plan[4], lim,
+                ],
+                template: [
+                    ("T", x.dtype),
+                    ("K", inputDim),
+                    ("N", expertDim),
+                    ("G_BITS", gate.bits),
+                    ("G_GS", gate.groupSize),
+                    ("U_BITS", up.bits),
+                    ("U_GS", up.groupSize),
+                    ("ROUTES", routes),
+                    ("CLAMP", swigluLimit != nil ? 1 : 0),
+                ],
+                grid: (pairGridX, maxTiles, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[nTok, expertDim]],
+                outputDTypes: [x.dtype])[0]
+
+            let downGridX = ((inputDim + 7) / 8) * 256
+            downSlots = dedupDownMixedBitsKernel(
+                [
+                    act, down.weight, down.scales, db,
+                    plan[0], plan[1], plan[2], plan[3], plan[4],
+                ],
+                template: [
+                    ("T", x.dtype),
+                    ("K", expertDim),
+                    ("N", inputDim),
+                    ("BITS", down.bits),
+                    ("GS", down.groupSize),
+                ],
+                grid: (downGridX, maxTiles, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[nTok, inputDim]],
+                outputDTypes: [x.dtype])[0]
+        }
         return downSlots.reshaped(rows, routes, inputDim)
         #else
         return nil
