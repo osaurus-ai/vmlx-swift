@@ -32,8 +32,9 @@ final class WanNativeWeights {
                   scales.dim(1) > 0, x.dim(-1) % scales.dim(1) == 0 else {
                 throw FluxError.invalidRequest("invalid Wan quantization for \(name)")
             }
-            output = quantizedMM(x, weight, scales: scales, biases: optional(name + ".biases"),
-                transpose: true, groupSize: x.dim(-1) / scales.dim(1), bits: bits)
+            output = QuantizedLinear.acceleratedAffineMatmul(
+                x, weight: weight, scales: scales, biases: optional(name + ".biases"),
+                groupSize: x.dim(-1) / scales.dim(1), bits: bits)
         } else {
             guard weight.ndim == 2, weight.dim(1) == x.dim(-1) else {
                 throw FluxError.invalidRequest("invalid Wan linear shape for \(name)")

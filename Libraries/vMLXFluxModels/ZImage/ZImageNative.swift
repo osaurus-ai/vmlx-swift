@@ -202,15 +202,9 @@ private final class ZImageLinear {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y: MLXArray
         if let scales {
-            y = quantizedMM(
-                x,
-                weight,
-                scales: scales,
-                biases: biases,
-                transpose: true,
-                groupSize: groupSize,
-                bits: bits,
-                mode: .affine)
+            y = QuantizedLinear.acceleratedAffineMatmul(
+                x, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
         } else {
             y = matmul(x, weight.T)
         }

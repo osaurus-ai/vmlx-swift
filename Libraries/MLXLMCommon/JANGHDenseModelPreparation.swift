@@ -185,6 +185,8 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
     private let rowRotation = JANGHRowRotation()
     private let inputDimensions: Int
     private let bits: Int
+    private let codebookAlpha: Float?
+    private let codebookBeta: Float?
     private let sortedThreshold: Int
     private let fast: JANGHDenseFastQMV?
     private let fastAdmission = JANGHDenseFastAdmission(enabled: JANGHDenseFastAdmission.enabled)
@@ -211,6 +213,8 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
         let bits = banks.contract.projections[module]!.bits
         self.bits = bits
         let book = banks.contract.codebooks[bits]
+        codebookAlpha = book.map { Float($0.alpha) }
+        codebookBeta = book.map { Float($0.beta) }
         fast =
             ((fastDecode ?? qwen35Optimizations) && book != nil
                 && JANGHDenseFastQMV.eligible(k: inputDimensions, n: bank.scales.dim(1), bits: bits))
@@ -277,8 +281,26 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
             count >= down.sortedThreshold
         {
             let x = input.reshaped(count, gate.inputDimensions)
-            let indices = MLXArray.zeros([count], type: UInt32.self)
             let rotateDown = down.rotation == .hadamard32
+            if JANGHPrefillInt8Kernel.enabled,
+                count >= 32,
+                gate.rotation == .hadamard32,
+                let alpha = gate.codebookAlpha, let beta = gate.codebookBeta,
+                let upAlpha = up.codebookAlpha, let upBeta = up.codebookBeta,
+                alpha == upAlpha, beta == upBeta,
+                let fusedHidden = JANGHPrefillInt8Kernel.projectDenseGateUp(
+                    x,
+                    gatePacked: gate.storage.bank.packed, gateScales: gate.storage.bank.scales,
+                    upPacked: up.storage.bank.packed, upScales: up.storage.bank.scales,
+                    bits: gate.bits, alpha: alpha, beta: beta,
+                    rotateInputH32: true, rotateOutputH32: rotateDown,
+                    outputDType: input.dtype)
+            {
+                return down.project2D(
+                    fusedHidden, preRotated: rotateDown, outputShape: outShape,
+                    outputDType: input.dtype)
+            }
+            let indices = MLXArray.zeros([count], type: UInt32.self)
             if let rotated = try? (gate.rotation == .hadamard32 ? gate.rowRotation(x) : x),
                 let fusedHidden = try? gate.prefill.projectSorted(
                     rotated,
@@ -370,6 +392,18 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
         do {
             let y: MLXArray
             if !useFastMultiRow && count >= sortedThreshold && inputDimensions.isMultiple(of: 64) {
+                if JANGHPrefillInt8Kernel.enabled,
+                    count >= 32,
+                    rotation == .hadamard32,
+                    let alpha = codebookAlpha, let beta = codebookBeta,
+                    let int8Out = JANGHPrefillInt8Kernel.projectDense(
+                        x, packed: storage.bank.packed, scales: storage.bank.scales,
+                        bits: bits, alpha: alpha, beta: beta,
+                        rotateInputH32: !preRotated, inputPreRotatedH32: preRotated,
+                        outputDType: outputDType)
+                {
+                    return int8Out.reshaped(shape)
+                }
                 let rotated =
                     (!preRotated && rotation == .hadamard32) ? try rowRotation(x) : x
                 if prefill.enableDenseSmallTile, JANGHPrefillKernel.denseSplitKEnabled,

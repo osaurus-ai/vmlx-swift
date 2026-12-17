@@ -397,19 +397,77 @@ open class QuantizedLinear: Linear, Quantized {
         self.freeze(recursive: false)
     }
 
-    /// Optional mixed-precision prefill acceleration hook installed by `MLXLMCommon`
-    /// (`PrefillQMMNAX`), avoiding `bf16 x f16 -> fp32` promotion on M5+ Metal 4 NAX.
+    /// Optional affine prefill/diffusion acceleration hook installed by `MLXLMCommon`
+    /// (`PrefillQMMNAX`), routing eligible affine matmuls to M5+ NAX INT8xINT8->INT32
+    /// (`AffinePrefillInt8NAX`) and avoiding `bf16 x f16 -> fp32` promotion on M1-M5.
     public nonisolated(unsafe) static var mixedBF16F16PrefillMatmul:
         (@Sendable (_ x: MLXArray, _ weight: MLXArray, _ scales: MLXArray, _ biases: MLXArray, _ groupSize: Int, _ bits: Int) -> MLXArray?)?
+
+    /// Shared affine quantized matmul entrypoint for `QuantizedLinear` and diffusion/video
+    /// layers (`MFluxLinear`, `ZImageLinear`, `WanNativeWeights`). Uses the installed
+    /// `PrefillQMMNAX` / `AffinePrefillInt8NAX` hook when eligible and falls back to `quantizedMM`.
+    public static func acceleratedAffineMatmul(
+        _ x: MLXArray,
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray?,
+        groupSize: Int,
+        bits: Int
+    ) -> MLXArray {
+        let inputDType = x.dtype
+        var result: MLXArray
+        if !QuantizedRuntime.propagatePromotedOutput,
+            (inputDType == .bfloat16 || inputDType == .float16),
+            (scales.dtype == .float16 || scales.dtype == .bfloat16),
+            let biases, biases.dtype == scales.dtype,
+            let hook = Self.mixedBF16F16PrefillMatmul,
+            let fast = hook(x, weight, scales, biases, groupSize, bits)
+        {
+            result = fast
+        } else if !QuantizedRuntime.propagatePromotedOutput,
+            inputDType == .bfloat16, scales.dtype == .float16,
+            let biases, biases.dtype == .float16,
+            x.size / max(1, x.dim(-1)) >= 2
+        {
+            // Fallback even when `MLXLMCommon`'s hook isn't registered (e.g. standalone video/image
+            // targets): cast compact scales/biases to BF16 so MLX uses native `qmm_int_nax` (M5)
+            // and Metal 3 `qmm_t` (M1-M4) instead of promoting `bf16 x f16` to FP32!
+            result = quantizedMM(
+                x,
+                weight,
+                scales: scales.asType(.bfloat16),
+                biases: biases.asType(.bfloat16),
+                transpose: true,
+                groupSize: groupSize,
+                bits: bits,
+                mode: .affine)
+        } else {
+            result = quantizedMM(
+                x,
+                weight,
+                scales: scales,
+                biases: biases,
+                transpose: true,
+                groupSize: groupSize,
+                bits: bits,
+                mode: .affine)
+        }
+        if !QuantizedRuntime.propagatePromotedOutput, result.dtype != inputDType,
+            inputDType == .bfloat16 || inputDType == .float16
+        {
+            result = result.asType(inputDType)
+        }
+        return result
+    }
 
     open override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let inputDType = x.dtype
         var result: MLXArray
         if !QuantizedRuntime.propagatePromotedOutput,
             mode == .affine,
-            inputDType == .bfloat16,
-            scales.dtype == .float16,
-            let biases, biases.dtype == .float16,
+            (inputDType == .bfloat16 || inputDType == .float16),
+            (scales.dtype == .float16 || scales.dtype == .bfloat16),
+            let biases, biases.dtype == scales.dtype,
             let hook = Self.mixedBF16F16PrefillMatmul,
             let fast = hook(x, weight, scales, biases, groupSize, bits)
         {

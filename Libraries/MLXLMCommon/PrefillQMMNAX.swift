@@ -3068,9 +3068,9 @@ public enum PrefillQMMNAX {
     ) -> MLXArray? {
         guard isEnabled,
             !CompiledDecodeTrace.isActive,
-            x.dtype == .bfloat16,
-            scales.dtype == .float16,
-            biases.dtype == .float16,
+            (x.dtype == .bfloat16 || x.dtype == .float16),
+            (scales.dtype == .float16 || scales.dtype == .bfloat16),
+            biases.dtype == scales.dtype,
             weight.dtype == .uint32,
             weight.ndim == 2
         else { return nil }
@@ -3082,6 +3082,18 @@ public enum PrefillQMMNAX {
         if m <= 16, FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) {
             return nil
         }
+        // M5+ NAX K-amortized INT8xINT8 -> INT32 prefill: Cmlx `qmm_int_nax` already serves
+        // `bits in {4, 6, 8}, groupSize >= 64` at 70+ TOPS once scales are BF16-cast below,
+        // so only route formats Cmlx `qmm_int_nax` doesn't cover (`bits in {2, 3}` or `gs == 32`).
+        if (![4, 6, 8].contains(bits) || groupSize < 64),
+            let int8Fast = AffinePrefillInt8NAX.matmul(
+                x, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits, outlierGuard: true)
+        {
+            return int8Fast
+        }
+        // Mixed-precision (`bf16 x f16-scales`) fast paths for smaller M or non-NAX Metal 3.
+        guard x.dtype == .bfloat16, scales.dtype == .float16 else { return nil }
         if bits == 8,
             let fastQ8 = q8MultiRowMatmul(
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)

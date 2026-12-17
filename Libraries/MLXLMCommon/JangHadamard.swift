@@ -538,6 +538,16 @@ public final class HadamardQuantizedLinear: QuantizedLinear {
     }
 
     public override func callAsFunction(_ input: MLXArray) -> MLXArray {
+        if mode == .affine, bits == 2, groupSize == 128,
+            let biases,
+            !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape),
+            let bonsaiFast = AffinePrefillInt8NAX.bonsaiMatmul(
+                input, signs: signs, blockSize: blockSize,
+                weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            return bias.map { bonsaiFast + $0 } ?? bonsaiFast
+        }
         let rotated = jangHadamardActivation(input, signs: signs, blockSize: blockSize)
         guard mode == .affine, bits == 2, groupSize == 128,
             rotated.ndim == 3, rotated.dim(0) == 1,
@@ -642,6 +652,15 @@ public final class HadamardProjectionGroup {
     }
 
     public func callAsFunction(_ input: MLXArray) -> [MLXArray] {
+        if mode == .affine, bits == 2, groupSize == 128,
+            !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape),
+            let bonsaiFast = AffinePrefillInt8NAX.bonsaiMatmul(
+                input, signs: signs, blockSize: blockSize,
+                weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            return MLX.split(bonsaiFast, indices: splitIndices, axis: -1)
+        }
         let rotated = jangHadamardActivation(input, signs: signs, blockSize: blockSize)
         let combined: MLXArray
         if mode == .affine, bits == 2, groupSize == 128,

@@ -35,7 +35,138 @@ enum JANGHPrefillInt8Kernel {
 
         """
 
-    // MARK: - 1. Fast per-row symmetric INT8 quantization (no rotation; inputs already H32-rotated)
+    // MARK: - 1. Fast per-row symmetric INT8 quantization (+ fused H32 rotation variant)
+
+    /// Single-launch Walsh-Hadamard-32 rotation + per-row symmetric INT8 quantization:
+    /// replaces separate `JANGHRowRotation` + `quantizeRowsInt8` with 1 launch and 0 BF16 intermediate.
+    /// Uses TG SRAM (`<= 16 KB`) for `width <= 8192` (1 pass) and 2-pass recompute for wider MLPs (`17408`+).
+    private static func fusedH32QuantSource(width: Int) -> String {
+        let onePass = width <= 8192
+        if onePass {
+            return """
+                constexpr uint K = \(width)u;
+                constexpr uint NBLK = K / 32u;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint tid = sg * 32u + lane;
+                const uint r = threadgroup_position_in_grid.y;
+                if (r >= uint(ROWS)) return;
+
+                threadgroup half rot_tg[K];
+                threadgroup float sg_max[4];
+                const size_t row_off = (size_t)r * K;
+                float local_max = 0.0f;
+
+                for (uint blk = sg; blk < NBLK; blk += 4u) {
+                  const uint idx = blk * 32u + lane;
+                  float v = float(x[row_off + idx]);
+                  for (ushort stage = 1; stage < 32; stage <<= 1) {
+                    float other = simd_shuffle_xor(v, stage);
+                    v = (lane & stage) ? (other - v) : (v + other);
+                  }
+                  const float rv = clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f);
+                  rot_tg[idx] = half(rv);
+                  local_max = max(local_max, abs(rv));
+                }
+
+                float sm = simd_max(local_max);
+                if (lane == 0u) sg_max[sg] = sm;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+                const float safe_max = max(rmax, 1e-8f);
+                const float inv_sc = 127.0f / safe_max;
+                if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
+
+                const threadgroup half4* rh4 = reinterpret_cast<const threadgroup half4*>(rot_tg);
+                device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
+                constexpr uint K4 = K / 4u;
+                for (uint c4 = tid; c4 < K4; c4 += 128u) {
+                  dst4[c4] = char4(clamp(rint(float4(rh4[c4]) * inv_sc), -127.0f, 127.0f));
+                }
+                """
+        } else {
+            return """
+                constexpr uint K = \(width)u;
+                constexpr uint NBLK = K / 32u;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint tid = sg * 32u + lane;
+                const uint r = threadgroup_position_in_grid.y;
+                if (r >= uint(ROWS)) return;
+
+                threadgroup float sg_max[4];
+                const size_t row_off = (size_t)r * K;
+                float local_max = 0.0f;
+
+                for (uint blk = sg; blk < NBLK; blk += 4u) {
+                  const uint idx = blk * 32u + lane;
+                  float v = float(x[row_off + idx]);
+                  for (ushort stage = 1; stage < 32; stage <<= 1) {
+                    float other = simd_shuffle_xor(v, stage);
+                    v = (lane & stage) ? (other - v) : (v + other);
+                  }
+                  const float rv = clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f);
+                  local_max = max(local_max, abs(rv));
+                }
+
+                float sm = simd_max(local_max);
+                if (lane == 0u) sg_max[sg] = sm;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+                const float safe_max = max(rmax, 1e-8f);
+                const float inv_sc = 127.0f / safe_max;
+                if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
+
+                for (uint blk = sg; blk < NBLK; blk += 4u) {
+                  const uint idx = blk * 32u + lane;
+                  float v = float(x[row_off + idx]);
+                  for (ushort stage = 1; stage < 32; stage <<= 1) {
+                    float other = simd_shuffle_xor(v, stage);
+                    v = (lane & stage) ? (other - v) : (v + other);
+                  }
+                  const float rv = clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f);
+                  xq[row_off + idx] = int8_t(clamp(rint(rv * inv_sc), -127.0f, 127.0f));
+                }
+                """
+        }
+    }
+
+    static func fusedH32QuantizeInt8(_ x: MLXArray) -> (xq: MLXArray, xscale: MLXArray)? {
+        let rows = x.dim(0), width = x.dim(1)
+        guard rows > 0, width > 0, width % 64 == 0,
+            [.bfloat16, .float16, .float32].contains(x.dtype)
+        else { return nil }
+        let name = "vmlx_jh_h32_quant_i8_k\(width)_\(JANGTKernels.metalType(x.dtype))"
+        lock.lock()
+        let k: MLXFast.MLXFastKernel
+        if let cached = kernels[name] {
+            k = cached
+            lock.unlock()
+        } else {
+            lock.unlock()
+            // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+            let built = MLXFast.metalKernel(
+                name: name,
+                inputNames: ["x"],
+                outputNames: ["xq", "xscale"],
+                source: fusedH32QuantSource(width: width),
+                ensureRowContiguous: true)
+            lock.lock()
+            kernels[name] = built
+            k = built
+            lock.unlock()
+        }
+        let outs = k(
+            [contiguous(x)],
+            template: [("ROWS", rows)],
+            grid: (128, rows, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[rows, width], [rows]],
+            outputDTypes: [.int8, .float32])
+        return (outs[0], outs[1])
+    }
 
     private static func quantRowsSource(width: Int) -> String {
         return """
@@ -224,62 +355,129 @@ enum JANGHPrefillInt8Kernel {
 
             if (index >= uint(EXPERTS)) {
               for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 128) {
-                y[(size_t)(y_row + q / tgp_bn) * N + (y_col + q % tgp_bn)] = \(outType)(as_type<float>(0x7fc00000u));
+                y[(size_t)(y_row + q / tgp_bn) * (size_t)N + (size_t)(y_col + q % tgp_bn)] = \(outType)(as_type<float>(0x7fc00000u));
               }
               return;
             }
 
-            threadgroup int8_t Wg[BN * PAD];  // 5 KB TG SRAM!
+            threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
 
             const uint bi = ltid >> 1u;
             const uint hf = ltid & 1u;
             const bool w_ok = int(bi) < tgp_bn;
             const int row_words = (K / 32) * \(bits);
             const device uint32_t* rg = w_ok
-                ? (wg + ((size_t)index * N + (y_col + bi)) * (size_t)row_words + hf * \(wordsPer32)u)
+                ? (wg + ((size_t)index * (size_t)N + (size_t)(y_col + int(bi))) * (size_t)row_words + hf * \(wordsPer32)u)
                 : wg;
 
-            const uint tm = (sgi / 2u) * 32u;
-            const uint tn = (sgi % 2u) * 32u;
-            const bool sg_active = (int(tm) < tgp_bm) && (int(tn) < tgp_bn);
-            const int valid_m = min(32, max(0, M - (y_row + int(tm))));
-
-            constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-            matmul2d<desc, execution_simdgroup> op;
-            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tG(Wg + tn * PAD, dextents<int32_t, 2>(PAD, 32));
-            auto accG = op.template get_destination_cooperative_tensor<
-                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>, decltype(tG), int32_t>();
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < accG.get_capacity(); ++i) accG[i] = 0;
-
-            for (int k0 = 0; k0 < K; k0 += BK) {
+            // Prologue: decode k0 = 0 into Wsh[0]
+            {
+              threadgroup int8_t* dst0 = Wsh[0] + bi * PAD + hf * 32u;
               if (w_ok) {
-                jh_dec32_i8(rg, Wg + bi * PAD + hf * 32u);
+                jh_dec32_i8(rg, dst0);
               } else {
-                threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(Wg + bi * PAD + hf * 32u);
+                threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(dst0);
                 wg8[0] = 0ul; wg8[1] = 0ul; wg8[2] = 0ul; wg8[3] = 0ul;
               }
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-              if (sg_active) {
-                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
-                    const_cast<device int8_t*>(x) + (size_t)(y_row + tm) * K + k0,
-                    dextents<int32_t, 2>(K, valid_m));
-                op.run(tA, tG, accG);
+            }
+            rg += \(wordsPer64)u;
+
+            // Register-fed `16x64x32` fragment coordinates
+            const int sm = int(sgi) * 16;
+            const int sg_rows = min(16, tgp_bm - sm);
+            const ushort qid = lane >> 2u;
+            const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+            const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+            const int lr0 = sm + fm;
+            const int lr1 = sm + fm + 8;
+            const bool v0 = lr0 < tgp_bm;
+            const bool v1 = lr1 < tgp_bm;
+            const int gr0 = min(y_row + lr0, M - 1);
+            const int gr1 = min(y_row + lr1, M - 1);
+            const device int8_t* x0 = x + (size_t)gr0 * (size_t)K + fn;
+            const device int8_t* x1 = x + (size_t)gr1 * (size_t)K + fn;
+
+            uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+            if (sg_rows > 0) {
+              a_lo0 = *reinterpret_cast<const device uint*>(x0);
+              a_hi0 = *reinterpret_cast<const device uint*>(x0 + 16);
+              a_lo1 = *reinterpret_cast<const device uint*>(x1);
+              a_hi1 = *reinterpret_cast<const device uint*>(x1 + 16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr auto desc = matmul2d_descriptor(
+                16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> gemm_op;
+            using b_extents = extents<int, 32, 64>;
+            using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+            auto ct_a = gemm_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+            auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 32; ++i) ct_c[i] = 0;
+
+            int buf = 0;
+            for (int k0 = 0; k0 < K; k0 += BK) {
+              const int next_k = k0 + BK;
+              const int nbuf = buf ^ 1;
+              if (next_k < K) {
+                threadgroup int8_t* dstN = Wsh[nbuf] + bi * PAD + hf * 32u;
+                if (w_ok) {
+                  jh_dec32_i8(rg, dstN);
+                } else {
+                  threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(dstN);
+                  wg8[0] = 0ul; wg8[1] = 0ul; wg8[2] = 0ul; wg8[3] = 0ul;
+                }
+                rg += \(wordsPer64)u;
               }
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-              rg += \(wordsPer64)u;
+              if (sg_rows > 0) {
+                threadgroup int8_t* ws = Wsh[buf];
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 2; ++s) {
+                  const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+                  const uint n_lo0 = *reinterpret_cast<const device uint*>(x0 + kn);
+                  const uint n_hi0 = *reinterpret_cast<const device uint*>(x0 + kn + 16);
+                  const uint n_lo1 = *reinterpret_cast<const device uint*>(x1 + kn);
+                  const uint n_hi1 = *reinterpret_cast<const device uint*>(x1 + kn + 16);
+                  const char4 c_lo0 = as_type<char4>(a_lo0);
+                  const char4 c_hi0 = as_type<char4>(a_hi0);
+                  const char4 c_lo1 = as_type<char4>(a_lo1);
+                  const char4 c_hi1 = as_type<char4>(a_hi1);
+                  #pragma clang loop unroll(full)
+                  for (short c = 0; c < 4; ++c) {
+                    ct_a[0 + c] = c_lo0[c];
+                    ct_a[4 + c] = c_lo1[c];
+                    ct_a[8 + c] = c_hi0[c];
+                    ct_a[12 + c] = c_hi1[c];
+                  }
+                  b_tensor tB(ws + 32 * s, b_extents(), array<int, 2>{1, PAD});
+                  gemm_op.run(ct_a, tB, ct_c);
+                  a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
+                }
+              }
+              if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+              buf = nbuf;
             }
 
-            if (sg_active) {
+            if (sg_rows > 0) {
+              const float xsc0 = xscale[gr0] * \(invScale)f;
+              const float xsc1 = xscale[gr1] * \(invScale)f;
               #pragma clang loop unroll(full)
-              for (uint16_t i = 0; i < accG.get_capacity(); ++i) {
-                auto idx2 = accG.get_multidimensional_index(i);
-                const int col = int(tn) + int(idx2[0]);
-                const int row = int(tm) + int(idx2[1]);
-                if (row < tgp_bm && col < tgp_bn) {
-                  const float xsc = xscale[y_row + row] * \(invScale)f;
-                  const float wsc = float(sg[(size_t)index * N + (y_col + col)]);
-                  y[(size_t)(y_row + row) * N + (y_col + col)] = \(outType)(float(accG[i]) * (xsc * wsc));
+              for (int n = 0; n < 4; ++n) {
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 4; ++e) {
+                  const int lc = n * 16 + fn + e;
+                  if (lc < tgp_bn) {
+                    const int gc = y_col + lc;
+                    const float wsc = float(sg[(size_t)index * (size_t)N + (size_t)gc]);
+                    if (v0) {
+                      y[(size_t)gr0 * (size_t)N + (size_t)gc] = \(outType)(float(ct_c[n * 8 + e]) * (xsc0 * wsc));
+                    }
+                    if (v1) {
+                      y[(size_t)gr1 * (size_t)N + (size_t)gc] = \(outType)(float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc));
+                    }
+                  }
                 }
               }
             }
@@ -292,7 +490,7 @@ enum JANGHPrefillInt8Kernel {
         let outType = JANGTKernels.metalType(outDType)
         let (mags, invScale) = quantizedMagnitudes(bits: bits, alpha: alpha, beta: beta)
         let magKey = mags.map(String.init).joined(separator: "_")
-        let name = "vmlx_jh_pf_i8_v3_b\(bits)_\(magKey)_\(outType)"
+        let name = "vmlx_jh_pf_i8_v4_b\(bits)_\(magKey)_\(outType)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -337,6 +535,613 @@ enum JANGHPrefillInt8Kernel {
             [xq, xscale, packed, scales, contiguous(idx.asType(.uint32)), meta, plan.starts, plan.tiles],
             grid: (((n + 63) / 64) * 128, (m + 63) / 64 + plan.segments, 1),
             threadGroup: (128, 1, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [outputDType])[0]
+    }
+
+    // MARK: - 3. Dense Single-Projection & Fused Gate+Up(+Act+H32) INT8 NAX (Dense & Routed JANGH)
+
+    private static func activationMetalHelper(_ act: JANGTActivation) -> String {
+        return """
+            static inline float jh_act_i8(float g, float u, float lim) {
+              if (lim > 0.0f) { g = min(g, lim); u = clamp(u, -lim, lim); }
+              return \(act.metalValue(g: "g", u: "u"));
+            }
+            """
+    }
+
+    /// Dense single-projection (`experts == 1`) K-amortized INT8xINT8 -> INT32 M5 NAX (`16x64x32`
+    /// register-fed `ct_a`, `10 KB` double-buffered `Wsh[2]`, 1 barrier/K-step, zero `get_multidimensional_index`).
+    private static func denseKernelSource(bits: Int, invScale: Float, outType: String) -> String {
+        let wordsPer32 = bits
+        let wordsPer64 = 2 * bits
+        return """
+            constexpr int BM = 64, BN = 64, BK = 64, PAD = 80;
+            const int M = meta[0], N = meta[1], K = meta[2];
+            const uint3 tid = threadgroup_position_in_grid;
+            const uint sgi = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint ltid = sgi * 32u + lane;
+
+            const int y_row = int(tid.y) * BM;
+            const int y_col = int(tid.x) * BN;
+            const int tgp_bm = min(BM, M - y_row);
+            const int tgp_bn = min(BN, N - y_col);
+            if (tgp_bm <= 0 || tgp_bn <= 0) return;
+
+            threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
+
+            const uint bi = ltid >> 1u;
+            const uint hf = ltid & 1u;
+            const bool w_ok = int(bi) < tgp_bn;
+            const int row_words = (K / 32) * \(bits);
+            const device uint32_t* rg = w_ok
+                ? (wg + (size_t)(y_col + int(bi)) * (size_t)row_words + hf * \(wordsPer32)u)
+                : wg;
+
+            {
+              threadgroup int8_t* dst0 = Wsh[0] + bi * PAD + hf * 32u;
+              if (w_ok) {
+                jh_dec32_i8(rg, dst0);
+              } else {
+                threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(dst0);
+                wg8[0] = 0ul; wg8[1] = 0ul; wg8[2] = 0ul; wg8[3] = 0ul;
+              }
+            }
+            rg += \(wordsPer64)u;
+
+            const int sm = int(sgi) * 16;
+            const int sg_rows = min(16, tgp_bm - sm);
+            const ushort qid = lane >> 2u;
+            const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+            const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+            const int lr0 = sm + fm;
+            const int lr1 = sm + fm + 8;
+            const bool v0 = lr0 < tgp_bm;
+            const bool v1 = lr1 < tgp_bm;
+            const int gr0 = min(y_row + lr0, M - 1);
+            const int gr1 = min(y_row + lr1, M - 1);
+            const device int8_t* x0 = x + (size_t)gr0 * (size_t)K + fn;
+            const device int8_t* x1 = x + (size_t)gr1 * (size_t)K + fn;
+
+            uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+            if (sg_rows > 0) {
+              a_lo0 = *reinterpret_cast<const device uint*>(x0);
+              a_hi0 = *reinterpret_cast<const device uint*>(x0 + 16);
+              a_lo1 = *reinterpret_cast<const device uint*>(x1);
+              a_hi1 = *reinterpret_cast<const device uint*>(x1 + 16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr auto desc = matmul2d_descriptor(
+                16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> gemm_op;
+            using b_extents = extents<int, 32, 64>;
+            using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+            auto ct_a = gemm_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+            auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 32; ++i) ct_c[i] = 0;
+
+            int buf = 0;
+            for (int k0 = 0; k0 < K; k0 += BK) {
+              const int next_k = k0 + BK;
+              const int nbuf = buf ^ 1;
+              if (next_k < K) {
+                threadgroup int8_t* dstN = Wsh[nbuf] + bi * PAD + hf * 32u;
+                if (w_ok) {
+                  jh_dec32_i8(rg, dstN);
+                } else {
+                  threadgroup ulong* wg8 = reinterpret_cast<threadgroup ulong*>(dstN);
+                  wg8[0] = 0ul; wg8[1] = 0ul; wg8[2] = 0ul; wg8[3] = 0ul;
+                }
+                rg += \(wordsPer64)u;
+              }
+              if (sg_rows > 0) {
+                threadgroup int8_t* ws = Wsh[buf];
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 2; ++s) {
+                  const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+                  const uint n_lo0 = *reinterpret_cast<const device uint*>(x0 + kn);
+                  const uint n_hi0 = *reinterpret_cast<const device uint*>(x0 + kn + 16);
+                  const uint n_lo1 = *reinterpret_cast<const device uint*>(x1 + kn);
+                  const uint n_hi1 = *reinterpret_cast<const device uint*>(x1 + kn + 16);
+                  const char4 c_lo0 = as_type<char4>(a_lo0);
+                  const char4 c_hi0 = as_type<char4>(a_hi0);
+                  const char4 c_lo1 = as_type<char4>(a_lo1);
+                  const char4 c_hi1 = as_type<char4>(a_hi1);
+                  #pragma clang loop unroll(full)
+                  for (short c = 0; c < 4; ++c) {
+                    ct_a[0 + c] = c_lo0[c];
+                    ct_a[4 + c] = c_lo1[c];
+                    ct_a[8 + c] = c_hi0[c];
+                    ct_a[12 + c] = c_hi1[c];
+                  }
+                  b_tensor tB(ws + 32 * s, b_extents(), array<int, 2>{1, PAD});
+                  gemm_op.run(ct_a, tB, ct_c);
+                  a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
+                }
+              }
+              if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+              buf = nbuf;
+            }
+
+            if (sg_rows > 0) {
+              const float xsc0 = xscale[gr0] * \(invScale)f;
+              const float xsc1 = xscale[gr1] * \(invScale)f;
+              #pragma clang loop unroll(full)
+              for (int n = 0; n < 4; ++n) {
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 4; ++e) {
+                  const int lc = n * 16 + fn + e;
+                  if (lc < tgp_bn) {
+                    const int gc = y_col + lc;
+                    const float wsc = float(sg[gc]);
+                    if (v0) {
+                      y[(size_t)gr0 * (size_t)N + (size_t)gc] = \(outType)(float(ct_c[n * 8 + e]) * (xsc0 * wsc));
+                    }
+                    if (v1) {
+                      y[(size_t)gr1 * (size_t)N + (size_t)gc] = \(outType)(float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc));
+                    }
+                  }
+                }
+              }
+            }
+            """
+    }
+
+    /// Fused `gate + up + activation (+ inline H32)` K-amortized INT8xINT8 -> INT32 M5 NAX for BOTH
+    /// dense (`routed == false`) and expert-sorted routed (`routed == true`, with zero-copy indirect
+    /// `src_rows`) JANGH layers. Uses 8 SGs (256 threads, `BM = 64, BN = 64, BK = 64, PAD = 64`),
+    /// register-fed `16x64x32` `ct_a` (ZERO `Xsh`!), double-buffered `Wg[2] + Wu[2]` (`smem[16384]`,
+    /// 1 barrier/K-step), and direct register epilogue (`G_ep[64 * 64]` aliased on `smem[16384]`).
+    private static func gateUpKernelSource(
+        bits: Int, invScale: Float, outType: String, routed: Bool, rotateH32: Bool
+    ) -> String {
+        let wordsPer32 = bits
+        let wordsPer64 = 2 * bits
+        let tileSetup: String
+        if routed {
+            tileSetup = """
+                const int EXPERTS = meta[3], SEGMENTS = meta[4];
+                if (int(tid.y) >= tile_offsets[SEGMENTS]) return;
+                int seg_lo = 0, seg_hi = SEGMENTS;
+                while (seg_lo < seg_hi) {
+                  const int mid = (seg_lo + seg_hi) / 2;
+                  if (tile_offsets[mid + 1] <= int(tid.y)) seg_lo = mid + 1; else seg_hi = mid;
+                }
+                const int y_row = expert_offsets[seg_lo] + (int(tid.y) - tile_offsets[seg_lo]) * BM;
+                const int row_end = expert_offsets[seg_lo + 1];
+                const int y_col = int(tid.x) * BN;
+                const int tgp_bm = min(BM, row_end - y_row);
+                const int tgp_bn = min(BN, N - y_col);
+                const uint index = indices[y_row];
+                if (index >= uint(EXPERTS)) {
+                  for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 256) {
+                    y[(size_t)(y_row + q / tgp_bn) * (size_t)N + (size_t)(y_col + q % tgp_bn)] = \(outType)(as_type<float>(0x7fc00000u));
+                  }
+                  return;
+                }
+                const size_t w_exp_base = (size_t)index * (size_t)N;
+                """
+        } else {
+            tileSetup = """
+                const int y_row = int(tid.y) * BM;
+                const int y_col = int(tid.x) * BN;
+                const int tgp_bm = min(BM, M - y_row);
+                const int tgp_bn = min(BN, N - y_col);
+                if (tgp_bm <= 0 || tgp_bn <= 0) return;
+                const size_t w_exp_base = 0;
+                """
+        }
+
+        let xRowSetup: String
+        let xsc0Expr: String
+        let xsc1Expr: String
+        if routed {
+            xRowSetup = """
+                const int lr0 = sm + fm;
+                const int lr1 = sm + fm + 8;
+                const bool v0 = lr0 < tgp_bm;
+                const bool v1 = lr1 < tgp_bm;
+                const int sr0 = v0 ? int(src_rows[y_row + lr0]) : 0;
+                const int sr1 = v1 ? int(src_rows[y_row + lr1]) : 0;
+                const device int8_t* x0 = x + (size_t)sr0 * (size_t)K + fn;
+                const device int8_t* x1 = x + (size_t)sr1 * (size_t)K + fn;
+                """
+            xsc0Expr = "xscale[sr0]"
+            xsc1Expr = "xscale[sr1]"
+        } else {
+            xRowSetup = """
+                const int lr0 = sm + fm;
+                const int lr1 = sm + fm + 8;
+                const bool v0 = lr0 < tgp_bm;
+                const bool v1 = lr1 < tgp_bm;
+                const int gr0 = min(y_row + lr0, M - 1);
+                const int gr1 = min(y_row + lr1, M - 1);
+                const device int8_t* x0 = x + (size_t)gr0 * (size_t)K + fn;
+                const device int8_t* x1 = x + (size_t)gr1 * (size_t)K + fn;
+                """
+            xsc0Expr = "xscale[gr0]"
+            xsc1Expr = "xscale[gr1]"
+        }
+
+        let epilogue: String
+        if rotateH32 {
+            epilogue = """
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
+                if (is_up == 0u && sg_rows > 0) {
+                  const float xsc0 = \(xsc0Expr) * \(invScale)f;
+                  const float xsc1 = \(xsc1Expr) * \(invScale)f;
+                  #pragma clang loop unroll(full)
+                  for (int n = 0; n < 4; ++n) {
+                    #pragma clang loop unroll(full)
+                    for (int e = 0; e < 4; ++e) {
+                      const int lc = n * 16 + fn + e;
+                      if (lc < tgp_bn) {
+                        const float wsc = float(sg[w_exp_base + (size_t)(y_col + lc)]);
+                        if (v0) G_ep[lr0 * 64 + lc] = float(ct_c[n * 8 + e]) * (xsc0 * wsc);
+                        if (v1) G_ep[lr1 * 64 + lc] = float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc);
+                      }
+                    }
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_up == 1u && sg_rows > 0) {
+                  const float lim_val = lim[0];
+                  const float xsc0 = \(xsc0Expr) * \(invScale)f;
+                  const float xsc1 = \(xsc1Expr) * \(invScale)f;
+                  #pragma clang loop unroll(full)
+                  for (int n = 0; n < 4; ++n) {
+                    #pragma clang loop unroll(full)
+                    for (int e = 0; e < 4; ++e) {
+                      const int lc = n * 16 + fn + e;
+                      if (lc < tgp_bn) {
+                        const float wsc = float(su[w_exp_base + (size_t)(y_col + lc)]);
+                        if (v0) G_ep[lr0 * 64 + lc] = jh_act_i8(G_ep[lr0 * 64 + lc], float(ct_c[n * 8 + e]) * (xsc0 * wsc), lim_val);
+                        if (v1) G_ep[lr1 * 64 + lc] = jh_act_i8(G_ep[lr1 * 64 + lc], float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc), lim_val);
+                      }
+                    }
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                  const uint col_half = sgi & 1u;
+                  const int lc_h = int(col_half * 32u + lane);
+                  const int gcol = y_col + lc_h;
+                  if (gcol < N) {
+                    for (int r = int(sgi >> 1u); r < tgp_bm; r += 4) {
+                      float v = (lc_h < tgp_bn) ? G_ep[r * 64 + lc_h] : 0.0f;
+                      #pragma clang loop unroll(full)
+                      for (ushort stage = 1; stage < 32; stage <<= 1) {
+                        float other = simd_shuffle_xor(v, stage);
+                        v = (lane & stage) ? (other - v) : (v + other);
+                      }
+                      if (lc_h < tgp_bn) {
+                        y[(size_t)(y_row + r) * (size_t)N + (size_t)gcol] = \(outType)(clamp(v * 0.17677669529663687f, -65504.0f, 65504.0f));
+                      }
+                    }
+                  }
+                }
+                """
+        } else {
+            epilogue = """
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
+                if (is_up == 0u && sg_rows > 0) {
+                  const float xsc0 = \(xsc0Expr) * \(invScale)f;
+                  const float xsc1 = \(xsc1Expr) * \(invScale)f;
+                  #pragma clang loop unroll(full)
+                  for (int n = 0; n < 4; ++n) {
+                    #pragma clang loop unroll(full)
+                    for (int e = 0; e < 4; ++e) {
+                      const int lc = n * 16 + fn + e;
+                      if (lc < tgp_bn) {
+                        const float wsc = float(sg[w_exp_base + (size_t)(y_col + lc)]);
+                        if (v0) G_ep[lr0 * 64 + lc] = float(ct_c[n * 8 + e]) * (xsc0 * wsc);
+                        if (v1) G_ep[lr1 * 64 + lc] = float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc);
+                      }
+                    }
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_up == 1u && sg_rows > 0) {
+                  const float lim_val = lim[0];
+                  const float xsc0 = \(xsc0Expr) * \(invScale)f;
+                  const float xsc1 = \(xsc1Expr) * \(invScale)f;
+                  #pragma clang loop unroll(full)
+                  for (int n = 0; n < 4; ++n) {
+                    #pragma clang loop unroll(full)
+                    for (int e = 0; e < 4; ++e) {
+                      const int lc = n * 16 + fn + e;
+                      if (lc < tgp_bn) {
+                        const int gc = y_col + lc;
+                        const float wsc = float(su[w_exp_base + (size_t)gc]);
+                        if (v0) {
+                          y[(size_t)(y_row + lr0) * (size_t)N + (size_t)gc] = \(outType)(jh_act_i8(G_ep[lr0 * 64 + lc], float(ct_c[n * 8 + e]) * (xsc0 * wsc), lim_val));
+                        }
+                        if (v1) {
+                          y[(size_t)(y_row + lr1) * (size_t)N + (size_t)gc] = \(outType)(jh_act_i8(G_ep[lr1 * 64 + lc], float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc), lim_val));
+                        }
+                      }
+                    }
+                  }
+                }
+                """
+        }
+
+        return """
+            constexpr int BM = 64, BN = 64, BK = 64, PAD = 64;
+            const int M = meta[0], N = meta[1], K = meta[2];
+            const uint3 tid = threadgroup_position_in_grid;
+            const uint sgi = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint ltid = sgi * 32u + lane;
+
+            \(tileSetup)
+
+            threadgroup uchar smem[16384];
+            threadgroup int8_t* Wg0 = reinterpret_cast<threadgroup int8_t*>(smem);
+            threadgroup int8_t* Wg1 = Wg0 + BN * PAD;
+            threadgroup int8_t* Wu0 = Wg1 + BN * PAD;
+            threadgroup int8_t* Wu1 = Wu0 + BN * PAD;
+
+            // 256 threads: ltid 0..127 load Wg (64 rows x 2 halves), ltid 128..255 load Wu (64 rows x 2 halves).
+            const uint is_up = sgi >> 2u;
+            const uint load_sub = ltid & 127u;
+            const uint bi = load_sub >> 1u;
+            const uint hf = load_sub & 1u;
+            const bool w_ok = int(bi) < tgp_bn;
+            const int row_words = (K / 32) * \(bits);
+            const device uint32_t* rw = w_ok
+                ? ((is_up == 0u ? wg : wu) + (w_exp_base + (size_t)(y_col + int(bi))) * (size_t)row_words + hf * \(wordsPer32)u)
+                : wg;
+
+            // Prologue: decode k0 = 0 into buf 0
+            {
+              threadgroup int8_t* dst0 = (is_up == 0u ? Wg0 : Wu0) + bi * PAD + hf * 32u;
+              if (w_ok) {
+                jh_dec32_i8(rw, dst0);
+              } else {
+                threadgroup ulong* w8 = reinterpret_cast<threadgroup ulong*>(dst0);
+                w8[0] = 0ul; w8[1] = 0ul; w8[2] = 0ul; w8[3] = 0ul;
+              }
+            }
+            rw += \(wordsPer64)u;
+
+            // SGs 0..3 compute gate (`sm = (sgi & 3) * 16`), SGs 4..7 compute up (`sm = (sgi & 3) * 16`).
+            const int sm = int(sgi & 3u) * 16;
+            const int sg_rows = min(16, tgp_bm - sm);
+            const ushort qid = lane >> 2u;
+            const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+            const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+            \(xRowSetup)
+
+            uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+            if (sg_rows > 0) {
+              a_lo0 = *reinterpret_cast<const device uint*>(x0);
+              a_hi0 = *reinterpret_cast<const device uint*>(x0 + 16);
+              a_lo1 = *reinterpret_cast<const device uint*>(x1);
+              a_hi1 = *reinterpret_cast<const device uint*>(x1 + 16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr auto desc = matmul2d_descriptor(
+                16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroup> gemm_op;
+            using b_extents = extents<int, 32, 64>;
+            using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+            auto ct_a = gemm_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+            auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 32; ++i) ct_c[i] = 0;
+
+            int buf = 0;
+            for (int k0 = 0; k0 < K; k0 += BK) {
+              const int next_k = k0 + BK;
+              const int nbuf = buf ^ 1;
+              if (next_k < K) {
+                threadgroup int8_t* dstN = (nbuf == 0 ? (is_up == 0u ? Wg0 : Wu0) : (is_up == 0u ? Wg1 : Wu1)) + bi * PAD + hf * 32u;
+                if (w_ok) {
+                  jh_dec32_i8(rw, dstN);
+                } else {
+                  threadgroup ulong* w8 = reinterpret_cast<threadgroup ulong*>(dstN);
+                  w8[0] = 0ul; w8[1] = 0ul; w8[2] = 0ul; w8[3] = 0ul;
+                }
+                rw += \(wordsPer64)u;
+              }
+              if (sg_rows > 0) {
+                threadgroup int8_t* ws = (buf == 0 ? (is_up == 0u ? Wg0 : Wu0) : (is_up == 0u ? Wg1 : Wu1));
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 2; ++s) {
+                  const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+                  const uint n_lo0 = *reinterpret_cast<const device uint*>(x0 + kn);
+                  const uint n_hi0 = *reinterpret_cast<const device uint*>(x0 + kn + 16);
+                  const uint n_lo1 = *reinterpret_cast<const device uint*>(x1 + kn);
+                  const uint n_hi1 = *reinterpret_cast<const device uint*>(x1 + kn + 16);
+                  const char4 c_lo0 = as_type<char4>(a_lo0);
+                  const char4 c_hi0 = as_type<char4>(a_hi0);
+                  const char4 c_lo1 = as_type<char4>(a_lo1);
+                  const char4 c_hi1 = as_type<char4>(a_hi1);
+                  #pragma clang loop unroll(full)
+                  for (short c = 0; c < 4; ++c) {
+                    ct_a[0 + c] = c_lo0[c];
+                    ct_a[4 + c] = c_lo1[c];
+                    ct_a[8 + c] = c_hi0[c];
+                    ct_a[12 + c] = c_hi1[c];
+                  }
+                  b_tensor tB(ws + 32 * s, b_extents(), array<int, 2>{1, PAD});
+                  gemm_op.run(ct_a, tB, ct_c);
+                  a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
+                }
+              }
+              if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+              buf = nbuf;
+            }
+
+            \(epilogue)
+            """
+    }
+
+    private static func denseKernel(
+        bits: Int, alpha: Float, beta: Float, outDType: DType
+    ) -> MLXFast.MLXFastKernel {
+        let outType = JANGTKernels.metalType(outDType)
+        let (mags, invScale) = quantizedMagnitudes(bits: bits, alpha: alpha, beta: beta)
+        let magKey = mags.map(String.init).joined(separator: "_")
+        let name = "vmlx_jh_dense_i8_v2_b\(bits)_\(magKey)_\(outType)"
+        lock.lock()
+        if let cached = kernels[name] { lock.unlock(); return cached }
+        lock.unlock()
+        let header = mppHeader + decodeHelperSource(bits: bits, mags: mags) + "\n"
+        // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: ["x", "xscale", "wg", "sg", "meta"],
+            outputNames: ["y"],
+            source: denseKernelSource(bits: bits, invScale: invScale, outType: outType),
+            header: header,
+            ensureRowContiguous: false)
+        lock.lock()
+        kernels[name] = built
+        lock.unlock()
+        return built
+    }
+
+    private static func gateUpKernel(
+        bits: Int, alpha: Float, beta: Float, outDType: DType,
+        routed: Bool, rotateH32: Bool, activation: JANGTActivation
+    ) -> MLXFast.MLXFastKernel {
+        let outType = JANGTKernels.metalType(outDType)
+        let (mags, invScale) = quantizedMagnitudes(bits: bits, alpha: alpha, beta: beta)
+        let magKey = mags.map(String.init).joined(separator: "_")
+        let name = "vmlx_jh_gu_i8_v2_b\(bits)_\(magKey)_\(outType)_rt\(routed ? 1 : 0)_h\(rotateH32 ? 1 : 0)\(activation.nameTag)"
+        lock.lock()
+        if let cached = kernels[name] { lock.unlock(); return cached }
+        lock.unlock()
+        let header = mppHeader + decodeHelperSource(bits: bits, mags: mags) + "\n" + activationMetalHelper(activation) + "\n"
+        let inputs = routed
+            ? ["x", "xscale", "wg", "sg", "wu", "su", "indices", "meta", "lim", "expert_offsets", "tile_offsets", "src_rows"]
+            : ["x", "xscale", "wg", "sg", "wu", "su", "meta", "lim"]
+        // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: inputs,
+            outputNames: ["y"],
+            source: gateUpKernelSource(
+                bits: bits, invScale: invScale, outType: outType, routed: routed, rotateH32: rotateH32),
+            header: header,
+            ensureRowContiguous: false)
+        lock.lock()
+        kernels[name] = built
+        lock.unlock()
+        return built
+    }
+
+    /// Dense single-projection K-amortized INT8 NAX JANGH (`M >= 32`): fuses H32 rotation + INT8
+    /// quantization when `rotateInputH32 == true` (1 launch, 0 BF16 intermediate).
+    /// KL-gated: only admits H32-rotated inputs (`rotateInputH32 || inputPreRotatedH32`) so activations
+    /// have flat Gaussian dynamic range (`KL < 0.003`).
+    static func projectDense(
+        _ x: MLXArray, packed: MLXArray, scales: MLXArray,
+        bits: Int, alpha: Float, beta: Float,
+        rotateInputH32: Bool, inputPreRotatedH32: Bool,
+        outputDType: DType
+    ) -> MLXArray? {
+        guard enabled, [2, 3, 4].contains(bits),
+            rotateInputH32 || inputPreRotatedH32,
+            x.ndim == 2, x.dim(0) >= 32, x.dim(1) % 64 == 0,
+            packed.ndim == 3, packed.dim(0) == 1, scales.dtype == .float16,
+            [.bfloat16, .float16].contains(outputDType)
+        else { return nil }
+        let m = x.dim(0), kin = x.dim(1), n = packed.dim(1)
+        guard packed.shape == [1, n, (kin / 32) * bits], scales.shape == [1, n] else { return nil }
+        let quant = rotateInputH32 ? fusedH32QuantizeInt8(x) : quantizeRowsInt8(x)
+        guard let (xq, xscale) = quant else { return nil }
+        let meta = MLXArray([Int32(m), Int32(n), Int32(kin)])
+        let k = denseKernel(bits: bits, alpha: alpha, beta: beta, outDType: outputDType)
+        return k(
+            [xq, xscale, packed, scales, meta],
+            grid: (((n + 63) / 64) * 128, (m + 63) / 64, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [outputDType])[0]
+    }
+
+    /// Dense fused `gate + up + act (+ inline H32)` K-amortized INT8 NAX JANGH (`M >= 32`).
+    static func projectDenseGateUp(
+        _ x: MLXArray,
+        gatePacked: MLXArray, gateScales: MLXArray,
+        upPacked: MLXArray, upScales: MLXArray,
+        bits: Int, alpha: Float, beta: Float,
+        rotateInputH32: Bool, rotateOutputH32: Bool,
+        limit: Float = 0, activation: JANGTActivation = .silu,
+        outputDType: DType
+    ) -> MLXArray? {
+        guard enabled, [2, 3, 4].contains(bits),
+            rotateInputH32,
+            x.ndim == 2, x.dim(0) >= 32, x.dim(1) % 64 == 0,
+            gatePacked.ndim == 3, gatePacked.dim(0) == 1, upPacked.shape == gatePacked.shape,
+            gateScales.dtype == .float16, upScales.dtype == .float16,
+            (!rotateOutputH32 || gatePacked.dim(1) % 32 == 0),
+            [.bfloat16, .float16].contains(outputDType),
+            let (xq, xscale) = fusedH32QuantizeInt8(x)
+        else { return nil }
+        let m = x.dim(0), kin = x.dim(1), n = gatePacked.dim(1)
+        guard gatePacked.shape == [1, n, (kin / 32) * bits], gateScales.shape == [1, n] else { return nil }
+        let meta = MLXArray([Int32(m), Int32(n), Int32(kin)])
+        let k = gateUpKernel(
+            bits: bits, alpha: alpha, beta: beta, outDType: outputDType,
+            routed: false, rotateH32: rotateOutputH32, activation: activation)
+        return k(
+            [xq, xscale, gatePacked, gateScales, upPacked, upScales, meta, MLXArray([limit])],
+            grid: (((n + 63) / 64) * 256, (m + 63) / 64, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [outputDType])[0]
+    }
+
+    /// Expert-sorted routed fused `gate + up + act (+ inline H32)` K-amortized INT8 NAX JANGH
+    /// with zero-copy indirect `sourceRows` (eliminates `[M, K]` gather copy + separate H32 launch!).
+    static func projectRoutedGateUp(
+        _ x: MLXArray, sourceRows: MLXArray,
+        gatePacked: MLXArray, gateScales: MLXArray,
+        upPacked: MLXArray, upScales: MLXArray,
+        bits: Int, alpha: Float, beta: Float,
+        sortedIDs: MLXArray, plan: JANGTPrefillKernel.ExpertTilePlan,
+        rotateInputH32: Bool, rotateOutputH32: Bool,
+        limit: Float = 0, activation: JANGTActivation = .silu,
+        outputDType: DType
+    ) -> MLXArray? {
+        guard enabled, [2, 3, 4].contains(bits), plan.tileRows == 64,
+            rotateInputH32,
+            x.ndim == 2, x.dim(1) % 64 == 0,
+            gatePacked.ndim == 3, upPacked.shape == gatePacked.shape,
+            gateScales.dtype == .float16, upScales.dtype == .float16,
+            (!rotateOutputH32 || gatePacked.dim(1) % 32 == 0),
+            [.bfloat16, .float16].contains(outputDType),
+            let (xq, xscale) = fusedH32QuantizeInt8(x)
+        else { return nil }
+        let m = sortedIDs.size, kin = x.dim(1), n = gatePacked.dim(1), experts = gatePacked.dim(0)
+        guard gatePacked.shape == [experts, n, (kin / 32) * bits], gateScales.shape == [experts, n] else { return nil }
+        let meta = MLXArray([Int32(m), Int32(n), Int32(kin), Int32(experts), Int32(plan.segments)])
+        let idx = sortedIDs.size < 8
+            ? concatenated([sortedIDs, broadcast(sortedIDs[(sortedIDs.size - 1)...], to: [8 - sortedIDs.size])])
+            : sortedIDs
+        let k = gateUpKernel(
+            bits: bits, alpha: alpha, beta: beta, outDType: outputDType,
+            routed: true, rotateH32: rotateOutputH32, activation: activation)
+        return k(
+            [
+                xq, xscale, gatePacked, gateScales, upPacked, upScales,
+                contiguous(idx.asType(.uint32)), meta, MLXArray([limit]),
+                plan.starts, plan.tiles, contiguous(sourceRows.asType(.uint32)),
+            ],
+            grid: (((n + 63) / 64) * 256, (m + 63) / 64 + plan.segments, 1),
+            threadGroup: (256, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [outputDType])[0]
     }

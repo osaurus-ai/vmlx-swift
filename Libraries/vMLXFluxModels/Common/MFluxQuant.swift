@@ -276,8 +276,9 @@ final class MFluxLinear {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y: MLXArray
         if let scales {
-            y = quantizedMM(x, weight, scales: scales, biases: biases,
-                            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+            y = QuantizedLinear.acceleratedAffineMatmul(
+                x, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
         } else if let weightScale {
             let decoded = mfluxFromFP8(weight, dtype: .float32) * weightScale.asType(.float32)[0..., .newAxis]
             y = matmul(x.asType(.float32), decoded.T)

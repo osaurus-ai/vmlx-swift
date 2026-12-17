@@ -921,6 +921,7 @@ let package = Package(
                 "DeepseekV4ChatTemplateFallbackFocusedTests.swift",
                 "MuseGlimmerNormFoldOwnershipTests.swift",
                 "DeepseekV4Step37RuntimeContractsTests.swift",
+                "NAXInt8Metal3RolloutTests.swift",
                 "DSMLInlineJSONToolFallbackFocusedTests.swift",
                 "MuseGlimmerCapabilityLoadTests.swift",
                 "ModelConstructionModalitiesTests.swift",

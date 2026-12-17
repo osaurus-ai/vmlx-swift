@@ -26,6 +26,10 @@ public final class JANGHRelu2RoutedExpertLayer: Module, WeightedRoutedExpertLaye
     private let fc2Prefill: JANGHPrefillKernel
     private let fc1Rotation: JANGHFormatContract.Rotation
     private let fc2Rotation: JANGHFormatContract.Rotation
+    private let fc1Bits: Int
+    private let fc2Bits: Int
+    private let fc1Codebook: JANGHFormatContract.Codebook?
+    private let fc2Codebook: JANGHFormatContract.Codebook?
     private let rowRotation = JANGHRowRotation()
     /// Bitwise twins of fc1Decode / fc2Decode (JANGHRoutedFastDecode), used only once admitted.
     private let fc1Fast: JANGHRoutedFastQMV?
@@ -55,6 +59,10 @@ public final class JANGHRelu2RoutedExpertLayer: Module, WeightedRoutedExpertLaye
         self.fc2 = fc2
         fc1Rotation = fc1Projection.rotation
         fc2Rotation = fc2Projection.rotation
+        fc1Bits = fc1Projection.bits
+        fc2Bits = fc2Projection.bits
+        fc1Codebook = banks.contract.codebooks[fc1Projection.bits]
+        fc2Codebook = banks.contract.codebooks[fc2Projection.bits]
         // The float-register H32 variant measured slower here (Bolt greedy
         // 50.8 vs 56.5 tok/s, same clock), so the activation-dtype rotation stays.
         fc1Decode = try JANGHProjectionKernel(contract: banks.contract, module: parentModule + ".fc1")
@@ -155,18 +163,57 @@ public final class JANGHRelu2RoutedExpertLayer: Module, WeightedRoutedExpertLaye
         }
         let order = argSort(indices.flattened())
         let inverse = argSort(order)
-        let sortedIDs = take(indices.flattened(), order)
+        let sortedIDs = take(indices.flattened(), order).asType(.uint32)
         let prepared = fc1Rotation == .hadamard32 ? try rowRotation(input) : input
         let sortedInput = take(prepared, order.floorDivide(routes), axis: 0)
-        var hidden = try fc1Prefill.projectSorted(
-            sortedInput, packed: fc1.packed, scales: fc1.scales, indices: sortedIDs,
-            backend: backend)
+        let resolvedBackend = JANGHPrefillKernel.resolvedBackend(
+            dtype: sortedInput.dtype, requested: backend ?? JANGHPrefillKernel.nativeBackend)
+        let plan: JANGTPrefillKernel.ExpertTilePlan? =
+            (JANGTPrefillKernel.expertTilesEnabled && fc1.packed.dim(0) > 1)
+            ? JANGTPrefillKernel.expertTilePlan(
+                sortedIndices: sortedIDs, experts: fc1.packed.dim(0),
+                tileRows: resolvedBackend == .nax ? 64 : 16)
+            : nil
+        var hidden: MLXArray
+        if backend == nil,
+            JANGHPrefillInt8Kernel.enabled,
+            resolvedBackend == .nax,
+            fc1Rotation == .hadamard32,
+            let plan,
+            let book = fc1Codebook,
+            let int8Hidden = JANGHPrefillInt8Kernel.projectDown(
+                sortedInput, packed: fc1.packed, scales: fc1.scales,
+                bits: fc1Bits, alpha: Float(book.alpha), beta: Float(book.beta),
+                sortedIDs: sortedIDs, plan: plan, outputDType: sortedInput.dtype)
+        {
+            hidden = int8Hidden
+        } else {
+            hidden = try fc1Prefill.projectSorted(
+                sortedInput, packed: fc1.packed, scales: fc1.scales, indices: sortedIDs,
+                backend: backend, plan: plan)
+        }
         hidden = relu2F32(hidden).asType(input.dtype)
         if fc2Rotation == .hadamard32 {
             hidden = try rowRotation(hidden)
         }
-        let sortedOutput = try fc2Prefill.projectSorted(
-            hidden, packed: fc2.packed, scales: fc2.scales, indices: sortedIDs, backend: backend)
+        let sortedOutput: MLXArray
+        if backend == nil,
+            JANGHPrefillInt8Kernel.enabled,
+            resolvedBackend == .nax,
+            fc2Rotation == .hadamard32,
+            let plan,
+            let book = fc2Codebook,
+            let int8Out = JANGHPrefillInt8Kernel.projectDown(
+                hidden, packed: fc2.packed, scales: fc2.scales,
+                bits: fc2Bits, alpha: Float(book.alpha), beta: Float(book.beta),
+                sortedIDs: sortedIDs, plan: plan, outputDType: hidden.dtype)
+        {
+            sortedOutput = int8Out
+        } else {
+            sortedOutput = try fc2Prefill.projectSorted(
+                hidden, packed: fc2.packed, scales: fc2.scales, indices: sortedIDs,
+                backend: backend, plan: plan)
+        }
         let restored = take(sortedOutput, inverse, axis: 0)
             .reshaped(input.dim(0), routes, inputDimensions)
         // Router-weighted sum in F32 (mlx-lm `(y * scores[..., None]).sum(-2)`
