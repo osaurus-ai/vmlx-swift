@@ -242,7 +242,7 @@ public struct DSparkSampling {
     /// Fast GPU position-keyed pick: when filtered (`top_p < 1`, `top_k > 0`, or `min_p > 0`),
     /// invokes `FastGPUSampler.sample` directly with the exact same Philox-4x32-10 Gumbel
     /// `(seed, firstPosition + row, token)` as `noise(first:count:vocab:)`, eliminating full-vocab `argSort`.
-    func pick(_ logits: MLXArray, firstPosition: Int, noise: MLXArray?) -> MLXArray {
+    public func pick(_ logits: MLXArray, firstPosition: Int, noise: MLXArray?) -> MLXArray {
         if let filters,
             let fast = FastGPUSampler.sample(
                 logits: logits,
@@ -250,6 +250,15 @@ public struct DSparkSampling {
                 topP: filters.topPValue,
                 topK: filters.topK ?? 0,
                 minP: filters.minPValue,
+                seedWords: seedWords,
+                basePosition: UInt64(max(0, firstPosition)))
+        {
+            return fast
+        }
+        if filters == nil, noise == nil,
+            let fast = FastGPUSampler.sampleUnfilteredGumbel(
+                logits: logits,
+                temperature: temperature,
                 seedWords: seedWords,
                 basePosition: UInt64(max(0, firstPosition)))
         {
@@ -670,8 +679,8 @@ public struct DSparkDecoder {
             drafts = matched
             usedSampledLookup = sampling != nil
         } else if let sampling, let vocab = session.vocabularySize {
-            let gpuFastFiltered = sampling.filters != nil && FastGPUSampler.isEnabled && Device.defaultDevice() == .gpu
-            if gpuFastFiltered,
+            let gpuFastInline = FastGPUSampler.isEnabled && Device.defaultDevice() == .gpu
+            if gpuFastInline,
                 let inlineDrafts = session.draft(
                     seed: seed, cache: cache, count: w,
                     philoxSeed: sampling.seed,
@@ -681,10 +690,10 @@ public struct DSparkDecoder {
                 noise = nil
                 drafts = inlineDrafts
             } else {
-                let noiseCount = gpuFastFiltered ? Swift.max(w, 1) : (span + 1)
+                let noiseCount = gpuFastInline ? Swift.max(w, 1) : (span + 1)
                 let rows = sampling.noise(first: position + 1, count: noiseCount, vocab: vocab)
-                noise = gpuFastFiltered ? nil : rows
-                let draftNoise = gpuFastFiltered ? rows : rows[..<span]
+                noise = gpuFastInline ? nil : rows
+                let draftNoise = gpuFastInline ? rows : rows[..<span]
                 drafts = session.draft(
                     seed: seed, cache: cache, count: w, noise: draftNoise,
                     inverseTemperature: 1 / sampling.temperature)

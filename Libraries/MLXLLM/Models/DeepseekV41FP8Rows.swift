@@ -58,21 +58,216 @@ enum DeepseekV41FP8Rows {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var admitted: [String: Bool] = [:]
 
-    /// `linear(x)`, through the multi-row kernel when `linear` is a bias-free mxfp8 `QuantizedLinear` and `x` holds
-    /// an admitted number of rows (on non-NAX Metal 3 GPUs where MLX lacks `fp_qmm_t_nax`).
-    static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray {
-        guard requested, !preferNativeNAX, let q = linear as? QuantizedLinear, q.mode == .mxfp8, q.bias == nil,
-            let y = rows(x, weight: q.weight, scales: q.scales)
-        else { return linear(x) }
-        return y
+    /// Fast 0-barrier single-tile MXFP8 wide-QMV (`ROWS = 2...8`, `chunk = 32`, `k_lanes = 16`,
+    /// `NSG = 2`, `float4` dot) matching MLX's `fp_qmv_wide` algorithm without its `tile_cap = 5`
+    /// weight double-read at `M = 6...8` and without `qmv_nax`'s short-K/tall-N blowup on `wq_b`
+    /// (`1280 x 32768`: `8.90 ms -> ~3.9 ms` at `R = 6`). Opt-out: `VMLX_FP8_WIDE_QMV=0`; force all
+    /// shapes: `VMLX_FP8_WIDE_QMV=all`.
+    static var wideQMVMode: String {
+        (RuntimeEnvironment.value("VMLX_FP8_WIDE_QMV") ?? "auto").lowercased()
     }
 
-    /// Grouped mxfp8 projection (`[G, M, K]` × `[G, N, K/4]`), using the multi-row kernel only on
-    /// non-NAX GPUs (M5+ NAX uses MLX's native `fp_qmm_t_nax`).
+    private static let wideQMVLock = NSLock()
+    nonisolated(unsafe) private static var wideQMVChecked: Bool?
+
+    /// `linear(x)`, routing through `wideQMV` when it beats MLX's native kernel (`wq_b` at M=5...8 on M5 NAX,
+    /// or M=2...8 on non-NAX Metal 3 GPUs), falling back to legacy `rows` when explicitly forced, or `linear(x)`.
+    static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray {
+        guard requested, let q = linear as? QuantizedLinear, q.mode == .mxfp8, q.bias == nil else {
+            return linear(x)
+        }
+        if let y = wideQMV(x, weight: q.weight, scales: q.scales, batched: false) {
+            return y
+        }
+        if !preferNativeNAX, let y = rows(x, weight: q.weight, scales: q.scales) {
+            return y
+        }
+        return linear(x)
+    }
+
+    /// Grouped mxfp8 projection (`[G, M, K]` × `[G, N, K/4]`): uses single-tile `wideQMV` for `M = 6...8`
+    /// on M5 NAX (eliminating MLX `fp_qmv_wide`'s `tile_cap = 5` 2-pass double weight read on `wo_a`)
+    /// and for `M = 2...8` on non-NAX Metal 3 GPUs.
     static func applyGrouped(_ x: MLXArray, weight: MLXArray, scales: MLXArray) -> MLXArray? {
-        guard requested, !preferNativeNAX else { return nil }
+        guard requested else { return nil }
+        if let y = wideQMV(x, weight: weight, scales: scales, batched: true) {
+            return y
+        }
+        guard !preferNativeNAX else { return nil }
         return rows(x, weight: weight, scales: scales)
     }
+
+    /// Shape eligibility for single-tile 0-barrier `wideQMV`.
+    static func shouldUseWideQMV(rows m: Int, k: Int, n: Int, batched: Bool) -> Bool {
+        let mode = wideQMVMode
+        if ["0", "false", "off", "no"].contains(mode) { return false }
+        guard (2 ... 8).contains(m), k >= 256, k % 32 == 0, n >= 4 else { return false }
+        if mode == "all" { return true }
+        if !preferNativeNAX {
+            // Non-NAX Metal 3 (M1-M4): 0-barrier float4 wideQMV beats TG-staged scalar QMV across M=2..8.
+            return true
+        }
+        // M5+ NAX: MLX's `fp_qmv_wide` has `tile_cap = 5` (splitting M=6..8 into 2 weight reads!) and
+        // `use_qmv_mma` turns on at M=6 where tall/short-K `wq_b` (K=1280, N=32768) regresses 2.3x.
+        if batched {
+            return m >= 6
+        }
+        if k <= 2048 && n >= 16384 && m >= 5 {
+            return true
+        }
+        return false
+    }
+
+    /// Direct 0-barrier `fp_qmv_wide`-style kernel supporting `M = 2...8` in a single weight pass.
+    static func wideQMV(_ x: MLXArray, weight: MLXArray, scales: MLXArray, batched: Bool) -> MLXArray? {
+        guard requested, x.ndim >= 2, Device.defaultDevice().deviceType == .gpu else { return nil }
+        let m = x.dim(-2)
+        let k = x.dim(-1)
+        let n = weight.dim(-2)
+        guard shouldUseWideQMV(rows: m, k: k, n: n, batched: batched) else { return nil }
+        let lead = Array(x.shape.dropLast(2))
+        let x3: MLXArray
+        if batched {
+            guard x.ndim == 3, weight.ndim == 3, scales.ndim == 3,
+                x.dim(0) == weight.dim(0), scales.dim(0) == weight.dim(0)
+            else { return nil }
+            x3 = x
+        } else {
+            guard weight.ndim == 2, scales.ndim == 2, lead.reduce(1, *) == 1 else { return nil }
+            x3 = x.reshaped(1, m, k)
+        }
+        guard [DType.bfloat16, .float16, .float32].contains(x3.dtype),
+            weight.dtype == .uint32, scales.dtype == .uint8,
+            weight.dim(-1) * 4 == k, scales.dim(-1) * 32 == k, scales.dim(-2) == n
+        else { return nil }
+        guard wideQMVSelfCheckPassed() else { return nil }
+        let b = x3.dim(0)
+        let kLanes = ((k / 32) % 16 == 0) ? 16 : 8
+        let rowsPerTG = (32 / kLanes) * 2
+        let tgY = (n + rowsPerTG - 1) / rowsPerTG
+        let y = wideQMVKernel(
+            [x3, weight, scales],
+            template: [
+                ("T", x3.dtype), ("K", k), ("N", n), ("ROWS", m),
+                ("K_LANES", kLanes), ("WBATCH", batched),
+            ],
+            grid: (32, tgY * 2, b),
+            threadGroup: (32, 2, 1),
+            outputShapes: [[b, m, n]],
+            outputDTypes: [x3.dtype])[0]
+        return batched ? y : y.reshaped(lead + [m, n])
+    }
+
+    private static func wideQMVSelfCheckPassed() -> Bool {
+        wideQMVLock.lock()
+        if let v = wideQMVChecked {
+            wideQMVLock.unlock()
+            return v
+        }
+        wideQMVLock.unlock()
+        if CompiledDecodeTrace.isActive { return false }
+        let ok: Bool
+        do {
+            ok = try withError { error in
+                let x = (MLXRandom.normal([1, 6, 512], key: MLXRandom.key(77)) * 0.5).asType(.bfloat16)
+                let wf = (MLXRandom.normal([64, 512], key: MLXRandom.key(88)) * 0.5).asType(.bfloat16)
+                let (w, s, _) = MLX.quantized(wf, groupSize: 32, bits: 8, mode: .mxfp8)
+                let got = wideQMVKernel(
+                    [x, w, s],
+                    template: [
+                        ("T", DType.bfloat16), ("K", 512), ("N", 64), ("ROWS", 6),
+                        ("K_LANES", 16), ("WBATCH", false),
+                    ],
+                    grid: (32, (64 / 4) * 2, 1),
+                    threadGroup: (32, 2, 1),
+                    outputShapes: [[1, 6, 64]],
+                    outputDTypes: [.bfloat16])[0]
+                let ref = MLX.quantizedMM(x, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+                let diff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                let mag = max(abs(ref.asType(.float32)).max().item(Float.self), 1e-4)
+                try error.check()
+                return diff.isFinite && diff <= max(2e-2 * mag, 2e-2)
+            }
+        } catch {
+            ok = false
+        }
+        wideQMVLock.lock()
+        wideQMVChecked = ok
+        wideQMVLock.unlock()
+        return ok
+    }
+
+    // METAL-ONLY: case 2. Guarded by Device.defaultDevice().deviceType == .gpu above.
+    // Exact MLX `fp_qmv_wide` loop structure (v outer -> contiguous 64B xv4[0..7] burst per row)
+    // storing the 32 decoded E4M3 weights in `half4 w4[8]` (100% exact in FP16, ONLY 16 32-bit
+    // regs vs float4[8]'s 32 regs!), eliminating register spills through ROWS = 8 and using
+    // K_LANES = 8 when (K/32) is not divisible by 16 (e.g. wq_b K=1280 -> 40 groups -> 0% idle).
+    private static let wideQMVKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_fp8_wide_qmv_v4",
+        inputNames: ["x", "w", "scales"],
+        outputNames: ["y"],
+        source: """
+            constexpr int NSG = 2;
+            constexpr int ROWS_PER_SG = 32 / K_LANES;
+            const uint3 tgid = threadgroup_position_in_grid;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const uint k_lane = simd_lid % uint(K_LANES);
+            const uint sg_row = simd_lid / uint(K_LANES);
+            const uint b = tgid.z;
+            const int out_row = int(tgid.y) * (ROWS_PER_SG * NSG)
+                              + int(simd_gid) * ROWS_PER_SG + int(sg_row);
+            if (out_row >= N) return;
+
+            const device uint8_t* wrow = (const device uint8_t*)w
+                + (WBATCH ? (size_t)b * N * K : 0) + (size_t)out_row * K;
+            const device uint8_t* srow = scales
+                + (WBATCH ? (size_t)b * N * (K / 32) : 0) + (size_t)out_row * (K / 32);
+            const device T* x_base = x + (size_t)b * ROWS * K;
+
+            float result[ROWS];
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < ROWS; v++) result[v] = 0.0f;
+
+            for (int g = int(k_lane); g < K / 32; g += K_LANES) {
+              const int k0 = g * 32;
+              const float s = vmlx_e8m0_value(srow[g]);
+              const device uint8_t* wg = wrow + k0;
+              half4 w4[8];
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 8; i++) {
+                w4[i] = half4(
+                    vmlx_e4m3_half(wg[4 * i]),
+                    vmlx_e4m3_half(wg[4 * i + 1]),
+                    vmlx_e4m3_half(wg[4 * i + 2]),
+                    vmlx_e4m3_half(wg[4 * i + 3]));
+              }
+              #pragma clang loop unroll(full)
+              for (int v = 0; v < ROWS; v++) {
+                const device metal::vec<T, 4>* xv4 =
+                    reinterpret_cast<const device metal::vec<T, 4>*>(x_base + (size_t)v * K + k0);
+                float acc = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 8; j++) {
+                  acc += dot(float4(w4[j]), float4(xv4[j]));
+                }
+                result[v] = fma(s, acc, result[v]);
+              }
+            }
+
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < ROWS; v++) {
+              if constexpr (K_LANES >= 16) result[v] += simd_shuffle_down(result[v], 8);
+              result[v] += simd_shuffle_down(result[v], 4);
+              result[v] += simd_shuffle_down(result[v], 2);
+              result[v] += simd_shuffle_down(result[v], 1);
+              if (k_lane == 0u) {
+                y[((size_t)b * ROWS + v) * N + out_row] = static_cast<T>(result[v]);
+              }
+            }
+            """,
+        header: header,
+        ensureRowContiguous: true)
 
     /// `x` `[..., M, K]` through the mxfp8 weight `[N, K/4]` (scales `[N, K/32]`), or batched weights `[B, N, K/4]`
     /// with `x` `[B, M, K]` (the grouped wo_a): `[..., M, N]`, or nil when the call is not served here.
@@ -166,13 +361,16 @@ enum DeepseekV41FP8Rows {
         header: header)
 
     private static let header = """
-        inline float vmlx_e4m3_value(uint8_t b) {
-          // MLX fp8_e4m3::operator float16_t, then float: exact
+        inline half vmlx_e4m3_half(uint8_t b) {
+          // MLX fp8_e4m3::operator float16_t: 100% exact in FP16
           uint16_t v = b & 127;
           uint16_t sign_bit = ((uint16_t)((b >> 7) & 1)) << 15;
           uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
           half converted = as_type<half>(u);
-          return static_cast<float>(converted * 256.0);
+          return converted * half(256.0h);
+        }
+        inline float vmlx_e4m3_value(uint8_t b) {
+          return static_cast<float>(vmlx_e4m3_half(b));
         }
         inline float vmlx_e8m0_value(uint8_t b) {
           // MLX fp8_e8m0::operator float

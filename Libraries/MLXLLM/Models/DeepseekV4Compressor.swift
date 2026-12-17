@@ -515,6 +515,19 @@ final class DeepseekV4PoolStorage {
         slabRows = snapshot.slabRows
     }
 
+    /// Zero-copy prefix-commit rollback on a contiguous slab: keeps rows `0 ..< targetRows`
+    /// already written by the verify forward without re-running projections or slab slice-updates.
+    func rollbackContiguous(to targetRows: Int, verifying snapshot: Snapshot) -> Bool {
+        guard contiguous, targetRows >= snapshot.slabRows, targetRows <= slabRows,
+              snapshotRowsIntact(snapshot)
+        else { return false }
+        if targetRows < slabRows {
+            noteDrop(toRows: targetRows)
+            slabRows = targetRows
+        }
+        return true
+    }
+
     /// True when the rows live at `snapshot` are still the slab's first rows.
     func snapshotRowsIntact(_ snapshot: Snapshot) -> Bool {
         guard contiguous else { return true }
@@ -1988,6 +2001,81 @@ extension DeepseekV4Cache: SpeculativeCheckpointCache {
         // to the forward that followed the checkpoint, so it is dropped (speed-only, transient).
         engramLookaheadTokens = nil
         engramLookahead = nil
+    }
+
+    /// Zero-copy speculative prefix commit for contiguous non-overlapping V4.1 pools (`cr = 1` or `2`):
+    /// restores only the local sliding window and rolls `compPool` / `idxPool` back to the exact
+    /// post-`keep` row count already written by the verify forward (0 compressor matmuls, 0 quantize
+    /// dispatches, 0 slab slice-updates). Returns `false` if this cache cannot take the zero-copy path.
+    func zeroCopyCommitVerifyPrefix(
+        checkpoint: Any,
+        kvRows: MLXArray,
+        verifyTokens: Int,
+        keep: Int,
+        x: MLXArray?,
+        offset: Int,
+        compressor: DeepseekV4Compressor?,
+        rope: DeepseekV4RoPE,
+        latentSink: ((MLXArray, Int) -> Void)?
+    ) -> Bool {
+        guard let s = checkpoint as? SpeculativeSnapshot,
+              compPool.contiguous, idxPool.contiguous, keep >= 1, keep <= verifyTokens
+        else { return false }
+
+        let drop = verifyTokens - keep
+        func commitLocalWindow() {
+            if drop == 0 && local.offset == offset + verifyTokens {
+                return
+            }
+            if local.rollbackContiguousSharedVerify(drop: drop, expectedOffset: offset + verifyTokens) {
+                return
+            }
+            local.restoreSpeculativeCheckpoint(s.local)
+            _ = updateSharedKV(kvRows)
+        }
+
+        if let comp = compressor {
+            guard !comp.overlap, comp.compressRatio >= 1 else { return false }
+            let bufferedBefore = (s.compBufferKV?.dim(1) ?? 0) + s.compPending.inputs.count
+            let total = bufferedBefore + keep
+            let gKeep = total / comp.compressRatio
+            let rem = total % comp.compressRatio
+            let targetComp = s.compPool.slabRows + gKeep
+            let targetIdx = (latentSink != nil) ? (s.idxPool.slabRows + gKeep) : s.idxPool.slabRows
+            guard compPool.rowCount >= targetComp,
+                  idxPool.rowCount >= targetIdx,
+                  compPool.snapshotRowsIntact(s.compPool),
+                  idxPool.snapshotRowsIntact(s.idxPool)
+            else { return false }
+            // Only zero-copy when leftover incomplete window is empty (cr=1 always; cr=2 even) or
+            // a single deferred trailing token (cr=2 odd -> 0 GPU ops via deferPoolToken).
+            guard rem == 0 || (rem == 1 && x != nil && comp.deferPoolDuringDecode) else { return false }
+
+            commitLocalWindow()
+            guard compPool.rollbackContiguous(to: targetComp, verifying: s.compPool),
+                  idxPool.rollbackContiguous(to: targetIdx, verifying: s.idxPool)
+            else { return false }
+            compBufferKV = nil
+            compBufferGate = nil
+            idxBufferKV = nil
+            idxBufferGate = nil
+            dropPoolPending()
+            if rem == 1, let x {
+                let xLast = x[0..., (keep - 1) ..< keep, 0...]
+                _ = comp(
+                    xLast, rope: rope, v4Cache: self, startPos: offset + keep - 1,
+                    latentSink: latentSink)
+            }
+            engramLookaheadTokens = nil
+            engramLookahead = nil
+            return true
+        }
+
+        // Non-owner layer: no pool state to touch; roll back local sliding window in O(1).
+        commitLocalWindow()
+        engramLookaheadTokens = nil
+        engramLookahead = nil
+        return true
     }
 }
 

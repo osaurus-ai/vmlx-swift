@@ -911,8 +911,23 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
         let head = try DSparkV41Head.load(
             directory: directory, config: cfg,
             embed: { [unowned self] ids in self.model.embedTokens(ids) },
-            // Same fp32-input quantized head as the backbone's logits (reference `F.linear(x.float(), w)`).
-            head: { [unowned self] x in DeepseekV4Math.lmHeadFp32(x, lmHead: self.lmHead) })
+            // Drafting is 100% speculative (verified losslessly by the backbone): run quantized lm_head
+            // in native BF16 on GPU so MLX takes fast qmv_nax / qmv_wide and feeds BF16 logits straight
+            // into `dsparkFullVocabArgmaxStep` (opt-out `VMLX_DSPARK_BF16_LM_HEAD=0`).
+            head: { [unowned self] x in
+                if Device.defaultDevice().deviceType == .gpu,
+                    RuntimeEnvironment.value("VMLX_DSPARK_BF16_LM_HEAD") != "0",
+                    let q = self.lmHead as? QuantizedLinear,
+                    [.bfloat16, .float16].contains(x.dtype)
+                {
+                    var out = MLX.quantizedMM(
+                        x, q.weight, scales: q.scales, biases: q.biases,
+                        transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+                    if let b = q.bias { out = out + b.asType(out.dtype) }
+                    return out
+                }
+                return DeepseekV4Math.lmHeadFp32(x, lmHead: self.lmHead)
+            })
         dsparkHead = head
         model.dsparkTailCapacity = cfg.slidingWindow
         model.dsparkTapLayers = cfg.targetLayerIds.sorted()
@@ -992,14 +1007,33 @@ extension DeepseekV4Model: DSparkSpeculativeModel {
         // The verify forward's history and tail cover its own tokens; keep their first `keep`.
         let history = holder.auxiliaryTokenHistory
         let tail = holder.auxiliaryHiddenTail
-        checkpoint.restore()
-        guard holder.offset == start else {
-            preconditionFailure("dSpark commit: checkpoint offset \(holder.offset) != capture \(start)")
-        }
-        for (i, layer) in model.layers.enumerated() {
-            layer.selfAttn.commitCapturedPrefix(records[i], keep: keep, cache: cache[i])
+        let useZeroCopy = RuntimeEnvironment.value("VMLX_DSV41_ZEROCOPY_COMMIT") != "0"
+        if useZeroCopy {
+            for (i, layer) in model.layers.enumerated() {
+                if let cpState = checkpoint.state(at: i) {
+                    layer.selfAttn.commitCapturedPrefixZeroCopy(
+                        records[i], keep: keep, cache: cache[i], checkpointState: cpState)
+                } else {
+                    checkpoint.restore()
+                    for (j, l2) in model.layers.enumerated() {
+                        l2.selfAttn.commitCapturedPrefix(records[j], keep: keep, cache: cache[j])
+                    }
+                    break
+                }
+            }
+        } else {
+            checkpoint.restore()
+            guard holder.offset == start else {
+                preconditionFailure("dSpark commit: checkpoint offset \(holder.offset) != capture \(start)")
+            }
+            for (i, layer) in model.layers.enumerated() {
+                layer.selfAttn.commitCapturedPrefix(records[i], keep: keep, cache: cache[i])
+            }
         }
         let end = start + keep
+        guard holder.offset == end else {
+            preconditionFailure("dSpark commit: committed offset \(holder.offset) != expected \(end)")
+        }
         if var history, history.endPosition >= end, history.startPosition <= end {
             history.tokens.removeLast(history.endPosition - end)
             history.endPosition = end

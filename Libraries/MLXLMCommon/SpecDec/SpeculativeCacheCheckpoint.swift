@@ -58,6 +58,12 @@ public struct SpeculativeCacheListCheckpoint {
             layer.cache.restoreSpeculativeCheckpoint(layer.state)
         }
     }
+
+    /// Per-layer saved state for zero-copy prefix-commit fast paths (e.g. DeepSeek-V4.1 contiguous pools).
+    public func state(at index: Int) -> Any? {
+        guard index >= 0 && index < layers.count else { return nil }
+        return layers[index].state
+    }
 }
 
 /// A separate wrapper for the same array value (no op, no copy): `x[...]` over the full range is
