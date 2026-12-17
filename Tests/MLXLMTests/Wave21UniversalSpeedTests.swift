@@ -138,4 +138,117 @@ struct Wave21UniversalSpeedTests {
         #expect(ceiling >= (1 << 30))
         _ = SchedulingMemoryFloor.observe()
     }
+
+    @Test("Default INT8 KV (.affine 8-bit g64) persists and restores per-tool-call SSD terminal-wait boundaries")
+    func int8KVPersistsAndRestoresToolCallSSDBoundary() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(21099)
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wave21-int8-toolcall-ssd-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            // 1. Prompt boundary policy keeps default INT8 KV compact on SSD (~2x smaller than FP16).
+            #expect(
+                selectivePromptBoundaryDiskKVMode(
+                    cache: [KVCacheSimple()],
+                    requested: .affine(bits: 8, groupSize: 64),
+                    compressForResidentRAM: false
+                ) == .affine(bits: 8, groupSize: 64)
+            )
+
+            // 2. Qwen3Model conforms to ToolCallTurnBoundaryModel; head_dim=64 matches g64 INT8 KV.
+            let q3JSON = """
+                {
+                  "model_type": "qwen3",
+                  "hidden_size": 128, "num_hidden_layers": 1, "intermediate_size": 256,
+                  "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 64,
+                  "rms_norm_eps": 1e-6, "vocab_size": 64, "rope_theta": 10000.0,
+                  "tie_word_embeddings": true
+                }
+                """.data(using: .utf8)!
+            let cfg = try JSONDecoder().decode(Qwen3Configuration.self, from: q3JSON)
+            let model = Qwen3Model(cfg)
+
+            let coordCfg = CacheCoordinatorConfig(
+                usePagedCache: false,
+                enableDiskCache: true,
+                diskCacheMaxGB: 1.0,
+                diskCacheDir: tmpDir,
+                modelKey: "wave21-qwen3-int8-toolcall",
+                defaultKVMode: .affine(bits: 8, groupSize: 64)
+            )
+            let coordinator = CacheCoordinator(config: coordCfg)
+
+            let promptTokens = [1, 2, 3, 4, 5, 6, 7, 8]
+            let params = GenerateParameters(
+                maxTokens: 4,
+                kvMode: .affine(bits: 8, groupSize: 64),
+                temperature: 0.0
+            )
+            let turn1Input = LMInput(tokens: MLXArray(promptTokens))
+            var iter1 = try TokenIterator(
+                input: turn1Input,
+                model: model,
+                parameters: params,
+                cacheCoordinator: coordinator
+            )
+            var generated: [Int] = []
+            while let tok = iter1.next() {
+                generated.append(tok)
+                if generated.count == 3 {
+                    // Simulate stopping at a dispatched tool call before terminal wait.
+                    iter1.noteEndedOnToolCall()
+                    break
+                }
+            }
+            #expect(generated.count == 3)
+            #expect(iter1.storesToolCallTurnBoundary)
+            iter1.storeCacheAfterGeneration(
+                generatedTokenIds: generated,
+                includeGeneratedBoundary: true
+            )
+            _ = coordinator.diskCache?.waitForPendingWrites()
+
+            // Turn 2 arrives after the tool finishes: prompt + generated tool call + tool result tokens.
+            let toolResultTokens = [20, 21, 22]
+            let turn2Tokens = promptTokens + generated + toolResultTokens
+            let boundarySalt = iter1.cacheSaltPlan.salt(forBoundary: promptTokens.count + generated.count)
+            let fetched = coordinator.fetch(tokens: turn2Tokens, mediaSalt: boundarySalt)
+            guard case .hit(let matched, _, _, _, _, let diskArrays) = fetched else {
+                Issue.record("Expected SSD .hit for post-tool-call INT8 KV boundary, got \(fetched)")
+                return
+            }
+            #expect(
+                matched == promptTokens.count + generated.count,
+                "Expected full post-tool-call SSD hit (\(promptTokens.count + generated.count)), got \(matched)"
+            )
+            let arrays = try #require(diskArrays, "Expected serialized SSD arrays on disk hit")
+            let deserialized = TQDiskSerializer.deserialize(arrays)
+            guard case .qkv(let comp) = deserialized.first else {
+                Issue.record("Expected native .qkv layer on SSD, got \(deserialized)")
+                return
+            }
+            #expect(comp.bits == 8 && comp.groupSize == 64 && comp.mode == .affine)
+            #expect(comp.offset == promptTokens.count + generated.count)
+
+            // End-to-end Turn 2 TokenIterator restores native INT8 QuantizedKVCache from SSD and decodes cleanly.
+            let hitsBefore = coordinator.diskCache?.hits ?? 0
+            var iter2 = try TokenIterator(
+                input: LMInput(tokens: MLXArray(turn2Tokens)),
+                model: model,
+                parameters: params,
+                cacheCoordinator: coordinator
+            )
+            #expect((coordinator.diskCache?.hits ?? 0) > hitsBefore, "Turn 2 TokenIterator must hit SSD cache")
+            let tok2 = iter2.next()
+            #expect(tok2 != nil)
+            let restoredQKV = try #require(
+                iter2.cache.first as? QuantizedKVCache,
+                "Restored SSD tool-call boundary must materialize native INT8 QuantizedKVCache"
+            )
+            #expect(restoredQKV.bits == 8 && restoredQKV.groupSize == 64 && restoredQKV.mode == .affine)
+            #expect(restoredQKV.offset >= turn2Tokens.count)
+        }
+    }
 }

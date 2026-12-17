@@ -124,6 +124,24 @@ func makeDiskStoreCache(
     // path (`kvBits: nil, kvMode: .none`), and on a 64K-token context that copy is
     // tens of GiB. Share the snapshot instead; the caller drops it right after.
     guard kvBits != nil || kvMode != .none else { return snapshot }
+    // When every quantizable layer in `snapshot` is already quantized (e.g. a
+    // post-answer / per-tool-call boundary after INT8/FP8/TQ decode),
+    // `maybeQuantizeKVCache` is a no-op — avoid duplicating the entire cache.
+    let hasUnquantizedSimpleLayer = snapshot.contains { layer in
+        if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
+            return true
+        }
+        if let list = layer as? CacheList {
+            for idx in 0 ..< list.count {
+                let child = list[idx]
+                if child is KVCacheSimple, !(child is NonQuantizableKVCache), !(child is QSAKVCache) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    guard hasUnquantizedSimpleLayer else { return snapshot }
 
     var diskCache = snapshot.map { $0.copy() }
     maybeQuantizeKVCache(
@@ -163,7 +181,16 @@ func selectivePromptBoundaryDiskKVMode(
             return (keyBits >= 4 && valueBits >= 4) ? requested : .none
         }
         return compressForResidentRAM ? requested : .none
-    case .none, .affine:
+    case .affine(let bits, _):
+        if cache.contains(where: { $0 is ZayaCCACache }) {
+            return .none
+        }
+        // Default INT8 KV (bits >= 8) round-trips natively via TQDiskSerializer
+        // (`LayerKind.qkv`) at ~2x smaller SSD/RAM footprint and matches live
+        // INT8 decode quantization, accelerating multi-turn and per-tool-call
+        // terminal-wait SSD store/restore without precision drift.
+        return (bits >= 8 || compressForResidentRAM) ? requested : .none
+    case .none:
         return .none
     }
 }
@@ -1539,13 +1566,19 @@ private func canRestoreQKVLayer(
     if let qkv = layer as? QuantizedKVCache {
         return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
     }
-    if layer is KVCacheSimple { return true }
+    if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
+        return true
+    }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
                 return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
             }
-            if cacheList[i] is KVCacheSimple { return true }
+            if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache),
+                !(cacheList[i] is QSAKVCache)
+            {
+                return true
+            }
         }
     }
     return false
