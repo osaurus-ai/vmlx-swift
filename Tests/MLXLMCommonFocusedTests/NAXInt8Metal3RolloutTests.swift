@@ -433,7 +433,10 @@ final class NAXInt8Metal3RolloutTests: XCTestCase {
         }
 
         // 2. Qwen4-35B-A3B Affine MoE SwitchLayers A/B (E=128, topK=8, L=1024 -> M=8192, K=2048, N=512, 4b g64)
+        // Apples-to-apples against sorted `gatherQuantizedMM(..., sortedIndices: true)` (what SwitchLayers calls).
         do {
+            setenv("VMLX_AFFINE_MOE_PREFILL_INT8", "1", 1)
+            defer { unsetenv("VMLX_AFFINE_MOE_PREFILL_INT8") }
             let E = 128, L = 1024, topK = 8, K = 2048, N = 512, bits = 4, gs = 64
             MLXRandom.seed(202)
             let x = (MLXRandom.normal([L, 1, 1, K], dtype: .float32) * 0.4).asType(.bfloat16)
@@ -443,8 +446,19 @@ final class NAXInt8Metal3RolloutTests: XCTestCase {
             let scBF = sc.asType(.bfloat16), biBF = bi!.asType(.bfloat16)
             MLX.eval(x, inds, wq, scBF, biBF)
             let stock = bench {
-                gatherQuantizedMM(x, wq, scales: scBF, biases: biBF, rhsIndices: inds,
-                                  transpose: true, groupSize: gs, bits: bits, mode: .affine)
+                let xFlat = x.reshaped(L, K)
+                let flatIds = inds.flattened()
+                let order = argSort(flatIds)
+                let sortedIds = take(flatIds, order).asType(.uint32)
+                let srcRows = JANGTRoutedExpertLayer.sourceRows(order, routes: topK)
+                let xSorted = take(xFlat, srcRows, axis: 0).reshaped(L * topK, 1, 1, K)
+                let outSorted = gatherQuantizedMM(
+                    xSorted, wq, scales: scBF, biases: biBF,
+                    rhsIndices: sortedIds.reshaped(L * topK, 1),
+                    transpose: true, groupSize: gs, bits: bits, mode: .affine,
+                    sortedIndices: true)
+                let inv = JANGTRoutedExpertLayer.invertPermutation(order)
+                return take(outSorted.reshaped(L * topK, N), inv, axis: 0).reshaped(L, topK, 1, N)
             }
             let int8 = bench {
                 let xFlat = x.reshaped(L, K)
@@ -462,7 +476,7 @@ final class NAXInt8Metal3RolloutTests: XCTestCase {
                 return take(outSorted, inv, axis: 0).reshaped(L, topK, 1, N)
             }
             let err = relL2(int8.out, stock.out)
-            print(String(format: "[SWITCH_MOE 4b g64] stock_gatherQMM=%.2f ms  int8_routed=%.2f ms  speedup=%.2fx  relL2=%.5f",
+            print(String(format: "[SWITCH_MOE 4b g64] sorted_gatherQMM=%.2f ms  int8_routed=%.2f ms  speedup=%.2fx  relL2=%.5f",
                          stock.ms, int8.ms, stock.ms / int8.ms, err))
         }
     }
