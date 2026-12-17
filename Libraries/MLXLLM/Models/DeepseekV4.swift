@@ -884,6 +884,33 @@ class DeepseekV4Attention: Module {
         }
     }
 
+    /// Zero-copy prefix commit: when `cache` is a contiguous DeepSeek-V4.1 cache whose pool already
+    /// holds the verify forward's rows, rolls back `compPool`/`idxPool` in O(1) without re-running
+    /// the compressor or touching the 4-bit slabs. Falls back to `restore` + `commitCapturedPrefix`.
+    func commitCapturedPrefixZeroCopy(
+        _ record: DSV41VerifyCapture.Layer, keep: Int, cache: KVCache, checkpointState: Any
+    ) {
+        let rows = record.kv[0..., 0..., 0 ..< keep, 0...]
+        if let v4Cache = cache as? DeepseekV4Cache,
+            v4Cache.zeroCopyCommitVerifyPrefix(
+                checkpoint: checkpointState,
+                kvRows: rows,
+                verifyTokens: record.kv.dim(2),
+                keep: keep,
+                x: record.x,
+                offset: record.offset,
+                compressor: compressRatio > 0 ? compressor : nil,
+                rope: rope,
+                latentSink: compressRatio > 0 ? indexKeySink(v4Cache) : nil)
+        {
+            return
+        }
+        if let cpCache = cache as? any SpeculativeCheckpointCache {
+            cpCache.restoreSpeculativeCheckpoint(checkpointState)
+        }
+        commitCapturedPrefix(record, keep: keep, cache: cache)
+    }
+
     /// Python `_decode_out_math`: inverse RoPE + grouped o-proj + wo_b.
     /// Traced into the compiled out region at decode; raw at prefill.
     private func outMath(

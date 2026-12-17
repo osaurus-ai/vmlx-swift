@@ -1291,9 +1291,91 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// Keep V aligned with the updated K using a fresh handle, so later writes
     /// cannot mutate both Swift objects through one shared MLXArray instance.
     public func updateSharedKV(_ kv: MLXArray) -> MLXArray {
-        let result = update(keys: kv, values: kv).0
+        let result: MLXArray
+        if kv.dim(2) == 1 && canUpdateInPlace(kv.dim(2)) {
+            result = updateInPlaceKeysOnly(kv)
+        } else {
+            result = updateConcatKeysOnly(kv)
+        }
         values = keys.map { $0.reshaped($0.shape) }
         return result
+    }
+
+    /// Zero-copy speculative verify rollback for shared-KV caches (`keep == 0`) when the verify
+    /// forward appended `L > 1` rows via `updateConcatKeysOnly` (so `keys` is already in temporal
+    /// order with `idx == keys.dim(2)` and the `L` verify rows sit contiguously at the tail).
+    /// Drops the trailing `drop` unaccepted rows via an O(1) MLX view (0 GPU kernels, 0 DRAM copies).
+    public func rollbackContiguousSharedVerify(drop: Int, expectedOffset: Int) -> Bool {
+        guard keep == 0,
+              drop > 0,
+              offset == expectedOffset,
+              let k = keys,
+              idx == k.dim(2),
+              drop < k.dim(2)
+        else { return false }
+        let newLen = k.dim(2) - drop
+        let sliced = k[.ellipsis, 0 ..< newLen, 0...]
+        keys = sliced
+        values = sliced.reshaped(sliced.shape)
+        offset -= drop
+        idx = newLen
+        return true
+    }
+
+    private func updateConcatKeysOnly(_ keys: MLXArray) -> MLXArray {
+        if self.keys == nil {
+            self.keys = keys
+        } else {
+            self.keys = temporalOrder(self.keys!)
+            idx = self.keys!.dim(2)
+            let trimSize = idx - maxCacheSize + 1
+            self.keys = trim(trimSize: trimSize, self.keys!, append: keys)
+        }
+        offset += keys.dim(2)
+        idx = self.keys!.dim(2)
+        return self.keys!
+    }
+
+    private func updateInPlaceKeysOnly(_ keys: MLXArray) -> MLXArray {
+        let B = keys.dim(0)
+        let nKVHeads = keys.dim(1)
+        let S = keys.dim(2)
+        let kHeadDim = keys.dim(3)
+        let prev = offset
+        let physicalFill = self.keys?.dim(2) ?? 0
+        if self.keys == nil || (prev >= physicalFill && physicalFill < maxCacheSize) {
+            let newSize = min(step, maxCacheSize - physicalFill)
+            let newK = MLXArray.zeros([B, nKVHeads, newSize, kHeadDim], dtype: keys.dtype)
+            if let currentKeys = self.keys {
+                self.keys = concatenated([currentKeys, newK], axis: 2)
+            } else {
+                self.keys = newK
+            }
+            idx = physicalFill
+        }
+        let trimSize = self.keys!.dim(2) - maxCacheSize
+        if trimSize > 0 {
+            self.keys = trim(trimSize: trimSize, self.keys!)
+            idx = maxCacheSize
+        }
+        if idx == maxCacheSize {
+            idx = keep
+        }
+        var capacity = self.keys!.dim(2)
+        if idx + S > capacity {
+            idx = keep
+            capacity = self.keys!.dim(2)
+        }
+        if idx + S > capacity {
+            return updateConcatKeysOnly(keys)
+        }
+        self.keys![.ellipsis, idx ..< (idx + S), 0...] = keys
+        offset += S
+        idx += S
+        if offset < maxCacheSize {
+            return self.keys![.ellipsis, ..<offset, 0...]
+        }
+        return self.keys!
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {

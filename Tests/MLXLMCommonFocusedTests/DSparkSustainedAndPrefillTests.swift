@@ -463,4 +463,231 @@ struct DSparkSustainedAndPrefillTests {
         // Because self-check failed, it must have fallen back to full raw encoding of turn2.
         #expect(rawCallChars.contains(turn2.utf8.count))
     }
+
+    // MARK: 8. Wide MXFP8 QMV, 6-bit FP32 lm_head, inline unfiltered Gumbel & zero-copy commit
+
+    @Test("DeepseekV41FP8Rows.wideQMV matches quantizedMM on unbatched (wq_b) and batched (wo_a) shapes")
+    func wideQMVParity() {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        setenv("VMLX_FP8_WIDE_QMV", "all", 1)
+        defer { unsetenv("VMLX_FP8_WIDE_QMV") }
+
+        // Unbatched wq_b-style (K=1280 -> 40 groups -> K_LANES=8) across M = 2, 4, 6
+        let wf = (MLXRandom.normal([1024, 1280], key: MLXRandom.key(201)) * 0.4).asType(.bfloat16)
+        let (w, s, _) = MLX.quantized(wf, groupSize: 32, bits: 8, mode: .mxfp8)
+        for m in [2, 4, 6] {
+            let x = (MLXRandom.normal([1, m, 1280], key: MLXRandom.key(UInt64(210 + m))) * 0.5).asType(.bfloat16)
+            let got = DeepseekV41FP8Rows.wideQMV(x, weight: w, scales: s, batched: false)
+            #expect(got != nil)
+            if let got {
+                let ref = MLX.quantizedMM(x, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+                let diff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                let mag = max(abs(ref.asType(.float32)).max().item(Float.self), 1e-4)
+                #expect(diff.isFinite && diff <= max(2e-2 * mag, 2e-2), "unbatched M=\(m) diff=\(diff) mag=\(mag)")
+            }
+        }
+
+        // Batched wo_a-style (B=8, K=4096 -> 128 groups -> K_LANES=16) across M = 2, 6
+        let bwf = (MLXRandom.normal([8, 256, 4096], key: MLXRandom.key(220)) * 0.4).asType(.bfloat16)
+        let (bw, bs, _) = MLX.quantized(bwf, groupSize: 32, bits: 8, mode: .mxfp8)
+        for m in [2, 6] {
+            let x = (MLXRandom.normal([8, m, 4096], key: MLXRandom.key(UInt64(230 + m))) * 0.5).asType(.bfloat16)
+            let got = DeepseekV41FP8Rows.wideQMV(x, weight: bw, scales: bs, batched: true)
+            #expect(got != nil)
+            if let got {
+                let ref = MLX.quantizedMM(x, bw, scales: bs, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+                let diff = abs(got.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                let mag = max(abs(ref.asType(.float32)).max().item(Float.self), 1e-4)
+                #expect(diff.isFinite && diff <= max(2e-2 * mag, 2e-2), "batched M=\(m) diff=\(diff) mag=\(mag)")
+            }
+        }
+    }
+
+    @Test("DeepseekV4Math.lmHeadFp32 multi-row 6-bit affine g64 kernel matches stock FP32 QMV")
+    func lmHeadQ6WideParity() {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let wf = (MLXRandom.normal([512, 5120], key: MLXRandom.key(241)) * 0.25).asType(.bfloat16)
+        let lin = Linear(weight: wf)
+        let qlin = QuantizedLinear(lin, groupSize: 64, bits: 6, mode: .affine)
+        eval(qlin.weight, qlin.scales, qlin.biases!)
+
+        for dtype in [DType.bfloat16, .float32] {
+            for m in [2, 4, 6] {
+                let x = (MLXRandom.normal([1, m, 5120], key: MLXRandom.key(UInt64(250 + m))) * 0.5).asType(dtype)
+                setenv("VMLX_DSV4_LM_HEAD_Q6_WIDE", "1", 1)
+                let got = DeepseekV4Math.lmHeadFp32(x, lmHead: qlin)
+                setenv("VMLX_DSV4_LM_HEAD_Q6_WIDE", "0", 1)
+                let ref = DeepseekV4Math.lmHeadFp32(x, lmHead: qlin)
+                unsetenv("VMLX_DSV4_LM_HEAD_Q6_WIDE")
+                eval(got, ref)
+                #expect(got.dtype == .float32)
+                #expect(got.shape == ref.shape)
+                let diff = abs(got - ref).max().item(Float.self)
+                let mag = max(abs(ref).max().item(Float.self), 1e-4)
+                #expect(diff.isFinite && diff <= max(1e-4 * mag, 1e-4), "dtype=\(dtype) M=\(m) diff=\(diff) mag=\(mag)")
+            }
+        }
+    }
+
+    @Test("FastGPUSampler.sampleUnfilteredGumbel matches materialized philoxGumbel argmax bit-for-bit")
+    func unfilteredGumbelSamplerParity() throws {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let sampling = try #require(DSparkSampling(temperature: 0.85, topP: 1.0, topK: 0, minP: 0, seed: 0x0123_4567_89ab_cdef))
+        #expect(sampling.filters == nil)
+
+        for dtype in [DType.float32, .bfloat16] {
+            for rows in [1, 6] {
+                let logits = (MLXRandom.normal([rows, 8192], key: MLXRandom.key(UInt64(260 + rows))) * 2.0).asType(dtype)
+                let pos = 123_456
+                let inlineTokens = sampling.pick(logits, firstPosition: pos, noise: nil).asArray(Int32.self)
+                let noise = sampling.noise(first: pos, count: rows, vocab: 8192)
+                let refTokens = sampling.pick(logits, noise: noise).asArray(Int32.self)
+                #expect(inlineTokens == refTokens, "dtype=\(dtype) rows=\(rows) mismatch: \(inlineTokens) vs \(refTokens)")
+            }
+        }
+    }
+
+    @Test("Zero-copy DeepseekV4Cache prefix commit matches restore+reappend across cr=1/2 and slidingWindow boundaries")
+    func zeroCopyCommitVerifyPrefixParity() throws {
+        let d = 64
+        let window = 12
+        let verifyN = 6
+        let rope = DeepseekV4RoPE(dim: 16, base: 10_000)
+        let cfgJSON = """
+        {
+          "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
+          "head_dim": 64, "qk_rope_head_dim": 16, "q_lora_rank": 32,
+          "o_groups": 2, "o_lora_rank": 32, "sliding_window": 12,
+          "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+          "compress_ratios": [1, 2], "use_overlap_compress": false,
+          "index_n_heads": 2, "index_head_dim": 32, "index_topk": 4
+        }
+        """
+        let cfg = try JSONDecoder().decode(DeepseekV4Configuration.self, from: Data(cfgJSON.utf8))
+
+        for cr in [1, 2] {
+            for prefillLen in [7, 15] {  // under and over slidingWindow=12, odd so bufferedBefore=1 when cr=2
+                let comp = DeepseekV4Compressor(
+                    config: cfg, compressRatio: cr, headDim: d,
+                    qatKind: .attentionKV, deferPoolDuringDecode: true)
+                eval(comp)
+
+                func makePrefilledCache() -> DeepseekV4Cache {
+                    let c = DeepseekV4Cache(
+                        slidingWindow: window, compressRatio: cr,
+                        poolQuantizationEnabled: true,
+                        poolQuantizationBits: 4,
+                        contiguousPools: true)
+                    let xPre = (MLXRandom.normal([1, prefillLen, d], key: MLXRandom.key(400)) * 0.3).asType(.bfloat16)
+                    let kvPre = (MLXRandom.normal([1, 1, prefillLen, d], key: MLXRandom.key(401)) * 0.3).asType(.bfloat16)
+                    _ = c.updateSharedKV(kvPre)
+                    _ = comp(xPre, rope: rope, v4Cache: c, startPos: 0, latentSink: { rows, _ in
+                        _ = c.appendPooled(.indexer, value: rows, isPrefill: rows.dim(1) > 1)
+                    })
+                    eval(c.innerState())
+                    return c
+                }
+
+                let xVer = (MLXRandom.normal([1, verifyN, d], key: MLXRandom.key(402)) * 0.3).asType(.bfloat16)
+                let kvVer = (MLXRandom.normal([1, 1, verifyN, d], key: MLXRandom.key(403)) * 0.3).asType(.bfloat16)
+                eval(xVer, kvVer)
+
+                for keep in 1 ..< verifyN {
+                    // Path A: zero-copy rollback from post-verify cache
+                    let cZero = makePrefilledCache()
+                    let cpZero = cZero.speculativeCheckpoint()
+                    _ = cZero.updateSharedKV(kvVer)
+                    _ = comp(xVer, rope: rope, v4Cache: cZero, startPos: prefillLen, latentSink: { rows, _ in
+                        _ = cZero.appendPooled(.indexer, value: rows, isPrefill: rows.dim(1) > 1)
+                    })
+                    eval(cZero.innerState())
+                    let ok = cZero.zeroCopyCommitVerifyPrefix(
+                        checkpoint: cpZero,
+                        kvRows: kvVer[0..., 0..., 0 ..< keep, 0...],
+                        verifyTokens: verifyN,
+                        keep: keep,
+                        x: xVer,
+                        offset: prefillLen,
+                        compressor: comp,
+                        rope: rope,
+                        latentSink: { rows, _ in _ = cZero.appendPooled(.indexer, value: rows, isPrefill: rows.dim(1) > 1) })
+                    #expect(ok, "zeroCopyCommitVerifyPrefix should succeed for cr=\(cr) prefill=\(prefillLen) keep=\(keep)")
+
+                    // Path B: reference restore + re-append of first `keep` rows
+                    let cRef = makePrefilledCache()
+                    let cpRef = cRef.speculativeCheckpoint()
+                    _ = cRef.updateSharedKV(kvVer)
+                    _ = comp(xVer, rope: rope, v4Cache: cRef, startPos: prefillLen, latentSink: { rows, _ in
+                        _ = cRef.appendPooled(.indexer, value: rows, isPrefill: rows.dim(1) > 1)
+                    })
+                    eval(cRef.innerState())
+                    cRef.restoreSpeculativeCheckpoint(cpRef)
+                    _ = cRef.updateSharedKV(kvVer[0..., 0..., 0 ..< keep, 0...])
+                    _ = comp(
+                        xVer[0..., 0 ..< keep, 0...], rope: rope, v4Cache: cRef, startPos: prefillLen,
+                        latentSink: { rows, _ in _ = cRef.appendPooled(.indexer, value: rows, isPrefill: rows.dim(1) > 1) })
+
+                    // Flush any deferred single token so both materialized pools & buffers compare identically
+                    cZero.flushPoolPending()
+                    cRef.flushPoolPending()
+                    eval(cZero.innerState() + cRef.innerState())
+
+                    #expect(cZero.offset == prefillLen + keep)
+                    #expect(cRef.offset == prefillLen + keep)
+
+                    func orderedLocal(_ c: DeepseekV4Cache) -> MLXArray {
+                        let k = c.local.state[0]
+                        let idx = c.local.idx
+                        let n = k.dim(2)
+                        if idx > 0 && idx < n {
+                            return concatenated([k[.ellipsis, idx ..< n, 0...], k[.ellipsis, 0 ..< idx, 0...]], axis: 2)
+                        }
+                        return k
+                    }
+                    let kZero = orderedLocal(cZero).asType(.float32)
+                    let kRef = orderedLocal(cRef).asType(.float32)
+                    #expect(kZero.shape == kRef.shape, "local shape cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+                    let kDiff = abs(kZero - kRef).max().item(Float.self)
+                    #expect(kDiff == 0, "local KV diff=\(kDiff) cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+
+                    // Verify a subsequent 1-token decode step also stays bit-identical in temporal order!
+                    let kvNext = (MLXRandom.normal([1, 1, 1, d], key: MLXRandom.key(404)) * 0.3).asType(.bfloat16)
+                    _ = cZero.updateSharedKV(kvNext)
+                    _ = cRef.updateSharedKV(kvNext)
+                    let kNextZero = orderedLocal(cZero).asType(.float32)
+                    let kNextRef = orderedLocal(cRef).asType(.float32)
+                    let kNextDiff = abs(kNextZero - kNextRef).max().item(Float.self)
+                    #expect(kNextDiff == 0, "post-next local KV diff=\(kNextDiff) cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+
+                    if let pZero = cZero.getPooled(.compressor)?.asType(.float32),
+                       let pRef = cRef.getPooled(.compressor)?.asType(.float32)
+                    {
+                        #expect(pZero.shape == pRef.shape)
+                        let pDiff = abs(pZero - pRef).max().item(Float.self)
+                        #expect(pDiff <= 1e-4, "compPool diff=\(pDiff) cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+                    } else {
+                        #expect((cZero.getPooled(.compressor) == nil) == (cRef.getPooled(.compressor) == nil))
+                    }
+                    if let iZero = cZero.getPooled(.indexer)?.asType(.float32),
+                       let iRef = cRef.getPooled(.indexer)?.asType(.float32)
+                    {
+                        #expect(iZero.shape == iRef.shape)
+                        let iDiff = abs(iZero - iRef).max().item(Float.self)
+                        #expect(iDiff <= 1e-4, "idxPool diff=\(iDiff) cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+                    } else {
+                        #expect((cZero.getPooled(.indexer) == nil) == (cRef.getPooled(.indexer) == nil))
+                    }
+                    let bZeroOpt = cZero.getBuffers(.compressor).kv
+                    let bRefOpt = cRef.getBuffers(.compressor).kv
+                    if let bZero = bZeroOpt?.asType(.float32), let bRef = bRefOpt?.asType(.float32) {
+                        #expect(bZero.shape == bRef.shape)
+                        let bDiff = abs(bZero - bRef).max().item(Float.self)
+                        #expect(bDiff <= 1e-4, "compBufferKV diff=\(bDiff) cr=\(cr) pre=\(prefillLen) keep=\(keep)")
+                    } else {
+                        #expect((bZeroOpt == nil) == (bRefOpt == nil))
+                    }
+                }
+            }
+        }
+    }
 }

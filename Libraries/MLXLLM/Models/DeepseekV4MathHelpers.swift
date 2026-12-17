@@ -1163,9 +1163,206 @@ public enum DeepseekV4Math {
         return ["1", "true", "on", "yes"].contains(raw)
     }()
 
+    /// Multi-row 6-bit affine g64 FP32-output lm_head kernel (`M = 2...8`): reads the ~496 MB
+    /// packed 6-bit lm_head weights ONCE for all `M` verify rows instead of MLX's `exact_q6_f32_rows`
+    /// fallback repeating M=1 QMV `M` times (`3.13 ms -> ~1.15 ms` at `R = 6` on M5 Max), while
+    /// keeping full FP32 accumulation and FP32 output logits (works on all M1–M5 Metal 3 GPUs).
+    /// Opt-out: `VMLX_DSV4_LM_HEAD_Q6_WIDE=0`.
+    private static let lmHeadQ6WideLock = NSLock()
+    nonisolated(unsafe) private static var lmHeadQ6WideChecked: Bool?
+
+    #if canImport(Metal)
+    private static let lmHeadQ6WideKernel = MLXFast.metalKernel(
+        name: "vmlx_dsv41_q6_g64_lmhead_f32_v2",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            constexpr int K_LANES = 8;
+            constexpr int NSG = 2;
+            constexpr int ROWS_PER_SG = 32 / K_LANES;
+            const uint3 tgid = threadgroup_position_in_grid;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const uint k_lane = simd_lid & 7u;
+            const uint sg_row = simd_lid >> 3u;
+            const int out_row = int(tgid.y) * (ROWS_PER_SG * NSG)
+                              + int(simd_gid) * ROWS_PER_SG + int(sg_row);
+            if (out_row >= N) return;
+
+            constexpr int WORDS_PER_ROW = (K / 16) * 3;
+            constexpr int GROUPS_PER_ROW = K / 64;
+            const device uint32_t* wrow = w + (size_t)out_row * WORDS_PER_ROW;
+            const device ST* srow = scales + (size_t)out_row * GROUPS_PER_ROW;
+            const device ST* brow = biases + (size_t)out_row * GROUPS_PER_ROW;
+
+            float result[ROWS];
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < ROWS; v++) result[v] = 0.0f;
+
+            for (int g = int(k_lane); g < GROUPS_PER_ROW; g += K_LANES) {
+              const float sc = float(srow[g]);
+              const float bi = float(brow[g]);
+              const device uint32_t* wg = wrow + g * 12;
+              const int k_base = g * 64;
+
+              // 4 chunks of 16 6-bit values (= 3 uint32 words each) per 64-element group.
+              // Stream 4 weights at a time into fma(sc, q, bi) so live register count stays ~19
+              // even at ROWS = 6..8 (zero register spills, matching affine_qmv_wide K_LANES=8).
+              for (int c = 0; c < 4; c++) {
+                const uint32_t w0 = wg[c * 3 + 0];
+                const uint32_t w1 = wg[c * 3 + 1];
+                const uint32_t w2 = wg[c * 3 + 2];
+                const int k0 = k_base + c * 16;
+                {
+                  const float4 q = fma(sc, float4(
+                      float(w0 & 0x3Fu),
+                      float((w0 >> 6u) & 0x3Fu),
+                      float((w0 >> 12u) & 0x3Fu),
+                      float((w0 >> 18u) & 0x3Fu)), bi);
+                  #pragma clang loop unroll(full)
+                  for (int v = 0; v < ROWS; v++) {
+                    const device metal::vec<XT, 4>* xv4 =
+                        reinterpret_cast<const device metal::vec<XT, 4>*>(x + (size_t)v * K + k0);
+                    result[v] += dot(q, float4(xv4[0]));
+                  }
+                }
+                {
+                  const float4 q = fma(sc, float4(
+                      float((w0 >> 24u) & 0x3Fu),
+                      float(((w0 >> 30u) & 0x3u) | ((w1 & 0xFu) << 2u)),
+                      float((w1 >> 4u) & 0x3Fu),
+                      float((w1 >> 10u) & 0x3Fu)), bi);
+                  #pragma clang loop unroll(full)
+                  for (int v = 0; v < ROWS; v++) {
+                    const device metal::vec<XT, 4>* xv4 =
+                        reinterpret_cast<const device metal::vec<XT, 4>*>(x + (size_t)v * K + k0 + 4);
+                    result[v] += dot(q, float4(xv4[0]));
+                  }
+                }
+                {
+                  const float4 q = fma(sc, float4(
+                      float((w1 >> 16u) & 0x3Fu),
+                      float((w1 >> 22u) & 0x3Fu),
+                      float(((w1 >> 28u) & 0xFu) | ((w2 & 0x3u) << 4u)),
+                      float((w2 >> 2u) & 0x3Fu)), bi);
+                  #pragma clang loop unroll(full)
+                  for (int v = 0; v < ROWS; v++) {
+                    const device metal::vec<XT, 4>* xv4 =
+                        reinterpret_cast<const device metal::vec<XT, 4>*>(x + (size_t)v * K + k0 + 8);
+                    result[v] += dot(q, float4(xv4[0]));
+                  }
+                }
+                {
+                  const float4 q = fma(sc, float4(
+                      float((w2 >> 8u) & 0x3Fu),
+                      float((w2 >> 14u) & 0x3Fu),
+                      float((w2 >> 20u) & 0x3Fu),
+                      float((w2 >> 26u) & 0x3Fu)), bi);
+                  #pragma clang loop unroll(full)
+                  for (int v = 0; v < ROWS; v++) {
+                    const device metal::vec<XT, 4>* xv4 =
+                        reinterpret_cast<const device metal::vec<XT, 4>*>(x + (size_t)v * K + k0 + 12);
+                    result[v] += dot(q, float4(xv4[0]));
+                  }
+                }
+              }
+            }
+
+            #pragma clang loop unroll(full)
+            for (int v = 0; v < ROWS; v++) {
+              result[v] += simd_shuffle_down(result[v], 4);
+              result[v] += simd_shuffle_down(result[v], 2);
+              result[v] += simd_shuffle_down(result[v], 1);
+              if (k_lane == 0u) {
+                y[(size_t)v * N + out_row] = result[v];
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+    #endif
+
+    private static func lmHeadQ6WideSelfCheckPassed() -> Bool {
+        #if canImport(Metal)
+        lmHeadQ6WideLock.lock()
+        if let v = lmHeadQ6WideChecked {
+            lmHeadQ6WideLock.unlock()
+            return v
+        }
+        lmHeadQ6WideLock.unlock()
+        if CompiledDecodeTrace.isActive { return false }
+        let ok: Bool
+        do {
+            ok = try withError { error in
+                let x = (MLXRandom.normal([6, 512], key: MLXRandom.key(91)) * 0.5).asType(.bfloat16)
+                let wf = (MLXRandom.normal([64, 512], key: MLXRandom.key(92)) * 0.5).asType(.bfloat16)
+                let (w, s, b) = MLX.quantized(wf, groupSize: 64, bits: 6, mode: .affine)
+                guard let b else { return false }
+                let got = lmHeadQ6WideKernel(
+                    [x, w, s, b],
+                    template: [("XT", DType.bfloat16), ("ST", s.dtype), ("K", 512), ("N", 64), ("ROWS", 6)],
+                    grid: (32, (64 / 8) * 2, 1),
+                    threadGroup: (32, 2, 1),
+                    outputShapes: [[6, 64]],
+                    outputDTypes: [.float32])[0]
+                let ref = MLX.quantizedMM(
+                    x.asType(.float32), w, scales: s, biases: b,
+                    transpose: true, groupSize: 64, bits: 6, mode: .affine)
+                let diff = abs(got - ref).max().item(Float.self)
+                let mag = max(abs(ref).max().item(Float.self), 1e-4)
+                try error.check()
+                return diff.isFinite && diff <= max(1e-4 * mag, 1e-4)
+            }
+        } catch {
+            ok = false
+        }
+        lmHeadQ6WideLock.lock()
+        lmHeadQ6WideChecked = ok
+        lmHeadQ6WideLock.unlock()
+        return ok
+        #else
+        return false
+        #endif
+    }
+
     public static func lmHeadFp32(_ h: MLXArray, lmHead: Linear) -> MLXArray {
         if let q = lmHead as? QuantizedLinear {
             if lmHeadMode != "exact" {
+                #if canImport(Metal)
+                if !lmHeadBF16Enabled,
+                    RuntimeEnvironment.value("VMLX_DSV4_LM_HEAD_Q6_WIDE") != "0",
+                    Device.defaultDevice().deviceType == .gpu,
+                    q.mode == .affine, q.bits == 6, q.groupSize == 64,
+                    let biases = q.biases,
+                    h.ndim >= 2,
+                    [.bfloat16, .float16, .float32].contains(h.dtype),
+                    [.bfloat16, .float16, .float32].contains(q.scales.dtype),
+                    q.scales.dtype == biases.dtype
+                {
+                    let m = h.dim(-2)
+                    let k = h.dim(-1)
+                    let lead = Array(h.shape.dropLast(2))
+                    let n = q.weight.dim(0)
+                    if (2 ... 8).contains(m), lead.reduce(1, *) == 1,
+                        k >= 256, k % 64 == 0, n >= 8,
+                        q.weight.dtype == .uint32,
+                        q.weight.dim(1) == (k / 16) * 3,
+                        lmHeadQ6WideSelfCheckPassed()
+                    {
+                        let tgY = (n + 7) / 8
+                        var out = lmHeadQ6WideKernel(
+                            [h.reshaped(m, k), q.weight, q.scales, biases],
+                            template: [("XT", h.dtype), ("ST", q.scales.dtype), ("K", k), ("N", n), ("ROWS", m)],
+                            grid: (32, tgY * 2, 1),
+                            threadGroup: (32, 2, 1),
+                            outputShapes: [[m, n]],
+                            outputDTypes: [.float32])[0].reshaped(lead + [m, n])
+                        if let b = q.bias {
+                            out = out + b.asType(.float32)
+                        }
+                        return out
+                    }
+                }
+                #endif
                 let hIn = (lmHeadBF16Enabled && [.bfloat16, .float16].contains(h.dtype))
                     ? h : h.asType(.float32)
                 var out = MLX.quantizedMM(
