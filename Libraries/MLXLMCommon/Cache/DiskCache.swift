@@ -1501,8 +1501,26 @@ public final class DiskCache: @unchecked Sendable {
             return
         }
 
-        // Enable WAL mode for better concurrent read performance
-        Self.executeSQL(db, "PRAGMA journal_mode=WAL")
+        // Set a bounded busy timeout BEFORE switching journal mode so converting
+        // a legacy WAL database can acquire the exclusive lock cleanly.
+        sqlite3_busy_timeout(db, max(0, indexBusyTimeoutMs))
+        // Avoid SQLite WAL `-shm` mmap files: on macOS a full disk, external
+        // volume disconnect, or concurrent cache cleanup can fault a mapped
+        // `-shm` page and kill the process with SIGBUS (`KERN_MEMORY_ERROR`
+        // inside `walIndexTryHdr`, Sentry APPLE-MACOS-388 / APPLE-MACOS-2Z7).
+        // `DiskCache` already serializes DB access under `lock`, so TRUNCATE
+        // journal mode with `mmap_size=0` avoids mmap-backed SIGBUS crashes
+        // while keeping atomic commits and cleanly checkpointing/converting
+        // legacy WAL indexes on open.
+        Self.executeSQL(db, "PRAGMA mmap_size=0")
+        Self.executeSQL(db, "PRAGMA journal_mode=TRUNCATE")
+        // SQLite transitions a legacy WAL database out of WAL mode under an
+        // exclusive lock, but may leave the now-unused `-shm` file behind when
+        // closing the non-WAL handle. Remove the orphan only when the database
+        // is confirmed out of WAL mode.
+        if Self.querySingleText(db, "PRAGMA journal_mode")?.lowercased() != "wal" {
+            try? FileManager.default.removeItem(atPath: dbPath + "-shm")
+        }
 
         // Create the index table
         for statement in DiskCacheIndexSchema.v1Statements {
@@ -4916,9 +4934,20 @@ public final class DiskCache: @unchecked Sendable {
         guard let db else { return }
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_step(stmt)
+            while sqlite3_step(stmt) == SQLITE_ROW {}
         }
         sqlite3_finalize(stmt)
+    }
+
+    private static func querySingleText(_ db: OpaquePointer?, _ sql: String) -> String? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let cstr = sqlite3_column_text(stmt, 0) else {
+            return nil
+        }
+        return String(cString: cstr)
     }
 
     /// Insert or replace a cache entry in the SQLite index.

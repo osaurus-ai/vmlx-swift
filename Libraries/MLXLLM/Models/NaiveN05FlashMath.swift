@@ -60,7 +60,13 @@ enum NaiveN05FlashMath {
 
     static func rotary(_ x: MLXArray, positions: MLXArray, dimensions: Int, theta: Double,
                        tables: RotaryTables? = nil) -> MLXArray {
-        precondition(dimensions > 0 && dimensions.isMultiple(of: 2) && dimensions <= x.dim(-1))
+        precondition(dimensions > 0 && dimensions.isMultiple(of: 2))
+        // Upstream MLX C++ failure inside `withError` produces an invalid or
+        // rank-0 husk; return it so the error scope surfaces the real MLXError
+        // instead of trapping on `precondition` (Sentry APPLE-MACOS-4W0).
+        guard x.isValid, x.ndim >= 1, dimensions <= x.dim(-1) else {
+            return x
+        }
         let (c, s) = tables?.phases(dimensions: dimensions, theta: theta, dtype: x.dtype)
             ?? rotaryPhases(positions: positions, dimensions: dimensions, theta: theta, dtype: x.dtype)
         if tables?.fusedApply == true,

@@ -794,13 +794,17 @@ enum Qwen3VLVision {
             cuSeqlens: MLXArray,
             rotaryPosEmb: MLXArray
         ) -> MLXArray {
+            guard x.isValid, x.ndim >= 2, x.dim(0) > 0 else { return x }
             let sequenceLength = x.dim(0)
 
             var qkvStates = qkv(x)
             qkvStates = qkvStates.reshaped(sequenceLength, 3, numHeads, headDim)
             qkvStates = qkvStates.transposed(1, 0, 2, 3)
 
+            // Guard against empty `split` output when an upstream MLX C++ error
+            // inside `withError` leaves `qkvStates` invalid (Sentry APPLE-MACOS-36B).
             let parts = split(qkvStates, parts: 3, axis: 0)
+            guard parts.count == 3 else { return x }
             var queries = parts[0][0, 0..., 0..., 0...]
             var keys = parts[1][0, 0..., 0..., 0...]
             var values = parts[2][0, 0..., 0..., 0...]
@@ -822,6 +826,7 @@ enum Qwen3VLVision {
             for idx in stride(from: 1, to: seqlens.count, by: 1) {
                 let start = seqlens[idx - 1]
                 let end = seqlens[idx]
+                guard start >= 0, end >= start, end <= sequenceLength else { continue }
                 mask[0..., start ..< end, start ..< end] = MLXArray(0, dtype: queries.dtype)
             }
 

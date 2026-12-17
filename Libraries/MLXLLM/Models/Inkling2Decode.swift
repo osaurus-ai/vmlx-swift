@@ -1452,6 +1452,12 @@ extension Inkling2DecoderLayer {
         _ h: MLXArray, stack: MLXArray?, kv: any KVCache, conv: MambaCache,
         messages: MLXArray?, loopIndex: Int, ones: MLXArray, scalars: Inkling2StepScalars
     ) -> (MLXArray, MLXArray?) {
+        // An upstream MLX C++ error inside `withError` leaves `h` as an invalid
+        // or empty husk; bail out cleanly so `withError` surfaces the real error
+        // instead of trapping on empty `metalKernel` output arrays (APPLE-MACOS-4CT).
+        guard h.isValid, h.ndim >= 2, h.size > 0 else {
+            return (h, stack)
+        }
         prepareDecodeWeights()
         let w = decodeWeights
         let a = selfAttn
@@ -1477,25 +1483,27 @@ extension Inkling2DecoderLayer {
         if attentionInput == nil {
             rows = inputLN!(h1)  // layer 0: input_layernorm(h)
         } else if msgs == nil {
-            rows =
-                Inkling2DecodeKernels.depth(
-                    [st0, h1, w.attnQuery!, w.attnNorm!, w.normEps!],
-                    template: [
-                        ("NS", S0 + 1), ("HASP", 1), ("NQ", nqa), ("NORM", 1), ("ELEMS", elems),
-                        ("TG", tg),
-                    ],
-                    grid: (tg, 1, 1), threadGroup: (tg, 1, 1), outputShapes: [[nqa, H]],
-                    outputDTypes: [dtype])[0]
+            let depthOuts = Inkling2DecodeKernels.depth(
+                [st0, h1, w.attnQuery!, w.attnNorm!, w.normEps!],
+                template: [
+                    ("NS", S0 + 1), ("HASP", 1), ("NQ", nqa), ("NORM", 1), ("ELEMS", elems),
+                    ("TG", tg),
+                ],
+                grid: (tg, 1, 1), threadGroup: (tg, 1, 1), outputShapes: [[nqa, H]],
+                outputDTypes: [dtype])
+            guard let r0 = depthOuts.first else { return (h, stack) }
+            rows = r0
         } else {
             // depth attention (raw) -> fused message gates (+ the q / k / v input RMSNorms)
-            let xr = Inkling2DecodeKernels.depth(
+            let xrOuts = Inkling2DecodeKernels.depth(
                 [st0, h1, w.attnQuery!, w.attnNorm!, w.normEps!],
                 template: [
                     ("NS", S0 + 1), ("HASP", 1), ("NQ", nqa), ("NORM", 0), ("ELEMS", elems),
                     ("TG", tg),
                 ],
                 grid: (tg, 1, 1), threadGroup: (tg, 1, 1), outputShapes: [[nqa, H]],
-                outputDTypes: [f32])[0]
+                outputDTypes: [f32])
+            guard let xr = xrOuts.first else { return (h, stack) }
             rows =
                 Inkling2DecodeKernels.messageGates(
                     x: xr, msgs: msgs!, down: w.qkvDown!, fg: w.qkvFG!, norm: w.gateNorm!,
@@ -1591,9 +1599,11 @@ extension Inkling2DecoderLayer {
                 useSplitK ? [1, 1, nq, dRel] : [1, nq, 1, S], [3, 2 * C],
             ],
             outputDTypes: [dtype, dtype, dtype, dtype, f32])
+        guard outs.count >= 5 else { return (h, stack) }
 
         // 3. attention
         var (keys, values) = kv.update(keys: outs[1], values: outs[2])
+        guard keys.isValid, keys.ndim >= 3, values.isValid else { return (h, stack) }
         let total = keys.dim(2)
         if total > S {
             keys = keys[0..., 0..., (total - S)..., 0...]
@@ -1612,9 +1622,10 @@ extension Inkling2DecoderLayer {
                 queries: outs[0], keys: keys, values: values, scale: a.scale, mask: .array(outs[3]),
                 sinks: sinks)
         }
-        let gated = Inkling2DecodeKernels.sigmoidGate(
+        let gatedOuts = Inkling2DecodeKernels.sigmoidGate(
             [attn, y, w.sigMeta!], grid: (nQ, 1, 1),
-            threadGroup: (256, 1, 1), outputShapes: [[1, nQ]], outputDTypes: [dtype])[0]
+            threadGroup: (256, 1, 1), outputShapes: [[1, nQ]], outputDTypes: [dtype])
+        guard let gated = gatedOuts.first else { return (h, stack) }
         let o: MLXArray
         if let q = a.oProj as? QuantizedLinear, type(of: q) == QuantizedLinear.self,
             q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64,
@@ -1643,6 +1654,7 @@ extension Inkling2DecoderLayer {
             ],
             grid: (tg, 1, 1), threadGroup: (tg, 1, 1),
             outputShapes: [[H], [1, H], [H], [3, H]], outputDTypes: [dtype, f32, f32, f32])
+        guard midOut.count >= 4 else { return (h, states) }
         var xm32 = midOut[1]
         if let msgs {
             xm32 =
@@ -1672,6 +1684,7 @@ extension Inkling2DecoderLayer {
                 template: [("PP", P)],
                 grid: (P, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 1, H], [1, 3, P]],
                 outputDTypes: [dtype, f32])
+            guard fin.count >= 2 else { return (h, states) }
             conv[0] = fin[1]
             conv.offset += 1
             return (fin[0], states)
@@ -1690,6 +1703,7 @@ extension Inkling2DecoderLayer {
                 [logits, router.bias, router.meta, router.scaleArray], grid: (128, 1, 1),
                 threadGroup: (128, 1, 1), outputShapes: [[1, router.topK], [1, router.topK]],
                 outputDTypes: [.uint32, f32])
+            guard sel.count >= 2 else { return (h, states) }
             inds = sel[0]
             routeWeights = sel[1]
         }
@@ -1709,6 +1723,7 @@ extension Inkling2DecoderLayer {
                 template: [("PP", P)],
                 grid: (P, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 1, H], [1, 3, P]],
                 outputDTypes: [dtype, f32])
+            guard fin.count >= 2 else { return (h, states) }
             conv[0] = fin[1]
             conv.offset += 1
             return (fin[0], states)
@@ -1724,6 +1739,7 @@ extension Inkling2DecoderLayer {
                 template: [("PP", P)],
                 grid: (P, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 1, H], [1, 3, P]],
                 outputDTypes: [dtype, f32])
+            guard fin.count >= 2 else { return (h, states) }
             conv[0] = fin[1]
             conv.offset += 1
             return (fin[0], states)
@@ -1734,13 +1750,14 @@ extension Inkling2DecoderLayer {
             down = Inkling2DecodeKernels.nvfp4Experts(x32: x32, inds: inds, mlp: sw, topK: k).1
         } else {
             let gu = sw.gateUp(x32.reshaped([1, 1, 1, H]), inds, sorted: false)  // [1, k, 1, 2I]
-            let act = Inkling2Kernels.moeActivation(
+            let actOuts = Inkling2Kernels.moeActivation(
                 [
                     gu.reshaped([k, 2 * sw.inter]), inds.reshaped([k]),
                     sw.gateUp.isNVFP4 ? sw.gateUp.expertScale : w.ones!, sw.caps,
                 ],
                 grid: (sw.inter, k, 1), threadGroup: (min(256, sw.inter), 1, 1),
-                outputShapes: [[k, sw.inter]], outputDTypes: [f32])[0]
+                outputShapes: [[k, sw.inter]], outputDTypes: [f32])
+            guard let act = actOuts.first else { return (h, states) }
             down = sw.down(act.reshaped([1, k, 1, sw.inter]), inds, sorted: false)  // [1, k, 1, H]
         }
         let fin = Inkling2DecodeKernels.final(
@@ -1752,6 +1769,7 @@ extension Inkling2DecoderLayer {
             template: [("PP", P)],
             grid: (P, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[1, 1, H], [1, 3, P]],
             outputDTypes: [dtype, f32])
+        guard fin.count >= 2 else { return (h, states) }
         conv[0] = fin[1]
         conv.offset += 1
         return (fin[0], states)

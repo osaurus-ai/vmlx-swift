@@ -40,20 +40,35 @@ final class Qwen4ExpHCCombineNorm {
                 uint row_block_base = row * HIDDEN;
                 uint row_inject_idx = row * STREAMS + stream;
                 uint weight_base = stream * HIDDEN;
+                constexpr uint NUM_SG = ((HIDDEN + 127) / 128);
                 threadgroup float partials[32];
                 threadgroup float inv_mean[1];
                 T values[4];
-                for (uint i = 0; i < 4; ++i) {
-                    uint feature = lid * 4 + i;
-                    values[i] = T(0);
-                    if (feature < HIDDEN) {
-                        {
-                        #pragma clang fp contract(off)
-                        #pragma clang fp reassociate(off)
-                        // The ordinary graph promotes to the block dtype before
-                        // adding the residual, then casts the result back to T.
-                        B product = B(float(block[row_block_base + feature]) * float(inject[row_inject_idx]));
-                        values[i] = T(float(residual[row_res_base + feature]) + float(product));
+                if ((HIDDEN % 4) == 0 && (lid * 4 + 4 <= HIDDEN)) {
+                    {
+                    #pragma clang fp contract(off)
+                    #pragma clang fp reassociate(off)
+                    const float inj = float(inject[row_inject_idx]);
+                    const vec<B, 4> b4 = *(const device vec<B, 4>*)(block + row_block_base + lid * 4);
+                    const vec<T, 4> r4 = *(const device vec<T, 4>*)(residual + row_res_base + lid * 4);
+                    const B p0 = B(float(b4.x) * inj), p1 = B(float(b4.y) * inj);
+                    const B p2 = B(float(b4.z) * inj), p3 = B(float(b4.w) * inj);
+                    values[0] = T(float(r4.x) + float(p0));
+                    values[1] = T(float(r4.y) + float(p1));
+                    values[2] = T(float(r4.z) + float(p2));
+                    values[3] = T(float(r4.w) + float(p3));
+                    }
+                } else {
+                    for (uint i = 0; i < 4; ++i) {
+                        uint feature = lid * 4 + i;
+                        values[i] = T(0);
+                        if (feature < HIDDEN) {
+                            {
+                            #pragma clang fp contract(off)
+                            #pragma clang fp reassociate(off)
+                            B product = B(float(block[row_block_base + feature]) * float(inject[row_inject_idx]));
+                            values[i] = T(float(residual[row_res_base + feature]) + float(product));
+                            }
                         }
                     }
                 }
@@ -74,12 +89,11 @@ final class Qwen4ExpHCCombineNorm {
                     }
                 }
                 acc = simd_sum(acc);
-                if (sg == 0) partials[lane] = 0.0f;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (lane == 0) partials[sg] = acc;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg == 0) {
-                    acc = simd_sum(partials[lane]);
+                    float sg_v = (lane < NUM_SG) ? partials[lane] : 0.0f;
+                    acc = simd_sum(sg_v);
                     if (lane == 0) {
                         // AOT fast RMS contracts its reciprocal multiply and
                         // epsilon addition. A separately rounded mean is NOT
@@ -91,18 +105,36 @@ final class Qwen4ExpHCCombineNorm {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                #pragma clang fp contract(off)
-                #pragma clang fp reassociate(off)
-                for (uint i = 0; i < 4; ++i) {
-                    uint feature = lid * 4 + i;
-                    if (feature < HIDDEN) {
-                        uint out_index = row_res_base + feature;
-                        next_residual[out_index] = values[i];
-                        T normed = T(float(values[i]) * inv_mean[0]);
-                        normalized[out_index] = T(float(normed) * float(weight[weight_base + feature]));
+                const float im = inv_mean[0];
+                if ((HIDDEN % 4) == 0 && (lid * 4 + 4 <= HIDDEN)) {
+                    {
+                    #pragma clang fp contract(off)
+                    #pragma clang fp reassociate(off)
+                    const uint out_index = row_res_base + lid * 4;
+                    *(device vec<T, 4>*)(next_residual + out_index) = vec<T, 4>(values[0], values[1], values[2], values[3]);
+                    const vec<T, 4> w4 = *(const device vec<T, 4>*)(weight + weight_base + lid * 4);
+                    const T n0 = T(float(values[0]) * im), n1 = T(float(values[1]) * im);
+                    const T n2 = T(float(values[2]) * im), n3 = T(float(values[3]) * im);
+                    *(device vec<T, 4>*)(normalized + out_index) = vec<T, 4>(
+                        T(float(n0) * float(w4.x)),
+                        T(float(n1) * float(w4.y)),
+                        T(float(n2) * float(w4.z)),
+                        T(float(n3) * float(w4.w)));
                     }
-                }
+                } else {
+                    {
+                    #pragma clang fp contract(off)
+                    #pragma clang fp reassociate(off)
+                    for (uint i = 0; i < 4; ++i) {
+                        uint feature = lid * 4 + i;
+                        if (feature < HIDDEN) {
+                            uint out_index = row_res_base + feature;
+                            next_residual[out_index] = values[i];
+                            T normed = T(float(values[i]) * im);
+                            normalized[out_index] = T(float(normed) * float(weight[weight_base + feature]));
+                        }
+                    }
+                    }
                 }
                 """)
 
