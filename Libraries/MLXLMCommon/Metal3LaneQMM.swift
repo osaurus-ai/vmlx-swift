@@ -18,7 +18,7 @@ public enum Metal3LaneQMM {
     }
 
     private struct Key: Hashable {
-        let kind: UInt8  // 0=matmul, 1=gateUpSwiGLU, 2=dual
+        let kind: UInt8  // 0=matmul, 1=gateUpSwiGLU, 2=dual, 3=prefill
         let bits: Int
         let groupSize: Int
         let bm: Int
@@ -27,6 +27,7 @@ public enum Metal3LaneQMM {
         let k: Int
         let sk: Int
         let scaleF16: Bool
+        let inputF16: Bool
     }
 
     private static let lock = NSLock()
@@ -60,6 +61,54 @@ public enum Metal3LaneQMM {
     /// Generates inline decode of 16 weights at `(k0 + w_hf * 16)` from `wrow` into `dst[0..15]` as `half`.
     private static func decode16Half(bits: Int) -> String {
         switch bits {
+        case 2:
+            return """
+                const uint widx = (k0 + w_hf * 16u) >> 4u;
+                const uint qw0 = wrow[widx];
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 16u; ++j) dst[j] = half(fma(sc, float((qw0 >> (j * 2u)) & 3u), bi));
+                """
+        case 3:
+            return """
+                const uint k_elem = k0 + w_hf * 16u;
+                const uint widx = (k_elem >> 5u) * 3u;
+                const uint qw0 = wrow[widx], qw1 = wrow[widx + 1u], qw2 = wrow[widx + 2u];
+                if ((k_elem & 16u) == 0u) {
+                  dst[0]  = half(fma(sc, float((qw0 >> 0u) & 7u), bi));
+                  dst[1]  = half(fma(sc, float((qw0 >> 3u) & 7u), bi));
+                  dst[2]  = half(fma(sc, float((qw0 >> 6u) & 7u), bi));
+                  dst[3]  = half(fma(sc, float((qw0 >> 9u) & 7u), bi));
+                  dst[4]  = half(fma(sc, float((qw0 >> 12u) & 7u), bi));
+                  dst[5]  = half(fma(sc, float((qw0 >> 15u) & 7u), bi));
+                  dst[6]  = half(fma(sc, float((qw0 >> 18u) & 7u), bi));
+                  dst[7]  = half(fma(sc, float((qw0 >> 21u) & 7u), bi));
+                  dst[8]  = half(fma(sc, float((qw0 >> 24u) & 7u), bi));
+                  dst[9]  = half(fma(sc, float((qw0 >> 27u) & 7u), bi));
+                  dst[10] = half(fma(sc, float(((qw0 >> 30u) | (qw1 << 2u)) & 7u), bi));
+                  dst[11] = half(fma(sc, float((qw1 >> 1u) & 7u), bi));
+                  dst[12] = half(fma(sc, float((qw1 >> 4u) & 7u), bi));
+                  dst[13] = half(fma(sc, float((qw1 >> 7u) & 7u), bi));
+                  dst[14] = half(fma(sc, float((qw1 >> 10u) & 7u), bi));
+                  dst[15] = half(fma(sc, float((qw1 >> 13u) & 7u), bi));
+                } else {
+                  dst[0]  = half(fma(sc, float((qw1 >> 16u) & 7u), bi));
+                  dst[1]  = half(fma(sc, float((qw1 >> 19u) & 7u), bi));
+                  dst[2]  = half(fma(sc, float((qw1 >> 22u) & 7u), bi));
+                  dst[3]  = half(fma(sc, float((qw1 >> 25u) & 7u), bi));
+                  dst[4]  = half(fma(sc, float((qw1 >> 28u) & 7u), bi));
+                  dst[5]  = half(fma(sc, float(((qw1 >> 31u) | (qw2 << 1u)) & 7u), bi));
+                  dst[6]  = half(fma(sc, float((qw2 >> 2u) & 7u), bi));
+                  dst[7]  = half(fma(sc, float((qw2 >> 5u) & 7u), bi));
+                  dst[8]  = half(fma(sc, float((qw2 >> 8u) & 7u), bi));
+                  dst[9]  = half(fma(sc, float((qw2 >> 11u) & 7u), bi));
+                  dst[10] = half(fma(sc, float((qw2 >> 14u) & 7u), bi));
+                  dst[11] = half(fma(sc, float((qw2 >> 17u) & 7u), bi));
+                  dst[12] = half(fma(sc, float((qw2 >> 20u) & 7u), bi));
+                  dst[13] = half(fma(sc, float((qw2 >> 23u) & 7u), bi));
+                  dst[14] = half(fma(sc, float((qw2 >> 26u) & 7u), bi));
+                  dst[15] = half(fma(sc, float((qw2 >> 29u) & 7u), bi));
+                }
+                """
         case 4:
             return """
                 const uint widx = (k0 + w_hf * 16u) >> 3u;
@@ -104,11 +153,15 @@ public enum Metal3LaneQMM {
         }
     }
 
-    private static func matmulSource(bits: Int, groupSize: Int, bm: Int, n: Int, k: Int, sk: Int) -> String {
+    private static func matmulSource(
+        bits: Int, groupSize: Int, bm: Int, n: Int, k: Int, sk: Int, inputF16: Bool
+    ) -> String {
         let mr = bm / 8
         let words = k * bits / 32
         let kg = k / groupSize
         let dec = decode16Half(bits: bits)
+        let inVecType = inputF16 ? "half4" : "vec<bfloat16_t, 4>"
+        let outType = inputF16 ? "half" : "bfloat"
         // Each TG has `2 * sk` simdgroups (`sk` K-slices x 2 N-halves of 16 cols = 32 cols/TG).
         // `sk <= 4` -> at most 8 SGs (256 threads). Within each K-slice pair (2 SGs = 64 threads),
         // threads cooperatively decode 32x32 of W into B_sh[k_slice][32*40] (2.5 KB/slice) and load
@@ -150,7 +203,7 @@ public enum Metal3LaneQMM {
                 const uint kk = (idx4 & 7u) << 2u;
                 threadgroup half* adst = A_sh[ks] + m * LD + kk;
                 if (int(m) < M) {
-                  const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(X + (size_t)m * \(k)u + k0 + kk);
+                  const \(inVecType) xv = *(const device \(inVecType)*)(X + (size_t)m * \(k)u + k0 + kk);
                   adst[0] = half(xv[0]); adst[1] = half(xv[1]);
                   adst[2] = half(xv[2]); adst[3] = half(xv[3]);
                 } else {
@@ -196,7 +249,7 @@ public enum Metal3LaneQMM {
                 if (n0 + int(c) < \(n)) {
                   float sum = C_all[idx];
                   for (int s2 = 1; s2 < SK; ++s2) sum += C_all[uint(s2) * (\(bm)u * 32u) + idx];
-                  Y[(size_t)m * \(n)u + uint(n0) + c] = static_cast<bfloat>(sum);
+                  Y[(size_t)m * \(n)u + uint(n0) + c] = static_cast<\(outType)>(sum);
                 }
               }
             }
@@ -394,6 +447,104 @@ public enum Metal3LaneQMM {
             """
     }
 
+    /// Metal 3 tiled prefill kernel (`BM = 32, BN = 32, BK = 32`, 4 SGs = 128 threads, 2x2 grid of
+    /// `16x16` simdgroup_half8x8 tiles). Covers `M >= 17`, `bits in {2, 3, 4, 6, 8}`,
+    /// `groupSize in {32, 64, 128}`, `f16`/`bf16` inputs & scales on M1-M4 (`VMLX_EMULATE_NO_NAX=1`).
+    private static func prefillSource(bits: Int, groupSize: Int, n: Int, k: Int, inputF16: Bool) -> String {
+        let words = k * bits / 32
+        let kg = k / groupSize
+        let dec = decode16Half(bits: bits)
+        let inVecType = inputF16 ? "half4" : "vec<bfloat16_t, 4>"
+        let outType = inputF16 ? "half" : "bfloat"
+        return """
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sgi = simdgroup_index_in_threadgroup;
+            const uint tid = uint(sgi) * 32u + uint(lane);
+            const int M = mbuf[0];
+            const int m0 = int(threadgroup_position_in_grid.y) * 32;
+            const int n0 = int(threadgroup_position_in_grid.x) * 32;
+            const int valid_m = min(32, max(0, M - m0));
+            if (valid_m <= 0) return;
+            constexpr int LD = 40;
+            constexpr uint KG = \(kg)u;
+
+            threadgroup half A_sh[32 * LD];
+            threadgroup half B_sh[32 * LD];
+
+            // 2x2 simdgroups: sgm = sgi / 2 (16 rows each), sgn = sgi % 2 (16 cols each).
+            const uint sgm = uint(sgi >> 1u);
+            const uint sgn = uint(sgi & 1u);
+            const uint w_row = tid >> 1u;  // 0..63; only 0..31 decode W (64 threads -> 32x32)
+            const uint w_hf = tid & 1u;
+            const bool do_w = (tid < 64u);
+            const int col = n0 + int(w_row);
+            const bool col_ok = do_w && (col < \(n));
+            const device uint32_t* wrow = col_ok ? (W + (size_t)col * \(words)u) : W;
+            threadgroup half* dst = B_sh + (w_row & 31u) * LD + w_hf * 16u;
+            threadgroup half* my_A = A_sh + sgm * 16u * LD;
+            threadgroup half* my_B = B_sh + sgn * 16u * LD;
+
+            simdgroup_float8x8 C[2][2];
+            for (int r = 0; r < 2; ++r) for (int c = 0; c < 2; ++c) C[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint k0 = 0u; k0 < \(k)u; k0 += 32u) {
+              // 128 threads load 32x32 A_sh (256 vec4s = 2 per thread)
+              for (uint idx4 = tid; idx4 < 256u; idx4 += 128u) {
+                const uint r = idx4 >> 3u;
+                const uint kk = (idx4 & 7u) << 2u;
+                threadgroup half* adst = A_sh + r * LD + kk;
+                if (int(r) < valid_m) {
+                  const \(inVecType) xv = *(const device \(inVecType)*)(X + (size_t)(m0 + int(r)) * \(k)u + k0 + kk);
+                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
+                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                } else {
+                  *(threadgroup half4*)adst = half4(0.0h);
+                }
+              }
+              if (do_w) {
+                if (col_ok) {
+                  const uint g = k0 / \(groupSize)u;
+                  const size_t so = (size_t)col * KG + g;
+                  const float sc = float(S[so]);
+                  const float bi = float(B[so]);
+                  \(dec)
+                } else {
+                  for (uint j = 0; j < 16u; ++j) dst[j] = half(0.0h);
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, my_A + 0 * LD + kk, LD);
+                simdgroup_load(a1, my_A + 8 * LD + kk, LD);
+                simdgroup_load(b0, my_B + 0 * LD + kk, LD, ulong2(0, 0), true);
+                simdgroup_load(b1, my_B + 8 * LD + kk, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(C[0][0], a0, b0, C[0][0]);
+                simdgroup_multiply_accumulate(C[0][1], a0, b1, C[0][1]);
+                simdgroup_multiply_accumulate(C[1][0], a1, b0, C[1][0]);
+                simdgroup_multiply_accumulate(C[1][1], a1, b1, C[1][1]);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Reuse A_sh + B_sh (5120 B >= 32 * 32 * 4 = 4096 B) as float C_sh[32][32]!
+            threadgroup float* C_sh = reinterpret_cast<threadgroup float*>(A_sh);
+            threadgroup float* my_C = C_sh + sgm * 16u * 32u + sgn * 16u;
+            for (int r = 0; r < 2; ++r) {
+              simdgroup_store(C[r][0], my_C + r * 8 * 32 + 0, 32);
+              simdgroup_store(C[r][1], my_C + r * 8 * 32 + 8, 32);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < uint(valid_m) * 32u; idx += 128u) {
+              const uint r = idx >> 5u;
+              const uint c = idx & 31u;
+              if (n0 + int(c) < \(n)) {
+                Y[(size_t)(m0 + int(r)) * \(n)u + uint(n0) + c] = static_cast<\(outType)>(C_sh[idx]);
+              }
+            }
+            """
+    }
+
     private static func cached(
         key: Key, name: String, inputs: [String], outputs: [String], body: () -> String
     ) -> MLXFast.MLXFastKernel {
@@ -413,8 +564,8 @@ public enum Metal3LaneQMM {
 
     public static func supports(_ q: QuantizedLinear) -> Bool {
         guard q.mode == .affine,
-            (q.bits == 4 || q.bits == 6 || q.bits == 8),
-            (q.groupSize == 64 || q.groupSize == 128),
+            [2, 3, 4, 6, 8].contains(q.bits),
+            [32, 64, 128].contains(q.groupSize),
             q.weight.dtype == .uint32, q.weight.ndim == 2,
             (q.scales.dtype == .float16 || q.scales.dtype == .bfloat16),
             let b = q.biases, b.dtype == q.scales.dtype
@@ -427,30 +578,56 @@ public enum Metal3LaneQMM {
         _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray,
         bits: Int, groupSize: Int
     ) -> MLXArray? {
-        guard isEnabled, x.dtype == .bfloat16 else { return nil }
+        guard isEnabled,
+            (x.dtype == .bfloat16 || x.dtype == .float16),
+            [2, 3, 4, 6, 8].contains(bits),
+            [32, 64, 128].contains(groupSize)
+        else { return nil }
         let k = x.dim(-1)
         let n = weight.dim(0)
         let lead = Array(x.shape.dropLast())
         let x2 = x.reshaped(-1, k)
         let m = x2.dim(0)
-        guard (2 ... 16).contains(m), k % groupSize == 0, k >= 64 else { return nil }
+        guard m >= 2, k % groupSize == 0, k >= 64 else { return nil }
+        let isF16 = scales.dtype == .float16
+        let inF16 = x.dtype == .float16
+        if m >= 17 {
+            let key = Key(
+                kind: 3, bits: bits, groupSize: groupSize, bm: 32, n0: n, n1: 0, k: k, sk: 1,
+                scaleF16: isF16, inputF16: inF16)
+            let kExec = cached(
+                key: key,
+                name: "vmlx_m3pref_b\(bits)_g\(groupSize)_n\(n)_k\(k)_\(isF16 ? "f16" : "bf16")_\(inF16 ? "xf16" : "xbf16")",
+                inputs: ["X", "W", "S", "B", "mbuf"], outputs: ["Y"]
+            ) {
+                prefillSource(bits: bits, groupSize: groupSize, n: n, k: k, inputF16: inF16)
+            }
+            let tilesN = (n + 31) / 32
+            let tilesM = (m + 31) / 32
+            let y = kExec(
+                [x2, weight, scales, biases, mBuf(m)],
+                grid: (tilesN * 128, tilesM, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
+            return y.reshaped(lead + [n])
+        }
         let bm = m <= 8 ? 8 : 16
         let sk = splitK(n: n, k: k)
-        let isF16 = scales.dtype == .float16
-        let key = Key(kind: 0, bits: bits, groupSize: groupSize, bm: bm, n0: n, n1: 0, k: k, sk: sk, scaleF16: isF16)
+        let key = Key(
+            kind: 0, bits: bits, groupSize: groupSize, bm: bm, n0: n, n1: 0, k: k, sk: sk,
+            scaleF16: isF16, inputF16: inF16)
         let kExec = cached(
             key: key,
-            name: "vmlx_m3qmm_b\(bits)_g\(groupSize)_bm\(bm)_n\(n)_k\(k)_sk\(sk)_\(isF16 ? "f16" : "bf16")",
+            name: "vmlx_m3qmm_b\(bits)_g\(groupSize)_bm\(bm)_n\(n)_k\(k)_sk\(sk)_\(isF16 ? "f16" : "bf16")_\(inF16 ? "xf16" : "xbf16")",
             inputs: ["X", "W", "S", "B", "mbuf"], outputs: ["Y"]
         ) {
-            matmulSource(bits: bits, groupSize: groupSize, bm: bm, n: n, k: k, sk: sk)
+            matmulSource(bits: bits, groupSize: groupSize, bm: bm, n: n, k: k, sk: sk, inputF16: inF16)
         }
         let tiles = (n + 31) / 32
         let tpg = 64 * sk
         let y = kExec(
             [x2, weight, scales, biases, mBuf(m)],
             grid: (tiles * tpg, 1, 1), threadGroup: (tpg, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [.bfloat16])[0]
+            outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
         return y.reshaped(lead + [n])
     }
 
@@ -486,7 +663,7 @@ public enum Metal3LaneQMM {
         }
         let bm = m <= 8 ? 8 : 16
         let isF16 = g.scales.dtype == .float16
-        let key = Key(kind: 1, bits: g.bits, groupSize: g.groupSize, bm: bm, n0: n, n1: 0, k: k, sk: 1, scaleF16: isF16)
+        let key = Key(kind: 1, bits: g.bits, groupSize: g.groupSize, bm: bm, n0: n, n1: 0, k: k, sk: 1, scaleF16: isF16, inputF16: false)
         let kExec = cached(
             key: key,
             name: "vmlx_m3guswiglu_b\(g.bits)_g\(g.groupSize)_bm\(bm)_n\(n)_k\(k)_\(isF16 ? "f16" : "bf16")",
@@ -536,7 +713,7 @@ public enum Metal3LaneQMM {
         let bm = m <= 8 ? 8 : 16
         let sk = splitK(n: n0 + n1, k: k)
         let isF16 = a.scales.dtype == .float16
-        let key = Key(kind: 2, bits: a.bits, groupSize: a.groupSize, bm: bm, n0: n0, n1: n1, k: k, sk: sk, scaleF16: isF16)
+        let key = Key(kind: 2, bits: a.bits, groupSize: a.groupSize, bm: bm, n0: n0, n1: n1, k: k, sk: sk, scaleF16: isF16, inputF16: false)
         let kExec = cached(
             key: key,
             name: "vmlx_m3dual_b\(a.bits)_g\(a.groupSize)_bm\(bm)_n\(n0)_\(n1)_k\(k)_sk\(sk)_\(isF16 ? "f16" : "bf16")",

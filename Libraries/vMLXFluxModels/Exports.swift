@@ -5,12 +5,14 @@
 // This file just touches each type so the static initializer runs.
 
 import Foundation
+import MLXLMCommon
 
 /// Force-register every model in the registry. Call from app launch or
 /// the FluxEngine init to ensure all models are discoverable via
 /// `ModelRegistry.lookup(_:)` before the first `load()` call.
 public enum VMLXFluxModels {
     public static func registerAll() {
+        PrefillQMMNAX.installQuantizedLinearHook()
         _ = Flux1Schnell._register
         _ = Flux1Dev._register
         _ = Flux1Kontext._register

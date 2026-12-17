@@ -575,6 +575,28 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             out[(size_t)tok * uint(D) + col] = static_cast<OT>(acc);
             """,
         ensureRowContiguous: true)
+    private static let unsortWeightedSumVec4Kernel = MLXFast.metalKernel(
+        name: "vmlx_jangt_unsort_weighted_sum_v4",
+        inputNames: ["sorted_out", "inv", "weights"],
+        outputNames: ["out"],
+        source: """
+            const uint col4 = thread_position_in_grid.x;
+            const uint tok = thread_position_in_grid.y;
+            const uint d4 = uint(D) >> 2u;
+            if (col4 >= d4 || tok >= uint(TOKENS)) return;
+            const uint base = tok * uint(ROUTES);
+            const device metal::vec<IT, 4>* src4 = reinterpret_cast<const device metal::vec<IT, 4>*>(sorted_out);
+            device metal::vec<OT, 4>* dst4 = reinterpret_cast<device metal::vec<OT, 4>*>(out);
+            float4 acc = float4(0.0f);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROUTES; ++r) {
+              const uint sr = inv[base + uint(r)];
+              const float w = weights[base + uint(r)];
+              acc = fma(float4(w), float4(src4[(size_t)sr * (size_t)d4 + col4]), acc);
+            }
+            dst4[(size_t)tok * (size_t)d4 + col4] = static_cast<metal::vec<OT, 4>>(acc);
+            """,
+        ensureRowContiguous: true)
     #endif
 
     static func invertPermutation(_ order: MLXArray) -> MLXArray {
@@ -599,6 +621,21 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     ) -> MLXArray {
         #if canImport(Metal)
         if Device.defaultDevice().deviceType == .gpu, tokens > 0, routes > 0, routes <= 16, hiddenSize > 0 {
+            if hiddenSize % 4 == 0 {
+                let d4 = hiddenSize / 4
+                let tgX = min(256, d4)
+                return unsortWeightedSumVec4Kernel(
+                    [sortedOutput, inv.reshaped(tokens * routes).asType(.uint32),
+                     weights.reshaped(tokens * routes).asType(.float32)],
+                    template: [
+                        ("IT", sortedOutput.dtype), ("OT", outputDType),
+                        ("TOKENS", tokens), ("ROUTES", routes), ("D", hiddenSize),
+                    ],
+                    grid: (d4, tokens, 1),
+                    threadGroup: (tgX, 1, 1),
+                    outputShapes: [[tokens, hiddenSize]],
+                    outputDTypes: [outputDType])[0]
+            }
             let tgX = min(256, hiddenSize)
             return unsortWeightedSumKernel(
                 [sortedOutput, inv.reshaped(tokens * routes).asType(.uint32),

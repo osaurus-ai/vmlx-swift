@@ -747,6 +747,16 @@ public class SwitchGLU: Module, SwitchGLULayer {
         } else if nTok < 64 {
             return nil
         } else {
+            let plan: JANGTPrefillKernel.ExpertTilePlan? =
+                (AffinePrefillInt8NAX.routedEnabled
+                    && !SwitchLayerRuntime.propagatePromotedOutput
+                    && nTok >= PrefillQMMNAX.minMoETokens
+                    && gate.mode == .affine && up.mode == .affine && down.mode == .affine)
+                ? JANGTPrefillKernel.expertTilePlan(
+                    sortedIndices: sorted.indices.reshaped(nTok).asType(.uint32),
+                    experts: gate.weight.dim(0), tileRows: 64)
+                : nil
+
             let useBF16PrefillScales =
                 !SwitchLayerRuntime.propagatePromotedOutput
                 && PrefillQMMNAX.isEnabled
@@ -758,20 +768,38 @@ public class SwitchGLU: Module, SwitchGLULayer {
                 }
                 return (q.scales, q.biases)
             }
-            let (upS, upB) = prefillScales(up)
-            let (gateS, gateB) = prefillScales(gate)
-            let (downS, downB) = prefillScales(down)
-
-            let xUp = MLX.gatherQuantizedMM(
-                sorted.x, up.weight, scales: upS, biases: upB,
-                rhsIndices: sorted.indices, transpose: true,
-                groupSize: up.groupSize, bits: up.bits, mode: up.mode,
-                sortedIndices: true)
-            let xGate = MLX.gatherQuantizedMM(
-                sorted.x, gate.weight, scales: gateS, biases: gateB,
-                rhsIndices: sorted.indices, transpose: true,
-                groupSize: gate.groupSize, bits: gate.bits, mode: gate.mode,
-                sortedIndices: true)
+            let xUp: MLXArray
+            if let plan, let ub = up.biases,
+                let fastUp = AffinePrefillInt8NAX.routedMatmul(
+                    sorted.x, sortedIndices: sorted.indices, plan: plan,
+                    weight: up.weight, scales: up.scales, biases: ub,
+                    groupSize: up.groupSize, bits: up.bits)
+            {
+                xUp = fastUp
+            } else {
+                let (upS, upB) = prefillScales(up)
+                xUp = MLX.gatherQuantizedMM(
+                    sorted.x, up.weight, scales: upS, biases: upB,
+                    rhsIndices: sorted.indices, transpose: true,
+                    groupSize: up.groupSize, bits: up.bits, mode: up.mode,
+                    sortedIndices: true)
+            }
+            let xGate: MLXArray
+            if let plan, let gb = gate.biases,
+                let fastGate = AffinePrefillInt8NAX.routedMatmul(
+                    sorted.x, sortedIndices: sorted.indices, plan: plan,
+                    weight: gate.weight, scales: gate.scales, biases: gb,
+                    groupSize: gate.groupSize, bits: gate.bits)
+            {
+                xGate = fastGate
+            } else {
+                let (gateS, gateB) = prefillScales(gate)
+                xGate = MLX.gatherQuantizedMM(
+                    sorted.x, gate.weight, scales: gateS, biases: gateB,
+                    rhsIndices: sorted.indices, transpose: true,
+                    groupSize: gate.groupSize, bits: gate.bits, mode: gate.mode,
+                    sortedIndices: true)
+            }
             guard xUp.dtype == xGate.dtype else { return nil }
             let actElems = xGate.size
             let actGridX = ((actElems + 255) / 256) * 256
@@ -786,12 +814,22 @@ public class SwitchGLU: Module, SwitchGLULayer {
                 threadGroup: (256, 1, 1),
                 outputShapes: [xGate.shape],
                 outputDTypes: [input.dtype])[0]
-            downSorted = MLX.gatherQuantizedMM(
-                activated, down.weight, scales: downS, biases: downB,
-                rhsIndices: sorted.indices, transpose: true,
-                groupSize: down.groupSize, bits: down.bits, mode: down.mode,
-                sortedIndices: true
-            ).reshaped(nTok, inputDim)
+            if let plan, let db = down.biases,
+                let fastDown = AffinePrefillInt8NAX.routedMatmul(
+                    activated, sortedIndices: sorted.indices, plan: plan,
+                    weight: down.weight, scales: down.scales, biases: db,
+                    groupSize: down.groupSize, bits: down.bits)
+            {
+                downSorted = fastDown.reshaped(nTok, inputDim)
+            } else {
+                let (downS, downB) = prefillScales(down)
+                downSorted = MLX.gatherQuantizedMM(
+                    activated, down.weight, scales: downS, biases: downB,
+                    rhsIndices: sorted.indices, transpose: true,
+                    groupSize: down.groupSize, bits: down.bits, mode: down.mode,
+                    sortedIndices: true
+                ).reshaped(nTok, inputDim)
+            }
         }
 
         let invOrder = sorted.inverseOrder.reshaped(nTok)
