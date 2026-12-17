@@ -758,6 +758,11 @@ enum HyV4FlashKernels {
         _ x: MLXArray, gateWeight: MLXArray, bias: MLXArray,
         topK: Int = 16, routedScalingFactor: Float = 3.998, normTopkProb: Bool = true
     ) -> (indices: MLXArray, weights: MLXArray) {
+        guard x.isValid, x.ndim >= 2, gateWeight.isValid, gateWeight.ndim >= 2, bias.isValid,
+            x.dim(-1) > 0, gateWeight.dim(0) > 0, topK > 0
+        else {
+            return (x, x)
+        }
         let lead = Array(x.shape.dropLast())
         let K = x.dim(-1)
         let E = gateWeight.dim(0)
@@ -775,7 +780,9 @@ enum HyV4FlashKernels {
                 threadGroup: (256, 1, 1),
                 outputShapes: [[T, topK], [T, topK]],
                 outputDTypes: [.uint32, .float32])
-            return (outs[0].reshaped(lead + [topK]), outs[1].reshaped(lead + [topK]))
+            if outs.count >= 2 {
+                return (outs[0].reshaped(lead + [topK]), outs[1].reshaped(lead + [topK]))
+            }
         }
         #endif
         let biased = scores + bias.asType(.float32)

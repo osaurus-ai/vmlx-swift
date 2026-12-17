@@ -2302,11 +2302,15 @@ enum Inkling2Kernels {
     ) -> (indices: MLXArray, weights: MLXArray)? {
         #if canImport(Metal)
         guard ProcessInfo.processInfo.environment["VMLX_INKLING2_FUSED_ROUTER"] != "0",
-            Device.defaultDevice().deviceType == .gpu
+            Device.defaultDevice().deviceType == .gpu,
+            x.isValid, x.ndim >= 2,
+            gateWeight.isValid, gateWeight.ndim >= 2,
+            bias.isValid
         else { return nil }
         let lead = Array(x.shape.dropLast())
         let K = x.dim(-1)
         let E = gateWeight.dim(0)
+        guard K > 0, E > 0 else { return nil }
         let T = x.size / K
         guard E == 128, K == 2304, (1 ... 16).contains(T), (1 ... 16).contains(topK),
             [.bfloat16, .float16, .float32].contains(x.dtype),
@@ -2316,7 +2320,7 @@ enum Inkling2Kernels {
         let x2 = x.reshaped(T, K)
         let scores: MLXArray
         if T <= 8 {
-            scores = routerScoresKernel(
+            let sOuts = routerScoresKernel(
                 [x2, gateWeight],
                 template: [
                     ("XT", x2.dtype), ("WT", gateWeight.dtype),
@@ -2325,9 +2329,11 @@ enum Inkling2Kernels {
                 grid: (E * 288, 1, 1),
                 threadGroup: (288, 1, 1),
                 outputShapes: [[T, E]],
-                outputDTypes: [.float32])[0]
+                outputDTypes: [.float32])
+            guard let s0 = sOuts.first else { return nil }
+            scores = s0
         } else {
-            let sA = routerScoresKernel(
+            let sAOuts = routerScoresKernel(
                 [x2[..<8], gateWeight],
                 template: [
                     ("XT", x2.dtype), ("WT", gateWeight.dtype),
@@ -2336,9 +2342,9 @@ enum Inkling2Kernels {
                 grid: (E * 288, 1, 1),
                 threadGroup: (288, 1, 1),
                 outputShapes: [[8, E]],
-                outputDTypes: [.float32])[0]
+                outputDTypes: [.float32])
             let rem = T - 8
-            let sB = routerScoresKernel(
+            let sBOuts = routerScoresKernel(
                 [x2[8...], gateWeight],
                 template: [
                     ("XT", x2.dtype), ("WT", gateWeight.dtype),
@@ -2347,7 +2353,8 @@ enum Inkling2Kernels {
                 grid: (E * 288, 1, 1),
                 threadGroup: (288, 1, 1),
                 outputShapes: [[rem, E]],
-                outputDTypes: [.float32])[0]
+                outputDTypes: [.float32])
+            guard let sA = sAOuts.first, let sB = sBOuts.first else { return nil }
             scores = MLX.concatenated([sA, sB], axis: 0)
         }
         let picked = routerTopKKernel(
@@ -2357,6 +2364,7 @@ enum Inkling2Kernels {
             threadGroup: (128, 1, 1),
             outputShapes: [[T, topK], [T, topK]],
             outputDTypes: [.uint32, .float32])
+        guard picked.count >= 2 else { return nil }
         return (picked[0].reshaped(lead + [topK]), picked[1].reshaped(lead + [topK]))
         #else
         return nil

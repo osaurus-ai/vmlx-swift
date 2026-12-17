@@ -359,6 +359,109 @@ func gatedDeltaOps(
     return (y, state)
 }
 
+#if canImport(Metal)
+// TG-SRAM tiled GatedDelta prefill kernel (BT = 32, 17.2 KB TG SRAM, 2 barriers/tile, M1-M5 safe).
+// Fuses `computeGatedDeltaG(aLog, a, dtBias)` and `sigmoid(b)` inside the tile load and shares
+// 32 timesteps of `q`/`k` across 8 `dv` simdgroups, cutting `q/k` HBM reads by 8x and eliminating
+// both the separate `computeGatedDeltaG` and `sigmoid(b)` launches on text-only Qwen3.5 / Qwen3Next.
+private let llmGatedDeltaPrefillTiledKernel: MLXFast.MLXFastKernel = {
+    let source = """
+        const uint dk_idx = thread_position_in_threadgroup.x;
+        const uint sg = thread_position_in_threadgroup.y;
+        const uint tid = sg * 32u + dk_idx;
+        const uint dv0 = threadgroup_position_in_grid.y * 8u;
+        const uint dv_idx = dv0 + sg;
+        const uint n = thread_position_in_grid.z;
+        const uint b_idx = n / uint(Hv);
+        const uint hv_idx = n % uint(Hv);
+        const uint hk_idx = hv_idx / uint(Hv / Hk);
+        const int T = T_buf[0];
+
+        const device StT* i_state = state_in + ((size_t)n * size_t(Dv) + size_t(dv_idx)) * 128u;
+        device StT* o_state = state_out + ((size_t)n * size_t(Dv) + size_t(dv_idx)) * 128u;
+
+        float state[4];
+        state[0] = static_cast<float>(i_state[4u * dk_idx + 0u]);
+        state[1] = static_cast<float>(i_state[4u * dk_idx + 1u]);
+        state[2] = static_cast<float>(i_state[4u * dk_idx + 2u]);
+        state[3] = static_cast<float>(i_state[4u * dk_idx + 3u]);
+
+        const float neg_exp_a_log = -metal::exp(float(a_log[hv_idx]));
+        const float dt_b_val = float(dt_bias[hv_idx]);
+
+        threadgroup InT q_sh[32][128];
+        threadgroup InT k_sh[32][128];
+        threadgroup InT v_sh[32][8];
+        threadgroup InT y_sh[32][8];
+        threadgroup float g_sh[32];
+        threadgroup float beta_sh[32];
+
+        const int qt0 = int(tid >> 5u);
+        const uint qc = (tid & 31u) * 4u;
+
+        for (int t0 = 0; t0 < T; t0 += 32) {
+          const int t_cnt = min(32, T - t0);
+          #pragma clang loop unroll(full)
+          for (int qpass = 0; qpass < 4; ++qpass) {
+            const int qt = qt0 + qpass * 8;
+            if (qt < t_cnt) {
+              const size_t qk_off = ((size_t(b_idx) * size_t(T) + size_t(t0 + qt)) * size_t(Hk) + size_t(hk_idx)) * 128u + size_t(qc);
+              *(threadgroup vec<InT, 4>*)(&q_sh[qt][qc]) = *(const device vec<InT, 4>*)(q + qk_off);
+              *(threadgroup vec<InT, 4>*)(&k_sh[qt][qc]) = *(const device vec<InT, 4>*)(k + qk_off);
+            }
+          }
+          if (int(tid) < t_cnt) {
+            const size_t gb_off = (size_t(b_idx) * size_t(T) + size_t(t0 + int(tid))) * size_t(Hv) + size_t(hv_idx);
+            const float xa = static_cast<float>(a_in[gb_off]) + dt_b_val;
+            const float sp = (xa > 20.0f) ? xa : metal::log(1.0f + metal::exp(xa));
+            g_sh[tid] = metal::exp(neg_exp_a_log * sp);
+            beta_sh[tid] = 1.0f / (1.0f + metal::fast::exp(-static_cast<float>(b_in[gb_off])));
+            const size_t v_off = gb_off * size_t(Dv) + size_t(dv0);
+            *(threadgroup uint4*)(&v_sh[tid][0]) = *(const device uint4*)(v + v_off);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          for (int dt = 0; dt < t_cnt; ++dt) {
+            const float g_val = g_sh[dt];
+            const vec<InT, 4> k4 = *(const threadgroup vec<InT, 4>*)(&k_sh[dt][dk_idx * 4u]);
+            const float k0 = float(k4.x), k1 = float(k4.y), k2 = float(k4.z), k3 = float(k4.w);
+            state[0] *= g_val; state[1] *= g_val; state[2] *= g_val; state[3] *= g_val;
+            float kv_mem = state[0] * k0 + state[1] * k1 + state[2] * k2 + state[3] * k3;
+            kv_mem = simd_sum(kv_mem);
+            const float delta = (static_cast<float>(v_sh[dt][sg]) - kv_mem) * beta_sh[dt];
+            const vec<InT, 4> q4 = *(const threadgroup vec<InT, 4>*)(&q_sh[dt][dk_idx * 4u]);
+            state[0] = fma(k0, delta, state[0]);
+            state[1] = fma(k1, delta, state[1]);
+            state[2] = fma(k2, delta, state[2]);
+            state[3] = fma(k3, delta, state[3]);
+            float out = state[0] * float(q4.x) + state[1] * float(q4.y) + state[2] * float(q4.z) + state[3] * float(q4.w);
+            out = simd_sum(out);
+            if (dk_idx == 0u) {
+              y_sh[dt][sg] = static_cast<InT>(out);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (int(tid) < t_cnt) {
+            const size_t y_off = ((size_t(b_idx) * size_t(T) + size_t(t0 + int(tid))) * size_t(Hv) + size_t(hv_idx)) * size_t(Dv) + size_t(dv0);
+            *(device uint4*)(y + y_off) = *(const threadgroup uint4*)(&y_sh[tid][0]);
+          }
+        }
+
+        o_state[4u * dk_idx + 0u] = static_cast<StT>(state[0]);
+        o_state[4u * dk_idx + 1u] = static_cast<StT>(state[1]);
+        o_state[4u * dk_idx + 2u] = static_cast<StT>(state[2]);
+        o_state[4u * dk_idx + 3u] = static_cast<StT>(state[3]);
+        """
+    // METAL-ONLY: case 2. TG-SRAM tiled GDN prefill kernel; falls back to gatedDeltaKernel.
+    return MLXFast.metalKernel(
+        name: "llm_gated_delta_prefill_tiled_v2",
+        inputNames: ["q", "k", "v", "a_in", "b_in", "a_log", "dt_bias", "state_in", "T_buf"],
+        outputNames: ["y", "state_out"],
+        source: source,
+        ensureRowContiguous: true)
+}()
+#endif
+
 // MARK: - Public API
 
 func gatedDeltaUpdate(
@@ -373,10 +476,9 @@ func gatedDeltaUpdate(
     mask: MLXArray? = nil,
     roundStateEachStep: Bool = false
 ) -> (MLXArray, MLXArray) {
-    let beta = sigmoid(b).asType(.float32)
-    let g = computeGatedDeltaG(aLog, a, dtBias)
-
     let B = q.dim(0)
+    let T = q.dim(1)
+    let Hk = k.dim(2)
     let Dk = q.dim(3)
     let Hv = v.dim(2)
     let Dv = v.dim(3)
@@ -388,6 +490,33 @@ func gatedDeltaUpdate(
     if state.dtype != .float32 {
         state = state.asType(.float32)
     }
+
+    #if canImport(Metal)
+    if mask == nil, !roundStateEachStep, !CompiledDecodeTrace.isActive,
+        Device.defaultDevice().deviceType == .gpu,
+        T >= 32, Dk == 128, Dv % 8 == 0,
+        (q.dtype == .bfloat16 || q.dtype == .float16),
+        RuntimeEnvironment.value("VMLX_GDN_PREFILL_TILED") != "0"
+    {
+        let outputs = llmGatedDeltaPrefillTiledKernel(
+            [q, k, v, a, b, aLog, dtBias, state, MLXArray([Int32(T)])],
+            template: [
+                ("InT", q.dtype),
+                ("StT", state.dtype),
+                ("Dv", Dv),
+                ("Hk", Hk),
+                ("Hv", Hv),
+            ],
+            grid: (32, Dv, B * Hv),
+            threadGroup: (32, 8, 1),
+            outputShapes: [[B, T, Hv, Dv], state.shape],
+            outputDTypes: [q.dtype, state.dtype])
+        return (outputs[0], outputs[1])
+    }
+    #endif
+
+    let beta = sigmoid(b).asType(.float32)
+    let g = computeGatedDeltaG(aLog, a, dtBias)
 
     // Mirror `MLXVLM/Models/Qwen35.swift` `gatedDeltaUpdate`:
     // (1) select the masked vs unmasked kernel by `mask` presence so a

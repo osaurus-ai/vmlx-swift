@@ -84,6 +84,7 @@ public struct DiskCacheVolumeSnapshot: Equatable, Sendable {
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 100)
+        _ = sqlite3_exec(db, "PRAGMA mmap_size=0", nil, nil, nil)
         guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else {
             return nil
         }

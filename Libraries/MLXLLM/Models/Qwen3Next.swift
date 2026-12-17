@@ -63,6 +63,63 @@ final class Qwen3NextRMSNormGated: Module {
     @ParameterInfo(key: "weight") var weight: MLXArray
     let eps: Float
 
+    #if canImport(Metal)
+    private static let fusedSiLUNormKernel = MLXFast.metalKernel(
+        name: "vmlx_qwen3next_rmsnorm_silu_gate_v1",
+        inputNames: ["x", "gate", "w", "eps_buf"],
+        outputNames: ["out"],
+        source: """
+            const uint row = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const size_t base = size_t(row) * uint(DIM);
+            if (DIM == 128) {
+                const uint off = lane * 4u;
+                const vec<T, 4> x4 = *(const device vec<T, 4>*)(x + base + off);
+                const vec<T, 4> g4 = *(const device vec<T, 4>*)(gate + base + off);
+                const vec<WT, 4> w4 = *(const device vec<WT, 4>*)(w + off);
+                const float4 xf = float4(x4);
+                const float ss = simd_sum(dot(xf, xf));
+                const float inv_rms = metal::rsqrt(ss * (1.0f / 128.0f) + eps_buf[0]);
+                const float4 gf = float4(g4);
+                const float4 act = gf / (1.0f + metal::exp(-gf));
+                const float4 y = (xf * inv_rms * float4(w4)) * act;
+                *(device vec<T, 4>*)(out + base + off) = vec<T, 4>(y);
+                return;
+            }
+            const uint elems = uint(DIM) / 32u;
+            float vals[8];
+            float ss = 0.0f;
+            for (uint i = 0u; i < elems; ++i) {
+                uint idx = lane + i * 32u;
+                float v = float(x[base + idx]);
+                vals[i] = v;
+                ss = fma(v, v, ss);
+            }
+            ss = simd_sum(ss);
+            const float inv_rms = metal::rsqrt(ss / float(DIM) + eps_buf[0]);
+            for (uint i = 0u; i < elems; ++i) {
+                uint idx = lane + i * 32u;
+                float g = float(gate[base + idx]);
+                float act = g / (1.0f + metal::exp(-g));
+                float y = (vals[i] * inv_rms * float(w[idx])) * act;
+                out[base + idx] = T(y);
+            }
+            """,
+        header: "#include <metal_stdlib>\nusing namespace metal;\n",
+        ensureRowContiguous: true)
+    private static let epsCacheLock = NSLock()
+    nonisolated(unsafe) private static var epsCache: [UInt32: MLXArray] = [:]
+    private static func cachedEps(_ eps: Float) -> MLXArray {
+        let key = eps.bitPattern
+        epsCacheLock.lock()
+        defer { epsCacheLock.unlock() }
+        if let existing = epsCache[key] { return existing }
+        let arr = MLXArray([eps]).asType(.float32)
+        epsCache[key] = arr
+        return arr
+    }
+    #endif
+
     init(dimensions: Int, eps: Float) {
         self.eps = eps
         self._weight.wrappedValue = MLXArray.ones([dimensions])
@@ -70,6 +127,33 @@ final class Qwen3NextRMSNormGated: Module {
     }
 
     func callAsFunction(_ hiddenStates: MLXArray, gate: MLXArray? = nil) -> MLXArray {
+        #if canImport(Metal)
+        if let gate, !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
+            hiddenStates.shape == gate.shape,
+            (hiddenStates.dtype == .bfloat16 || hiddenStates.dtype == .float16),
+            gate.dtype == hiddenStates.dtype,
+            (weight.dtype == .bfloat16 || weight.dtype == .float16 || weight.dtype == .float32),
+            hiddenStates.dim(-1) % 32 == 0, hiddenStates.dim(-1) <= 256,
+            RuntimeEnvironment.value("VMLX_QWEN4_GDN_FUSED_TAIL") != "0"
+        {
+            let dim = hiddenStates.dim(-1)
+            let rows = hiddenStates.size / dim
+            if rows > 0 {
+                let epsBuf = Self.cachedEps(eps)
+                let flat = Self.fusedSiLUNormKernel(
+                    [hiddenStates.reshaped(rows, dim), gate.reshaped(rows, dim), weight, epsBuf],
+                    template: [
+                        ("T", hiddenStates.dtype),
+                        ("WT", weight.dtype),
+                        ("DIM", dim),
+                    ],
+                    grid: (32, rows, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[rows, dim]], outputDTypes: [hiddenStates.dtype])[0]
+                return flat.reshaped(hiddenStates.shape)
+            }
+        }
+        #endif
         let x = MLXFast.rmsNorm(hiddenStates, weight: weight, eps: eps)
         if let gate {
             // Match Python's _precise_swiglu: float32 cast + silu + multiply, then cast back.

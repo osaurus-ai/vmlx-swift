@@ -78,13 +78,17 @@ public enum AffinePrefillInt8NAX {
 
     // MARK: - 1. Fused Bonsai FWHT + Per-Row INT8 Quantization (1 Launch, 0 BF16 Intermediate)
 
-    /// Single-launch `signs * x -> normalized FWHT(512|1024) -> per-row symmetric INT8` for
-    /// `width <= 8192` (uses `half rot_tg[width]` <= 16 KB TG SRAM, 0 BF16 DRAM round-trip!).
+    /// Single-launch `signs * x -> normalized FWHT(512|1024) -> per-row symmetric INT8`.
+    /// - For `width <= 8192`, caches rotated values in `half rot_tg[width]` (<= 16 KB TG SRAM).
+    /// - For `8192 < width <= 32768` (e.g. Bonsai-2.5-27B `down_proj` K=17408), runs a 2-pass
+    ///   in-SRAM (`sh[BLOCK]` = 4 KB) zero-DRAM-intermediate kernel: pass 1 finds `row_max`,
+    ///   pass 2 recomputes FWHT from L1/L2-hot `x` and streams `char4` directly to `xq`.
     private static func bonsaiFusedFWHTRowQuantKernel(
         inDType: DType, blockSize: Int, width: Int
     ) -> MLXFast.MLXFastKernel {
         let inT = metalType(inDType)
-        let name = "vmlx_aff_i8_bonsai_rowfwht_b\(blockSize)_k\(width)_\(inT)"
+        let twoPass = width > 8192
+        let name = "vmlx_aff_i8_bonsai_rowfwht_\(twoPass ? "2p_" : "")b\(blockSize)_k\(width)_\(inT)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -92,53 +96,7 @@ public enum AffinePrefillInt8NAX {
         let blocksPerRow = width / blockSize
         let tg = blockSize / 8
         let sgs = tg / 32
-        let combine: String
-        if blockSize == 1024 {
-            combine = """
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 8u; ++k) {
-                  const float a0 = sh[off + k];
-                  const float a1 = sh[256u + off + k];
-                  const float a2 = sh[512u + off + k];
-                  const float a3 = sh[768u + off + k];
-                  const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
-                  float res = (sg == 0u) ? (b0 + b2) : (sg == 1u) ? (b1 + b3) : (sg == 2u) ? (b0 - b2) : (b1 - b3);
-                  res = clamp(res * \(scaleLiteral), -65504.0f, 65504.0f);
-                  rot_tg[blk_base + tid * 8u + k] = half(res);
-                  row_max = max(row_max, abs(res));
-                }
-                """
-        } else {
-            combine = """
-                #pragma clang loop unroll(full)
-                for (uint k = 0u; k < 8u; ++k) {
-                  const float a0 = sh[off + k];
-                  const float a1 = sh[256u + off + k];
-                  float res = ((sg == 0u) ? (a0 + a1) : (a0 - a1)) * \(scaleLiteral);
-                  res = clamp(res, -65504.0f, 65504.0f);
-                  rot_tg[blk_base + tid * 8u + k] = half(res);
-                  row_max = max(row_max, abs(res));
-                }
-                """
-        }
-        let source = """
-            constexpr uint K = \(width)u;
-            constexpr uint BLOCK = \(blockSize)u;
-            constexpr uint BPR = \(blocksPerRow)u;
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint r = threadgroup_position_in_grid.y;
-            if (r >= uint(ROWS)) return;
-
-            threadgroup half rot_tg[K];
-            threadgroup float sh[BLOCK];
-            threadgroup float sg_max[\(sgs)];
-            const size_t row_off = (size_t)r * K;
-            const uint off = lane * 8u;
-            float row_max = 0.0f;
-
-            for (uint b = 0u; b < BPR; ++b) {
+        let fwhtLoadAndButterfly = """
               const uint blk_base = b * BLOCK;
               const size_t x_base = row_off + blk_base + tid * 8u;
               const uint s_base = blk_base + tid * 8u;
@@ -167,27 +125,123 @@ public enum AffinePrefillInt8NAX {
               #pragma clang loop unroll(full)
               for (uint k = 0u; k < 8u; ++k) sh[sg * 256u + off + k] = v[k];
               threadgroup_barrier(mem_flags::mem_threadgroup);
-              \(combine)
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            const float sm = simd_max(row_max);
-            if (lane == 0u) sg_max[sg] = sm;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float rmax = sg_max[0];
-            #pragma clang loop unroll(full)
-            for (uint s = 1u; s < \(sgs)u; ++s) rmax = max(rmax, sg_max[s]);
-            const float safe_max = max(rmax, 1e-8f);
-            const float inv_sc = 127.0f / safe_max;
-            if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
-
-            const threadgroup half4* rh4 = reinterpret_cast<const threadgroup half4*>(rot_tg);
-            device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
-            constexpr uint K4 = K / 4u;
-            for (uint c4 = tid; c4 < K4; c4 += \(tg)u) {
-              dst4[c4] = char4(clamp(rint(float4(rh4[c4]) * inv_sc), -127.0f, 127.0f));
-            }
             """
+        let combineExpr: String = blockSize == 1024
+            ? """
+                  const float a0 = sh[off + k];
+                  const float a1 = sh[256u + off + k];
+                  const float a2 = sh[512u + off + k];
+                  const float a3 = sh[768u + off + k];
+                  const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+                  float res = (sg == 0u) ? (b0 + b2) : (sg == 1u) ? (b1 + b3) : (sg == 2u) ? (b0 - b2) : (b1 - b3);
+                  res = clamp(res * \(scaleLiteral), -65504.0f, 65504.0f);
+              """
+            : """
+                  const float a0 = sh[off + k];
+                  const float a1 = sh[256u + off + k];
+                  float res = ((sg == 0u) ? (a0 + a1) : (a0 - a1)) * \(scaleLiteral);
+                  res = clamp(res, -65504.0f, 65504.0f);
+              """
+        let source: String
+        if !twoPass {
+            source = """
+                constexpr uint K = \(width)u;
+                constexpr uint BLOCK = \(blockSize)u;
+                constexpr uint BPR = \(blocksPerRow)u;
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint r = threadgroup_position_in_grid.y;
+                if (r >= uint(ROWS)) return;
+
+                threadgroup half rot_tg[K];
+                threadgroup float sh[BLOCK];
+                threadgroup float sg_max[\(sgs)];
+                const size_t row_off = (size_t)r * K;
+                const uint off = lane * 8u;
+                float row_max = 0.0f;
+
+                for (uint b = 0u; b < BPR; ++b) {
+                \(fwhtLoadAndButterfly)
+                  #pragma clang loop unroll(full)
+                  for (uint k = 0u; k < 8u; ++k) {
+                \(combineExpr)
+                    rot_tg[blk_base + tid * 8u + k] = half(res);
+                    row_max = max(row_max, abs(res));
+                  }
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                const float sm = simd_max(row_max);
+                if (lane == 0u) sg_max[sg] = sm;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float rmax = sg_max[0];
+                #pragma clang loop unroll(full)
+                for (uint s = 1u; s < \(sgs)u; ++s) rmax = max(rmax, sg_max[s]);
+                const float safe_max = max(rmax, 1e-8f);
+                const float inv_sc = 127.0f / safe_max;
+                if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
+
+                const threadgroup half4* rh4 = reinterpret_cast<const threadgroup half4*>(rot_tg);
+                device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
+                constexpr uint K4 = K / 4u;
+                for (uint c4 = tid; c4 < K4; c4 += \(tg)u) {
+                  dst4[c4] = char4(clamp(rint(float4(rh4[c4]) * inv_sc), -127.0f, 127.0f));
+                }
+                """
+        } else {
+            source = """
+                constexpr uint K = \(width)u;
+                constexpr uint BLOCK = \(blockSize)u;
+                constexpr uint BPR = \(blocksPerRow)u;
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint r = threadgroup_position_in_grid.y;
+                if (r >= uint(ROWS)) return;
+
+                threadgroup float sh[BLOCK];
+                threadgroup float sg_max[\(sgs)];
+                const size_t row_off = (size_t)r * K;
+                const uint off = lane * 8u;
+                float row_max = 0.0f;
+
+                for (uint b = 0u; b < BPR; ++b) {
+                \(fwhtLoadAndButterfly)
+                  #pragma clang loop unroll(full)
+                  for (uint k = 0u; k < 8u; ++k) {
+                \(combineExpr)
+                    row_max = max(row_max, abs(res));
+                  }
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                const float sm = simd_max(row_max);
+                if (lane == 0u) sg_max[sg] = sm;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float rmax = sg_max[0];
+                #pragma clang loop unroll(full)
+                for (uint s = 1u; s < \(sgs)u; ++s) rmax = max(rmax, sg_max[s]);
+                const float safe_max = max(rmax, 1e-8f);
+                const float inv_sc = 127.0f / safe_max;
+                if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
+
+                device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
+                for (uint b = 0u; b < BPR; ++b) {
+                \(fwhtLoadAndButterfly)
+                  float rvals[8];
+                  #pragma clang loop unroll(full)
+                  for (uint k = 0u; k < 8u; ++k) {
+                \(combineExpr)
+                    rvals[k] = res;
+                  }
+                  const uint out4 = (blk_base + tid * 8u) >> 2u;
+                  dst4[out4] = char4(clamp(rint(float4(rvals[0], rvals[1], rvals[2], rvals[3]) * inv_sc), -127.0f, 127.0f));
+                  dst4[out4 + 1u] = char4(clamp(rint(float4(rvals[4], rvals[5], rvals[6], rvals[7]) * inv_sc), -127.0f, 127.0f));
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                """
+        }
         // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
         let built = MLXFast.metalKernel(
             name: name,
@@ -209,7 +263,7 @@ public enum AffinePrefillInt8NAX {
             [.bfloat16, .float16, .float32].contains(x2.dtype)
         else { return nil }
         let rows = x2.dim(0), width = x2.dim(1)
-        guard rows > 0, width > 0, width <= 8192, width % blockSize == 0, signs.size == width else {
+        guard rows > 0, width > 0, width <= 32768, width % blockSize == 0, signs.size == width else {
             return nil
         }
         let tg = blockSize / 8

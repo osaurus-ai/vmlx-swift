@@ -297,6 +297,139 @@ final class Qwen4AndInt8KVProfileTests: XCTestCase {
         print(String(format: "Q8 tree mask parity PASSED (relL2=%.5f)", relL2))
     }
 
+    func testGDNFusedPrefillConvSiluQKNormParityAndBench() throws {
+        try requireGPU()
+        MLXRandom.seed(42)
+        let B = 1, hk = 16, hv = 32, hd = 128, kSize = 4, nKeep = 3
+        let convDim = (2 * hk + hv) * hd
+        let convW = (MLXRandom.normal([convDim, kSize, 1]) * 0.2).asType(.bfloat16)
+        let invScale = pow(Float(hd), -0.5)
+        let scales = MLXArray([pow(invScale, 2), invScale]).asType(.bfloat16)
+        for S in [8, 2048] {
+            let convState = (MLXRandom.normal([B, nKeep, convDim]) * 0.3).asType(.bfloat16)
+            let mixedQKV = (MLXRandom.normal([B, S, convDim]) * 0.3).asType(.bfloat16)
+            eval(convState, mixedQKV, convW, scales)
+
+            // Reference: concat -> depthwise conv1d -> silu -> split -> Q/K rmsNorm*scale
+            let built = concatenated([convState, mixedQKV], axis: 1)
+            let convRef = conv1d(built, convW, groups: convDim)
+            let actRef = silu(convRef)
+            let sp = MLX.split(actRef, indices: [hk * hd, 2 * hk * hd], axis: -1)
+            let qRaw = sp[0].reshaped(B, S, hk, hd)
+            let kRaw = sp[1].reshaped(B, S, hk, hd)
+            let vRef = sp[2].reshaped(B, S, hv, hd)
+            let qRef = MLXArray(pow(invScale, 2), dtype: .bfloat16) * MLXFast.rmsNorm(qRaw, weight: MLXArray.mlxNone, eps: 1e-6)
+            let kRef = MLXArray(invScale, dtype: .bfloat16) * MLXFast.rmsNorm(kRaw, weight: MLXArray.mlxNone, eps: 1e-6)
+
+            guard let fused = Qwen35Language.GatedDeltaNet.fusedPrefillConvSiluQKNorm(
+                convState: convState, mixedQKV: mixedQKV, convWeight: convW, scales: scales,
+                numKHeads: hk, numVHeads: hv, headDim: hd, headVDim: hd, convKernelSize: kSize)
+            else {
+                XCTFail("fusedPrefillConvSiluQKNorm returned nil for S=\(S)")
+                return
+            }
+            eval(qRef, kRef, vRef, fused.q, fused.k, fused.v)
+            func rel(_ a: MLXArray, _ b: MLXArray) -> Float {
+                let af = a.asType(.float32), bf = b.asType(.float32)
+                return sqrt(sum(pow(af - bf, 2))).item(Float.self)
+                    / Swift.max(1e-6 as Float, sqrt(sum(pow(bf, 2))).item(Float.self))
+            }
+            let eq = rel(fused.q, qRef), ek = rel(fused.k, kRef), ev = rel(fused.v, vRef)
+            XCTAssertLessThan(eq, 0.015, "S=\(S) q relL2=\(eq)")
+            XCTAssertLessThan(ek, 0.015, "S=\(S) k relL2=\(ek)")
+            XCTAssertLessThan(ev, 0.015, "S=\(S) v relL2=\(ev)")
+            if S == 2048 {
+                for _ in 0..<3 {
+                    let f = Qwen35Language.GatedDeltaNet.fusedPrefillConvSiluQKNorm(
+                        convState: convState, mixedQKV: mixedQKV, convWeight: convW, scales: scales,
+                        numKHeads: hk, numVHeads: hv, headDim: hd, headVDim: hd, convKernelSize: kSize)!
+                    eval(f.q, f.k, f.v)
+                }
+                let t0 = Date().timeIntervalSinceReferenceDate
+                for _ in 0..<10 {
+                    let f = Qwen35Language.GatedDeltaNet.fusedPrefillConvSiluQKNorm(
+                        convState: convState, mixedQKV: mixedQKV, convWeight: convW, scales: scales,
+                        numKHeads: hk, numVHeads: hv, headDim: hd, headVDim: hd, convKernelSize: kSize)!
+                    eval(f.q, f.k, f.v)
+                }
+                let msFused = (Date().timeIntervalSinceReferenceDate - t0) * 100.0
+                let t1 = Date().timeIntervalSinceReferenceDate
+                for _ in 0..<10 {
+                    let b2 = concatenated([convState, mixedQKV], axis: 1)
+                    let a2 = silu(conv1d(b2, convW, groups: convDim))
+                    let s2 = MLX.split(a2, indices: [hk * hd, 2 * hk * hd], axis: -1)
+                    let qr = MLXArray(pow(invScale, 2), dtype: .bfloat16) * MLXFast.rmsNorm(s2[0].reshaped(B, S, hk, hd), weight: MLXArray.mlxNone, eps: 1e-6)
+                    let kr = MLXArray(invScale, dtype: .bfloat16) * MLXFast.rmsNorm(s2[1].reshaped(B, S, hk, hd), weight: MLXArray.mlxNone, eps: 1e-6)
+                    let vr = contiguous(s2[2].reshaped(B, S, hv, hd))
+                    eval(qr, kr, vr)
+                }
+                let msRef = (Date().timeIntervalSinceReferenceDate - t1) * 100.0
+                print(String(format: "GDN Conv+SiLU+QKNorm S=2048: ref=%.3fms -> fused=%.3fms (%.2fx) [relL2 q=%.4f k=%.4f v=%.4f]",
+                             msRef, msFused, msRef / max(0.001, msFused), eq, ek, ev))
+            }
+        }
+    }
+
+    func testGDNRMSNormGatedSiLUAndSigmoidParity() throws {
+        try requireGPU()
+        MLXRandom.seed(123)
+        let x = (MLXRandom.normal([1, 256, 32, 128]) * 0.5).asType(.bfloat16)
+        let g = (MLXRandom.normal([1, 256, 32, 128]) * 0.5).asType(.bfloat16)
+        eval(x, g)
+        for isSig in [false, true] {
+            let mod = Qwen35Language.RMSNormGated(dimensions: 128, eps: 1e-6, sigmoidGate: isSig)
+            let got = mod(x, gate: g)
+            let normed = MLXFast.rmsNorm(x, weight: mod.weight, eps: 1e-6)
+            let ref = isSig
+                ? (normed * sigmoid(g)).asType(.bfloat16)
+                : (normed.asType(.float32) * silu(g.asType(.float32))).asType(.bfloat16)
+            eval(got, ref)
+            let rel = sqrt(sum(pow(got.asType(.float32) - ref.asType(.float32), 2))).item(Float.self)
+                / Swift.max(1e-6 as Float, sqrt(sum(pow(ref.asType(.float32), 2))).item(Float.self))
+            XCTAssertLessThan(rel, 0.01, "RMSNormGated sigmoid=\(isSig) relL2=\(rel)")
+        }
+        let llmMod = Qwen3NextRMSNormGated(dimensions: 128, eps: 1e-6)
+        let gotLLM = llmMod(x, gate: g)
+        let refLLM = (MLXFast.rmsNorm(x, weight: llmMod.weight, eps: 1e-6).asType(.float32) * silu(g.asType(.float32))).asType(.bfloat16)
+        eval(gotLLM, refLLM)
+        let relLLM = sqrt(sum(pow(gotLLM.asType(.float32) - refLLM.asType(.float32), 2))).item(Float.self)
+            / Swift.max(1e-6 as Float, sqrt(sum(pow(refLLM.asType(.float32), 2))).item(Float.self))
+        XCTAssertLessThan(relLLM, 0.01, "Qwen3NextRMSNormGated relL2=\(relLLM)")
+        print("GDN RMSNormGated (SiLU + Sigmoid + LLM) PASSED!")
+    }
+
+    func testBonsaiWideK2PassFWHTInt8Parity() throws {
+        try requireGPU()
+        guard AffinePrefillInt8NAX.enabled else {
+            throw XCTSkip("AffinePrefillInt8NAX disabled on non-NAX")
+        }
+        MLXRandom.seed(555)
+        let m = 128, k = 17408, n = 256, blockSize = 1024
+        let x = (MLXRandom.normal([1, m, k]) * 0.25).asType(.bfloat16)
+        let signs = MLX.where(MLXRandom.uniform(0..<1, [k]) .> 0.5, MLXArray(Float(1.0)), MLXArray(Float(-1.0)))
+        let w = (MLXRandom.normal([n, k]) * 0.2).asType(.bfloat16)
+        let (qw, s, b) = quantized(w, groupSize: 128, bits: 2, mode: .affine)
+        eval(x, signs, qw, s, b!)
+
+        guard let got = AffinePrefillInt8NAX.bonsaiMatmul(
+            x, signs: signs, blockSize: blockSize,
+            weight: qw, scales: s.asType(.float16), biases: b!.asType(.float16),
+            groupSize: 128, bits: 2)
+        else {
+            XCTFail("bonsaiMatmul returned nil for K=17408")
+            return
+        }
+        let rot = jangHadamardActivation(x, signs: signs, blockSize: blockSize)
+        let ref = quantizedMM(
+            rot, qw, scales: s.asType(.bfloat16), biases: b!.asType(.bfloat16),
+            transpose: true, groupSize: 128, bits: 2, mode: .affine)
+        eval(got, ref)
+        let rel = sqrt(sum(pow(got.asType(.float32) - ref.asType(.float32), 2))).item(Float.self)
+            / Swift.max(1e-6 as Float, sqrt(sum(pow(ref.asType(.float32), 2))).item(Float.self))
+        XCTAssertLessThan(rel, 0.03, "Bonsai wide-K 17408 relL2=\(rel)")
+        print(String(format: "Bonsai wide-K (17408) 2-pass FWHT+INT8 parity PASSED (relL2=%.4f)", rel))
+    }
+
     func testQwen4ExpRealProfile() async throws {
         try requireGPU()
         guard ProcessInfo.processInfo.environment["VMLX_PROFILE_QWEN4"] == "1" else {
