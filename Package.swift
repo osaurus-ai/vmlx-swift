@@ -1030,6 +1030,7 @@ let package = Package(
                 "DeepseekV41DSparkFocusedTests.swift",
                 "DeepseekV41VisionFocusedTests.swift",
                 "LongContextPrefixCacheAndVLTests.swift",
+                "DSparkSustainedAndPrefillTests.swift",
             ]
         ),
         .testTarget(

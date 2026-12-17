@@ -483,11 +483,47 @@ public enum DFlash2Kernels {
         header: metalHeader,
         ensureRowContiguous: true)
 
+    private static let dsparkFullVocabHeader = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline uint4 vmlx_dspark_philox4x32(uint4 c, uint2 k) {
+            for (int r = 0; r < 10; r++) {
+                uint hi0 = metal::mulhi(0xD2511F53u, c.x), lo0 = 0xD2511F53u * c.x;
+                uint hi1 = metal::mulhi(0xCD9E8D57u, c.z), lo1 = 0xCD9E8D57u * c.z;
+                c = uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+                k += uint2(0x9E3779B9u, 0xBB67AE85u);
+            }
+            return c;
+        }
+
+        // Exact match to FastGPUSampler.vmlx_gumbel: standard Gumbel -ln(-ln u) with tail precision.
+        inline float vmlx_dspark_gumbel(uint2 seed, ulong position, uint token) {
+            uint4 r = vmlx_dspark_philox4x32(
+                uint4(token, uint(position), uint(position >> 32), 0u),
+                seed);
+            const float s32 = 2.3283064365386963e-10f;
+            float e;
+            if (r.x < 0x80000000u) {
+                e = -metal::precise::log((float(r.x) + (float(r.y) + 0.5f) * s32) * s32);
+            } else {
+                float v = (float(~r.x) + (float(~r.y) + 0.5f) * s32) * s32;
+                e = v > 0.0625f
+                    ? -metal::precise::log(1.0f - v)
+                    : v * (1.0f + v * (0.5f + v * (1.0f / 3.0f + v * (0.25f + v * (0.2f +
+                          v * (1.0f / 6.0f + v * (1.0f / 7.0f)))))));
+            }
+            return -metal::precise::log(e);
+        }
+        """
+
     /// 2-stage fused full-vocab Markov argmax step (zero [V] DRAM intermediates):
     /// Computes argmax_v(optional_multiMax(base[v] + dot(w1[prev], w2[v])) * inv_temp + optional_noise[v]).
+    /// When INLINE_PHILOX is true, computes Philox-4x32-10 Gumbel noise directly in registers (eliminating
+    /// the [w, V] Gumbel tensor allocation and DRAM round-trip on every sampled step).
     private static let dsparkFullVocabStage1Kernel = MLXFast.metalKernel(
-        name: "vmlx_dspark_fullvocab_argmax_s1",
-        inputNames: ["base_row", "w1", "w2", "prev_id", "noise_row", "params", "mm_ranges", "mm_ts"],
+        name: "vmlx_dspark_fullvocab_argmax_s1_v2",
+        inputNames: ["base_row", "w1", "w2", "prev_id", "noise_row", "params", "mm_ranges", "mm_ts", "philox_u32"],
         outputNames: ["blk_val", "blk_idx"],
         source: """
             const uint tid  = thread_position_in_threadgroup.x;
@@ -507,6 +543,10 @@ public enum DFlash2Kernels {
             const float t1 = HAS_MM ? mm_ts[1] : 0.0f;
             const float t2 = HAS_MM ? mm_ts[2] : 0.0f;
             const float t3 = HAS_MM ? mm_ts[3] : 0.0f;
+            const uint2 p_seed = INLINE_PHILOX ? uint2(philox_u32[0], philox_u32[1]) : uint2(0u, 0u);
+            const ulong p_pos = INLINE_PHILOX
+                ? (ulong(philox_u32[2]) | (ulong(philox_u32[3]) << 32))
+                : 0ul;
 
             threadgroup float lat_sh[512];
             threadgroup float sg_val[8];
@@ -527,8 +567,21 @@ public enum DFlash2Kernels {
             for (uint v = global_sg; v < V; v += stride_sg) {
                 const device W2T* w2_row = w2 + size_t(v) * size_t(R);
                 float acc = 0.0f;
-                for (uint d = lane; d < R; d += 32u) {
-                    acc += lat_sh[d] * float(w2_row[d]);
+                if (VEC4) {
+                    const device metal::vec<W2T, 4>* w2_v4 = reinterpret_cast<const device metal::vec<W2T, 4>*>(w2_row);
+                    const uint r4 = R >> 2;
+                    for (uint d4 = lane; d4 < r4; d4 += 32u) {
+                        const metal::vec<W2T, 4> wv = w2_v4[d4];
+                        const uint base = d4 << 2;
+                        acc += lat_sh[base + 0u] * float(wv.x)
+                             + lat_sh[base + 1u] * float(wv.y)
+                             + lat_sh[base + 2u] * float(wv.z)
+                             + lat_sh[base + 3u] * float(wv.w);
+                    }
+                } else {
+                    for (uint d = lane; d < R; d += 32u) {
+                        acc += lat_sh[d] * float(w2_row[d]);
+                    }
                 }
                 float dot_v = simd_sum(acc);
                 if (lane == 0u) {
@@ -540,7 +593,9 @@ public enum DFlash2Kernels {
                         float e = metal::max(val - r3, 0.0f);
                         val = val + t0 * a + t1 * b + t2 * (c * c) + t3 * (e * e);
                     }
-                    if (HAS_NOISE) {
+                    if (INLINE_PHILOX) {
+                        val = val * inv_temp + vmlx_dspark_gumbel(p_seed, p_pos, v);
+                    } else if (HAS_NOISE) {
                         val = val * inv_temp + float(noise_row[v]);
                     }
                     if (val > best_v || (val == best_v && v < best_i)) {
@@ -567,7 +622,7 @@ public enum DFlash2Kernels {
                 blk_idx[tg] = bi;
             }
             """,
-        header: metalHeader,
+        header: dsparkFullVocabHeader,
         ensureRowContiguous: true)
 
     private static let dsparkFullVocabStage2Kernel = MLXFast.metalKernel(
@@ -1411,7 +1466,9 @@ public enum DFlash2Kernels {
         noiseRow: MLXArray? = nil,
         inverseTemperature: Float = 1.0,
         multiMaxRanges: MLXArray? = nil,
-        multiMaxSlopes: MLXArray? = nil
+        multiMaxSlopes: MLXArray? = nil,
+        philoxSeed: UInt64? = nil,
+        philoxPosition: UInt64 = 0
     ) -> MLXArray? {
         #if canImport(Metal)
         guard RuntimeEnvironment.value("VMLX_DSPARK_FUSED_MARKOV") != "0",
@@ -1423,8 +1480,21 @@ public enum DFlash2Kernels {
             [.bfloat16, .float16, .float32].contains(w1.dtype),
             [.bfloat16, .float16, .float32].contains(w2.dtype)
         else { return nil }
-        let hasNoise = noiseRow != nil
+        let inlinePhilox = philoxSeed != nil && noiseRow == nil
+        let hasNoise = !inlinePhilox && noiseRow != nil
         let hasMM = multiMaxRanges != nil && multiMaxSlopes != nil
+        let vec4 = w1.dim(1).isMultiple(of: 128)
+        let philoxBuf: MLXArray
+        if let seed = philoxSeed, inlinePhilox {
+            philoxBuf = MLXArray([
+                UInt32(truncatingIfNeeded: seed),
+                UInt32(truncatingIfNeeded: seed >> 32),
+                UInt32(truncatingIfNeeded: philoxPosition),
+                UInt32(truncatingIfNeeded: philoxPosition >> 32),
+            ])
+        } else {
+            philoxBuf = MLXArray([UInt32(0), 0, 0, 0])
+        }
         let nTG = 256
         let s1 = dsparkFullVocabStage1Kernel(
             [
@@ -1436,12 +1506,15 @@ public enum DFlash2Kernels {
                 MLXArray([inverseTemperature]),
                 multiMaxRanges?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32),
                 multiMaxSlopes?.asType(.float32) ?? MLXArray.zeros([4], dtype: .float32),
+                philoxBuf,
             ],
             template: [
                 ("W1T", w1.dtype),
                 ("W2T", w2.dtype),
                 ("HAS_NOISE", hasNoise),
+                ("INLINE_PHILOX", inlinePhilox),
                 ("HAS_MM", hasMM),
+                ("VEC4", vec4),
             ],
             grid: (nTG * 256, 1, 1),
             threadGroup: (256, 1, 1),

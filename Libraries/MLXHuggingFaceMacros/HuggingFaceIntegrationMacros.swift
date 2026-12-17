@@ -406,7 +406,12 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                                 additionalContext: adjustedContext,
                                 addGenerationPrompt: true,
                                 family: deepseekV4ChatFamily)
-                            return upstream.encode(text: prompt, addSpecialTokens: false)
+                            return MLXLMCommon.IncrementalBPEPrefixCache.encode(
+                                text: prompt,
+                                tokenizerKey: "\\(ObjectIdentifier(upstream as AnyObject))",
+                                delimiters: [dsv4Eos, "<\\u{FF5C}User\\u{FF5C}>", "<\\u{FF5C}Assistant\\u{FF5C}>"],
+                                convertTokenToId: { upstream.convertTokenToId($0) },
+                                encodeRaw: { upstream.encode(text: $0, addSpecialTokens: false) })
                         }
                         if !(tools?.isEmpty ?? true),
                            upstream.bosToken == "<s>",
@@ -775,7 +780,12 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                                 additionalContext: adjustedContext,
                                 addGenerationPrompt: addGenerationPrompt,
                                 family: deepseekV4ChatFamily)
-                            return upstream.encode(text: prompt, addSpecialTokens: false)
+                            return MLXLMCommon.IncrementalBPEPrefixCache.encode(
+                                text: prompt,
+                                tokenizerKey: "\\(ObjectIdentifier(upstream as AnyObject))",
+                                delimiters: [dsv4Eos, "<\\u{FF5C}User\\u{FF5C}>", "<\\u{FF5C}Assistant\\u{FF5C}>"],
+                                convertTokenToId: { upstream.convertTokenToId($0) },
+                                encodeRaw: { upstream.encode(text: $0, addSpecialTokens: false) })
                         }
                         if !(tools?.isEmpty ?? true),
                            upstream.bosToken == "<s>",

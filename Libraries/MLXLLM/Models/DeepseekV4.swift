@@ -593,7 +593,8 @@ class DeepseekV4Attention: Module {
                             let sel = idx.select(
                                 x: x, qResidual: qResidual, indexK: indexK, startPos: offset,
                                 rope: rope,
-                                candidates: compressShare?.candidates(offset: offset, rows: L))
+                                candidates: compressShare?.candidates(offset: offset, rows: L),
+                                compressShare: compressShare)
                             compressShare?.setSelection(sel.topK, offset: offset, rows: L)
                             if idx.isCandidateSource, let cand = sel.candidates {
                                 compressShare?.setCandidates(cand, offset: offset, rows: L)
@@ -1674,7 +1675,10 @@ class DeepseekV4DecoderLayer: Module {
         }
         let attnOut: MLXArray
         let sub = DeepseekV4Math.attnSubchunkTokens
-        let hoistWoB = DeepseekV4Math.hasAmpleWorkingSetHeadroom
+        let hoistWoB =
+            ProcessInfo.processInfo.environment["VMLX_DSV41_HOIST_WOB"] != "0"
+            && (DeepseekV4Math.hasAmpleWorkingSetHeadroom
+                || ProcessInfo.processInfo.physicalMemory >= 120 * 1024 * 1024 * 1024)
         if let cache, let attnPieces, attnPieces.count > 1 {
             // Prompt-suffix pruning: hoist wq_a and wkv (and wo_b on 180 GB+ Macs where transient RAM is ample).
             let qResAll = selfAttn.computeQResidual(normedA)
@@ -2325,7 +2329,7 @@ public class DeepseekV4ModelInner: Module {
                     } else {
                         asyncEval(h, preMix)
                     }
-                } else if chunkTokens >= 512, !DeepseekV4Math.hasAmpleWorkingSetHeadroom,
+                } else if chunkTokens >= 2048, !DeepseekV4Math.hasAmpleWorkingSetHeadroom,
                     (i + 1) % 10 == 0, i < layers.count - 1
                 {
                     // On tight-headroom setups (128 GB + JANGHT1.4, 256 GB + JANGHT3.0), synchronously
@@ -2688,7 +2692,7 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         // host apps with a 2-8 GiB decode pool (like Osaurus.app) don't hoard 6+ GiB of freed prefill
         // buffers past Metal's ~75% working-set cliff (103 GB vs 97 GB -> +60% in-app prefill!).
         let savedCacheLimit = Memory.cacheLimit
-        let capPrefillCache = !DeepseekV4Math.hasAmpleWorkingSetHeadroom && flatTokens.size > prefillStepSize
+        let capPrefillCache = !DeepseekV4Math.hasAmpleWorkingSetHeadroom && flatTokens.size >= 2048
         if capPrefillCache {
             Memory.cacheLimit = min(savedCacheLimit, 256 * 1024 * 1024)
             Memory.clearCache()
@@ -2698,6 +2702,8 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
                 Memory.cacheLimit = savedCacheLimit
             }
         }
+        let cpuTokenIds = input.text.tokenIds
+        var cpuTokenCursor = 0
         while flatTokens.size > prefillStepSize {
             try Task.checkCancellation()
             // Always leave >= 1 token so the caller's final forward yields
@@ -2712,8 +2718,14 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
                 let remaining = flatTokens.size - step
                 let nextCount = remaining > prefillStepSize
                     ? min(outerStep, remaining - 1) : remaining
-                engramHolder.engramLookaheadTokens =
-                    flatTokens[step ..< (step + nextCount)].asType(.int32).asArray(Int32.self)
+                if let cpuTokenIds, cpuTokenCursor + step + nextCount <= cpuTokenIds.count {
+                    engramHolder.engramLookaheadTokens =
+                        cpuTokenIds[(cpuTokenCursor + step) ..< (cpuTokenCursor + step + nextCount)]
+                            .map(Int32.init)
+                } else {
+                    engramHolder.engramLookaheadTokens =
+                        flatTokens[step ..< (step + nextCount)].asType(.int32).asArray(Int32.self)
+                }
             }
             if let pruneEnd {
                 // The chunk's logits are discarded: only the cache matters.
@@ -2725,9 +2737,12 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             MLX.eval(cache)
             DeepseekV41PrefillProfile.mark("chunk_eval_cache", [])
             flatTokens = flatTokens[step...]
+            cpuTokenCursor += step
             if let m = flatMask { flatMask = m[step...] }
             PrefillProgressReporter.reportCompletedUnits(input.text.tokens.size - flatTokens.size)
-            Memory.clearCache()
+            if step >= 1024 || capPrefillCache {
+                Memory.clearCache()
+            }
         }
 
         if Self.kvBytesLogEnabled {

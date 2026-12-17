@@ -149,6 +149,9 @@ public struct DSparkPricedWidth: Sendable, Equatable {
     public static let environmentKey = "VMLX_DSPARK_PRICED_WIDTH"
     /// Python's default when a bundle stamps no `cost_per_row`.
     public static let defaultCostPerRow = 0.12
+    /// Minimum / maximum bounds for live measured per-row verify cost adaptation.
+    public static let minMeasuredCostPerRow = 0.06
+    public static let maxMeasuredCostPerRow = 0.35
 
     public static var enabledByEnvironment: Bool {
         let raw = (ProcessInfo.processInfo.environment[environmentKey] ?? "1").trimmingCharacters(in: .whitespaces)
@@ -157,10 +160,11 @@ public struct DSparkPricedWidth: Sendable, Equatable {
     }
 
     public let ladderTop: Int
-    public let costPerRow: Double
+    public private(set) var costPerRow: Double
     public let alpha: Double
     /// p_j for j = 1 ... ladderTop (index j - 1).
     public private(set) var acceptance: [Double]
+    private var costObservations = 0
 
     public init(ladderTop: Int, costPerRow: Double = defaultCostPerRow, alpha: Double = 0.3, prior: Double = 0.7) {
         self.ladderTop = Swift.max(1, ladderTop)
@@ -178,13 +182,30 @@ public struct DSparkPricedWidth: Sendable, Equatable {
             let hit = j < k ? 1.0 : 0.0
             acceptance[j] += alpha * (hit - acceptance[j])
         }
-        // Full accept at width < ladderTop means the next position was never observed; gently
-        // relax its stale estimate back toward the observed streak so width can ramp back up
-        // when transitioning from low-acceptance reasoning into high-acceptance code/prose.
+        // Full accept at width < ladderTop means the next position was never observed; relax its
+        // estimate back toward the observed streak (and gently nudge the position beyond it) so
+        // prose->code transitions recover full width quickly instead of stalling below ladderTop.
         if k == drafts, drafts < ladderTop {
-            let target = Swift.max(0.7, acceptance[drafts - 1])
-            acceptance[drafts] += alpha * (target - acceptance[drafts])
+            let target = Swift.max(0.75, acceptance[drafts - 1])
+            acceptance[drafts] += Swift.min(0.5, alpha * 1.5) * (target - acceptance[drafts])
+            if drafts + 1 < ladderTop, acceptance[drafts + 1] < 0.7 {
+                acceptance[drafts + 1] += alpha * 0.5 * (0.7 - acceptance[drafts + 1])
+            }
         }
+    }
+
+    /// Adapt `costPerRow` online from real measured `(drafts, seconds)` against the hardware's
+    /// measured `arStep` seconds, so M5 Max, M5 Ultra, Metal 3 Macs, and 2k vs 64k contexts all
+    /// converge to their true verify slope instead of staying on a single hardcoded constant.
+    public mutating func observeCost(drafts: Int, seconds: Double, arStep: Double?) {
+        guard drafts > 0, let arStep, arStep > 0.0005, seconds.isFinite, seconds > 0 else { return }
+        let rawSlope = (seconds / arStep - 1.0) / Double(drafts)
+        guard rawSlope.isFinite else { return }
+        let clamped = Swift.min(Self.maxMeasuredCostPerRow, Swift.max(Self.minMeasuredCostPerRow, rawSlope))
+        costObservations += 1
+        // Smooth EMA (0.12) resists one-off OS/memory stalls while converging in ~10 steps.
+        let beta = costObservations <= 4 ? 0.20 : 0.10
+        costPerRow = (1.0 - beta) * costPerRow + beta * clamped
     }
 
     /// The next round's drafts.

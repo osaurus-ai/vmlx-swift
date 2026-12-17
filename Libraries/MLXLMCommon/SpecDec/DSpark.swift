@@ -105,6 +105,13 @@ public protocol DSparkDraftSession: AnyObject {
     func draft(seed: Int, cache: [KVCache], count: Int) -> [Int]
     /// Coupled sampled drafting of `count` tokens; `noise` holds at least `count` rows.
     func draft(seed: Int, cache: [KVCache], count: Int, noise: MLXArray, inverseTemperature: Float) -> [Int]
+    /// Zero-materialization coupled sampled drafting: computes Philox-4x32-10 Gumbel noise inline
+    /// for absolute positions `firstPosition ..< firstPosition + count` without allocating `[count, vocab]`.
+    /// Returns nil when unsupported (caller falls back to materializing `noise`).
+    func draft(
+        seed: Int, cache: [KVCache], count: Int,
+        philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
+    ) -> [Int]?
     /// True when ``commitVerifiedPrefix(cache:checkpoint:keep:)`` is as cheap for a zero-accept step
     /// (keep = 1) as for any other, so such a step commits in place instead of a second forward.
     var commitsAnyPrefix: Bool { get }
@@ -128,6 +135,10 @@ extension DSparkDraftSession {
     ) -> [Int] {
         draft(seed: seed, cache: cache, noise: noise, inverseTemperature: inverseTemperature)
     }
+    public func draft(
+        seed: Int, cache: [KVCache], count: Int,
+        philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
+    ) -> [Int]? { nil }
     public var commitsAnyPrefix: Bool { false }
 }
 
@@ -308,7 +319,8 @@ public struct DSparkGovernor: Sendable, Equatable {
 
     public init(
         probeEvery: Int = 16, arProbeEvery: Int = 128, alpha: Double = 0.15, warmupSpec: Int = 3,
-        probeBurst: Int = 1, arSwitchStreak: Int = 3, arMargin: Double = 1.04
+        probeBurst: Int = 1, arSwitchStreak: Int = 4, arMargin: Double = 1.06,
+        initialARSecondsPerToken: Double? = nil
     ) {
         self.probeEvery = Swift.max(1, probeEvery)
         self.arProbeEvery = Swift.max(1, arProbeEvery)
@@ -317,6 +329,12 @@ public struct DSparkGovernor: Sendable, Equatable {
         self.probeBurst = Swift.max(1, probeBurst)
         self.arSwitchStreak = Swift.max(1, arSwitchStreak)
         self.arMargin = Swift.max(1.0, arMargin)
+        if let ar = initialARSecondsPerToken, ar.isFinite, ar > 0 {
+            self.arSteps = Steps(seconds: ar, tokens: 1.0)
+            // Refresh AR halfway through the first interval so a seeded prior stays accurate
+            // while avoiding a cold-turn AR stall on Token #4.
+            self.sinceAR = self.arProbeEvery / 2
+        }
     }
 
     /// Seconds per emitted token of speculative steps (nil until measured).
@@ -501,12 +519,18 @@ public struct DSparkDecoder {
     /// Priced Adaptive width (`DSparkPricedWidth`); nil = the acceptance rule. The measured planner takes precedence.
     public private(set) var pricedWidth: DSparkPricedWidth?
     let clock: () -> Double
-    /// Rolling suffix-match proposer for zero-draft-cost verbatim continuations in greedy mode
-    /// (`VMLX_DSPARK_PROMPT_LOOKUP=0` opts out). 100% lossless: every proposed token is verified
-    /// against the target backbone's exact argmax in `speculate`.
+    /// Rolling suffix-match proposer for zero-draft-cost verbatim continuations
+    /// (`VMLX_DSPARK_PROMPT_LOOKUP=0` opts out). 100% lossless in both greedy and sampled modes:
+    /// every proposed token is verified against the target backbone's exact argmax or Gumbel sample.
     private var promptLookup: DFlash2PromptLookup?
+    /// Self-governing acceptance EMA for sampled-mode prompt lookup so verbatim code/edit blocks
+    /// skip the neural drafter while high-entropy prose stays on the neural drafter.
+    private var sampledLookupAcceptEMA: Double = 0.85
     private static let promptLookupEnabled =
         ProcessInfo.processInfo.environment["VMLX_DSPARK_PROMPT_LOOKUP"] != "0"
+
+    /// Cross-turn hardware timing memory key (model identity + context length bucket).
+    private let crossTurnKey: DSparkCrossTurnMemory.Key?
 
     /// The step in flight; `timed` is false when it ran a forward width this process had not run yet.
     private var last: (mode: DSparkGovernor.Mode, emitted: Int, start: Double, timed: Bool, drafts: Int)?
@@ -516,11 +540,13 @@ public struct DSparkDecoder {
     public init(
         session: any DSparkDraftSession, blockSize: Int, stopTokenIDs: Set<Int>,
         sampling: DSparkSampling? = nil,
-        governor: DSparkGovernor = DSparkGovernor(),
+        governor: DSparkGovernor? = nil,
         ladderTop: Int? = nil, pinnedWidth: Int? = nil,
         measuredWidth: Bool = DSparkWidthPlanner.enabledByEnvironment,
         widthCostPerRow: Double? = nil,
         initialPromptTokens: [Int] = [],
+        modelKey: ObjectIdentifier? = nil,
+        contextLength: Int = 0,
         clock: @escaping () -> Double = { Date.timeIntervalSinceReferenceDate }
     ) {
         precondition(blockSize >= 1, "dSpark block size must be at least 1")
@@ -532,13 +558,17 @@ public struct DSparkDecoder {
         self.stopTokenIDs = stopTokenIDs
         self.sampling = sampling
         stats.sampled = sampling != nil
-        self.governor = governor
+        let key = modelKey.map { DSparkCrossTurnMemory.Key(modelID: $0, contextLength: contextLength) }
+        self.crossTurnKey = key
+        let prior = key.flatMap { DSparkCrossTurnMemory.shared.lookup($0) }
+        self.governor = governor ?? DSparkGovernor(initialARSecondsPerToken: prior?.arSecondsPerToken)
         self.clock = clock
         planner = measuredWidth ? DSparkWidthPlanner(ladderTop: self.ladderTop) : nil
         if !measuredWidth, let widthCostPerRow {
-            pricedWidth = DSparkPricedWidth(ladderTop: self.ladderTop, costPerRow: widthCostPerRow)
+            let effectiveCost = prior?.costPerRow ?? widthCostPerRow
+            pricedWidth = DSparkPricedWidth(ladderTop: self.ladderTop, costPerRow: effectiveCost)
         }
-        if Self.promptLookupEnabled, sampling == nil, !initialPromptTokens.isEmpty {
+        if Self.promptLookupEnabled, !initialPromptTokens.isEmpty {
             self.promptLookup = DFlash2PromptLookup(minMatch: 6, initialTokens: initialPromptTokens)
         }
     }
@@ -616,27 +646,49 @@ public struct DSparkDecoder {
         // Rows the session drafts: at least the head's block (a DSV4.1 head drafts exactly that many),
         // `w` for a block drafter asked for more.
         let span = Swift.max(blockSize, w)
-        // Lossless zero-compute draft bypass when a strong verbatim >= 6-token suffix match covers
-        // the requested width in greedy mode (still verified against exact target argmax below).
+        // Lossless zero-compute draft bypass when a strong verbatim suffix match covers the
+        // requested width (still verified against exact target argmax or Gumbel sample below).
         promptLookup?.append([seed])
-        if sampling == nil, let lookup = promptLookup {
+        var usedSampledLookup = false
+        let lookupCandidate: [Int]? = {
+            guard let lookup = promptLookup else { return nil }
             let prop = lookup.propose(maxLength: w)
-            if prop.matchLength >= 6, prop.tokens.count >= w,
-                !prop.tokens.prefix(w).contains(where: { stopTokenIDs.contains($0) })
-            {
-                drafts = Array(prop.tokens.prefix(w))
+            let minMatch: Int
+            if sampling == nil {
+                minMatch = 6
             } else {
-                drafts = session.draft(seed: seed, cache: cache, count: w)
+                // Sampled mode: require >= 8-token verbatim match while healthy, or >= 16-token
+                // recovery match if verbatim sampling acceptance dipped on high-entropy prose.
+                minMatch = sampledLookupAcceptEMA >= 0.60 ? 8 : 16
             }
+            guard prop.matchLength >= minMatch, prop.tokens.count >= w,
+                !prop.tokens.prefix(w).contains(where: { stopTokenIDs.contains($0) })
+            else { return nil }
+            return Array(prop.tokens.prefix(w))
+        }()
+        if let matched = lookupCandidate {
+            drafts = matched
+            usedSampledLookup = sampling != nil
         } else if let sampling, let vocab = session.vocabularySize {
             let gpuFastFiltered = sampling.filters != nil && FastGPUSampler.isEnabled && Device.defaultDevice() == .gpu
-            let noiseCount = gpuFastFiltered ? Swift.max(w, 1) : (span + 1)
-            let rows = sampling.noise(first: position + 1, count: noiseCount, vocab: vocab)
-            noise = gpuFastFiltered ? nil : rows
-            let draftNoise = gpuFastFiltered ? rows : rows[..<span]
-            drafts = session.draft(
-                seed: seed, cache: cache, count: w, noise: draftNoise,
-                inverseTemperature: 1 / sampling.temperature)
+            if gpuFastFiltered,
+                let inlineDrafts = session.draft(
+                    seed: seed, cache: cache, count: w,
+                    philoxSeed: sampling.seed,
+                    firstPosition: UInt64(max(0, position + 1)),
+                    inverseTemperature: 1 / sampling.temperature)
+            {
+                noise = nil
+                drafts = inlineDrafts
+            } else {
+                let noiseCount = gpuFastFiltered ? Swift.max(w, 1) : (span + 1)
+                let rows = sampling.noise(first: position + 1, count: noiseCount, vocab: vocab)
+                noise = gpuFastFiltered ? nil : rows
+                let draftNoise = gpuFastFiltered ? rows : rows[..<span]
+                drafts = session.draft(
+                    seed: seed, cache: cache, count: w, noise: draftNoise,
+                    inverseTemperature: 1 / sampling.temperature)
+            }
         } else {
             drafts = session.draft(seed: seed, cache: cache, count: w)
         }
@@ -668,6 +720,10 @@ public struct DSparkDecoder {
         while k < proposed.count, proposed[k] == truth[k] { k += 1 }
         stats.accepted += k
         acceptEMA = 0.7 * acceptEMA + 0.3 * (Double(k) / Double(Swift.max(1, proposed.count)))
+        if usedSampledLookup {
+            sampledLookupAcceptEMA =
+                0.75 * sampledLookupAcceptEMA + 0.25 * (Double(k) / Double(Swift.max(1, proposed.count)))
+        }
         planner?.observe(drafts: proposed.count, accepted: k)
         pricedWidth?.observe(drafts: proposed.count, accepted: k)
 
@@ -736,6 +792,12 @@ public struct DSparkDecoder {
     public mutating func finish() {
         closeLastStep(now: clock())
         last = nil
+        if let crossTurnKey, stats.steps >= 8 {
+            DSparkCrossTurnMemory.shared.record(
+                crossTurnKey,
+                arSecondsPerToken: governor.ar,
+                costPerRow: pricedWidth?.costPerRow)
+        }
     }
 
     private mutating func closeLastStep(now: Double) {
@@ -743,7 +805,10 @@ public struct DSparkDecoder {
         let seconds = Swift.max(0, now - last.start)
         if last.timed {
             governor.record(last.mode, seconds: seconds, emitted: last.emitted)
-            if last.mode == .spec { planner?.observeCost(drafts: last.drafts, seconds: seconds) }
+            if last.mode == .spec {
+                planner?.observeCost(drafts: last.drafts, seconds: seconds)
+                pricedWidth?.observeCost(drafts: last.drafts, seconds: seconds, arStep: governor.ar)
+            }
         }
         switch last.mode {
         case .spec: stats.specSeconds += seconds
@@ -752,6 +817,65 @@ public struct DSparkDecoder {
         stats.specSecondsPerToken = governor.spec
         stats.arSecondsPerToken = governor.ar
         self.last = nil
+    }
+}
+
+/// Process-local hardware timing memory across multi-turn conversations, keyed by
+/// `(model instance, context length bucket)`. Carries ONLY hardware step costs
+/// (`arSecondsPerToken`, live verify slope `costPerRow`) — never content acceptance — so Turn 2+
+/// start calibrated on Token #1 without burning cold AR warmup steps or relying on hardcoded slopes.
+final class DSparkCrossTurnMemory: @unchecked Sendable {
+    static let shared = DSparkCrossTurnMemory()
+
+    struct Key: Hashable, Sendable {
+        let modelID: ObjectIdentifier
+        let bucket: Int
+
+        init(modelID: ObjectIdentifier, contextLength: Int) {
+            self.modelID = modelID
+            switch contextLength {
+            case ..<4_096: self.bucket = 0
+            case ..<12_288: self.bucket = 1
+            case ..<28_672: self.bucket = 2
+            case ..<65_536: self.bucket = 3
+            default: self.bucket = 4
+            }
+        }
+    }
+
+    struct Prior: Sendable {
+        var arSecondsPerToken: Double?
+        var costPerRow: Double?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Prior] = [:]
+    private static let maxEntries = 64
+
+    func lookup(_ key: Key) -> Prior? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func record(_ key: Key, arSecondsPerToken: Double?, costPerRow: Double?) {
+        guard arSecondsPerToken != nil || costPerRow != nil else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var cur = entries[key] ?? Prior()
+        if let ar = arSecondsPerToken, ar.isFinite, ar > 0.0005 {
+            cur.arSecondsPerToken = cur.arSecondsPerToken.map { 0.7 * $0 + 0.3 * ar } ?? ar
+        }
+        if let cost = costPerRow, cost.isFinite,
+           cost >= DSparkPricedWidth.minMeasuredCostPerRow,
+           cost <= DSparkPricedWidth.maxMeasuredCostPerRow
+        {
+            cur.costPerRow = cur.costPerRow.map { 0.7 * $0 + 0.3 * cost } ?? cost
+        }
+        if entries.count >= Self.maxEntries, entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = cur
     }
 }
 

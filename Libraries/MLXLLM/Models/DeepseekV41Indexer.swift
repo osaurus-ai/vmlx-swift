@@ -61,7 +61,37 @@ final class DSV41CompressShare {
         return flat
     }
     /// Most recent owner layer's index-key pool.
-    var indexK: DeepseekV4PoolView?
+    var indexK: DeepseekV4PoolView? {
+        didSet {
+            cachedDenseIndexK = nil
+            cachedDenseIndexKRows = 0
+            cachedDenseIndexKDType = nil
+        }
+    }
+    /// Transient dequantized view of `indexK` shared across index-source layers [20, 24, 28, 32, 36]
+    /// that score against the same owner pool (avoids 5x redundant 4-bit dequantizations per forward).
+    private var cachedDenseIndexKRows: Int = 0
+    private var cachedDenseIndexKDType: DType?
+    private var cachedDenseIndexK: MLXArray?
+
+    func denseIndexK(from view: DeepseekV4PoolView, rows: Int, dtype: DType) -> MLXArray {
+        if cachedDenseIndexKRows == rows, cachedDenseIndexKDType == dtype, let cached = cachedDenseIndexK {
+            return cached
+        }
+        var keyTiles: [MLXArray] = []
+        view.forEachDequantizedTile(maxRows: rows) { start, tile in
+            guard start < rows else { return }
+            keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+        }
+        let keys = keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1)
+        let typed = keys.asType(.bfloat16).asType(dtype)
+        if rows <= 65_536 {
+            cachedDenseIndexKRows = rows
+            cachedDenseIndexKDType = dtype
+            cachedDenseIndexK = typed
+        }
+        return typed
+    }
     /// Most recent index-source layer's selection per query sub-chunk (keyed by the sub-chunk's
     /// start position: attention runs in sub-chunks INSIDE a layer, and every layer uses the same
     /// partition). Value `[1, L, k]` int32, or nil = every visible row. Read through
@@ -296,7 +326,8 @@ final class DeepseekV41Indexer: Module {
         indexK: DeepseekV4PoolView,
         startPos: Int,
         rope: DeepseekV4RoPE,
-        candidates: MLXArray?
+        candidates: MLXArray?,
+        compressShare: DSV41CompressShare? = nil
     ) -> (topK: MLXArray?, candidates: MLXArray?) {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -339,13 +370,17 @@ final class DeepseekV41Indexer: Module {
         if fused {
             fusedQ = qs.asType(.bfloat16).asType(operandType).expandedDimensions(axis: 0)  // [1, L, h, d]
             fusedW = w.asType(.bfloat16).asType(operandType).expandedDimensions(axis: 0)  // [1, L, h]
-            var keyTiles: [MLXArray] = []
-            indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
-                guard start < rows else { return }
-                keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+            if let share = compressShare {
+                fusedK = share.denseIndexK(from: indexK, rows: rows, dtype: operandType)
+            } else {
+                var keyTiles: [MLXArray] = []
+                indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
+                    guard start < rows else { return }
+                    keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+                }
+                let keys = keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1)
+                fusedK = keys.asType(.bfloat16).asType(operandType)  // [1, rows, d]
             }
-            let keys = keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1)
-            fusedK = keys.asType(.bfloat16).asType(operandType)  // [1, rows, d]
         }
         var idxParts: [MLXArray] = []
         var candParts: [MLXArray] = []
@@ -371,19 +406,25 @@ final class DeepseekV41Indexer: Module {
                 }
             }
             var tiles: [MLXArray] = []
-            if fusedScores == nil, L == 1, rows >= 128,
+            if fusedScores == nil, (1 ... 8).contains(L), rows >= 128,
                 RuntimeEnvironment.value("VMLX_DSV41_INDEX_MPP_DECODE") != "0",
                 DeepseekV41MPPIndexScores.enabled, DeepseekV41MPPIndexScores.available()
             {
-                var keyTiles: [MLXArray] = []
-                indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
-                    guard start < rows else { return }
-                    keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+                let keys: MLXArray
+                if let share = compressShare {
+                    keys = share.denseIndexK(from: indexK, rows: rows, dtype: .bfloat16)
+                } else {
+                    var keyTiles: [MLXArray] = []
+                    indexK.forEachDequantizedTile(maxRows: rows) { start, tile in
+                        guard start < rows else { return }
+                        keyTiles.append(tile[0..., 0 ..< (min(rows, start + tile.dim(1)) - start)])
+                    }
+                    keys = (keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1))
+                        .asType(.bfloat16)
                 }
-                let keys = keyTiles.count == 1 ? keyTiles[0] : concatenated(keyTiles, axis: 1)
                 fusedScores = DeepseekV41MPPIndexScores.decodeIndexScores(
                     q: qi.asType(.bfloat16).expandedDimensions(axis: 0),
-                    poolKeys: keys.asType(.bfloat16),
+                    poolKeys: keys,
                     headW: wi.asType(.bfloat16).expandedDimensions(axis: 0),
                     scale: 1.0)?[0]
             }
