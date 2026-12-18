@@ -184,7 +184,7 @@ public final class JANGHDenseLinear: Module, UnaryLayer, SupplementalModelWeight
     private let rotation: JANGHFormatContract.Rotation
     private let rowRotation = JANGHRowRotation()
     private let inputDimensions: Int
-    private let bits: Int
+    internal let bits: Int
     private let codebookAlpha: Float?
     private let codebookBeta: Float?
     private let sortedThreshold: Int

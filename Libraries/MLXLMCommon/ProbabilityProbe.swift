@@ -794,12 +794,18 @@ internal func inferModelQuantizationSummary(_ model: any LanguageModel) -> Strin
             bitSet.insert(qs.bits)
             groupSet.insert(qs.groupSize)
             modeSet.insert(qs.mode.rawValue)
+        } else if let jh = leaf as? JANGHDenseLinear {
+            bitSet.insert(jh.bits)
+            modeSet.insert("jangh")
         }
     }
     guard !bitSet.isEmpty else { return nil }
     let bitsDesc = bitSet.sorted().map(String.init).joined(separator: ",")
-    let gsDesc = groupSet.sorted().map { "g\($0)" }.joined(separator: ",")
     let modeDesc = modeSet.sorted().joined(separator: "+")
+    if groupSet.isEmpty {
+        return "\(modeDesc)-\(bitsDesc)bit"
+    }
+    let gsDesc = groupSet.sorted().map { "g\($0)" }.joined(separator: ",")
     return "\(modeDesc)-\(bitsDesc)bit-\(gsDesc)"
 }
 
