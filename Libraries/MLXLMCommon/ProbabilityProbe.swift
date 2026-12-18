@@ -802,3 +802,656 @@ internal func inferModelQuantizationSummary(_ model: any LanguageModel) -> Strin
     let modeDesc = modeSet.sorted().joined(separator: "+")
     return "\(modeDesc)-\(bitsDesc)bit-\(gsDesc)"
 }
+
+// MARK: - Public Types (Part 2: Choice Probe)
+
+/// Where a choice probe scores candidate strings.
+public enum ChoiceSlot: Sendable, Hashable {
+    /// Plain continuation directly after the prepared prompt.
+    case continuation
+    /// Value of one named argument of one named tool. The engine writes the model
+    /// family's native tool-call opening up to that argument value and includes the
+    /// family's closing delimiter on each candidate so prefix-sharing candidates
+    /// (e.g. `github` vs `github_issues`) are separated without prefix bias.
+    case toolArgument(tool: String, argument: String)
+}
+
+/// Configuration options for ``probeChoice(input:context:parameters:candidates:slot:options:cacheCoordinator:)``.
+public struct ChoiceProbeOptions: Sendable, Equatable {
+    /// Maximum allowed number of candidates (matches the grammar enum limit).
+    public static let maxCandidates: Int = 1024
+
+    /// When `true`, throws ``ProbabilityProbeError/activeReasoningEnvelope(tag:)``
+    /// if the prepared prompt tail opens an unclosed reasoning channel.
+    public var rejectActiveReasoningEnvelope: Bool
+
+    public init(rejectActiveReasoningEnvelope: Bool = false) {
+        self.rejectActiveReasoningEnvelope = rejectActiveReasoningEnvelope
+    }
+}
+
+/// Result of ``probeChoice(input:context:parameters:candidates:slot:options:cacheCoordinator:)``.
+public struct ChoiceResult: Sendable, Equatable {
+    /// Normalized log-probabilities over the unique candidate strings
+    /// (`sum(exp(logprob.values)) == 1.0` within FP32 precision).
+    public let logprob: [String: Float]
+    /// Raw conditional sequence log-probabilities before normalization over candidates.
+    public let unnormalizedLogprob: [String: Float]
+    /// Total forward passes executed across prompt evaluation, optional slot prefix,
+    /// and compressed-trie traversal.
+    public let forwardSteps: Int
+    /// Number of forward passes executed inside the candidate token trie
+    /// (`0` when all candidates are single-token and scored directly from the slot root).
+    public let trieForwardSteps: Int
+    /// Number of prompt tokens restored from `cacheCoordinator`.
+    public let cacheHitTokens: Int
+    /// Number of prompt tokens evaluated during this probe.
+    public let prefillTokens: Int
+    /// Provenance (raw logits flag, model ID, quantization, active parsers).
+    public let source: ProbeSource
+    /// `true` when the prompt tail opens an unclosed reasoning channel (e.g. `<think>`).
+    public let promptOpensReasoningEnvelope: Bool
+
+    public init(
+        logprob: [String: Float],
+        unnormalizedLogprob: [String: Float],
+        forwardSteps: Int,
+        trieForwardSteps: Int,
+        cacheHitTokens: Int,
+        prefillTokens: Int,
+        source: ProbeSource,
+        promptOpensReasoningEnvelope: Bool
+    ) {
+        self.logprob = logprob
+        self.unnormalizedLogprob = unnormalizedLogprob
+        self.forwardSteps = forwardSteps
+        self.trieForwardSteps = trieForwardSteps
+        self.cacheHitTokens = cacheHitTokens
+        self.prefillTokens = prefillTokens
+        self.source = source
+        self.promptOpensReasoningEnvelope = promptOpensReasoningEnvelope
+    }
+}
+
+// MARK: - Part 2 Entry Point
+
+/// Read-only probability distribution over a set of candidate strings at a chosen slot.
+///
+/// - Builds a deterministic, order-independent radix-compressed token trie over the
+///   candidates and scores each candidate as the sum of its conditional token
+///   log-probabilities along its path, then normalizes across the candidate set.
+/// - For ``ChoiceSlot/toolArgument(tool:argument:)``, prepends the model family's own
+///   tool-call opening up to that argument value and appends the family's closing
+///   delimiter to each candidate.
+/// - Works for every tokenizer family the engine can decode (no BPE ByteLevel limit).
+/// - Strictly read-only: may reuse or warm the base prompt's `N - 1` cache prefix,
+///   never mutates `cacheCoordinator` with slot or candidate tokens, and leaves any
+///   following generation byte-identical to generating without the probe.
+public func probeChoice(
+    input: LMInput,
+    context: ModelContext,
+    parameters: GenerateParameters = GenerateParameters(),
+    candidates: [String],
+    slot: ChoiceSlot = .continuation,
+    options: ChoiceProbeOptions = ChoiceProbeOptions(),
+    cacheCoordinator: CacheCoordinator? = nil
+) throws -> ChoiceResult {
+    guard !candidates.isEmpty else {
+        throw ProbabilityProbeError.emptyCandidates
+    }
+    guard candidates.count <= ChoiceProbeOptions.maxCandidates else {
+        throw ProbabilityProbeError.tooManyCandidates(
+            count: candidates.count, max: ChoiceProbeOptions.maxCandidates)
+    }
+
+    let promptTokenIds = extractProbePromptTokenIds(from: input)
+    guard !promptTokenIds.isEmpty else {
+        throw ProbabilityProbeError.emptyPrompt
+    }
+
+    // Detect whether the prompt tail opens an unclosed reasoning channel.
+    let promptTailText = decodePromptTailText(
+        promptTokenIds: promptTokenIds, tokenizer: context.tokenizer)
+    let activeReasoningTag = detectActiveReasoningTail(
+        promptTailText: promptTailText,
+        configuration: context.configuration)
+    if options.rejectActiveReasoningEnvelope, let tag = activeReasoningTag {
+        throw ProbabilityProbeError.activeReasoningEnvelope(tag: tag)
+    }
+
+    // Deduplicate and sort candidates upfront for 100% order independence.
+    let uniqueCandidates = Array(Set(candidates)).sorted()
+
+    // Resolve slot prefix / closing delimiter and tokenize candidates deterministically.
+    let tokenization = try tokenizeChoiceCandidates(
+        uniqueCandidates,
+        slot: slot,
+        configuration: context.configuration,
+        tokenizer: context.tokenizer)
+
+    // Request-local parameters: speculative decoding strictly disabled for the probe.
+    var probeParameters = parameters
+    probeParameters.draftStrategy = nil
+    if probeParameters.kvMode == .none, let coordinator = cacheCoordinator,
+        coordinator.config.defaultKVMode != .none
+    {
+        probeParameters.kvMode = coordinator.config.defaultKVMode
+    }
+
+    // Evaluate base prompt (reusing/warming N-1 prefix only, never slot/candidate tokens).
+    var evalResult = try evaluatePromptLastTokenLogits(
+        input: input,
+        promptTokenIds: promptTokenIds,
+        model: context.model,
+        parameters: probeParameters,
+        cacheCoordinator: cacheCoordinator)
+
+    var cache = evalResult.cache
+    var totalForwardSteps = evalResult.forwardSteps
+    var rootLogProbs: MLXArray
+
+    if tokenization.slotPrefixTokens.isEmpty {
+        rootLogProbs = try rawLogProbabilities(from: evalResult.rawLogits)
+    } else {
+        // Advance the local probe cache across the family's tool-call opening prefix.
+        let prefixLogits = try runPrefixForward(
+            tokens: tokenization.slotPrefixTokens,
+            model: context.model,
+            cache: &cache,
+            windowSize: probeParameters.prefillStepSize,
+            stepsExecuted: &totalForwardSteps)
+        rootLogProbs = try rawLogProbabilities(from: prefixLogits)
+    }
+
+    let vocabSize = rootLogProbs.dim(0)
+    // Build deterministic sorted token trie over tokenized candidates.
+    let trieRoot = ChoiceTrieNode()
+    var maxDepth = 0
+    for (candidate, tokenIds) in tokenization.candidateTokens {
+        guard !tokenIds.isEmpty else {
+            throw ProbabilityProbeError.emptyCandidateTokenization(candidate: candidate)
+        }
+        for tid in tokenIds {
+            guard tid >= 0, tid < vocabSize else {
+                throw ProbabilityProbeError.invalidLogits(
+                    "Candidate '\(candidate)' produced out-of-vocab token ID \(tid) (vocabSize=\(vocabSize))")
+            }
+        }
+        maxDepth = Swift.max(maxDepth, tokenIds.count)
+        trieRoot.insert(tokenIds: tokenIds, candidate: candidate)
+    }
+
+    // Score the radix-compressed trie with O(1) trim rollback on trimmable caches or
+    // shallow branch copies on non-trimmable (hybrid SSM / rotated sliding-window) caches.
+    let useTrimRollback = cacheCanSafelyTrim(cache, extraTokens: maxDepth)
+    var rawScores: [String: Float] = [:]
+    rawScores.reserveCapacity(uniqueCandidates.count)
+    var trieForwardSteps = 0
+
+    try scoreChoiceTrieNode(
+        node: trieRoot,
+        parentLogProbs: rootLogProbs,
+        accumulatedLogProb: 0.0,
+        model: context.model,
+        cache: &cache,
+        useTrimRollback: useTrimRollback,
+        rawScores: &rawScores,
+        trieForwardSteps: &trieForwardSteps)
+
+    totalForwardSteps += trieForwardSteps
+
+    // Normalize in deterministic candidate order.
+    let orderedRawValues = uniqueCandidates.map { rawScores[$0] ?? -.infinity }
+    let logZ = stableLogSumExp(orderedRawValues)
+    var normalizedScores: [String: Float] = [:]
+    normalizedScores.reserveCapacity(uniqueCandidates.count)
+    for candidate in uniqueCandidates {
+        let raw = rawScores[candidate] ?? -.infinity
+        normalizedScores[candidate] = logZ.isFinite ? (raw - logZ) : -.infinity
+    }
+
+    let source = ProbeSource(
+        rawLogits: true,
+        modelID: context.configuration.name,
+        quantization: inferModelQuantizationSummary(context.model),
+        toolCallFormat: context.configuration.toolCallFormat,
+        reasoningParserName: context.configuration.reasoningParserName)
+
+    return ChoiceResult(
+        logprob: normalizedScores,
+        unnormalizedLogprob: rawScores,
+        forwardSteps: totalForwardSteps,
+        trieForwardSteps: trieForwardSteps,
+        cacheHitTokens: evalResult.cacheHitTokens,
+        prefillTokens: evalResult.prefillTokens,
+        source: source,
+        promptOpensReasoningEnvelope: activeReasoningTag != nil)
+}
+
+// MARK: - Part 2 Internal Slot Formatting & Compressed Trie Engine
+
+internal struct ToolArgumentSlotDelimiters {
+    let prefix: String
+    let closingDelimiter: String
+    let escapesJSONString: Bool
+}
+
+internal func jsonEscapeStringContent(_ value: String) -> String {
+    var out = ""
+    out.reserveCapacity(value.count)
+    for scalar in value.unicodeScalars {
+        switch scalar {
+        case "\"": out.append("\\\"")
+        case "\\": out.append("\\\\")
+        case "\n": out.append("\\n")
+        case "\r": out.append("\\r")
+        case "\t": out.append("\\t")
+        default: out.unicodeScalars.append(scalar)
+        }
+    }
+    return out
+}
+
+/// Build the model family's native tool-call opening prefix up to the named argument's
+/// string value and the matching closing delimiter.
+internal func toolArgumentSlotDelimiters(
+    for format: ToolCallFormat,
+    tool: String,
+    argument: String,
+    tokenizer: any Tokenizer
+) throws -> ToolArgumentSlotDelimiters {
+    guard !tool.isEmpty, !argument.isEmpty else {
+        throw ProbabilityProbeError.invalidToolSlot("Tool and argument names must be non-empty.")
+    }
+
+    let escapedTool = jsonEscapeStringContent(tool)
+    let escapedArg = jsonEscapeStringContent(argument)
+
+    switch format {
+    case .json:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<tool_call>\n{\"name\": \"\(escapedTool)\", \"arguments\": {\"\(escapedArg)\": \"",
+            closingDelimiter: "\"",
+            escapesJSONString: true)
+    case .xmlFunction, .step, .nemotron:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<tool_call>\n<function=\(tool)>\n<parameter=\(argument)>\n",
+            closingDelimiter: "\n</parameter>",
+            escapesJSONString: false)
+    case .mimo:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<tool_call>\n<function=\(tool)>\n<parameter=\(argument)>",
+            closingDelimiter: "</parameter>",
+            escapesJSONString: false)
+    case .zayaXml:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<zyphra_tool_call>\n<function=\(tool)>\n<parameter=\(argument)>\n",
+            closingDelimiter: "\n</parameter>",
+            escapesJSONString: false)
+    case .gemma4:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<|tool_call>call:\(tool){\(argument):<|\"|>",
+            closingDelimiter: "<|\"|>",
+            escapesJSONString: false)
+    case .gemma:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<start_function_call>call:\(tool){\(argument):<escape>",
+            closingDelimiter: "<escape>",
+            escapesJSONString: false)
+    case .dsml:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"\(escapedTool)\">\n<｜DSML｜parameter name=\"\(escapedArg)\" string=\"true\">",
+            closingDelimiter: "</｜DSML｜parameter>",
+            escapesJSONString: false)
+    case .dsmlV41:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"\(escapedTool)\">\n<｜DSML｜ parameter name=\"\(escapedArg)\" string=\"true\">",
+            closingDelimiter: "</｜DSML｜ parameter>",
+            escapesJSONString: false)
+    case .lfm2:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<|tool_call_start|>[\(tool)(\(argument)='",
+            closingDelimiter: "'",
+            escapesJSONString: false)
+    case .glm4:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<tool_call>\(tool)<arg_key>\(argument)</arg_key><arg_value>",
+            closingDelimiter: "</arg_value>",
+            escapesJSONString: false)
+    case .hunyuan:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<tool_calls>\n<tool_call>\(tool)<tool_sep>\n<arg_key>\(argument)</arg_key><arg_value>",
+            closingDelimiter: "</arg_value>",
+            escapesJSONString: false)
+    case .kimiK2:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<|tool_calls_section_begin|><|tool_call_begin|>functions.\(tool):0<|tool_call_argument_begin|>{\"\(escapedArg)\": \"",
+            closingDelimiter: "\"",
+            escapesJSONString: true)
+    case .k2Horizon:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<ifm|tool_calls><ifm|tool_call>\(tool)<ifm|arg_key>\(argument)</ifm|arg_key><ifm|arg_value>",
+            closingDelimiter: "</ifm|arg_value>",
+            escapesJSONString: false)
+    case .minimaxM2:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<minimax:tool_call>\n<invoke name=\"\(escapedTool)\">\n<parameter name=\"\(escapedArg)\">",
+            closingDelimiter: "</parameter>",
+            escapesJSONString: false)
+    case .minimaxM3:
+        return ToolArgumentSlotDelimiters(
+            prefix: "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"\(escapedTool)\">\n]<]minimax[>[<\(argument)>",
+            closingDelimiter: "]<]minimax[>[</\(argument)>",
+            escapesJSONString: false)
+    case .minicpm5:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<function name=\"\(escapedTool)\">\n<param name=\"\(escapedArg)\">",
+            closingDelimiter: "</param>",
+            escapesJSONString: false)
+    case .mistral:
+        let hasArgsToken = tokenizer.convertTokenToId("[ARGS]") != nil
+        if hasArgsToken {
+            return ToolArgumentSlotDelimiters(
+                prefix: "[TOOL_CALLS]\(tool)[ARGS]{\"\(escapedArg)\": \"",
+                closingDelimiter: "\"",
+                escapesJSONString: true)
+        } else {
+            return ToolArgumentSlotDelimiters(
+                prefix: "[TOOL_CALLS][{\"name\": \"\(escapedTool)\", \"arguments\": {\"\(escapedArg)\": \"",
+                closingDelimiter: "\"",
+                escapesJSONString: true)
+        }
+    case .llama3:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<|python_tag|>{\"name\": \"\(escapedTool)\", \"parameters\": {\"\(escapedArg)\": \"",
+            closingDelimiter: "\"",
+            escapesJSONString: true)
+    case .atem:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<atem:function_calls>\n<atem:invoke name=\"\(escapedTool)\">\n<atem:parameter name=\"\(escapedArg)\">",
+            closingDelimiter: "</atem:parameter>",
+            escapesJSONString: false)
+    case .inkling:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<|content_invoke_tool_json|>{\"name\": \"\(escapedTool)\", \"args\": {\"\(escapedArg)\": \"",
+            closingDelimiter: "\"",
+            escapesJSONString: true)
+    case .ernie55:
+        return ToolArgumentSlotDelimiters(
+            prefix: "<ernie:tool_call>\n<invoke name=\"\(escapedTool)\">\n<parameter name=\"\(escapedArg)\">",
+            closingDelimiter: "</parameter>",
+            escapesJSONString: false)
+    }
+}
+
+private struct TokenizedChoiceCandidates {
+    let slotPrefixTokens: [Int]
+    let candidateTokens: [(String, [Int])]
+}
+
+private func tokenizeChoiceCandidates(
+    _ sortedUniqueCandidates: [String],
+    slot: ChoiceSlot,
+    configuration: ModelConfiguration,
+    tokenizer: any Tokenizer
+) throws -> TokenizedChoiceCandidates {
+    switch slot {
+    case .continuation:
+        var result: [(String, [Int])] = []
+        result.reserveCapacity(sortedUniqueCandidates.count)
+        for candidate in sortedUniqueCandidates {
+            let ids = tokenizer.encode(text: candidate, addSpecialTokens: false)
+            guard !ids.isEmpty else {
+                throw ProbabilityProbeError.emptyCandidateTokenization(candidate: candidate)
+            }
+            result.append((candidate, ids))
+        }
+        return TokenizedChoiceCandidates(slotPrefixTokens: [], candidateTokens: result)
+
+    case .toolArgument(let tool, let argument):
+        let format = configuration.toolCallFormat ?? .json
+        let delimiters = try toolArgumentSlotDelimiters(
+            for: format, tool: tool, argument: argument, tokenizer: tokenizer)
+        let rawPrefixIds = tokenizer.encode(text: delimiters.prefix, addSpecialTokens: false)
+
+        // Tokenize each candidate in full context (prefix + value + closingDelimiter)
+        // so BPE/SentencePiece merges across the value/closer boundary match generation.
+        var fullEncodings: [(String, [Int])] = []
+        fullEncodings.reserveCapacity(sortedUniqueCandidates.count)
+        var commonPrefixLen = rawPrefixIds.count
+
+        for candidate in sortedUniqueCandidates {
+            let renderedValue = delimiters.escapesJSONString
+                ? jsonEscapeStringContent(candidate) : candidate
+            let fullText = delimiters.prefix + renderedValue + delimiters.closingDelimiter
+            let fullIds = tokenizer.encode(text: fullText, addSpecialTokens: false)
+
+            // Compute exact common prefix length with rawPrefixIds (order-independent min).
+            var matchLen = 0
+            let limit = Swift.min(commonPrefixLen, fullIds.count)
+            while matchLen < limit && rawPrefixIds[matchLen] == fullIds[matchLen] {
+                matchLen += 1
+            }
+            commonPrefixLen = matchLen
+            fullEncodings.append((candidate, fullIds))
+        }
+
+        let sharedPrefix = Array(rawPrefixIds.prefix(commonPrefixLen))
+        var result: [(String, [Int])] = []
+        result.reserveCapacity(fullEncodings.count)
+        for (candidate, fullIds) in fullEncodings {
+            let suffix = Array(fullIds.dropFirst(commonPrefixLen))
+            guard !suffix.isEmpty else {
+                throw ProbabilityProbeError.emptyCandidateTokenization(candidate: candidate)
+            }
+            result.append((candidate, suffix))
+        }
+        return TokenizedChoiceCandidates(slotPrefixTokens: sharedPrefix, candidateTokens: result)
+    }
+}
+
+private final class ChoiceTrieNode {
+    var children: [Int: ChoiceTrieNode] = [:]
+    var terminals: [String] = []
+
+    func insert(tokenIds: [Int], candidate: String) {
+        var current = self
+        for tid in tokenIds {
+            if let next = current.children[tid] {
+                current = next
+            } else {
+                let next = ChoiceTrieNode()
+                current.children[tid] = next
+                current = next
+            }
+        }
+        current.terminals.append(candidate)
+    }
+}
+
+private func cacheCanSafelyTrim(_ cache: [KVCache], extraTokens: Int) -> Bool {
+    guard !cache.isEmpty else { return true }
+    for layer in cache {
+        guard layer.isTrimmable else { return false }
+        if let maxSize = layer.maxSize, layer.offset + extraTokens > maxSize {
+            return false
+        }
+    }
+    return true
+}
+
+private func runPrefixForward(
+    tokens: [Int],
+    model: any LanguageModel,
+    cache: inout [KVCache],
+    windowSize: Int,
+    stepsExecuted: inout Int
+) throws -> MLXArray {
+    let step = Swift.max(1, windowSize)
+    var index = 0
+    var lastLogits: MLXArray?
+    while index < tokens.count {
+        let end = Swift.min(index + step, tokens.count)
+        let chunk = Array(tokens[index ..< end])
+        let arr = MLXArray(chunk.map(Int32.init)).reshaped([1, chunk.count])
+        let out = try runSingleForward(
+            tokens: LMInput.Text(tokens: arr),
+            model: model,
+            cache: &cache)
+        stepsExecuted += 1
+        lastLogits = out.logits
+        index = end
+    }
+    guard let logits = lastLogits else {
+        throw ProbabilityProbeError.invalidLogits("slot prefix forward produced no logits")
+    }
+    return logits
+}
+
+private func runChainFullLogitsForward(
+    tokens: [Int],
+    model: any LanguageModel,
+    cache: inout [KVCache]
+) throws -> MLXArray {
+    let arr = MLXArray(tokens.map(Int32.init)).reshaped([1, tokens.count])
+    let output = try withError { error in
+        let out = PrefillLastRowLogitsScope.$isActive.withValue(false) {
+            model(LMInput.Text(tokens: arr), cache: cache, state: nil)
+        }
+        try error.check()
+        return out
+    }
+    let logits = output.logits
+    let seqRows: MLXArray
+    switch logits.ndim {
+    case 3:
+        guard logits.dim(0) >= 1, logits.dim(1) == tokens.count, logits.dim(2) >= 1 else {
+            throw ProbabilityProbeError.invalidLogits(
+                "expected [1, \(tokens.count), V] logits during choice trie forward, got \(logits.shape)")
+        }
+        seqRows = logits[0]
+    case 2:
+        guard logits.dim(0) == tokens.count, logits.dim(1) >= 1 else {
+            throw ProbabilityProbeError.invalidLogits(
+                "expected [\(tokens.count), V] logits during choice trie forward, got \(logits.shape)")
+        }
+        seqRows = logits
+    default:
+        throw ProbabilityProbeError.invalidLogits(
+            "unexpected logits rank \(logits.ndim) during choice trie forward")
+    }
+
+    let logProbs = logSoftmax(seqRows.asType(.float32), axis: -1)
+    let finiteCheck = isFinite(logProbs).all()
+    MLX.eval(logProbs, finiteCheck)
+    guard finiteCheck.item(Bool.self) else {
+        throw ProbabilityProbeError.invalidLogits("non-finite values in choice trie raw logits")
+    }
+    return logProbs
+}
+
+private func gather1DLogProbs(_ logProbs: MLXArray, tokenIds: [Int]) -> [Float] {
+    guard !tokenIds.isEmpty else { return [] }
+    let idx = MLXArray(tokenIds.map(Int32.init))
+    let gathered = logProbs[idx]
+    MLX.eval(gathered)
+    return gathered.asArray(Float.self)
+}
+
+private func scoreChoiceTrieNode(
+    node: ChoiceTrieNode,
+    parentLogProbs: MLXArray,
+    accumulatedLogProb: Double,
+    model: any LanguageModel,
+    cache: inout [KVCache],
+    useTrimRollback: Bool,
+    rawScores: inout [String: Float],
+    trieForwardSteps: inout Int
+) throws {
+    let sortedChildren = node.children.sorted { $0.key < $1.key }
+    guard !sortedChildren.isEmpty else { return }
+
+    // Gather log-probabilities for all outgoing first tokens in one tiny transfer.
+    let firstTokenIds = sortedChildren.map(\.key)
+    let firstLogProbs = gather1DLogProbs(parentLogProbs, tokenIds: firstTokenIds)
+
+    for (childIndex, ((firstTokenId, firstChild), firstLP)) in zip(sortedChildren, firstLogProbs).enumerated() {
+        var accum = accumulatedLogProb + Double(firstLP)
+        for terminal in firstChild.terminals {
+            rawScores[terminal] = Float(accum)
+        }
+
+        // Compress any single-child chain into one multi-token forward pass.
+        var chainTokens: [Int] = [firstTokenId]
+        var chainNodes: [ChoiceTrieNode] = [firstChild]
+        while chainNodes.last!.children.count == 1,
+            let (nextTok, nextNode) = chainNodes.last!.children.first
+        {
+            chainTokens.append(nextTok)
+            chainNodes.append(nextNode)
+        }
+
+        let endNode = chainNodes.last!
+        let isLeafChain = endNode.children.isEmpty
+
+        // Single-token leaf: already scored from parentLogProbs with 0 forward steps.
+        if isLeafChain && chainTokens.count == 1 {
+            continue
+        }
+
+        // Determine tokens to feed: for a leaf chain, skip the final token since we
+        // don't need logits after it; for a branch point, feed all tokens so the
+        // final logit row supplies the branch node's child distribution.
+        let feedTokens = isLeafChain ? Array(chainTokens.dropLast()) : chainTokens
+        let isLastSibling = (childIndex == sortedChildren.count - 1)
+
+        func traverseChild(with childCache: inout [KVCache]) throws {
+            let chainLogProbs = try runChainFullLogitsForward(
+                tokens: feedTokens, model: model, cache: &childCache)
+            trieForwardSteps += 1
+
+            // Score tokens 1 ..< chainTokens.count from rows 0 ..< (chainTokens.count - 1).
+            if chainTokens.count >= 2 {
+                let stepCount = chainTokens.count - 1
+                let rowIdx = MLXArray((0 ..< stepCount).map(Int32.init))
+                let colIdx = MLXArray(chainTokens[1...].map(Int32.init))
+                let stepGathered = chainLogProbs[rowIdx, colIdx]
+                MLX.eval(stepGathered)
+                let stepLPs = stepGathered.asArray(Float.self)
+                for j in 0 ..< stepCount {
+                    accum += Double(stepLPs[j])
+                    for terminal in chainNodes[j + 1].terminals {
+                        rawScores[terminal] = Float(accum)
+                    }
+                }
+            }
+
+            if !isLeafChain {
+                let branchLogProbs = chainLogProbs[feedTokens.count - 1]
+                try scoreChoiceTrieNode(
+                    node: endNode,
+                    parentLogProbs: branchLogProbs,
+                    accumulatedLogProb: accum,
+                    model: model,
+                    cache: &childCache,
+                    useTrimRollback: useTrimRollback,
+                    rawScores: &rawScores,
+                    trieForwardSteps: &trieForwardSteps)
+            }
+        }
+
+        if useTrimRollback {
+            try traverseChild(with: &cache)
+            // Always restore cache back to this node's exact entry offset.
+            for layer in cache {
+                _ = layer.trim(feedTokens.count)
+            }
+        } else if isLastSibling {
+            // Last sibling on a non-trimmable cache needs no copy.
+            try traverseChild(with: &cache)
+        } else {
+            var childCache = cache.map { $0.copy() }
+            try traverseChild(with: &childCache)
+        }
+    }
+}
