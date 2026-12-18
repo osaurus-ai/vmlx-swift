@@ -130,6 +130,10 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                         upstream.convertIdToToken(id)
                     }
 
+                    var isDecodingBoundary: (@Sendable (Int) -> Bool)? {
+                        upstream.isDecodingBoundary
+                    }
+
                     var incrementalByteLevelDecoder: (@Sendable (Int) -> MLXLMCommon.ByteLevelDecodingPiece)? {
                         guard let decoder = upstream.incrementalByteLevelDecoder else { return nil }
                         return { id in
@@ -942,6 +946,10 @@ public struct TokenizerLoaderMacro: ExpressionMacro {
                         (base as? any MLXLMCommon.BoundaryCacheIdentifiableTokenizer)?.boundaryCacheIdentity
                             ?? ((type(of: base) is AnyClass) ? String(describing: ObjectIdentifier(base as AnyObject)) : nil)
                     }
+                    var isDecodingBoundary: (@Sendable (Int) -> Bool)? {
+                        base.isDecodingBoundary
+                    }
+
                     var incrementalByteLevelDecoder: (@Sendable (Int) -> MLXLMCommon.ByteLevelDecodingPiece)? {
                         base.incrementalByteLevelDecoder
                     }
