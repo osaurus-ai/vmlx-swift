@@ -513,6 +513,24 @@ public actor BatchEngine {
     ///
     /// - Parameter newMaxBatchSize: New maximum number of active slots. Must be
     ///   greater than zero.
+    /// Read-only next-token probability probe running under this engine's resident
+    /// `ModelContext` and `CacheCoordinator` (never loads, unloads, or swaps a model).
+    public func probeNextToken(
+        input: LMInput,
+        parameters: GenerateParameters = GenerateParameters(),
+        probe: NextTokenProbe = NextTokenProbe()
+    ) throws -> NextTokenResult {
+        guard !isShutdown else {
+            throw BatchEngineConfigurationError.engineShutdown
+        }
+        return try MLXLMCommon.probeNextToken(
+            input: input,
+            context: context,
+            parameters: parameters,
+            probe: probe,
+            cacheCoordinator: cacheCoordinator)
+    }
+
     public func updateMaxBatchSize(_ newMaxBatchSize: Int) throws {
         guard newMaxBatchSize > 0 else {
             throw BatchEngineConfigurationError.invalidMaxBatchSize(newMaxBatchSize)
