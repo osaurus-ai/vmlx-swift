@@ -155,7 +155,7 @@ public enum AffinePrefillInt8NAX {
                 const uint r = threadgroup_position_in_grid.y;
                 if (r >= uint(ROWS)) return;
 
-                threadgroup half rot_tg[K];
+                alignas(16) threadgroup half rot_tg[K];
                 threadgroup float sh[BLOCK];
                 threadgroup float sg_max[\(sgs)];
                 const size_t row_off = (size_t)r * K;
@@ -651,7 +651,13 @@ public enum AffinePrefillInt8NAX {
                 const int tgp_bm = min(BM, row_end - y_row);
                 const int tgp_bn = min(BN, N - y_col);
                 const uint exp_idx = indices[y_row];
-                if (exp_idx >= uint(EXPERTS)) return;
+                if (exp_idx >= uint(EXPERTS)) {
+                  for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 128) {
+                    y[(size_t)(y_row + q / tgp_bn) * (size_t)N + (size_t)(y_col + q % tgp_bn)] =
+                        \(outType)(as_type<float>(0x7fc00000u));
+                  }
+                  return;
+                }
                 const size_t w_exp_base = (size_t)exp_idx * (size_t)N;
                 """
         } else {
@@ -697,7 +703,7 @@ public enum AffinePrefillInt8NAX {
 
             \(tileSetup)
 
-            threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
+            alignas(16) threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
             threadgroup float w_row_sc[BN];
 
             const uint bi = ltid >> 1u;
@@ -1020,6 +1026,11 @@ public enum AffinePrefillInt8NAX {
         let x2 = xSorted.reshaped(m, k)
         let q: (xq: MLXArray, xscale: MLXArray, outCol: MLXArray?, outVal: MLXArray?)
         if let preQuantized {
+            guard preQuantized.xq.dtype == .int8,
+                preQuantized.xq.shape == [m, k],
+                preQuantized.xscale.shape == [m],
+                (!outlierGuard || (preQuantized.outCol != nil && preQuantized.outVal != nil))
+            else { return nil }
             q = preQuantized
         } else {
             guard let freshlyQuantized = quantizeRowsInt8KLGated(x2, outlierGuard: outlierGuard) else {

@@ -1611,13 +1611,48 @@ public enum TQDiskSerializer {
             let gsValue = readMetaInt32(gsArr),
             let bitsValue = readMetaInt32(bitsArr)
         else { return nil }
-        let modeValue = arrays["__qkv_\(i)_mode__"].flatMap(readMetaInt32) ?? 0
+        let offset = Int(offValue)
+        let groupSize = Int(gsValue)
+        let bits = Int(bitsValue)
+        guard offset > 0,
+            groupSize > 0,
+            bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8
+        else { return nil }
+        let modeValue: Int32
+        if let modeArr = arrays["__qkv_\(i)_mode__"] {
+            guard let parsedMode = readMetaInt32(modeArr), parsedMode == 0 || parsedMode == 1 else {
+                return nil
+            }
+            modeValue = parsedMode
+        } else {
+            // Legacy v2 affine entries omitted __qkv_i_mode__ and always carry biases (6 arrays).
+            modeValue = 0
+        }
         let mode: QuantizationMode = (modeValue == 1) ? .mxfp8 : .affine
+        // Strict tensor-count vs quantization-mode contract: affine MUST have biases (6 arrays),
+        // mxfp8 MUST omit biases (4 arrays). Accepting 4 arrays under .affine causes a nil
+        // force-unwrap crash in QuantizedKVCache.updateQuantized.
+        let expectedCount = (mode == .mxfp8) ? 4 : 6
+        guard count == expectedCount else { return nil }
+
+        guard let first = stateArrays.first, first.ndim == 4 else { return nil }
+        let batch = first.dim(0)
+        let heads = first.dim(1)
+        let seq = first.dim(2)
+        guard batch > 0, heads > 0, seq == offset else { return nil }
+        for arr in stateArrays {
+            guard arr.ndim == 4,
+                arr.dim(0) == batch,
+                arr.dim(1) == heads,
+                arr.dim(2) == offset,
+                arr.dim(3) > 0
+            else { return nil }
+        }
         return QKVLayerComponents(
             stateArrays: stateArrays,
-            offset: Int(offValue),
-            groupSize: Int(gsValue),
-            bits: Int(bitsValue),
+            offset: offset,
+            groupSize: groupSize,
+            bits: bits,
             mode: mode
         )
     }

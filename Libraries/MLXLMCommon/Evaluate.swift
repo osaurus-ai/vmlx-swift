@@ -2116,8 +2116,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             if case .fp8 = effectiveParameters.kvMode { return true }
             return false
         }()
-        if let coordinator = cacheCoordinator, requestsPagedIncompatibleKV {
-            coordinator.setPagedIncompatible(true)
+        if let coordinator = cacheCoordinator {
+            coordinator.setPagedIncompatible(requestsPagedIncompatibleKV)
         }
 
         self.processor = effectiveParameters.processor()
@@ -2453,9 +2453,14 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // TurboQuant/Quantized, and HybridPool — whose exact-restore is
                     // not yet verified. (Gating only on path-dependent would have
                     // enabled an unverified fast path for TQ/Quantized/HybridPool.)
+                    let fullHitSeedBoundary = Swift.max(0, cacheLookupTokenIds.count - 1)
+                    let allLayersTrimmableForFullHit = self.cache.allSatisfy {
+                        $0.offset <= fullHitSeedBoundary || $0.isTrimmable
+                    }
                     let unsafeFullHit =
-                        remainingTokens.isEmpty && requiresDiskBackedRestore
-                        && !cacheHasStandaloneRotatingWindowState(self.cache)
+                        (remainingTokens.isEmpty && requiresDiskBackedRestore
+                            && !cacheHasStandaloneRotatingWindowState(self.cache))
+                        || (remainingTokens.isEmpty && !allLayersTrimmableForFullHit)
                     if unsafePartial {
                         Self.logger.info(
                             "TokenIterator: cache hit rolling back to full prefill (media placeholder tokens remain in cache-hit suffix)"

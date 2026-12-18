@@ -277,8 +277,11 @@ public final class Spark25Model: Module, LLMModel, KVCacheDimensionProvider {
         -> LMOutput
     {
         let h = model(input.tokens, cache: cache)
-        let last = h[0..., (h.dim(1) - 1) ..< h.dim(1), 0...]
-        let logits = lmHead?(last) ?? model.embedding.asLinear(last)
+        let selected =
+            (PrefillLastRowLogitsScope.isActive && h.dim(1) > 1)
+            ? h[0..., (h.dim(1) - 1) ..< h.dim(1), 0...]
+            : h
+        let logits = lmHead?(selected) ?? model.embedding.asLinear(selected)
         return LMOutput(logits: logits)
     }
     public func newCache(parameters: GenerateParameters? = nil) -> [KVCache] {

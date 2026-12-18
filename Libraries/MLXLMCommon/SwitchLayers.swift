@@ -746,14 +746,21 @@ public class SwitchGLU: Module, SwitchGLULayer {
             return out.reshaped(input.shape)
         }
 
+        let nTok = indices.size
+        // Avoid building gatherSortWithOrder when nTok < 64 and sortedMoEDedupVerify cannot run.
+        let canTrySortedDedup =
+            supportsFusedSwiGLUReduction
+            && !SwitchLayerRuntime.propagatePromotedOutput
+            && rows >= 2
+        if nTok < 64 && !canTrySortedDedup {
+            return nil
+        }
+
         let xExp = MLX.expandedDimensions(input, axes: [-2, -3])
         let sorted = gatherSortWithOrder(x: xExp, indices: indices)
-        let nTok = indices.size
 
         let downSorted: MLXArray
-        if supportsFusedSwiGLUReduction,
-            !SwitchLayerRuntime.propagatePromotedOutput,
-            rows >= 2,
+        if canTrySortedDedup,
             let dedupDown = PrefillQMMNAX.sortedMoEDedupVerify(
                 xSorted: sorted.x, sortedIdx: sorted.indices,
                 gate: gate, up: up, down: down, swigluLimit: swigluLimit)
@@ -762,11 +769,18 @@ public class SwitchGLU: Module, SwitchGLULayer {
         } else if nTok < 64 {
             return nil
         } else {
+            let int8BitsEligible = { (b: Int) -> Bool in
+                b == 2 || b == 3 || b == 4 || b == 6 || b == 8
+            }
+            let anyInt8LinearEligible =
+                (inputDim % 64 == 0 && (int8BitsEligible(up.bits) || int8BitsEligible(gate.bits)))
+                || (down.weight.dim(2) > 0 && int8BitsEligible(down.bits))
             let needsRoutedInt8 =
                 AffinePrefillInt8NAX.routedEnabled
                 && !SwitchLayerRuntime.propagatePromotedOutput
                 && nTok >= PrefillQMMNAX.minMoETokens
                 && gate.mode == .affine && up.mode == .affine && down.mode == .affine
+                && anyInt8LinearEligible
             let plan: JANGTPrefillKernel.ExpertTilePlan? =
                 needsRoutedInt8
                 ? JANGTPrefillKernel.expertTilePlan(
@@ -774,8 +788,10 @@ public class SwitchGLU: Module, SwitchGLULayer {
                     experts: gate.weight.dim(0), tileRows: 64)
                 : nil
             // Quantize sorted.x ONCE and share across gate + up when routed INT8 is active.
+            let gateOrUpInt8Eligible =
+                inputDim % 64 == 0 && (int8BitsEligible(up.bits) || int8BitsEligible(gate.bits))
             let sharedGateUpQuant: (xq: MLXArray, xscale: MLXArray, outCol: MLXArray?, outVal: MLXArray?)? =
-                (plan != nil)
+                (plan != nil && gateOrUpInt8Eligible)
                 ? AffinePrefillInt8NAX.quantizeRowsInt8KLGated(
                     sorted.x.reshaped(nTok, inputDim), outlierGuard: true)
                 : nil
@@ -783,15 +799,18 @@ public class SwitchGLU: Module, SwitchGLULayer {
             let useBF16PrefillScales =
                 !SwitchLayerRuntime.propagatePromotedOutput
                 && PrefillQMMNAX.isEnabled
-                && nTok >= PrefillQMMNAX.minMoETokens
+                && nTok >= 64
                 && input.dtype == .bfloat16
             func prefillScales(_ q: QuantizedSwitchLinear) -> (MLXArray, MLXArray?) {
-                if useBF16PrefillScales, q.mode == .affine, q.scales.dtype == .float16 {
+                // Cast f16 scales to bf16 for sorted prefill (>= 64 indices), avoiding
+                // massive bank copies for tiny batches on huge-expert-count banks.
+                let bankThreshold = (q.scales.size <= 32 * 1024 * 1024) ? 64 : PrefillQMMNAX.minMoETokens
+                if useBF16PrefillScales, nTok >= bankThreshold, q.mode == .affine, q.scales.dtype == .float16 {
                     return (q.scales.asType(.bfloat16), q.biases?.asType(.bfloat16))
                 }
                 return (q.scales, q.biases)
             }
-            let xUp: MLXArray
+            var xUp: MLXArray
             if let plan, let ub = up.biases,
                 let fastUp = AffinePrefillInt8NAX.routedMatmul(
                     sorted.x, sortedIndices: sorted.indices, plan: plan,
@@ -808,7 +827,7 @@ public class SwitchGLU: Module, SwitchGLULayer {
                     groupSize: up.groupSize, bits: up.bits, mode: up.mode,
                     sortedIndices: true)
             }
-            let xGate: MLXArray
+            var xGate: MLXArray
             if let plan, let gb = gate.biases,
                 let fastGate = AffinePrefillInt8NAX.routedMatmul(
                     sorted.x, sortedIndices: sorted.indices, plan: plan,
@@ -825,7 +844,10 @@ public class SwitchGLU: Module, SwitchGLULayer {
                     groupSize: gate.groupSize, bits: gate.bits, mode: gate.mode,
                     sortedIndices: true)
             }
-            guard xUp.dtype == xGate.dtype else { return nil }
+            if xUp.dtype != xGate.dtype {
+                xUp = xUp.asType(.float32)
+                xGate = xGate.asType(.float32)
+            }
             let actElems = xGate.size
             let actGridX = ((actElems + 255) / 256) * 256
             let limArr = swigluLimit.map { MLXArray([$0]).asType(.float32) } ?? switchGLUZeroLimitF32
@@ -1131,11 +1153,12 @@ public class QuantizedSwitchLinear: SwitchLinear, Quantized {
     override public func callAsFunction(
         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
     ) -> MLXArray {
+        let bankThreshold = (self.scales.size <= 32 * 1024 * 1024) ? 64 : PrefillQMMNAX.minMoETokens
         let useBF16Scales =
             sortedIndices
             && !SwitchLayerRuntime.propagatePromotedOutput
             && PrefillQMMNAX.isEnabled
-            && indices.size >= PrefillQMMNAX.minMoETokens
+            && indices.size >= bankThreshold
             && x.dtype == .bfloat16
             && mode == .affine
             && scales.dtype == .float16

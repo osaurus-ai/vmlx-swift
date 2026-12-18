@@ -295,14 +295,28 @@ enum DiskCacheBlockStore {
         for blockHash in manifest.blocks {
             let blockURL = blocksDir.appendingPathComponent("\(blockHash).safetensors")
             guard FileManager.default.fileExists(atPath: blockURL.path) else {
-                throw DiskCacheIntegrityError.incompleteFile("missing kv block \(blockHash.prefix(12))")
+                throw DiskCacheIntegrityError.corruptBlock(
+                    blockHash: blockHash, reason: "missing kv block \(blockHash.prefix(12))")
             }
-            let res = try SafetensorsByteWriter.read(
-                from: blockURL,
-                screenNonFinite: screenNonFinite,
-                skipScreenKeys: skipScreenKeys)
+            let res: SafetensorsByteWriter.ReadResult
+            do {
+                res = try SafetensorsByteWriter.read(
+                    from: blockURL,
+                    screenNonFinite: screenNonFinite,
+                    skipScreenKeys: skipScreenKeys)
+            } catch let readErr as SafetensorsByteWriter.ReadError {
+                switch readErr {
+                case .truncated, .malformedHeader, .offsetOutOfBounds:
+                    throw DiskCacheIntegrityError.corruptBlock(
+                        blockHash: blockHash, reason: "\(readErr)")
+                default:
+                    throw readErr
+                }
+            }
             if !res.nonFinite.isEmpty {
-                return (arrays: [:], nonFinite: res.nonFinite, blockCount: manifest.blocks.count)
+                throw DiskCacheIntegrityError.corruptBlock(
+                    blockHash: blockHash,
+                    reason: "non-finite tensors \(res.nonFinite.prefix(3).joined(separator: ","))")
             }
             loadedBlocks.append(res.arrays)
         }

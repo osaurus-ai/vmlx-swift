@@ -325,6 +325,17 @@ public final class ModelContainer: Sendable {
         if let modelKey = config.modelKey {
             config.modelKey = scopedCacheModelKey(modelKey)
         }
+        // Drain and release any previous coordinator BEFORE constructing the new one so
+        // volatile RAM / in-flight write-behind buffers are reclaimed immediately and
+        // two DiskCache instances never open SQLite against the same directory concurrently.
+        let previous = _cacheCoordinator.withLock { current -> CacheCoordinator? in
+            let old = current
+            old?.releaseVolatile()
+            current = nil
+            return old
+        }
+        previous?.waitForPendingDiskWrites()
+
         let coordinator = CacheCoordinator(config: config)
         _cacheCoordinator.withLock { $0 = coordinator }
     }
@@ -380,6 +391,17 @@ public final class ModelContainer: Sendable {
         if isHybrid {
             config.pagedBlockSize = 16
         }
+
+        // Drain and release any previous coordinator BEFORE constructing the new one so
+        // volatile RAM / in-flight write-behind buffers are reclaimed immediately and
+        // two DiskCache instances never open SQLite against the same directory concurrently.
+        let previous = _cacheCoordinator.withLock { current -> CacheCoordinator? in
+            let old = current
+            old?.releaseVolatile()
+            current = nil
+            return old
+        }
+        previous?.waitForPendingDiskWrites()
 
         let coordinator = CacheCoordinator(config: config)
         coordinator.setHybrid(

@@ -234,7 +234,11 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, Safet
         -> LMOutput
     {
         let hidden = hiddenStates(input.tokens, cache: cache)
-        return LMOutput(logits: head(model.norm(hidden[0..., (hidden.dim(1) - 1)..<hidden.dim(1), 0...])))
+        let selected =
+            (PrefillLastRowLogitsScope.isActive && hidden.dim(1) > 1)
+            ? hidden[0..., (hidden.dim(1) - 1)..<hidden.dim(1), 0...]
+            : hidden
+        return LMOutput(logits: head(model.norm(selected)))
     }
 
     private func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

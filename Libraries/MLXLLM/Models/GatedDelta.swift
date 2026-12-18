@@ -389,10 +389,10 @@ private let llmGatedDeltaPrefillTiledKernel: MLXFast.MLXFastKernel = {
         const float neg_exp_a_log = -metal::exp(float(a_log[hv_idx]));
         const float dt_b_val = float(dt_bias[hv_idx]);
 
-        threadgroup InT q_sh[32][128];
-        threadgroup InT k_sh[32][128];
-        threadgroup InT v_sh[32][8];
-        threadgroup InT y_sh[32][8];
+        alignas(16) threadgroup InT q_sh[32][128];
+        alignas(16) threadgroup InT k_sh[32][128];
+        alignas(16) threadgroup InT v_sh[32][8];
+        alignas(16) threadgroup InT y_sh[32][8];
         threadgroup float g_sh[32];
         threadgroup float beta_sh[32];
 
@@ -496,6 +496,7 @@ func gatedDeltaUpdate(
         Device.defaultDevice().deviceType == .gpu,
         T >= 32, Dk == 128, Dv % 8 == 0,
         (q.dtype == .bfloat16 || q.dtype == .float16),
+        k.dtype == q.dtype, v.dtype == q.dtype,
         RuntimeEnvironment.value("VMLX_GDN_PREFILL_TILED") != "0"
     {
         let outputs = llmGatedDeltaPrefillTiledKernel(

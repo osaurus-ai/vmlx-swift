@@ -445,7 +445,7 @@ private enum Qwen4ExpCompiledMHC {
             const bool valid_n = (n < uint(N_OUT));
             const device bfloat* w_row = valid_n ? (down_w + (size_t)n * uint(FULL_W)) : down_w;
 
-            threadgroup bfloat x_sh[S * 256];
+            alignas(16) threadgroup bfloat x_sh[S * 256];
             float dot_acc[S];
             #pragma clang loop unroll(full)
             for (uint r = 0u; r < uint(S); ++r) dot_acc[r] = 0.0f;
@@ -513,7 +513,7 @@ private enum Qwen4ExpCompiledMHC {
             const uint tid = sg * 32u + lane;
             const uint c = threadgroup_position_in_grid.x * 4u + sg;
             constexpr uint TOTAL_ACT = uint(S) * uint(RLOW);
-            threadgroup bfloat act_sh[S * RLOW];
+            alignas(16) threadgroup bfloat act_sh[S * RLOW];
             for (uint idx4 = tid * 4u; idx4 < TOTAL_ACT; idx4 += 512u) {
                 *(threadgroup vec<bfloat, 4>*)(act_sh + idx4) =
                     *(const device vec<bfloat, 4>*)(activated + idx4);
@@ -594,10 +594,12 @@ private enum Qwen4ExpCompiledMHC {
             && hcCount >= 1 && hcCount <= 8
             && hiddenSize % 4 == 0
             && downOutputSize % 128 == 0
+            && seqLen * downOutputSize <= 16384
             && !FlashVerificationScope.usesRowExactVerification(inputShape: hyper.shape, site: "hcup")
         let fullWidth = hcCount * hiddenSize
         let nOut = downWeight.dim(0)
         if useFusedUpMix, fusedDownActEnabled, let normalized = normalizedInput,
+            normalized.dtype == .bfloat16,
             fullWidth % 256 == 0,
             nOut == downOutputSize + hcCount,
             downWeight.dim(1) == fullWidth

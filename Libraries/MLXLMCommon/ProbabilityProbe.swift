@@ -135,6 +135,7 @@ public enum ProbabilityProbeError: Error, LocalizedError, Sendable, Equatable {
     case unsupportedToolSlotFormat(ToolCallFormat)
     case emptyCandidateTokenization(candidate: String)
     case invalidToolSlot(String)
+    case engineBusy(activeSlots: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -156,6 +157,8 @@ public enum ProbabilityProbeError: Error, LocalizedError, Sendable, Equatable {
             return "Choice probe candidate '\(candidate)' tokenized to zero tokens."
         case .invalidToolSlot(let detail):
             return "Invalid choice probe tool slot: \(detail)"
+        case .engineBusy(let activeSlots):
+            return "BatchEngine has \(activeSlots) active decode slot(s); wait for active batch generation to finish before probing."
         }
     }
 }
@@ -182,6 +185,9 @@ public func probeNextToken(
     guard probe.topK >= 1 else {
         throw ProbabilityProbeError.invalidTopK(probe.topK)
     }
+    try Task.checkCancellation()
+    let _activity = GenerationActivity()
+    defer { _ = _activity }
 
     let promptTokenIds = extractProbePromptTokenIds(from: input)
     guard !promptTokenIds.isEmpty else {
@@ -199,12 +205,16 @@ public func probeNextToken(
     }
 
     // Request-local parameters: speculative decoding strictly disabled for the probe.
+    // Resolve both kvMode and maxKVSize through CacheCoordinatorConfig to match BatchEngine.
     var probeParameters = parameters
     probeParameters.draftStrategy = nil
-    if probeParameters.kvMode == .none, let coordinator = cacheCoordinator,
-        coordinator.config.defaultKVMode != .none
-    {
-        probeParameters.kvMode = coordinator.config.defaultKVMode
+    if let coordinator = cacheCoordinator {
+        let resolvedPolicy = coordinator.config.resolveKVPolicy(
+            kvMode: probeParameters.kvMode,
+            maxKVSize: probeParameters.maxKVSize,
+            promptTokenCount: promptTokenIds.count)
+        probeParameters.kvMode = resolvedPolicy.kvMode
+        probeParameters.maxKVSize = resolvedPolicy.maxKVSize
     }
 
     // Run read-only prefix restore + prefill to obtain raw last-token logits.
@@ -331,18 +341,36 @@ internal func detectActiveReasoningTail(
     configuration: ModelConfiguration
 ) -> String? {
     guard !promptTailText.isEmpty else { return nil }
-    let trimmed = promptTailText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
 
-    let candidates: [String]
-    if let parser = ReasoningParser.fromCapabilityName(configuration.reasoningParserName) {
-        candidates = [parser.startTag] + parser.startTagAliases
-    } else {
-        candidates = ["<think>", "<|thought>", "<thought>", "<|channel>thought"]
+    // Delegate to the canonical ReasoningParser.forPrompt state machine whenever the
+    // model declares a reasoning parser (properly handles Gemma 4 `<|channel>thought\n`,
+    // `⭕thought\n`, and open-vs-closed ordering).
+    if let parser = ReasoningParser.forPrompt(
+        stampName: configuration.reasoningParserName,
+        promptTail: promptTailText),
+        parser.isInsideReasoning
+    {
+        return parser.startTag
     }
-    for tag in candidates where !tag.isEmpty {
-        if trimmed.hasSuffix(tag) {
-            return tag
+
+    // Also detect Harmony / GPT-OSS (`<|channel|>analysis<|message|>`) and generic
+    // unclosed reasoning envelopes even when `reasoningParserName` is unset or uses a
+    // distinct harmony channel header.
+    let pairs: [(open: String, close: String)] = [
+        ("<|channel|>analysis<|message|>", "<|end|>"),
+        ("<think>", "</think>"),
+        ("<|thought>", "</|thought>"),
+        ("<thought>", "</thought>"),
+        ("<|channel>thought", "<channel|>"),
+    ]
+    for (openTag, closeTag) in pairs {
+        if let openRange = promptTailText.range(of: openTag, options: .backwards) {
+            if let closeRange = promptTailText.range(of: closeTag, options: .backwards),
+                closeRange.lowerBound > openRange.lowerBound
+            {
+                continue
+            }
+            return openTag
         }
     }
     return nil
@@ -390,28 +418,64 @@ internal func evaluatePromptLastTokenLogits(
             mediaIndependentPrefix: plan.mediaIndependentPrefix)
 
         if case .hit(let matched, let remaining, _, let blocks, let ssmStates, let diskArrays) =
-            fetchResult,
-            matched > 0, matched < totalTokens, !remaining.isEmpty
+            fetchResult
         {
-            let restored = restoreCacheFromCoordinatorFetch(
-                matched: matched,
-                blocks: blocks,
-                ssmStates: ssmStates,
-                diskArrays: diskArrays,
-                into: &cache,
-                coordinator: coordinator)
-            if restored == matched {
-                cacheHitTokens = matched
-                let tailSlice = input.text.tokens[.ellipsis, matched...]
-                let tailMask = input.text.mask?[.ellipsis, matched...]
-                inputForPrepare = LMInput(
-                    text: .init(tokens: tailSlice, mask: tailMask),
-                    image: nil,
-                    video: nil,
-                    audio: nil)
-            } else {
-                // Failed/partial restore: reset cleanly and fall back to cold prefill.
-                cache = model.newCache(parameters: parameters)
+            // Always release paged blocks on every exit path (including exact Tier-1
+            // paged hits where `matched == totalTokens` or when diskArrays supersedes).
+            var blocksReleased = false
+            defer {
+                if !blocksReleased && !blocks.isEmpty {
+                    coordinator.release(blocks: blocks)
+                }
+            }
+            if matched > 0, matched < totalTokens, !remaining.isEmpty {
+                let unsafePartial = cacheHitSuffixRequiresMediaRollback(
+                    input: input,
+                    remainingTokens: remaining,
+                    matchedTokens: matched,
+                    plan: plan)
+                let suffixHoldsMedia =
+                    !unsafePartial
+                    && input.cacheHitSuffixContainsMediaPlaceholder(remaining)
+                if !unsafePartial {
+                    let restored = restoreCacheFromCoordinatorFetch(
+                        matched: matched,
+                        blocks: blocks,
+                        ssmStates: ssmStates,
+                        diskArrays: diskArrays,
+                        into: &cache,
+                        coordinator: coordinator,
+                        blocksReleased: &blocksReleased)
+                    if restored == matched,
+                        validateRestoredCacheBoundary(
+                            cache,
+                            matchedTokens: matched,
+                            restoredTokens: restored,
+                            detail: "probe")
+                    {
+                        cacheHitTokens = matched
+                        if suffixHoldsMedia {
+                            inputForPrepare = mediaCarryingSuffixInput(
+                                from: input,
+                                remainingTokens: remaining,
+                                matchedTokens: matched,
+                                itemSpans: plan.itemSpans)
+                        } else {
+                            let rawTail = input.text.tokens[.ellipsis, matched...]
+                            let tailSlice = rawTail.ndim == 1 ? rawTail[.newAxis] : rawTail
+                            let rawTailMask = input.text.mask?[.ellipsis, matched...]
+                            let tailMask = rawTailMask.map { $0.ndim == 1 ? $0[.newAxis] : $0 }
+                            inputForPrepare = LMInput(
+                                text: .init(tokens: tailSlice, mask: tailMask),
+                                image: nil,
+                                video: nil,
+                                audio: nil)
+                        }
+                    } else {
+                        // Failed/partial restore: reset cleanly and fall back to cold prefill.
+                        cache = model.newCache(parameters: parameters)
+                    }
+                }
             }
         }
     } else {
@@ -425,7 +489,7 @@ internal func evaluatePromptLastTokenLogits(
     }
 
     let prefillCount = totalTokens - cacheHitTokens
-    let windowSize = parameters.prefillStepSize
+    let windowSize = Swift.max(1, parameters.prefillStepSize)
     var forwardSteps = 0
 
     // Optional N-1 cache warming on cold text-only prompts: zero extra compute, works on
@@ -446,15 +510,25 @@ internal func evaluatePromptLastTokenLogits(
         if !alreadyOnDisk {
             let headLen = warmBoundary - cacheHitTokens
             if headLen > 0 {
-                let headTokens = inputForPrepare.text.tokens[.ellipsis, 0 ..< headLen]
-                let headMask = inputForPrepare.text.mask?[.ellipsis, 0 ..< headLen]
+                try Task.checkCancellation()
+                let rawHead = inputForPrepare.text.tokens[.ellipsis, 0 ..< headLen]
+                let headTokens = rawHead.ndim == 1 ? rawHead[.newAxis] : rawHead
+                let rawHeadMask = inputForPrepare.text.mask?[.ellipsis, 0 ..< headLen]
+                let headMask = rawHeadMask.map { $0.ndim == 1 ? $0[.newAxis] : $0 }
                 let headInput = LMInput(text: .init(tokens: headTokens, mask: headMask))
                 let headPrepared = try runPreparedForward(
                     input: headInput, model: model, cache: &cache, windowSize: windowSize)
-                forwardSteps += Swift.max(1, (headLen + windowSize - 1) / windowSize)
-                if case .tokens(let leftover) = headPrepared, leftover.tokens.size > 0 {
-                    _ = try runSingleForward(tokens: leftover, model: model, cache: &cache)
-                    forwardSteps += 1
+                switch headPrepared {
+                case .logits:
+                    forwardSteps += Swift.max(1, (headLen + windowSize - 1) / windowSize)
+                case .tokens(let leftover):
+                    let prepChunks = Swift.max(
+                        0, (headLen - leftover.tokens.size + windowSize - 1) / windowSize)
+                    forwardSteps += prepChunks
+                    if leftover.tokens.size > 0 {
+                        _ = try runSingleForward(tokens: leftover, model: model, cache: &cache)
+                        forwardSteps += 1
+                    }
                 }
                 MLX.eval(cache)
 
@@ -486,9 +560,12 @@ internal func evaluatePromptLastTokenLogits(
                         isPostAnswer: false)
                 }
 
+                try Task.checkCancellation()
                 // Now forward the final single token to produce the exact next-token raw logits.
-                let lastSlice = inputForPrepare.text.tokens[.ellipsis, headLen...]
-                let lastMask = inputForPrepare.text.mask?[.ellipsis, headLen...]
+                let rawLast = inputForPrepare.text.tokens[.ellipsis, headLen...]
+                let lastSlice = rawLast.ndim == 1 ? rawLast[.newAxis] : rawLast
+                let rawLastMask = inputForPrepare.text.mask?[.ellipsis, headLen...]
+                let lastMask = rawLastMask.map { $0.ndim == 1 ? $0[.newAxis] : $0 }
                 let lastOut = try runSingleForward(
                     tokens: .init(tokens: lastSlice, mask: lastMask),
                     model: model,
@@ -504,6 +581,7 @@ internal func evaluatePromptLastTokenLogits(
         }
     }
 
+    try Task.checkCancellation()
     // Standard single-pass prepare (warm N-1 hit => 1 forward step, or no coordinator).
     let prepared = try runPreparedForward(
         input: inputForPrepare, model: model, cache: &cache, windowSize: windowSize)
@@ -550,9 +628,10 @@ internal func runSingleForward(
 ) throws -> LMOutput {
     try withError { error in
         let inputTokens = tokens.tokens.ndim == 1 ? tokens.tokens[.newAxis] : tokens.tokens
+        let inputMask = tokens.mask.map { $0.ndim == 1 ? $0[.newAxis] : $0 }
         let output = PrefillLastRowLogitsScope.$isActive.withValue(true) {
             model(
-                LMInput.Text(tokens: inputTokens, mask: tokens.mask),
+                LMInput.Text(tokens: inputTokens, mask: inputMask),
                 cache: cache,
                 state: nil)
         }
@@ -569,18 +648,34 @@ private func restoreCacheFromCoordinatorFetch(
     ssmStates: [MLXArray]?,
     diskArrays: [String: MLXArray]?,
     into cache: inout [KVCache],
-    coordinator: CacheCoordinator
+    coordinator: CacheCoordinator,
+    blocksReleased: inout Bool
 ) -> Int {
     if let diskArrays, !diskArrays.isEmpty {
-        let restored = restoreDiskArraysIntoCache(diskArrays, into: &cache)
-        if restored == matched {
-            return restored
+        let restored = MLXCacheIOLock.withSerializedMLXCacheIO {
+            restoreFromDiskArrays(diskArrays, into: &cache, requirePromptBoundary: true)
         }
-        return 0
+        guard restored == matched else { return 0 }
+        if coordinator.isHybrid {
+            // Hybrid GatedDeltaNet / ArraysCache layers serialize as `.skip` in v2 disk
+            // arrays; companion `ssmStates` is the only carrier of their recurrent state.
+            let needsCompanion = cache.contains { $0 is ArraysCache || $0 is MambaCache }
+            if let ssmStates, !ssmStates.isEmpty {
+                restoreSSMStates(ssmStates, into: cache, boundary: matched)
+            } else if needsCompanion && !cache.allSatisfy({ $0.offset == matched }) {
+                return 0
+            }
+        }
+        return restored
     }
     if !blocks.isEmpty {
         let restored = restorePagedBlocksIntoCache(
-            blocks: blocks, ssmStates: ssmStates, into: &cache, coordinator: coordinator)
+            matched: matched,
+            blocks: blocks,
+            ssmStates: ssmStates,
+            into: &cache,
+            coordinator: coordinator,
+            blocksReleased: &blocksReleased)
         if restored == matched {
             return restored
         }
@@ -588,28 +683,24 @@ private func restoreCacheFromCoordinatorFetch(
     return 0
 }
 
-private func restoreDiskArraysIntoCache(
-    _ arrays: [String: MLXArray],
-    into cache: inout [KVCache]
-) -> Int {
-    restoreFromDiskArrays(arrays, into: &cache)
-}
-
 private func restorePagedBlocksIntoCache(
+    matched: Int,
     blocks: [CacheBlock],
     ssmStates: [MLXArray]?,
     into cache: inout [KVCache],
-    coordinator: CacheCoordinator
+    coordinator: CacheCoordinator,
+    blocksReleased: inout Bool
 ) -> Int {
     let restored = restoreLayerData(
         from: blocks,
         into: cache,
         preserveStandardKVStorageDType: coordinator.config.preserveStandardKVStorageDType)
     coordinator.release(blocks: blocks)
+    blocksReleased = true
     guard restored > 0 else { return 0 }
     if coordinator.isHybrid {
         guard let ssmStates, !ssmStates.isEmpty else { return 0 }
-        restoreSSMStates(ssmStates, into: cache)
+        restoreSSMStates(ssmStates, into: cache, boundary: matched)
     }
     return restored
 }
@@ -677,16 +768,38 @@ public func resolveTokenClass(
         return id
     }
 
+    func isGenericPunctuationFallbackToken(_ id: Int) -> Bool {
+        let decoded = tokenizer.decode(tokenIds: [id])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded.count <= 1 && (decoded == "<" || decoded == "[" || decoded == "{" || decoded == "]" || decoded == "}" || decoded == "\u{2B55}")
+    }
+
     func resolveMarkers(_ markers: [String]) -> [Int] {
         var ids = Set<Int>()
+        // First pass: exact special/single-token vocabulary lookup across all markers.
         for marker in markers where !marker.isEmpty {
             if let direct = validId(tokenizer.convertTokenToId(marker)) {
                 ids.insert(direct)
             } else {
                 let encoded = tokenizer.encode(text: marker, addSpecialTokens: false)
-                if let first = validId(encoded.first) {
-                    ids.insert(first)
+                if encoded.count == 1, let only = validId(encoded.first) {
+                    ids.insert(only)
                 }
+            }
+        }
+        // Fallback only if NO marker existed as a single token in the vocabulary:
+        // use the primary marker's first token (filtering generic 1-char punctuation
+        // when other non-generic tokens exist, so ordinary `<` text never pollutes
+        // `.toolCallStart` / `.reasoningStart`).
+        if ids.isEmpty, let primary = markers.first(where: { !$0.isEmpty }) {
+            let encoded = tokenizer.encode(text: primary, addSpecialTokens: false)
+            if let first = validId(encoded.first) {
+                ids.insert(first)
+            }
+        } else if ids.count > 1 {
+            let nonGeneric = ids.filter { !isGenericPunctuationFallbackToken($0) }
+            if !nonGeneric.isEmpty {
+                ids = nonGeneric
             }
         }
         return ids.sorted()
@@ -712,6 +825,20 @@ public func resolveTokenClass(
                 if encoded.count == 1, let only = validId(encoded.first) {
                     ids.insert(only)
                 }
+            }
+        }
+        // Match BatchEngine / resolveStopSequences: also resolve commonEndTokenStrings
+        // (with the Harmony `<|end|>` guard) for bundles with under-declared eos_token_id.
+        let declaredEOS = Set(configuration.generationDefaults?.eosTokenIds?.values ?? [])
+        let suppressHarmonyEnd =
+            !declaredEOS.isEmpty
+            && vocabularyIsHarmonyChannelFormat(tokenizer)
+            && tokenizer.convertTokenToId(harmonyChannelSeparator).map { !declaredEOS.contains($0) }
+                == true
+        for tok in commonEndTokenStrings {
+            if suppressHarmonyEnd && tok == harmonyChannelSeparator { continue }
+            if let direct = validId(tokenizer.convertTokenToId(tok)) {
+                ids.insert(direct)
             }
         }
         return ids.sorted()
@@ -743,19 +870,21 @@ internal func toolCallStartMarkers(for format: ToolCallFormat) -> [String] {
     case .lfm2:
         markers.append("<|tool_call_start|>")
     case .glm4:
-        markers.append(contentsOf: ["<tool_call>", "<arg_key>"])
+        markers.append("<tool_call>")
     case .gemma:
         markers.append("<start_function_call>")
     case .gemma4:
         markers.append("<|tool_call>")
-    case .kimiK2, .k2Horizon:
+    case .kimiK2:
         markers.append(contentsOf: ["<|tool_calls_section_begin|>", "<|tool_call_begin|>"])
+    case .k2Horizon:
+        markers.append(contentsOf: ["<ifm|tool_calls>", "<ifm|tool_call>"])
     case .minimaxM2:
-        markers.append(contentsOf: ["<minimax:tool_call>", "<invoke"])
+        markers.append("<minimax:tool_call>")
     case .minimaxM3:
-        markers.append(contentsOf: ["]<]minimax[>[<tool_call>", "<tool_call>"])
+        markers.append("]<]minimax[>[<tool_call>")
     case .minicpm5:
-        markers.append(contentsOf: ["<tool_call>", "<function"])
+        markers.append("<function")
     case .mistral:
         markers.append("[TOOL_CALLS]")
     case .llama3:
@@ -769,11 +898,13 @@ internal func toolCallStartMarkers(for format: ToolCallFormat) -> [String] {
     case .atem:
         markers.append("<atem:function_calls>")
     case .hunyuan:
-        markers.append(contentsOf: ["<tool_calls>", "<tool_call>"])
+        markers.append(contentsOf: ["<tool_calls:opensource>", "<tool_calls>", "<tool_call>"])
     case .inkling:
-        markers.append(contentsOf: ["<|content_invoke_tool_json|>", "<|message_model|>"])
+        // Do NOT include `<|message_model|>`: Inkling opens every assistant message
+        // (including plain text and reasoning) with `<|message_model|>`.
+        markers.append("<|content_invoke_tool_json|>")
     case .ernie55:
-        markers.append(contentsOf: ["<tool_call>", "<invoke"])
+        markers.append("<ernie:tool_call>")
     }
     // Preserve order while deduplicating.
     var seen = Set<String>()
@@ -797,6 +928,12 @@ internal func inferModelQuantizationSummary(_ model: any LanguageModel) -> Strin
         } else if let jh = leaf as? JANGHDenseLinear {
             bitSet.insert(jh.bits)
             modeSet.insert("jangh")
+        } else if let jtq = leaf as? JANGTQDenseLinear {
+            bitSet.insert(jtq.bits)
+            modeSet.insert("jangtq")
+        } else if let tqs = leaf as? TurboQuantSwitchLinear {
+            bitSet.insert(tqs.bits)
+            modeSet.insert("jangtq")
         }
     }
     guard !bitSet.isEmpty else { return nil }
@@ -909,6 +1046,9 @@ public func probeChoice(
         throw ProbabilityProbeError.tooManyCandidates(
             count: candidates.count, max: ChoiceProbeOptions.maxCandidates)
     }
+    try Task.checkCancellation()
+    let _activity = GenerationActivity()
+    defer { _ = _activity }
 
     let promptTokenIds = extractProbePromptTokenIds(from: input)
     guard !promptTokenIds.isEmpty else {
@@ -936,12 +1076,16 @@ public func probeChoice(
         tokenizer: context.tokenizer)
 
     // Request-local parameters: speculative decoding strictly disabled for the probe.
+    // Resolve both kvMode and maxKVSize through CacheCoordinatorConfig to match BatchEngine.
     var probeParameters = parameters
     probeParameters.draftStrategy = nil
-    if probeParameters.kvMode == .none, let coordinator = cacheCoordinator,
-        coordinator.config.defaultKVMode != .none
-    {
-        probeParameters.kvMode = coordinator.config.defaultKVMode
+    if let coordinator = cacheCoordinator {
+        let resolvedPolicy = coordinator.config.resolveKVPolicy(
+            kvMode: probeParameters.kvMode,
+            maxKVSize: probeParameters.maxKVSize,
+            promptTokenCount: promptTokenIds.count)
+        probeParameters.kvMode = resolvedPolicy.kvMode
+        probeParameters.maxKVSize = resolvedPolicy.maxKVSize
     }
 
     // Evaluate base prompt (reusing/warming N-1 prefix only, never slot/candidate tokens).
@@ -1125,6 +1269,13 @@ internal func toolArgumentSlotDelimiters(
             closingDelimiter: "</arg_value>",
             escapesJSONString: false)
     case .hunyuan:
+        let isOpensource = tokenizer.convertTokenToId("<tool_calls:opensource>") != nil
+        if isOpensource {
+            return ToolArgumentSlotDelimiters(
+                prefix: "<tool_calls:opensource>\n<tool_call:opensource>\(tool)<tool_sep:opensource>\n<arg_key:opensource>\(argument)</arg_key:opensource><arg_value:opensource>",
+                closingDelimiter: "</arg_value:opensource>",
+                escapesJSONString: false)
+        }
         return ToolArgumentSlotDelimiters(
             prefix: "<tool_calls>\n<tool_call>\(tool)<tool_sep>\n<arg_key>\(argument)</arg_key><arg_value>",
             closingDelimiter: "</arg_value>",
@@ -1179,7 +1330,7 @@ internal func toolArgumentSlotDelimiters(
             escapesJSONString: false)
     case .inkling:
         return ToolArgumentSlotDelimiters(
-            prefix: "<|content_invoke_tool_json|>{\"name\": \"\(escapedTool)\", \"args\": {\"\(escapedArg)\": \"",
+            prefix: "<|message_model|>\(tool)<|content_invoke_tool_json|>{\"name\": \"\(escapedTool)\", \"args\": {\"\(escapedArg)\": \"",
             closingDelimiter: "\"",
             escapesJSONString: true)
     case .ernie55:
@@ -1227,6 +1378,9 @@ private func tokenizeChoiceCandidates(
         var commonPrefixLen = rawPrefixIds.count
 
         for candidate in sortedUniqueCandidates {
+            guard !candidate.isEmpty else {
+                throw ProbabilityProbeError.emptyCandidateTokenization(candidate: candidate)
+            }
             let renderedValue = delimiters.escapesJSONString
                 ? jsonEscapeStringContent(candidate) : candidate
             let fullText = delimiters.prefix + renderedValue + delimiters.closingDelimiter
@@ -1275,15 +1429,29 @@ private final class ChoiceTrieNode {
     }
 }
 
+/// Allowlist of cache layers guaranteed to support O(1) exact, lossless `trim(n) == n`
+/// across arbitrary trie sibling rollbacks. Explicitly excludes `HybridPoolCache`
+/// (`DeepseekV4Cache`), `TemporalWindowKVCache`, `RicursiveSlidingKVCache`,
+/// `TurboQuantKVCache`, recurrent `ArraysCache`/`MambaCache`, and rotated `RotatingKVCache`.
+private func cacheLayerCanSafelyTrim(_ layer: any KVCache, extraTokens: Int) -> Bool {
+    if let list = layer as? CacheList {
+        return !list.caches.isEmpty
+            && list.caches.allSatisfy { cacheLayerCanSafelyTrim($0, extraTokens: extraTokens) }
+    }
+    guard layer.isTrimmable else { return false }
+    let t = type(of: layer)
+    if t == KVCacheSimple.self || t == QuantizedKVCache.self || t == ChunkedKVCache.self {
+        return true
+    }
+    if t == RotatingKVCache.self, let maxSize = layer.maxSize {
+        return layer.offset + extraTokens < maxSize
+    }
+    return false
+}
+
 private func cacheCanSafelyTrim(_ cache: [KVCache], extraTokens: Int) -> Bool {
     guard !cache.isEmpty else { return true }
-    for layer in cache {
-        guard layer.isTrimmable else { return false }
-        if let maxSize = layer.maxSize, layer.offset + extraTokens > maxSize {
-            return false
-        }
-    }
-    return true
+    return cache.allSatisfy { cacheLayerCanSafelyTrim($0, extraTokens: extraTokens) }
 }
 
 private func runPrefixForward(
@@ -1297,6 +1465,7 @@ private func runPrefixForward(
     var index = 0
     var lastLogits: MLXArray?
     while index < tokens.count {
+        try Task.checkCancellation()
         let end = Swift.min(index + step, tokens.count)
         let chunk = Array(tokens[index ..< end])
         let arr = MLXArray(chunk.map(Int32.init)).reshaped([1, chunk.count])
@@ -1382,6 +1551,7 @@ private func scoreChoiceTrieNode(
     let firstLogProbs = gather1DLogProbs(parentLogProbs, tokenIds: firstTokenIds)
 
     for (childIndex, ((firstTokenId, firstChild), firstLP)) in zip(sortedChildren, firstLogProbs).enumerated() {
+        try Task.checkCancellation()
         var accum = accumulatedLogProb + Double(firstLP)
         for terminal in firstChild.terminals {
             rawScores[terminal] = Float(accum)
@@ -1448,16 +1618,25 @@ private func scoreChoiceTrieNode(
 
         if useTrimRollback {
             try traverseChild(with: &cache)
-            // Always restore cache back to this node's exact entry offset.
+            // Always verify rollback restored every layer to this node's exact entry offset.
             for layer in cache {
-                _ = layer.trim(feedTokens.count)
+                let trimmed = layer.trim(feedTokens.count)
+                guard trimmed == feedTokens.count else {
+                    throw ProbabilityProbeError.invalidLogits(
+                        "Cache layer \(type(of: layer)) trimmed \(trimmed)/\(feedTokens.count) tokens during choice trie rollback")
+                }
             }
         } else if isLastSibling {
             // Last sibling on a non-trimmable cache needs no copy.
             try traverseChild(with: &cache)
         } else {
-            var childCache = cache.map { $0.copy() }
-            try traverseChild(with: &childCache)
+            do {
+                var childCache = cache.map { $0.copy() }
+                try traverseChild(with: &childCache)
+            }
+            if cache.count >= 32 {
+                Memory.clearCache()
+            }
         }
     }
 }

@@ -52,7 +52,7 @@ enum JANGHPrefillInt8Kernel {
                 const uint r = threadgroup_position_in_grid.y;
                 if (r >= uint(ROWS)) return;
 
-                threadgroup half rot_tg[K];
+                alignas(16) threadgroup half rot_tg[K];
                 threadgroup float sg_max[4];
                 const size_t row_off = (size_t)r * K;
                 float local_max = 0.0f;
@@ -360,7 +360,7 @@ enum JANGHPrefillInt8Kernel {
               return;
             }
 
-            threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
+            alignas(16) threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
 
             const uint bi = ltid >> 1u;
             const uint hf = ltid & 1u;
@@ -569,7 +569,7 @@ enum JANGHPrefillInt8Kernel {
             const int tgp_bn = min(BN, N - y_col);
             if (tgp_bm <= 0 || tgp_bn <= 0) return;
 
-            threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
+            alignas(16) threadgroup int8_t Wsh[2][BN * PAD];  // 10 KB double-buffered TG SRAM
 
             const uint bi = ltid >> 1u;
             const uint hf = ltid & 1u;

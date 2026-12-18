@@ -2862,7 +2862,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 coordinator.storeAfterGeneration(
                     promptTokens: Array(promptTokenIds.prefix(boundary)),
                     perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
-                    ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
+                    ssmStates: coordinator.isHybrid ? extractSSMStates(from: snapshot) : nil,
                     cache: diskCache,
                     mediaSalt: cacheSaltPlan.salt(forBoundary: boundary),
                     chainId: cacheInitParameters.cacheChainId,
@@ -2886,7 +2886,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 coordinator.storeAfterGeneration(
                     promptTokens: Array(promptTokenIds.prefix(stripAt)),
                     perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
-                    ssmStates: needsPaged ? extractSSMStates(from: snapshot) : nil,
+                    ssmStates: coordinator.isHybrid ? extractSSMStates(from: snapshot) : nil,
                     cache: diskCache,
                     mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
                     chainId: cacheInitParameters.cacheChainId,
@@ -3092,13 +3092,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let context = DFlash2PrefixContext(
             hidden: hidden, end: keep, layerIDs: orderedLayerIDs,
             isProjected: promptContext.isProjected)
+        guard CacheStoreBudget.canStore(cache) else { return false }
         let needsPaged = coordinator.usesPagedTier
         let pagedOnlyToolCallBoundary =
             endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
         coordinator.storeAfterGeneration(
             promptTokens: tokens,
             perLayerData: needsPaged ? extractLayerData(from: cache) : [],
-            ssmStates: (needsPaged && !allTrimmable) ? extractSSMStates(from: cache) : nil,
+            ssmStates: (coordinator.isHybrid && !allTrimmable) ? extractSSMStates(from: cache) : nil,
             cache: cache,
             mediaSalt: cacheSaltPlan.salt(forBoundary: keep),
             chainId: cacheInitParameters.cacheChainId,

@@ -836,8 +836,14 @@ private class TextExperts: Module {
     }
     func callAsFunction(_ x: MLXArray, idx: MLXArray, wts: MLXArray) -> MLXArray {
         let (B, S, H) = (x.dim(0), x.dim(1), x.dim(2)); let K = idx.dim(-1)
-        let o = sg(x.reshaped(B * S, H), idx.reshaped(B * S, K))
-        return (o * expandedDimensions(wts.reshaped(B * S, K), axis: -1)).sum(axis: -2).reshaped(B, S, H)
+        let flatX = x.reshaped(B * S, H)
+        let flatIdx = idx.reshaped(B * S, K)
+        let flatWts = wts.reshaped(B * S, K)
+        if let fused = sg.callReduced(flatX, indices: flatIdx, scores: flatWts) {
+            return fused.reshaped(B, S, H)
+        }
+        let o = sg(flatX, flatIdx)
+        return (o * expandedDimensions(flatWts, axis: -1)).sum(axis: -2).reshaped(B, S, H)
     }
 }
 

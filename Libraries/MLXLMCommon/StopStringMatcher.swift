@@ -199,7 +199,7 @@ let commonEndTokenStrings: [String] = [
 ]
 
 /// The one `commonEndTokenStrings` entry whose meaning is not universal.
-private let harmonyChannelSeparator = "<|end|>"
+internal let harmonyChannelSeparator = "<|end|>"
 
 /// Tokens that, taken together, identify the OpenAI **harmony** channel format
 /// (gpt-oss). No other shipped family carries all three.
@@ -212,7 +212,7 @@ private let harmonyVocabularyMarkers = ["<|channel|>", "<|message|>", "<|return|
 /// never stamped still needs the right stop set. `convertTokenToId` returns the
 /// unk id for unknown tokens, so id existence alone proves nothing — every
 /// marker is checked against unk.
-private func vocabularyIsHarmonyChannelFormat(_ tokenizer: Tokenizer) -> Bool {
+internal func vocabularyIsHarmonyChannelFormat(_ tokenizer: Tokenizer) -> Bool {
     harmonyVocabularyMarkers.allSatisfy { marker in
         guard let id = tokenizer.convertTokenToId(marker) else { return false }
         if let unknownID = tokenizer.unknownTokenId, id == unknownID { return false }

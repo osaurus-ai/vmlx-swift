@@ -274,6 +274,11 @@ enum DiskCacheIntegrityError: Error {
     /// token 0 forever (osaurus#2652: 14 such rows, written once by a broken
     /// build, kept serving "!" on every later build until removed).
     case nonFinitePayload(String)
+    /// A shared 4K KV block file is missing, truncated, malformed, or contains
+    /// non-finite values. Carrying the block hash lets DiskCache invalidate
+    /// `validatedBlocks`, remove the corrupt block file, and purge all entries
+    /// referencing it so future stores heal the block instead of reusing it.
+    case corruptBlock(blockHash: String, reason: String)
     /// The unpublished name a store was about to write under is held by
     /// something that is not a regular file (a link, a directory) or could
     /// not be examined. `save` would follow a link; nothing is written.
@@ -672,12 +677,64 @@ public final class DiskCache: @unchecked Sendable {
         _runLocked("DELETE FROM kv_block_refs WHERE entry_hash = ?", [.text(hash)])
     }
 
+    /// Verify that every 4K KV block referenced by `entryHash` still exists on disk.
+    /// Returns `true` for non-block entries (empty ref set). Caller holds `lock`.
+    private func _allReferencedBlocksExistLocked(entryHash: String) -> Bool {
+        guard db != nil, indexHasV2Columns else { return true }
+        var missing = false
+        _queryLocked(
+            "SELECT block_hash FROM kv_block_refs WHERE entry_hash = ?",
+            [.text(entryHash)]
+        ) { stmt in
+            if missing { return }
+            if let ptr = sqlite3_column_text(stmt, 0) {
+                let bHash = String(cString: ptr)
+                let bURL = blocksDir.appendingPathComponent("\(bHash).safetensors")
+                if _fileFingerprint(url: bURL)?.size ?? 0 <= 0 {
+                    validatedBlocks.remove(bHash)
+                    missing = true
+                }
+            }
+        }
+        return !missing
+    }
+
+    /// Purge a positively identified corrupt 4K block: clear `validatedBlocks`, unlink
+    /// the corrupt block file, and drop all `cache_entries` rows referencing it so future
+    /// stores rewrite a clean block instead of reusing the poisoned file. Caller holds `lock`.
+    private func _invalidateCorruptBlockLocked(blockHash: String) {
+        validatedBlocks.remove(blockHash)
+        let bURL = blocksDir.appendingPathComponent("\(blockHash).safetensors")
+        _ = Self.removeRegularFile(at: bURL)
+        guard db != nil, indexHasV2Columns else { return }
+        var affectedEntries: [String] = []
+        _queryLocked(
+            "SELECT DISTINCT entry_hash FROM kv_block_refs WHERE block_hash = ?",
+            [.text(blockHash)]
+        ) { stmt in
+            if let ptr = sqlite3_column_text(stmt, 0) {
+                affectedEntries.append(String(cString: ptr))
+            }
+        }
+        for entryHash in affectedEntries {
+            validatedFiles.removeValue(forKey: entryHash)
+            _dropResidentLocked(entryHash)
+            let entryURL = cacheDir.appendingPathComponent("\(entryHash).safetensors")
+            _ = Self.removeCacheFile(at: entryURL)
+            _deleteEntryLocked(hash: entryHash)
+        }
+        _runLocked("DELETE FROM kv_block_refs WHERE block_hash = ?", [.text(blockHash)])
+        _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(blockHash)])
+    }
+
     /// Garbage-collect 0-ref rows in `kv_blocks` once (skipping any block pinned by an in-flight
     /// write-behind store, and only removing the SQLite row when the file is actually gone).
     /// Returns the total block bytes freed from disk.
     @discardableResult
     private func _gcOrphanBlocksLocked() -> Int64 {
         guard db != nil, indexHasV2Columns else { return 0 }
+        // Self-heal dangling refs if `cache_entries` was cleared externally.
+        _runLocked("DELETE FROM kv_block_refs WHERE entry_hash NOT IN (SELECT hash FROM cache_entries)")
         var orphaned: [(hash: String, size: Int64)] = []
         _queryLocked(
             """
@@ -1836,7 +1893,8 @@ public final class DiskCache: @unchecked Sendable {
            let indexed = _entryMetadataLocked(hash: hash),
            indexed.tokenCount == tokenCount,
            indexed.fileSize == current.size,
-           current.size > 0
+           current.size > 0,
+           _allReferencedBlocksExistLocked(entryHash: hash)
         {
             stores += 1
             storeSkips += 1
@@ -1985,6 +2043,27 @@ public final class DiskCache: @unchecked Sendable {
                 throw DiskCacheIntegrityError.occupiedTemporaryName(url.lastPathComponent)
             }
             var syncWrittenBlockSizes: [(hash: String, size: Int)] = []
+            var syncCommittedBlocks = false
+            defer {
+                if !syncCommittedBlocks, !syncWrittenBlockSizes.isEmpty {
+                    // Clean up newly written block files if the tail write, rename, or
+                    // index insert failed before `kv_block_refs` was committed.
+                    for (bHash, _) in syncWrittenBlockSizes {
+                        var hasRef = false
+                        if db != nil, indexHasV2Columns {
+                            _queryLocked(
+                                "SELECT 1 FROM kv_block_refs WHERE block_hash = ? LIMIT 1",
+                                [.text(bHash)]
+                            ) { _ in hasRef = true }
+                        }
+                        if !hasRef, (inFlightReferencedBlockHashes[bHash] ?? 0) == 0 {
+                            validatedBlocks.remove(bHash)
+                            let bURL = blocksDir.appendingPathComponent("\(bHash).safetensors")
+                            _ = Self.removeRegularFile(at: bURL)
+                        }
+                    }
+                }
+            }
             let writtenBytesForPacing: Int
             if let blockPlan {
                 let blkOut = try Self.writeMissingBlocks(blockPlan.missingBlocks, blocksDir: blocksDir)
@@ -2080,6 +2159,7 @@ public final class DiskCache: @unchecked Sendable {
                     entryHash: hash,
                     allBlockHashes: blockPlan.allBlockHashes,
                     writtenBlockSizes: syncWrittenBlockSizes)
+                syncCommittedBlocks = true
             }
             if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                 validatedFiles[hash] = ValidatedRecord(
@@ -2582,6 +2662,9 @@ public final class DiskCache: @unchecked Sendable {
             // premature eviction of live entries). The fetch path already holds
             // `lock`, so delete in-place — but only once the file really is
             // gone: a row is what keeps an undeletable file counted.
+            if case DiskCacheIntegrityError.corruptBlock(let bHash, _) = error {
+                _invalidateCorruptBlockLocked(blockHash: bHash)
+            }
             if Self.removeCacheFile(at: url) {
                 _deleteEntryLocked(hash: hash)
             }
@@ -2605,7 +2688,9 @@ public final class DiskCache: @unchecked Sendable {
     /// still be opened and inspected now.
     private static func isPositiveCorruption(_ error: Error, url: URL) -> Bool {
         switch error {
-        case DiskCacheIntegrityError.incompleteFile, DiskCacheIntegrityError.nonFinitePayload:
+        case DiskCacheIntegrityError.incompleteFile,
+            DiskCacheIntegrityError.nonFinitePayload,
+            DiskCacheIntegrityError.corruptBlock:
             return true
         case SafetensorsByteWriter.ReadError.openFailed, SafetensorsByteWriter.ReadError.ioError:
             return false
@@ -2709,7 +2794,8 @@ public final class DiskCache: @unchecked Sendable {
               indexed.fileSize == current.size,
               // Complete and self-consistent, and of no use to the model
               // that is running: it has to be produced again to be replaced.
-              !_awaitsRewriteAfterRejectionLocked(hash: hash, current: current)
+              !_awaitsRewriteAfterRejectionLocked(hash: hash, current: current),
+              _allReferencedBlocksExistLocked(entryHash: hash)
         else {
             return false
         }
