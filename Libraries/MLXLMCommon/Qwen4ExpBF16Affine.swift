@@ -149,12 +149,16 @@ public enum Qwen4ExpBF16Affine {
           for (int k = 0; k < in_vec_size; k += block_size) {
             int valid = clamp(in_vec_size - k - int(simd_lid) * values_per_thread,
                               0, values_per_thread);
-            float sum = qwen_load_vector<T, values_per_thread, bits>(
-                xs, x_thread, valid);
-            for (int r = 0; r < results_per_simd && n0 + r < out_vec_size; ++r) {
-              result[r] += qwen_qdot<values_per_thread, bits>(
-                  ws + r * packed_row_bytes, x_thread,
-                  float(ss[r * groups]), float(bs[r * groups]), sum, valid);
+            // A lane with no inputs adds nothing. It must not read a scale or bias either: when K
+            // does not fill the block, its index can pass the last row, and Inf * 0 is NaN.
+            if (valid > 0) {
+              float sum = qwen_load_vector<T, values_per_thread, bits>(
+                  xs, x_thread, valid);
+              for (int r = 0; r < results_per_simd && n0 + r < out_vec_size; ++r) {
+                result[r] += qwen_qdot<values_per_thread, bits>(
+                    ws + r * packed_row_bytes, x_thread,
+                    float(ss[r * groups]), float(bs[r * groups]), sum, valid);
+              }
             }
             ws += block_size * bits / 8;
             ss += block_size / group_size;
