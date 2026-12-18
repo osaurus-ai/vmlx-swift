@@ -2867,6 +2867,13 @@ enum Qwen35Language {
                 gate = parts[0]
                 up = parts[1]
             } else {
+                if !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape),
+                    let gateLin = gateProj as? Linear,
+                    let upLin = upProj as? Linear,
+                    let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateLin, up: upLin)
+                {
+                    return project(downProj, fused)
+                }
                 gate = project(gateProj, x)
                 up = project(upProj, x)
             }
