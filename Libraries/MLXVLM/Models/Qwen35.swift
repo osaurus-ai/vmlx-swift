@@ -5875,11 +5875,12 @@ enum Qwen35Language {
             let pipelineTreeVerify = DFlash2TreeScope.current != nil
                 && !CompiledDecodeTrace.isActive
                 && ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_PIPELINE"] != "0"
-            // On Metal 3 (M1–M4), flush every 8 layers for deep (>= 48-layer) multi-row
-            // forwards (prefill / DFlash2 verify) so a 64-layer 27B dense step never packs
-            // into a single long GPU burst that triggers macOS `Impacting Interactivity`.
-            let metal3DeepLayerFlush = !LaneQMM.available()
-                && layers.count >= 48
+            // Flush every 8 layers for deep (>= 48-layer) multi-row forwards (prefill /
+            // MTP / DFlash2 verify) on BOTH M5+ NAX and M1–M4 Metal 3 so a 64-layer 27B
+            // dense step overlaps CPU graph construction with GPU execution (eliminating
+            // the host-GPU bubble and preventing macOS `Impacting Interactivity` stalls).
+            let deepLayerFlush =
+                layers.count >= 48
                 && hiddenStates.dim(1) >= 2
                 && !CompiledDecodeTrace.isActive
 
@@ -5901,7 +5902,7 @@ enum Qwen35Language {
                 // donors' pipelined verify build. Same graph, same bits.
                 if index + 1 < layers.count,
                     (pipelineTreeVerify && (index == 0 || index % 4 == 3))
-                        || (metal3DeepLayerFlush && index % 8 == 7)
+                        || (deepLayerFlush && index % 8 == 7)
                 {
                     asyncEval(hiddenStates)
                 }

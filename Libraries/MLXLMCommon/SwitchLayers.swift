@@ -224,10 +224,11 @@ private let invertPermutationKernel = MLXFast.metalKernel(
         """,
     ensureRowContiguous: true)
 
-// METAL-ONLY: case 2. Single-launch fused SwiGLU + cast (`silu(gate) * up -> OutT`),
+// METAL-ONLY: case 2. Single-launch fused SwiGLU/GeGLU + cast (`act(gate) * up -> OutT`),
 // eliminating separate FP32->BF16 casts on mixed-precision `gatherQuantizedMM` outputs.
+// ACT_MODE == 0: SwiGLU (`silu(g) * u`), ACT_MODE == 1: GeGLU (`geluApproximate(g) * u`).
 private let fusedSwiGLUCastKernel = MLXFast.metalKernel(
-    name: "vmlx_switchglu_fused_swiglu_cast",
+    name: "vmlx_switchglu_fused_act_cast",
     inputNames: ["gate", "up", "lim"],
     outputNames: ["out"],
     source: """
@@ -240,7 +241,15 @@ private let fusedSwiGLUCastKernel = MLXFast.metalKernel(
           gv = metal::min(gv, L);
           uv = metal::clamp(uv, -L, L);
         }
-        const float act = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
+        float act;
+        if (ACT_MODE == 1) {
+          // Exact tanh-approximate GELU matching MLXNN.geluApproximate
+          const float g3 = gv * gv * gv;
+          const float inner = 0.7978845608028654f * fma(0.044715f, g3, gv);
+          act = 0.5f * gv * (1.0f + metal::precise::tanh(inner)) * uv;
+        } else {
+          act = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
+        }
         out[i] = static_cast<OutT>(act);
         """,
     ensureRowContiguous: true)
@@ -689,13 +698,17 @@ public class SwitchGLU: Module, SwitchGLULayer {
     /// - On all other sorted calls, eliminates intermediate FP32->BF16 casts, `scatterUnsort`, and
     ///   the `[rows, routes, D]` weighted-sum materialization via `fusedSwiGLUCastKernel` +
     ///   `unsortWeightedSumKernel`.
+    private var supportsFusedActivationReduction: Bool {
+        supportsFusedSwiGLUReduction || (isGeluActivation && glue == nil && scoredGlue == nil && swigluLimit == nil)
+    }
+
     public func callReduced(
         _ input: MLXArray, indices: MLXArray, scores: MLXArray
     ) -> MLXArray? {
         #if canImport(Metal)
         guard Self.fusedSortedReduceEnabled,
             !CompiledDecodeTrace.isActive,
-            supportsFusedSwiGLUReduction,
+            supportsFusedActivationReduction,
             Device.defaultDevice().deviceType == .gpu,
             let gate = gateProj as? QuantizedSwitchLinear,
             let up = upProj as? QuantizedSwitchLinear,
@@ -713,7 +726,8 @@ public class SwitchGLU: Module, SwitchGLULayer {
             indices.size == rows * routes, scores.size == rows * routes
         else { return nil }
 
-        if !SwitchLayerRuntime.propagatePromotedOutput,
+        if supportsFusedSwiGLUReduction,
+            !SwitchLayerRuntime.propagatePromotedOutput,
             rows >= 2,
             let downSlots = PrefillQMMNAX.directMoEDedupVerify(
                 x: input, indices: indices,
@@ -737,7 +751,8 @@ public class SwitchGLU: Module, SwitchGLULayer {
         let nTok = indices.size
 
         let downSorted: MLXArray
-        if !SwitchLayerRuntime.propagatePromotedOutput,
+        if supportsFusedSwiGLUReduction,
+            !SwitchLayerRuntime.propagatePromotedOutput,
             rows >= 2,
             let dedupDown = PrefillQMMNAX.sortedMoEDedupVerify(
                 xSorted: sorted.x, sortedIdx: sorted.indices,
@@ -747,14 +762,22 @@ public class SwitchGLU: Module, SwitchGLULayer {
         } else if nTok < 64 {
             return nil
         } else {
+            let needsRoutedInt8 =
+                AffinePrefillInt8NAX.routedEnabled
+                && !SwitchLayerRuntime.propagatePromotedOutput
+                && nTok >= PrefillQMMNAX.minMoETokens
+                && gate.mode == .affine && up.mode == .affine && down.mode == .affine
             let plan: JANGTPrefillKernel.ExpertTilePlan? =
-                (AffinePrefillInt8NAX.routedEnabled
-                    && !SwitchLayerRuntime.propagatePromotedOutput
-                    && nTok >= PrefillQMMNAX.minMoETokens
-                    && gate.mode == .affine && up.mode == .affine && down.mode == .affine)
+                needsRoutedInt8
                 ? JANGTPrefillKernel.expertTilePlan(
                     sortedIndices: sorted.indices.reshaped(nTok).asType(.uint32),
                     experts: gate.weight.dim(0), tileRows: 64)
+                : nil
+            // Quantize sorted.x ONCE and share across gate + up when routed INT8 is active.
+            let sharedGateUpQuant: (xq: MLXArray, xscale: MLXArray, outCol: MLXArray?, outVal: MLXArray?)? =
+                (plan != nil)
+                ? AffinePrefillInt8NAX.quantizeRowsInt8KLGated(
+                    sorted.x.reshaped(nTok, inputDim), outlierGuard: true)
                 : nil
 
             let useBF16PrefillScales =
@@ -773,7 +796,8 @@ public class SwitchGLU: Module, SwitchGLULayer {
                 let fastUp = AffinePrefillInt8NAX.routedMatmul(
                     sorted.x, sortedIndices: sorted.indices, plan: plan,
                     weight: up.weight, scales: up.scales, biases: ub,
-                    groupSize: up.groupSize, bits: up.bits)
+                    groupSize: up.groupSize, bits: up.bits,
+                    preQuantized: sharedGateUpQuant)
             {
                 xUp = fastUp
             } else {
@@ -789,7 +813,8 @@ public class SwitchGLU: Module, SwitchGLULayer {
                 let fastGate = AffinePrefillInt8NAX.routedMatmul(
                     sorted.x, sortedIndices: sorted.indices, plan: plan,
                     weight: gate.weight, scales: gate.scales, biases: gb,
-                    groupSize: gate.groupSize, bits: gate.bits)
+                    groupSize: gate.groupSize, bits: gate.bits,
+                    preQuantized: sharedGateUpQuant)
             {
                 xGate = fastGate
             } else {
@@ -804,11 +829,13 @@ public class SwitchGLU: Module, SwitchGLULayer {
             let actElems = xGate.size
             let actGridX = ((actElems + 255) / 256) * 256
             let limArr = swigluLimit.map { MLXArray([$0]).asType(.float32) } ?? switchGLUZeroLimitF32
+            let actMode = supportsFusedSwiGLUReduction ? 0 : 1
             let activated = fusedSwiGLUCastKernel(
                 [xGate.reshaped(actElems), xUp.reshaped(actElems), limArr],
                 template: [
                     ("OutT", input.dtype),
                     ("CLAMP", swigluLimit != nil ? 1 : 0),
+                    ("ACT_MODE", actMode),
                 ],
                 grid: (actGridX, 1, 1),
                 threadGroup: (256, 1, 1),
@@ -1104,11 +1131,21 @@ public class QuantizedSwitchLinear: SwitchLinear, Quantized {
     override public func callAsFunction(
         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
     ) -> MLXArray {
+        let useBF16Scales =
+            sortedIndices
+            && !SwitchLayerRuntime.propagatePromotedOutput
+            && PrefillQMMNAX.isEnabled
+            && indices.size >= PrefillQMMNAX.minMoETokens
+            && x.dtype == .bfloat16
+            && mode == .affine
+            && scales.dtype == .float16
+        let effScales = useBF16Scales ? self.scales.asType(.bfloat16) : self.scales
+        let effBiases = useBF16Scales ? self.biases?.asType(.bfloat16) : self.biases
         var result = MLX.gatherQuantizedMM(
             x,
             self.weight,
-            scales: self.scales,
-            biases: self.biases,
+            scales: effScales,
+            biases: effBiases,
             rhsIndices: indices,
             transpose: true,
             groupSize: self.groupSize,

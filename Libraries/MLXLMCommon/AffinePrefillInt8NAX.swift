@@ -43,9 +43,10 @@ public enum AffinePrefillInt8NAX {
         RuntimeEnvironment.value("VMLX_BONSAI_PREFILL_INT8_MIN_ROWS").flatMap(Int.init) ?? 64
     }
 
-    /// Opt-in (`VMLX_AFFINE_MOE_PREFILL_INT8=1`). Cmlx's sorted `gather_qmm_rhs_nax` (`sortedIndices: true`)
-    /// beats per-row quantized `routedMatmul` (`0.99 ms` vs `1.23 ms` on Qwen4-35B-A3B 4b g64, plus zero
-    /// per-row quantize launches), so keep default OFF until routed INT8 beats sorted `gather_qmm_rhs_nax`.
+    /// Opt-in (`VMLX_AFFINE_MOE_PREFILL_INT8=1`). Clock-matched M5 Max A/B confirmed Cmlx's
+    /// sorted `gather_qmm_rhs_nax` with BF16-cast scales beats per-row quantized `routedMatmul`
+    /// across `4b g64` (`0.99 ms` vs `1.23 ms`), `4b g32` Gemma 4 (`2.49 ms` vs `2.77 ms`), and
+    /// `2b g64` (`1.81 ms` vs `2.30 ms`), so keep default OFF unless explicitly enabled.
     public static var routedEnabled: Bool {
         #if canImport(Metal)
         guard enabled else { return false }
@@ -992,7 +993,8 @@ public enum AffinePrefillInt8NAX {
         biases: MLXArray,
         groupSize: Int,
         bits: Int,
-        outlierGuard: Bool = true
+        outlierGuard: Bool = true,
+        preQuantized: (xq: MLXArray, xscale: MLXArray, outCol: MLXArray?, outVal: MLXArray?)? = nil
     ) -> MLXArray? {
         #if canImport(Metal)
         guard routedEnabled,
@@ -1016,7 +1018,15 @@ public enum AffinePrefillInt8NAX {
             sortedIndices.size == m
         else { return nil }
         let x2 = xSorted.reshaped(m, k)
-        guard let q = quantizeRowsInt8KLGated(x2, outlierGuard: outlierGuard) else { return nil }
+        let q: (xq: MLXArray, xscale: MLXArray, outCol: MLXArray?, outVal: MLXArray?)
+        if let preQuantized {
+            q = preQuantized
+        } else {
+            guard let freshlyQuantized = quantizeRowsInt8KLGated(x2, outlierGuard: outlierGuard) else {
+                return nil
+            }
+            q = freshlyQuantized
+        }
         let idxU32 = contiguous(sortedIndices.reshaped(m).asType(.uint32))
         let meta = MLXArray([Int32(m), Int32(n), Int32(k), Int32(experts), Int32(plan.segments)])
         let kern = gemmKernel(
