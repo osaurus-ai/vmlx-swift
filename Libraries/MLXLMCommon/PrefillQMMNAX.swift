@@ -99,9 +99,13 @@ public enum PrefillQMMNAX {
             if (tid == 0u) {
               for (uint i = 0u; i < n_tok; ++i) {
                 const uint e = uint(inds[i]);
-                const ushort r = tg_cnt[e];
-                tg_cnt[e] = r + 1u;
-                tg_rank[i] = r;
+                if (e < uint(E_MAX)) {
+                  const ushort r = tg_cnt[e];
+                  tg_cnt[e] = r + 1u;
+                  tg_rank[i] = r;
+                } else {
+                  tg_rank[i] = 0u;
+                }
               }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -151,7 +155,9 @@ public enum PrefillQMMNAX {
             }
             if (tid < n_tok) {
               const uint e = uint(inds[tid]);
-              sorted_slots[uint(tg_off[e]) + uint(tg_rank[tid])] = tid;
+              if (e < uint(E_MAX)) {
+                sorted_slots[uint(tg_off[e]) + uint(tg_rank[tid])] = tid;
+              }
             }
             for (uint e = tid; e < uint(E_MAX); e += 256u) {
               const uint c = uint(tg_cnt[e]);

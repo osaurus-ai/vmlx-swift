@@ -127,19 +127,10 @@ func makeDiskStoreCache(
     // When every quantizable layer in `snapshot` is already quantized (e.g. a
     // post-answer / per-tool-call boundary after INT8/FP8/TQ decode),
     // `maybeQuantizeKVCache` is a no-op — avoid duplicating the entire cache.
+    // Note: `maybeQuantizeKVCache` operates on top-level `KVCacheSimple` layers
+    // (it does not recurse into `CacheList`), so only check top-level layers here.
     let hasUnquantizedSimpleLayer = snapshot.contains { layer in
-        if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
-            return true
-        }
-        if let list = layer as? CacheList {
-            for idx in 0 ..< list.count {
-                let child = list[idx]
-                if child is KVCacheSimple, !(child is NonQuantizableKVCache), !(child is QSAKVCache) {
-                    return true
-                }
-            }
-        }
-        return false
+        layer is KVCacheSimple && !(layer is NonQuantizableKVCache) && !(layer is QSAKVCache)
     }
     guard hasUnquantizedSimpleLayer else { return snapshot }
 
@@ -1198,7 +1189,10 @@ private func restoreFromV2Arrays(
                     "[disk cache] restore SKIPPED: QSA layer \(i) indexer lane length \(indexer.dim(1)) != KV offset \(keys.dim(2)). Falling back to fresh prefill.\n".utf8))
                 return 0
             }
-            qsa.state = [keys, values, indexer]
+            // Isolate MLXArray wrappers (`[.ellipsis]` is a zero-copy wrapper clone) so
+            // subsequent in-place slice assignments never mutate cached arrays in
+            // DiskCache.resident / DiskCache.inflight / ExactBoundaryMemoryStore.
+            qsa.state = [keys[.ellipsis], values[.ellipsis], indexer[.ellipsis]]
             qsa.mediaPositionOffset = comp.mediaPositionOffset
             if totalTokens == 0 {
                 totalTokens = keys.dim(2)
@@ -1493,7 +1487,9 @@ private func restoreKVLayer(
         return false
     }
     if let simple = layer as? KVCacheSimple {
-        simple.state = [restoredKeys, restoredValues]
+        // Zero-copy wrapper isolation: prevents in-place slice updates during
+        // trim/decode from mutating cached arrays in resident/inflight/memory stores.
+        simple.state = [restoredKeys[.ellipsis], restoredValues[.ellipsis]]
         return true
     } else if let quantizedCache = layer as? QuantizedKVCache {
         let qKeys = quantized(
@@ -1519,7 +1515,7 @@ private func restoreKVLayer(
     } else if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let simple = cacheList[i] as? KVCacheSimple {
-                simple.state = [restoredKeys, restoredValues]
+                simple.state = [restoredKeys[.ellipsis], restoredValues[.ellipsis]]
                 return true
             }
             if let quantizedCache = cacheList[i] as? QuantizedKVCache {
@@ -1588,17 +1584,18 @@ private func restoreQKVLayer(
     _ comp: TQDiskSerializer.QKVLayerComponents,
     into layer: inout any KVCache
 ) -> Bool {
+    let isolatedState = comp.stateArrays.map { $0[.ellipsis] }
     if let qkv = layer as? QuantizedKVCache {
         guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
             return false
         }
-        qkv.state = comp.stateArrays
+        qkv.state = isolatedState
         qkv.offset = comp.offset
         return true
     }
     if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
         let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
-        qkv.state = comp.stateArrays
+        qkv.state = isolatedState
         qkv.offset = comp.offset
         layer = qkv
         return true
@@ -1609,13 +1606,13 @@ private func restoreQKVLayer(
                 guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
                     return false
                 }
-                qkv.state = comp.stateArrays
+                qkv.state = isolatedState
                 qkv.offset = comp.offset
                 return true
             }
             if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache), !(cacheList[i] is QSAKVCache) {
                 let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
-                qkv.state = comp.stateArrays
+                qkv.state = isolatedState
                 qkv.offset = comp.offset
                 cacheList.caches[i] = qkv
                 return true
@@ -1812,7 +1809,9 @@ private func restoreDeepseekV4Layer(
     else { return false }
 
     func apply(_ hybrid: HybridPoolCache) -> Bool {
-        hybrid.rotating.state = [comp.keys, comp.values]
+        // Isolate MLXArray wrappers so RotatingKVCache.updateInPlace slice assignments
+        // never mutate tensors retained in DiskCache.resident/inflight/memory stores.
+        hybrid.rotating.state = [comp.keys[.ellipsis], comp.values[.ellipsis]]
         hybrid.rotating.metaState = [
             String(comp.keep),
             String(comp.maxSize),
@@ -1882,7 +1881,10 @@ private func restoreZayaCCALayer(
     guard let zaya = layer as? ZayaCCACache,
           canRestoreZayaCCALayer(comp, into: layer)
     else { return false }
-    zaya.state = [comp.keys, comp.values, comp.convState, comp.prevHS]
+    zaya.state = [
+        comp.keys[.ellipsis], comp.values[.ellipsis],
+        comp.convState[.ellipsis], comp.prevHS[.ellipsis],
+    ]
     return zaya.offset == comp.offset
 }
 

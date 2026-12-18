@@ -353,6 +353,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     var prefillBoundarySnapshots: [Int: [KVCache]] = [:]
     var spilledHybridStripBoundary: Int?
     let mediaSalt: String?
+    var cacheSaltPlan: CacheBoundarySaltPlan? = nil
 
     var tokenCount = 0
     var promptPrefillTime: TimeInterval = 0
@@ -893,8 +894,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             if case .fp8 = effectiveParameters.kvMode { return true }
             return false
         }()
-        if let coordinator = cacheCoordinator, requestsPagedIncompatibleKV {
-            coordinator.setPagedIncompatible(true)
+        if let coordinator = cacheCoordinator {
+            coordinator.setPagedIncompatible(requestsPagedIncompatibleKV)
         }
 
         MemoryStageTrace.log("request-start", tokens: promptTokenIds.count, detail: "native-mtp")
@@ -920,6 +921,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let cacheSaltPlan = CacheBoundarySaltPlan.make(
             requestSalt: mediaSalt, input: input, lookupTokenIds: cacheLookupTokenIds,
             model: model, parameters: effectiveParameters)
+        self.cacheSaltPlan = cacheSaltPlan
         if let coordinator = cacheCoordinator,
            !cacheLookupTokenIds.isEmpty,
             (!input.requiresPostPrepareCacheKey || cacheLookupUsesPostPrepareAlias)
@@ -1629,9 +1631,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                         prefillStepSize: cacheInitParameters.prefillStepSize)
                 }()
                 let tSSM = Date()
+                let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                    cache: cacheSnapshot,
+                    requested: cacheInitParameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
                 let diskStoreCache = makeDiskStoreCache(
                     fromPromptBoundary: cacheSnapshot,
-                    parameters: cacheInitParameters)
+                    kvBits: cacheInitParameters.kvBits,
+                    kvGroupSize: cacheInitParameters.kvGroupSize,
+                    quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                    kvMode: diskKVMode)
                 let tDisk = Date()
                 defer {
                     if trace {
@@ -1648,7 +1657,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     perLayerData: perLayerData,
                     ssmStates: ssmCapture,
                     cache: diskStoreCache,
-                    mediaSalt: mediaSalt,
+                    mediaSalt: cacheSaltPlan?.salt(forBoundary: tokens.count) ?? mediaSalt,
                     chainId: cacheInitParameters.cacheChainId,
                     isStableRoot: isStableRoot,
                     isResumeBoundary: label == "history-boundary" || label == "gen-suffix-stripped",

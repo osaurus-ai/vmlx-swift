@@ -134,6 +134,7 @@ final class Qwen3NextRMSNormGated: Module {
             (hiddenStates.dtype == .bfloat16 || hiddenStates.dtype == .float16),
             gate.dtype == hiddenStates.dtype,
             (weight.dtype == .bfloat16 || weight.dtype == .float16 || weight.dtype == .float32),
+            hiddenStates.ndim >= 1, hiddenStates.dim(-1) > 0,
             hiddenStates.dim(-1) % 32 == 0, hiddenStates.dim(-1) <= 256,
             RuntimeEnvironment.value("VMLX_QWEN4_GDN_FUSED_TAIL") != "0"
         {

@@ -1142,10 +1142,10 @@ private let vlmGatedDeltaPrefillTiledKernel: MLXFast.MLXFastKernel = {
         const float neg_exp_a_log = (FUSED_G != 0) ? -metal::exp(float(a_log[hv_idx])) : 0.0f;
         const float dt_b_val = (FUSED_G != 0) ? float(dt_bias[hv_idx]) : 0.0f;
 
-        threadgroup InT q_sh[32][128];
-        threadgroup InT k_sh[32][128];
-        threadgroup InT v_sh[32][8];
-        threadgroup InT y_sh[32][8];
+        alignas(16) threadgroup InT q_sh[32][128];
+        alignas(16) threadgroup InT k_sh[32][128];
+        alignas(16) threadgroup InT v_sh[32][8];
+        alignas(16) threadgroup InT y_sh[32][8];
         threadgroup float g_sh[32];
         threadgroup float beta_sh[32];
 
@@ -1875,6 +1875,7 @@ private func gatedDeltaUpdate(
         Device.defaultDevice().deviceType == .gpu,
         T >= 32, Dk == 128, Dv % 8 == 0,
         (q.dtype == .bfloat16 || q.dtype == .float16),
+        k.dtype == q.dtype, v.dtype == q.dtype,
         RuntimeEnvironment.value("VMLX_GDN_PREFILL_TILED") != "0"
     {
         if let precomputedG {
@@ -2453,6 +2454,7 @@ enum Qwen35Language {
                 (hiddenStates.dtype == .bfloat16 || hiddenStates.dtype == .float16),
                 gate.dtype == hiddenStates.dtype,
                 (weight.dtype == .bfloat16 || weight.dtype == .float16 || weight.dtype == .float32),
+                hiddenStates.ndim >= 1, hiddenStates.dim(-1) > 0,
                 hiddenStates.dim(-1) % 32 == 0, hiddenStates.dim(-1) <= 256,
                 RuntimeEnvironment.value("VMLX_QWEN4_GDN_FUSED_TAIL") != "0"
             {

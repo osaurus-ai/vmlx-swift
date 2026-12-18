@@ -979,8 +979,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             scores = scores / scores.sum(axis: -1, keepDims: true)
         }
 
-        let y = switchMLP(x, inds)
-        let combined = (y * scores.asType(y.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+        let combined: MLXArray
+        if let fused = switchMLP.callReduced(x, indices: inds, scores: scores) {
+            combined = fused
+        } else {
+            let y = switchMLP(x, inds)
+            combined = (y * scores.asType(y.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+        }
 
         let sharedY = sharedExpert(x)
         let gatedSharedY = compiledSigmoidGate(sharedExpertGate(x), sharedY)

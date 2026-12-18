@@ -468,9 +468,9 @@ enum Qwen4ExpGroupedAffineMoE {
 
             constexpr int LD = 40;
             constexpr uint KG = \(inputDim)u / \(groupSize)u;
-            threadgroup half X_sh[16 * LD];
-            threadgroup half Wg_sh[32 * LD];
-            threadgroup half Wu_sh[32 * LD];
+            alignas(16) threadgroup half X_sh[16 * LD];
+            alignas(16) threadgroup half Wg_sh[32 * LD];
+            alignas(16) threadgroup half Wu_sh[32 * LD];
             for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
               const uint m = idx >> 5u;
               if (m >= count) X_sh[m * LD + (idx & 31u)] = half(0.0h);
@@ -496,7 +496,7 @@ enum Qwen4ExpGroupedAffineMoE {
               for (uint idx = tid; idx < count * 32u; idx += 128u) {
                 const uint m = idx >> 5u;
                 const uint kk = idx & 31u;
-                X_sh[m * LD + kk] = half(x[(size_t)tok_sh[m] * \(inputDim)u + k0 + kk]);
+                X_sh[m * LD + kk] = half(metal::clamp(float(x[(size_t)tok_sh[m] * \(inputDim)u + k0 + kk]), -65504.0f, 65504.0f));
               }
               const uint g = k0 >> \(gShift)u;
               const float sc = float(sc_p[row_idx * KG + g]);
@@ -571,8 +571,8 @@ enum Qwen4ExpGroupedAffineMoE {
 
             constexpr int LD = 40;
             constexpr uint KG = \(expertDim)u / \(groupSize)u;
-            threadgroup half A_sh[16 * LD];
-            threadgroup half Wd_sh[64 * LD];
+            alignas(16) threadgroup half A_sh[16 * LD];
+            alignas(16) threadgroup half Wd_sh[64 * LD];
             for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
               const uint m = idx >> 5u;
               if (m >= count) A_sh[m * LD + (idx & 31u)] = half(0.0h);
@@ -593,7 +593,7 @@ enum Qwen4ExpGroupedAffineMoE {
               for (uint idx = tid; idx < count * 32u; idx += 128u) {
                 const uint m = idx >> 5u;
                 const uint kk = idx & 31u;
-                A_sh[m * LD + kk] = half(act[((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(expertDim)u + k0 + kk]);
+                A_sh[m * LD + kk] = half(metal::clamp(float(act[((size_t)tok_sh[m] * \(routes)u + slot_sh[m]) * \(expertDim)u + k0 + kk]), -65504.0f, 65504.0f));
               }
               const uint g = k0 >> \(gShift)u;
               const float sc = float(ds[row_idx * KG + g]);

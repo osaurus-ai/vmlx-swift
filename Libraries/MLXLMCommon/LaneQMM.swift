@@ -410,6 +410,9 @@ extension LaneQMM {
     public static func fusedGateUpSwiGLU(
         _ x: MLXArray, gate: Linear, up: Linear
     ) -> MLXArray? {
+        guard !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) else {
+            return nil
+        }
         if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ8
         }

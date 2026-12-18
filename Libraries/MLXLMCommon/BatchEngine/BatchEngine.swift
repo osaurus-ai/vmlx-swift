@@ -515,13 +515,26 @@ public actor BatchEngine {
     ///   greater than zero.
     /// Read-only next-token probability probe running under this engine's resident
     /// `ModelContext` and `CacheCoordinator` (never loads, unloads, or swaps a model).
+    /// Serializes cleanly with any active solo generation and rejects with a typed error
+    /// if batched decode slots are concurrently active.
     public func probeNextToken(
         input: LMInput,
         parameters: GenerateParameters = GenerateParameters(),
         probe: NextTokenProbe = NextTokenProbe()
-    ) throws -> NextTokenResult {
+    ) async throws -> NextTokenResult {
         guard !isShutdown else {
             throw BatchEngineConfigurationError.engineShutdown
+        }
+        try Task.checkCancellation()
+        while let solo = soloFastPathTask {
+            await solo.value
+            try Task.checkCancellation()
+        }
+        guard !isShutdown else {
+            throw BatchEngineConfigurationError.engineShutdown
+        }
+        guard activeSlots.isEmpty else {
+            throw ProbabilityProbeError.engineBusy(activeSlots: activeSlots.count)
         }
         return try MLXLMCommon.probeNextToken(
             input: input,
@@ -533,15 +546,28 @@ public actor BatchEngine {
 
     /// Read-only choice probability probe running under this engine's resident
     /// `ModelContext` and `CacheCoordinator` (never loads, unloads, or swaps a model).
+    /// Serializes cleanly with any active solo generation and rejects with a typed error
+    /// if batched decode slots are concurrently active.
     public func probeChoice(
         input: LMInput,
         parameters: GenerateParameters = GenerateParameters(),
         candidates: [String],
         slot: ChoiceSlot = .continuation,
         options: ChoiceProbeOptions = ChoiceProbeOptions()
-    ) throws -> ChoiceResult {
+    ) async throws -> ChoiceResult {
         guard !isShutdown else {
             throw BatchEngineConfigurationError.engineShutdown
+        }
+        try Task.checkCancellation()
+        while let solo = soloFastPathTask {
+            await solo.value
+            try Task.checkCancellation()
+        }
+        guard !isShutdown else {
+            throw BatchEngineConfigurationError.engineShutdown
+        }
+        guard activeSlots.isEmpty else {
+            throw ProbabilityProbeError.engineBusy(activeSlots: activeSlots.count)
         }
         return try MLXLMCommon.probeChoice(
             input: input,
@@ -2575,9 +2601,14 @@ public actor BatchEngine {
                         // conservative full-prefill rollback for every other
                         // disk-backed topology — path-dependent recurrent, TurboQuant/
                         // Quantized, HybridPool — whose exact-restore is unverified.
+                        let fullHitSeedBoundary = max(0, tokenIds.count - 1)
+                        let allLayersTrimmableForFullHit = slot.cache.allSatisfy {
+                            $0.offset <= fullHitSeedBoundary || $0.isTrimmable
+                        }
                         let unsafeFullHit =
-                            remaining.isEmpty && requiresDiskBackedRestore
-                            && !cacheHasStandaloneRotatingWindowState(slot.cache)
+                            (remaining.isEmpty && requiresDiskBackedRestore
+                                && !cacheHasStandaloneRotatingWindowState(slot.cache))
+                            || (remaining.isEmpty && !allLayersTrimmableForFullHit)
                         if unsafePartial {
                             let slotIDStr = slot.id.description
                             Self.logger.info(
@@ -4143,8 +4174,13 @@ public actor BatchEngine {
             if let checkpoint = slot.appendOnlyPromptCheckpoint {
                 promptCacheSnapshot = checkpoint.materialize(from: slot.cache)
             } else {
+                // Only fall back to copying live `slot.cache` as a prompt-boundary
+                // snapshot when no decode tokens were appended (otherwise `offset != promptLen`
+                // and `storeAfterGeneration` discards the copy anyway).
                 promptCacheSnapshot = slot.promptCacheSnapshot
-                    ?? (hasHybridPool ? nil : makePromptBoundaryCacheSnapshot(from: slot.cache))
+                    ?? ((hasHybridPool || slot.generatedTokenCount > 0)
+                        ? nil
+                        : makePromptBoundaryCacheSnapshot(from: slot.cache))
             }
             let capturedDiskSeed = slot.appendOnlyDiskSeed?.materialize(from: slot.cache)
                 ?? slot.diskSeedSnapshot
@@ -4250,11 +4286,10 @@ public actor BatchEngine {
                     }
                     return extractSSMStates(from: snapshot)
                 }()
-                let diskKVMode = snapshot.contains(where: { $0 is ZayaCCACache })
-                    ? selectivePromptBoundaryDiskKVMode(
-                        cache: snapshot,
-                        requested: slot.parameters.kvMode)
-                    : slot.parameters.kvMode
+                let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot,
+                    requested: slot.parameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
                 let diskStoreCache = makeDiskStoreCache(
                     fromPromptBoundary: snapshot,
                     kvBits: slot.parameters.kvBits,

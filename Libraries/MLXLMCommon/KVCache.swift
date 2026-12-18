@@ -648,7 +648,7 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             let newV = MLXArray.zeros(vShape, dtype: values.dtype)
 
             if var currentKeys = self.keys, var currentValues = self.values {
-                if previous % step != 0 {
+                if currentKeys.dim(2) != previous {
                     currentKeys = currentKeys[.ellipsis, ..<previous, 0...]
                     currentValues = currentValues[.ellipsis, ..<previous, 0...]
                 }
@@ -1650,8 +1650,8 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
 /// Quantized KV cache for memory efficiency using MLX quantization
 public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
-    private var keys: (MLXArray, MLXArray, MLXArray?)?
-    private var values: (MLXArray, MLXArray, MLXArray?)?
+    var keys: (MLXArray, MLXArray, MLXArray?)?
+    var values: (MLXArray, MLXArray, MLXArray?)?
     private let step: Int
     public let groupSize: Int
     public let bits: Int
@@ -1763,8 +1763,9 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
             let shape = [B, nKVHeads, newSteps]
 
             if let existingKeys = self.keys, let existingValues = self.values {
-                // Trim if needed
-                if prev % step != 0 {
+                // Trim spare capacity whenever backing length exceeds `prev` (including
+                // after trim() lands on an exact multiple of `step`).
+                if existingKeys.0.dim(2) != prev {
                     // Use tree_map equivalent to trim both keys and values
                     let (trimmedKeys, trimmedValues) = treeMapPair(
                         { array in
@@ -1921,10 +1922,15 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
     }
 
     public override var metaState: [String] {
-        get { [String(step), String(offset), String(groupSize), String(bits)] }
+        get {
+            [
+                String(step), String(offset), String(groupSize), String(bits),
+                mode == .mxfp8 ? "mxfp8" : "affine",
+            ]
+        }
         set {
-            guard newValue.count == 4 else {
-                fatalError("QuantizedKVCache metaState must have exactly 4 values")
+            guard newValue.count == 4 || newValue.count == 5 else {
+                fatalError("QuantizedKVCache metaState must have 4 or 5 values")
             }
 
             self.offset = Int(newValue[1]) ?? 0
@@ -2621,7 +2627,11 @@ public func loadPromptCache(
             }
             cache = RotatingKVCache(maxSize: maxSize)  // Create with parsed maxSize
         case "QuantizedKVCache":
-            cache = QuantizedKVCache()
+            let info = i < cacheInfo.count ? cacheInfo[i] : []
+            let gs = info.count >= 3 ? (Int(info[2]) ?? 64) : 64
+            let b = info.count >= 4 ? (Int(info[3]) ?? 8) : 8
+            let m: QuantizationMode = (info.count >= 5 && info[4] == "mxfp8") ? .mxfp8 : .affine
+            cache = QuantizedKVCache(groupSize: gs, bits: b, mode: m)
         case "ChunkedKVCache":
             cache = ChunkedKVCache()
         case "MambaCache":

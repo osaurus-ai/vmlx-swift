@@ -100,6 +100,31 @@ extension KVCacheSimple: SpeculativeCheckpointCache {
     }
 }
 
+extension QuantizedKVCache: SpeculativeCheckpointCache {
+    private struct Checkpoint {
+        let keys: (MLXArray, MLXArray, MLXArray?)?
+        let values: (MLXArray, MLXArray, MLXArray?)?
+        let offset: Int
+    }
+
+    public var speculativeCheckpointIsExact: Bool { type(of: self) == QuantizedKVCache.self }
+
+    public func speculativeCheckpoint() -> Any {
+        let savedKeys = keys.map { ($0.0[.ellipsis], $0.1[.ellipsis], $0.2?[.ellipsis]) }
+        let savedValues = values.map { ($0.0[.ellipsis], $0.1[.ellipsis], $0.2?[.ellipsis]) }
+        return Checkpoint(keys: savedKeys, values: savedValues, offset: offset)
+    }
+
+    public func restoreSpeculativeCheckpoint(_ checkpoint: Any) {
+        guard let c = checkpoint as? Checkpoint else {
+            preconditionFailure("QuantizedKVCache: foreign speculative checkpoint")
+        }
+        keys = c.keys.map { ($0.0[.ellipsis], $0.1[.ellipsis], $0.2?[.ellipsis]) }
+        values = c.values.map { ($0.0[.ellipsis], $0.1[.ellipsis], $0.2?[.ellipsis]) }
+        offset = c.offset
+    }
+}
+
 extension RotatingKVCache: SpeculativeCheckpointCache {
     struct Checkpoint {
         let keys: MLXArray?

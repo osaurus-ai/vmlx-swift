@@ -182,8 +182,8 @@ public enum Metal3LaneQMM {
             const uint c_begin = (uint(ks) * K_CHUNKS) / uint(SK);
             const uint c_end = (uint(ks + 1u) * K_CHUNKS) / uint(SK);
 
-            threadgroup half A_sh[SK][\(bm) * LD];
-            threadgroup half B_sh[SK][32 * LD];
+            alignas(16) threadgroup half A_sh[SK][\(bm) * LD];
+            alignas(16) threadgroup half B_sh[SK][32 * LD];
 
             const uint w_row = sub_tid >> 1u;
             const uint w_hf = sub_tid & 1u;
@@ -204,8 +204,9 @@ public enum Metal3LaneQMM {
                 threadgroup half* adst = A_sh[ks] + m * LD + kk;
                 if (int(m) < M) {
                   const \(inVecType) xv = *(const device \(inVecType)*)(X + (size_t)m * \(k)u + k0 + kk);
-                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
-                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                  \(inputF16
+                    ? "adst[0] = half(xv[0]); adst[1] = half(xv[1]); adst[2] = half(xv[2]); adst[3] = half(xv[3]);"
+                    : "adst[0] = half(metal::clamp(float(xv[0]), -65504.0f, 65504.0f)); adst[1] = half(metal::clamp(float(xv[1]), -65504.0f, 65504.0f)); adst[2] = half(metal::clamp(float(xv[2]), -65504.0f, 65504.0f)); adst[3] = half(metal::clamp(float(xv[3]), -65504.0f, 65504.0f));")
                 } else {
                   *(threadgroup half4*)adst = half4(0.0h);
                 }
@@ -275,9 +276,9 @@ public enum Metal3LaneQMM {
             constexpr int LD = 40;
             constexpr uint KG = \(kg)u;
 
-            threadgroup half A_sh[\(bm) * LD];
-            threadgroup half Wg_sh[32 * LD];
-            threadgroup half Wu_sh[32 * LD];
+            alignas(16) threadgroup half A_sh[\(bm) * LD];
+            alignas(16) threadgroup half Wg_sh[32 * LD];
+            alignas(16) threadgroup half Wu_sh[32 * LD];
 
             const uint w_row = sub_tid >> 1u;
             const uint w_hf = sub_tid & 1u;
@@ -296,7 +297,7 @@ public enum Metal3LaneQMM {
               for (uint idx = tid; idx < \(bm)u * 32u; idx += 128u) {
                 const uint m = idx >> 5u;
                 const uint kk = idx & 31u;
-                A_sh[m * LD + kk] = (int(m) < M) ? half(X[(size_t)m * \(k)u + k0 + kk]) : half(0.0h);
+                A_sh[m * LD + kk] = (int(m) < M) ? half(metal::clamp(float(X[(size_t)m * \(k)u + k0 + kk]), -65504.0f, 65504.0f)) : half(0.0h);
               }
               if (col_ok) {
                 const uint g = k0 / \(groupSize)u;
@@ -367,8 +368,8 @@ public enum Metal3LaneQMM {
             const uint c_begin = (uint(ks) * K_CHUNKS) / uint(SK);
             const uint c_end = (uint(ks + 1u) * K_CHUNKS) / uint(SK);
 
-            threadgroup half A_sh[SK][\(bm) * LD];
-            threadgroup half B_sh[SK][32 * LD];
+            alignas(16) threadgroup half A_sh[SK][\(bm) * LD];
+            alignas(16) threadgroup half B_sh[SK][32 * LD];
 
             const uint w_row = sub_tid >> 1u;
             const uint w_hf = sub_tid & 1u;
@@ -392,8 +393,10 @@ public enum Metal3LaneQMM {
                 threadgroup half* adst = A_sh[ks] + m * LD + kk;
                 if (int(m) < M) {
                   const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(X + (size_t)m * \(k)u + k0 + kk);
-                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
-                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                  adst[0] = half(metal::clamp(float(xv[0]), -65504.0f, 65504.0f));
+                  adst[1] = half(metal::clamp(float(xv[1]), -65504.0f, 65504.0f));
+                  adst[2] = half(metal::clamp(float(xv[2]), -65504.0f, 65504.0f));
+                  adst[3] = half(metal::clamp(float(xv[3]), -65504.0f, 65504.0f));
                 } else {
                   *(threadgroup half4*)adst = half4(0.0h);
                 }
@@ -468,8 +471,15 @@ public enum Metal3LaneQMM {
             constexpr int LD = 40;
             constexpr uint KG = \(kg)u;
 
-            threadgroup half A_sh[32 * LD];
-            threadgroup half B_sh[32 * LD];
+            alignas(16) threadgroup union {
+              struct {
+                half A_sh[32 * LD];
+                half B_sh[32 * LD];
+              } ab;
+              float C_sh[32 * 32];
+            } sh;
+            threadgroup half* A_sh = sh.ab.A_sh;
+            threadgroup half* B_sh = sh.ab.B_sh;
 
             // 2x2 simdgroups: sgm = sgi / 2 (16 rows each), sgn = sgi % 2 (16 cols each).
             const uint sgm = uint(sgi >> 1u);
@@ -495,8 +505,9 @@ public enum Metal3LaneQMM {
                 threadgroup half* adst = A_sh + r * LD + kk;
                 if (int(r) < valid_m) {
                   const \(inVecType) xv = *(const device \(inVecType)*)(X + (size_t)(m0 + int(r)) * \(k)u + k0 + kk);
-                  adst[0] = half(xv[0]); adst[1] = half(xv[1]);
-                  adst[2] = half(xv[2]); adst[3] = half(xv[3]);
+                  \(inputF16
+                    ? "adst[0] = half(xv[0]); adst[1] = half(xv[1]); adst[2] = half(xv[2]); adst[3] = half(xv[3]);"
+                    : "adst[0] = half(metal::clamp(float(xv[0]), -65504.0f, 65504.0f)); adst[1] = half(metal::clamp(float(xv[1]), -65504.0f, 65504.0f)); adst[2] = half(metal::clamp(float(xv[2]), -65504.0f, 65504.0f)); adst[3] = half(metal::clamp(float(xv[3]), -65504.0f, 65504.0f));")
                 } else {
                   *(threadgroup half4*)adst = half4(0.0h);
                 }
@@ -527,8 +538,8 @@ public enum Metal3LaneQMM {
               threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            // Reuse A_sh + B_sh (5120 B >= 32 * 32 * 4 = 4096 B) as float C_sh[32][32]!
-            threadgroup float* C_sh = reinterpret_cast<threadgroup float*>(A_sh);
+            // Reuse union storage (5120 B >= 32 * 32 * 4 = 4096 B) as float C_sh[32][32].
+            threadgroup float* C_sh = sh.C_sh;
             threadgroup float* my_C = C_sh + sgm * 16u * 32u + sgn * 16u;
             for (int r = 0; r < 2; ++r) {
               simdgroup_store(C[r][0], my_C + r * 8 * 32 + 0, 32);
@@ -632,6 +643,9 @@ public enum Metal3LaneQMM {
     }
 
     public static func fusedGateUpSwiGLU(_ x: MLXArray, gate: Linear, up: Linear) -> MLXArray? {
+        guard !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) else {
+            return nil
+        }
         if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ8
         }
