@@ -531,6 +531,28 @@ public actor BatchEngine {
             cacheCoordinator: cacheCoordinator)
     }
 
+    /// Read-only choice probability probe running under this engine's resident
+    /// `ModelContext` and `CacheCoordinator` (never loads, unloads, or swaps a model).
+    public func probeChoice(
+        input: LMInput,
+        parameters: GenerateParameters = GenerateParameters(),
+        candidates: [String],
+        slot: ChoiceSlot = .continuation,
+        options: ChoiceProbeOptions = ChoiceProbeOptions()
+    ) throws -> ChoiceResult {
+        guard !isShutdown else {
+            throw BatchEngineConfigurationError.engineShutdown
+        }
+        return try MLXLMCommon.probeChoice(
+            input: input,
+            context: context,
+            parameters: parameters,
+            candidates: candidates,
+            slot: slot,
+            options: options,
+            cacheCoordinator: cacheCoordinator)
+    }
+
     public func updateMaxBatchSize(_ newMaxBatchSize: Int) throws {
         guard newMaxBatchSize > 0 else {
             throw BatchEngineConfigurationError.invalidMaxBatchSize(newMaxBatchSize)
