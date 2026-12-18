@@ -326,7 +326,7 @@ METAL_FUNC float tq_steel_act(float g, float u, float lim) {
   return (g / (1.0f + metal::fast::exp(-g))) * u;
 }
 
-template <typename T, int bits, int bits_u, bool FUSED>
+template <typename T, int bits, int bits_u, bool FUSED, bool ROT_OUT = false, int BM_ = 16, int BN_ = 32, int WM_ = 1, int WN_ = 2>
 METAL_FUNC void tq_gather_qmm_steel(
     const device T* x, const device uint32_t* wg, const device half* sg,
     const device uint32_t* wu, const device half* su,
@@ -334,9 +334,9 @@ METAL_FUNC void tq_gather_qmm_steel(
     const int M, const int N, const int K, const int EXPERTS, const float lim,
     threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
     uint3 tid, uint simd_group_id, uint simd_lane_id) {
-  // MLX affine_gather_qmm_rhs (non-NAX, transpose=true) with TQ tile loader and optional fused gate+up+act
-  // in registers (zero threadgroup staging buffers, 64 threads = 2 SGs).
-  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  // MLX affine_gather_qmm_rhs (non-NAX, transpose=true) with TQ tile loader, optional fused gate+up+act
+  // in registers, and optional in-kernel Walsh-Hadamard-32 output rotation reusing Wg TG SRAM.
+  constexpr int BM = BM_, BN = BN_, BK = 32, WM = WM_, WN = WN_;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -393,8 +393,33 @@ METAL_FUNC void tq_gather_qmm_steel(
         mma_g.Ctile.elems()[i] = tq_steel_act(mma_g.Ctile.elems()[i], mma_u.Ctile.elems()[i], lim);
       }
     }
-    if (offset_next - offset == BM && tgp_bn == BN) mma_g.store_result(y, N);
-    else mma_g.store_result_slice(y, N, short2(0, offset), short2(tgp_bn, offset_next));
+    if (ROT_OUT) {
+      // Reuse Wg TG SRAM (BN * BK_padded >= BM * BN for BM <= 32, BN == 64 or BM == 16, BN == 32)
+      // to perform in-kernel Walsh-Hadamard-32 rotation without an extra DRAM round-trip.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mma_g.Ctile.template store<T, WM, WN, BN, 1>(Wg + mma_g.sm * BN + mma_g.sn);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      constexpr int n_blk = BN / 32;
+      const int seg_rows = int(offset_next - offset);
+      const int total_blks = seg_rows * n_blk;
+      for (int blk = int(simd_group_id); blk < total_blks; blk += WM * WN) {
+        const int r = int(offset) + (blk / n_blk);
+        const int c = (blk % n_blk) * 32 + int(simd_lane_id);
+        float v = (c < int(tgp_bn)) ? float(Wg[r * BN + c]) : 0.0f;
+        for (ushort s = 1; s < 32; s <<= 1) {
+          float o = metal::simd_shuffle_xor(v, s);
+          v = (simd_lane_id & s) ? (o - v) : (v + o);
+        }
+        if (c < int(tgp_bn)) {
+          y[size_t(r) * N + c] = T(v * 0.17677669529663687f);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (offset_next - offset == BM && tgp_bn == BN) {
+      mma_g.store_result(y, N);
+    } else {
+      mma_g.store_result_slice(y, N, short2(0, offset), short2(tgp_bn, offset_next));
+    }
   }
 }
 

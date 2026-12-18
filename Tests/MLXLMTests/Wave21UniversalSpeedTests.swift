@@ -302,4 +302,130 @@ struct Wave21UniversalSpeedTests {
             #expect(q2lRelErr < 0.04, "JANG_2L SwiGLU bits=2 callReduced relErr=\(q2lRelErr)")
         }
     }
+
+    @Test("M1-M4 Metal 3 Steel JANGH large-tile (32x64 fused+ROT_OUT, 64x64 unfused, 16x64 MoE) parity and speedup")
+    func janghMetal3LargeTileParityAndSpeed() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(22099)
+            let json: [String: Any] = [
+                "jangtq": [
+                    "version": 2, "packing": "lsb-bitstream", "scale_dtype": "float16",
+                    "codebook_family": "odd-cubic", "rotation": "hadamard32",
+                    "codebooks": ["2": ["alpha": 1.0, "beta": 0.0, "levels": [-1.5, -0.5, 0.5, 1.5]]],
+                ],
+                "quantization": [
+                    "l.gate_proj": ["mode": "jangtq2", "bits": 2, "rotation": "hadamard32"],
+                    "l.up_proj": ["mode": "jangtq2", "bits": 2, "rotation": "hadamard32"],
+                    "l.down_proj": ["mode": "jangtq2", "bits": 2, "rotation": "hadamard32"],
+                ],
+            ]
+            let contract = try JANGHFormatContract(configuration: try JSONSerialization.data(withJSONObject: json))
+            let kernel = try JANGHPrefillKernel(contract: contract, module: "l.gate_proj", upModule: "l.up_proj")
+
+            // 1. Dense 32x64 fused gate+up+SiLU+H32 and 64x64 unfused down parity (ragged M=77, N=192, K=256)
+            let mDense = 77
+            let kDense = 256
+            let nDense = 192
+            let xDense = (MLXRandom.normal([mDense, kDense]) * 0.2).asType(.bfloat16)
+            let wg = MLXRandom.randInt(low: 0, high: Int(Int32.max), [1, nDense, kDense / 32 * 2]).asType(.uint32)
+            let wu = MLXRandom.randInt(low: 0, high: Int(Int32.max), [1, nDense, kDense / 32 * 2]).asType(.uint32)
+            let sg = (MLXRandom.uniform(low: 0.01, high: 0.08, [1, nDense])).asType(.float16)
+            let su = (MLXRandom.uniform(low: 0.01, high: 0.08, [1, nDense])).asType(.float16)
+            let idxDense = MLXArray.zeros([mDense], type: UInt32.self)
+            eval(xDense, wg, wu, sg, su, idxDense)
+
+            let prevLarge = getenv("VMLX_JANGH_STEEL_LARGE").map { String(cString: $0) }
+            defer {
+                if let prevLarge { setenv("VMLX_JANGH_STEEL_LARGE", prevLarge, 1) }
+                else { unsetenv("VMLX_JANGH_STEEL_LARGE") }
+            }
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "0", 1)
+            let refFusedRot = try kernel.projectSorted(
+                xDense, packed: wg, scales: sg, indices: idxDense,
+                upPacked: wu, upScales: su, rotateOutput: true, backend: .steel)
+            let refSingle = try kernel.projectSorted(
+                xDense, packed: wg, scales: sg, indices: idxDense,
+                rotateOutput: false, backend: .steel)
+            eval(refFusedRot, refSingle)
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "1", 1)
+            let fastFusedRot = try kernel.projectSorted(
+                xDense, packed: wg, scales: sg, indices: idxDense,
+                upPacked: wu, upScales: su, rotateOutput: true, backend: .steel)
+            let fastSingle = try kernel.projectSorted(
+                xDense, packed: wg, scales: sg, indices: idxDense,
+                rotateOutput: false, backend: .steel)
+            eval(fastFusedRot, fastSingle)
+
+            let errFused = abs(fastFusedRot.asType(.float32) - refFusedRot.asType(.float32)).max().item(Float.self)
+            let errSingle = abs(fastSingle.asType(.float32) - refSingle.asType(.float32)).max().item(Float.self)
+            #expect(errFused < 2e-2, "Metal 3 32x64 fused+ROT_OUT maxDiff=\(errFused)")
+            #expect(errSingle < 2e-2, "Metal 3 64x64 unfused maxDiff=\(errSingle)")
+
+            // 2. MoE 16x64 expert-aligned fused+ROT_OUT parity (E=8, M=64, K=256, N=192)
+            let eMoE = 8
+            let mMoE = 64
+            let xMoE = (MLXRandom.normal([mMoE, kDense]) * 0.2).asType(.bfloat16)
+            let wgM = MLXRandom.randInt(low: 0, high: Int(Int32.max), [eMoE, nDense, kDense / 32 * 2]).asType(.uint32)
+            let wuM = MLXRandom.randInt(low: 0, high: Int(Int32.max), [eMoE, nDense, kDense / 32 * 2]).asType(.uint32)
+            let sgM = (MLXRandom.uniform(low: 0.01, high: 0.08, [eMoE, nDense])).asType(.float16)
+            let suM = (MLXRandom.uniform(low: 0.01, high: 0.08, [eMoE, nDense])).asType(.float16)
+            let rawIdx = (0 ..< mMoE).map { UInt32($0 / 8) }
+            let idxMoE = MLXArray(rawIdx)
+            let plan = JANGTPrefillKernel.expertTilePlan(sortedIndices: idxMoE, experts: eMoE, tileRows: 16)
+            eval(xMoE, wgM, wuM, sgM, suM, idxMoE)
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "0", 1)
+            let refMoE = try kernel.projectSorted(
+                xMoE, packed: wgM, scales: sgM, indices: idxMoE,
+                upPacked: wuM, upScales: suM, rotateOutput: true, backend: .steel, plan: plan)
+            eval(refMoE)
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "1", 1)
+            let fastMoE = try kernel.projectSorted(
+                xMoE, packed: wgM, scales: sgM, indices: idxMoE,
+                upPacked: wuM, upScales: suM, rotateOutput: true, backend: .steel, plan: plan)
+            eval(fastMoE)
+
+            let errMoE = abs(fastMoE.asType(.float32) - refMoE.asType(.float32)).max().item(Float.self)
+            #expect(errMoE < 2e-2, "Metal 3 16x64 MoE expert-aligned fused+ROT_OUT maxDiff=\(errMoE)")
+
+            // 3. Clock-matched benchmark at Qwen3.8-27B-JANGH2 real MLP geometry (M=512, K=5120, N=4096)
+            let bM = 512, bK = 5120, bN = 4096
+            let bx = (MLXRandom.normal([bM, bK]) * 0.1).asType(.bfloat16)
+            let bwg = MLXRandom.randInt(low: 0, high: Int(Int32.max), [1, bN, bK / 32 * 2]).asType(.uint32)
+            let bwu = MLXRandom.randInt(low: 0, high: Int(Int32.max), [1, bN, bK / 32 * 2]).asType(.uint32)
+            let bsg = (MLXRandom.uniform(low: 0.01, high: 0.05, [1, bN])).asType(.float16)
+            let bsu = (MLXRandom.uniform(low: 0.01, high: 0.05, [1, bN])).asType(.float16)
+            let bidx = MLXArray.zeros([bM], type: UInt32.self)
+            eval(bx, bwg, bwu, bsg, bsu, bidx)
+
+            func timeMs(_ block: () throws -> MLXArray) throws -> Double {
+                eval(try block()) // warmup
+                let t0 = CFAbsoluteTimeGetCurrent()
+                for _ in 0 ..< 5 { eval(try block()) }
+                return (CFAbsoluteTimeGetCurrent() - t0) * 1000.0 / 5.0
+            }
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "0", 1)
+            let oldFusedMs = try timeMs {
+                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, upPacked: bwu, upScales: bsu, rotateOutput: true, backend: .steel)
+            }
+            let oldSingleMs = try timeMs {
+                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, rotateOutput: false, backend: .steel)
+            }
+
+            setenv("VMLX_JANGH_STEEL_LARGE", "1", 1)
+            let newFusedMs = try timeMs {
+                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, upPacked: bwu, upScales: bsu, rotateOutput: true, backend: .steel)
+            }
+            let newSingleMs = try timeMs {
+                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, rotateOutput: false, backend: .steel)
+            }
+            print(String(format: "M1-M4 Metal3 JANGH Steel A/B [512x5120->4096]: fused+H32 %.2f ms -> %.2f ms (%.2fx) | single %.2f ms -> %.2f ms (%.2fx)",
+                         oldFusedMs, newFusedMs, oldFusedMs / newFusedMs, oldSingleMs, newSingleMs, oldSingleMs / newSingleMs))
+            #expect(newSingleMs < oldSingleMs, "64x64 Steel should beat legacy 16x32 Steel")
+        }
+    }
 }
