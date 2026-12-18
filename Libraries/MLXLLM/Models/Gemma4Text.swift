@@ -450,10 +450,15 @@ class Gemma4Experts: Module {
     ) -> MLXArray {
         let (B, S, H) = (x.dim(0), x.dim(1), x.dim(2))
         let K = indices.dim(-1)
+        let x2D = x.reshaped(B * S, H)
+        let idx2D = indices.reshaped(B * S, K)
+        let w2D = weights.reshaped(B * S, K)
+        if let reduced = switchGLU.callReduced(x2D, indices: idx2D, scores: w2D) {
+            return reduced.reshaped(B, S, H)
+        }
+        let expertOut = switchGLU(x2D, idx2D)
 
-        let expertOut = switchGLU(x.reshaped(B * S, H), indices.reshaped(B * S, K))
-
-        let weightsFlat = expandedDimensions(weights.reshaped(B * S, K), axis: -1)
+        let weightsFlat = expandedDimensions(w2D, axis: -1)
         return (expertOut * weightsFlat).sum(axis: -2).reshaped(B, S, H)
     }
 }

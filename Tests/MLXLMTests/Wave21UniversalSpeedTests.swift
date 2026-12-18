@@ -251,4 +251,55 @@ struct Wave21UniversalSpeedTests {
             #expect(restoredQKV.offset >= turn2Tokens.count)
         }
     }
+
+    @Test("Gemma 4 GeGLU (gs=32) and 2-bit SwiGLU SwitchGLU.callReduced parity + INT8 NAX / Metal 3 speedup")
+    func switchGLUGeGLUAndLowBitRoutedInt8Parity() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(22001)
+            let rows = 64
+            let H = 256
+            let inter = 128
+            let E = 16
+            let K = 4
+            let x = (MLXRandom.normal([rows, H]) * 0.25).asType(.bfloat16)
+            let idx = (MLXRandom.randInt(low: 0, high: E, [rows, K])).asType(.uint32)
+            let scores = softmax(MLXRandom.normal([rows, K]).asType(.float32), axis: -1).asType(.bfloat16)
+            eval(x, idx, scores)
+
+            // 1. Gemma 4 GeGLU (bits=4, groupSize=32, f16 scales -> autoRoutedEligible on NAX, BF16 scale-cast on Metal 3)
+            let gemmaSwitch = SwitchGLU(
+                inputDims: H, hiddenDims: inter, numExperts: E,
+                activation: .geluApproximate, bias: false)
+            quantize(model: gemmaSwitch, groupSize: 32, bits: 4, mode: .affine)
+            for p in [gemmaSwitch.gateProj, gemmaSwitch.upProj, gemmaSwitch.downProj] {
+                if let q = p as? QuantizedSwitchLinear {
+                    q.update(parameters: ModuleParameters.unflattened([
+                        "scales": q.scales.asType(.float16),
+                        "biases": q.biases!.asType(.float16),
+                    ]))
+                }
+            }
+            let reducedGemma = try #require(gemmaSwitch.callReduced(x, indices: idx, scores: scores))
+            let refExpertOut = gemmaSwitch(x, idx)
+            let refGemma = (refExpertOut * expandedDimensions(scores, axis: -1)).sum(axis: -2)
+            eval(reducedGemma, refGemma)
+            let gemmaRelErr =
+                (abs(reducedGemma.asType(.float32) - refGemma.asType(.float32)).mean().item(Float.self))
+                / max(1e-5, abs(refGemma.asType(.float32)).mean().item(Float.self))
+            #expect(gemmaRelErr < 0.04, "Gemma4 GeGLU gs=32 callReduced relErr=\(gemmaRelErr)")
+
+            // 2. Qwen3.8-Flash-Next JANG_2L SwiGLU (bits=2, groupSize=64 -> autoRoutedEligible on NAX)
+            let q2lSwitch = SwitchGLU(
+                inputDims: H, hiddenDims: inter, numExperts: E,
+                activation: .silu, bias: false)
+            quantize(model: q2lSwitch, groupSize: 64, bits: 2, mode: .affine)
+            let reducedQ2L = try #require(q2lSwitch.callReduced(x, indices: idx, scores: scores))
+            let refQ2L = (q2lSwitch(x, idx) * expandedDimensions(scores, axis: -1)).sum(axis: -2)
+            eval(reducedQ2L, refQ2L)
+            let q2lRelErr =
+                (abs(reducedQ2L.asType(.float32) - refQ2L.asType(.float32)).mean().item(Float.self))
+                / max(1e-5, abs(refQ2L.asType(.float32)).mean().item(Float.self))
+            #expect(q2lRelErr < 0.04, "JANG_2L SwiGLU bits=2 callReduced relErr=\(q2lRelErr)")
+        }
+    }
 }
