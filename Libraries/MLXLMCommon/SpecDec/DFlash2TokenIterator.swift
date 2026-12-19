@@ -676,7 +676,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         var treeFilter = SpeculativeTopKAcceptance.Filter(
             temperature: effectiveParameters.temperature, topP: effectiveParameters.topP,
             topK: effectiveParameters.topK, minP: 0)
-        treeFilter?.nucleusWithinTopK = true
+        if treeFilter?.isUnboundedTopK == false {
+            treeFilter?.nucleusWithinTopK = true
+        }
         self.treeFilter = treeFilter
         self.contextHidden = MLXArray.zeros([1, 0, 1])
         self.compactConditioning = Self.compactConditioningEnabled
@@ -1144,8 +1146,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let k = ids.dim(1)
             let idSlice = ids.asArray(Int32.self)[0 ..< k]
             let lpSlice = logprobs.asArray(Float.self)[0 ..< k]
-            let dist = SpeculativeTopKAcceptance.distribution(
-                ids: idSlice, logprobs: lpSlice, filter: firstFilter)
+            let dist =
+                SpeculativeTopKAcceptance.exactDistribution(
+                    ids: idSlice, logprobs: lpSlice, filter: firstFilter)
+                ?? SpeculativeTopKAcceptance.fullVocabDistribution(
+                    rowLogits: firstLogits, filter: firstFilter)
             firstToken = self.treeRNG.sample(dist)
         } else {
             let first = self.sampler.sample(logits: firstLogits)
@@ -1902,11 +1907,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let candRows = proposal.candidates.asArray(Int32.self)
             let qRows = draftProbs.asArray(Float.self)
 
+            let logits2D = logits.reshaped(rows, logits.dim(-1))
             let distributions: [[(id: Int, p: Double)]] = (0 ..< rows).map { r in
-                SpeculativeTopKAcceptance.distribution(
+                SpeculativeTopKAcceptance.exactDistribution(
                     ids: idRows[(r * k) ..< (r * k + k)],
                     logprobs: lpRows[(r * k) ..< (r * k + k)],
                     filter: filter)
+                    ?? SpeculativeTopKAcceptance.fullVocabDistribution(
+                        rowLogits: logits2D[r], filter: filter)
             }
             let gamma = draftIDs.count
             var qAtKept: [[Double]] = []
@@ -2278,10 +2286,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let k = ids.dim(1)
             let idRows = ids.asArray(Int32.self)
             let lpRows = logprobs.asArray(Float.self)
+            let logits2D = logits.reshaped(plan.rows, logits.dim(-1))
             let distributions = (0 ..< plan.rows).map { r in
-                SpeculativeTopKAcceptance.distribution(
+                SpeculativeTopKAcceptance.exactDistribution(
                     ids: idRows[(r * k) ..< (r * k + k)], logprobs: lpRows[(r * k) ..< (r * k + k)],
                     filter: filter)
+                    ?? SpeculativeTopKAcceptance.fullVocabDistribution(
+                        rowLogits: logits2D[r], filter: filter)
             }
             let path = DFlash2TreeAcceptance.sampledPath(
                 plan: plan, distributions: distributions, rng: &treeRNG)

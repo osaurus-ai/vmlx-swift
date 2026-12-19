@@ -209,10 +209,30 @@ public enum DFlash2ProposalHeadCache {
         bChunks.removeAll()
         Memory.clearCache()
 
+        // Wrap the Q4 proposal head in LaneQMM (M5 NAX, untiled, direct scales = 0 MiB extra SBt)
+        // or Metal3QuantizedLinear (M1-M4, 0 MiB SBt) so multi-row draft proposals (L=4..16)
+        // bypass stock `quantizedMM` on both M5 and M1-M4 with zero extra memory footprint.
+        let acceleratedHead: QuantizedLinear
+        if LaneQMM.available(),
+            let group = LaneQMM.laneGroup(for: built),
+            let biases = built.biases
+        {
+            acceleratedHead = LaneQuantizedLinear(
+                weight: built.weight, bias: nil, scales: built.scales, biases: biases,
+                groupSize: built.groupSize, bits: built.bits, sbt: nil,
+                tiled: false, laneGroup: group, untiledMinRows: 2)
+        } else if !LaneQMM.available(), Metal3LaneQMM.supports(built), let biases = built.biases {
+            acceleratedHead = Metal3QuantizedLinear(
+                weight: built.weight, bias: nil, scales: built.scales, biases: biases,
+                groupSize: built.groupSize, bits: built.bits)
+        } else {
+            acceleratedHead = built
+        }
+
         lock.lock()
-        cache[id] = Entry(owner: target, head: built)
+        cache[id] = Entry(owner: target, head: acceleratedHead)
         lock.unlock()
-        return built
+        return acceleratedHead
     }
 
     public static func hasProposalHead(for target: Any) -> Bool {

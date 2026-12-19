@@ -394,4 +394,84 @@ final class DFlash2TreeAndTopKAcceptanceTests: XCTestCase {
             candidateWidths: [4, 8, 12, 16], trainedDepth: 7)
         XCTAssertEqual(chooser.selectProactiveWidth(expectedDraftsByWidth: uncExp), 4)
     }
+
+    func testWaveDLatticeEdgesTopK0ExactSupportAndLongContextNoARStall() throws {
+        MLXRandom.seed(4242)
+
+        // 1. Single-dispatch fused DFlash2Kernels.latticeEdges matches reference matmul
+        let V = 256
+        let R = 256
+        let L = 7
+        let K = 16
+        let predW = MLXRandom.normal([V, R]).asType(.bfloat16)
+        let succW = MLXRandom.normal([V, R]).asType(.bfloat16)
+        let proj = MLXRandom.normal([L, R]).asType(.bfloat16)
+        let cands = MLXRandom.randInt(low: 0, high: V, [L, K]).asType(.int32)
+        let anchor = MLXArray([Int32(19)])
+        eval(predW, succW, proj, cands, anchor)
+
+        let fused = try XCTUnwrap(
+            DFlash2Kernels.latticeEdges(
+                predecessorWeight: predW,
+                successorWeight: succW,
+                projected: proj,
+                candidates: cands,
+                anchorId: anchor))
+        let refAnchor = predW[19].asType(.float32).reshaped(1, R)
+        let refSucc0 = succW[cands[0]].asType(.float32)  // [K, R]
+        let refRoot = (refAnchor * proj[0].asType(.float32).reshaped(1, R) * refSucc0).sum(axis: -1)
+        let refPred = predW[cands[..<(L - 1)]].asType(.float32)  // [L-1, K, R]
+        let refSucc = succW[cands[1...]].asType(.float32)  // [L-1, K, R]
+        let refLeft = refPred * proj[1...].asType(.float32).expandedDimensions(axis: 1)
+        let refEdges = matmul(refLeft, refSucc.swappedAxes(-1, -2))
+        eval(fused.rootEdges, fused.edges!, refRoot, refEdges)
+        let rootDiff = abs(fused.rootEdges - refRoot).max().item(Float.self)
+        let edgeDiff = abs(fused.edges! - refEdges).max().item(Float.self)
+        XCTAssertLessThan(rootDiff, 5e-2, "latticeEdges root diff=\(rootDiff)")
+        XCTAssertLessThan(edgeDiff, 5e-2, "latticeEdges edge diff=\(edgeDiff)")
+
+        // 2. SpeculativeTopKAcceptance topK == 0 exact support & unsaturated fallback
+        let filter = try XCTUnwrap(
+            SpeculativeTopKAcceptance.Filter(temperature: 0.8, topP: 0.90, topK: 0, minP: 0))
+        XCTAssertTrue(filter.isUnboundedTopK)
+        // Peaked logits: top-128 easily covers >= 90% mass -> exactDistribution succeeds & matches fullVocabDistribution.
+        var peakedArr = [Float](repeating: -6.0, count: 512)
+        peakedArr[5] = 4.0
+        peakedArr[17] = 3.2
+        peakedArr[99] = 2.5
+        let peaked = MLXArray(peakedArr).reshaped(1, 512)
+        let (pIds, pLps) = SpeculativeTopKAcceptance.topK(logits: peaked, filter: filter)
+        eval(pIds, pLps)
+        let pExact = try XCTUnwrap(
+            SpeculativeTopKAcceptance.exactDistribution(
+                ids: pIds.asArray(Int32.self)[...], logprobs: pLps.asArray(Float.self)[...],
+                filter: filter))
+        let pFull = SpeculativeTopKAcceptance.fullVocabDistribution(rowLogits: peaked[0], filter: filter)
+        XCTAssertEqual(pExact.map(\.id), pFull.map(\.id))
+        for (a, b) in zip(pExact, pFull) {
+            XCTAssertEqual(a.p, b.p, accuracy: 1e-5)
+        }
+        // Uniform logits over 512 tokens: top-128 holds only 25% < 90% -> exactDistribution returns nil.
+        let uniform = MLXArray([Float](repeating: 0.0, count: 512)).reshaped(1, 512)
+        let (uIds, uLps) = SpeculativeTopKAcceptance.topK(logits: uniform, filter: filter)
+        eval(uIds, uLps)
+        XCTAssertNil(
+            SpeculativeTopKAcceptance.exactDistribution(
+                ids: uIds.asArray(Int32.self)[...], logprobs: uLps.asArray(Float.self)[...],
+                filter: filter))
+
+        // 3. Long-context bucket transition does not force an AR (width == 1) burst for tree targets
+        let costs = DFlash2WidthCostTable()
+        for _ in 0 ..< 2 {
+            costs.observe(width: 1, seconds: 0.020, bucket: 0)
+            costs.observe(width: 12, seconds: 0.032, bucket: 0)
+        }
+        var chooser = DFlash2WidthChooser(
+            widths: [1, 4, 8, 12, 16], costs: costs, initial: 12,
+            boundsCostsByWiderRungs: true, lazyExploration: true, saturatesStepUp: true)
+        chooser.setCostBucket(3)  // 32K-64K unmeasured bucket
+        XCTAssertGreaterThan(chooser.width, 1, "tree-capable target must not drop to AR on new context bucket")
+        chooser.setCostBucket(4)  // 64K-100K unmeasured bucket
+        XCTAssertGreaterThan(chooser.width, 1, "tree-capable target must not drop to AR at 64K-100K")
+    }
 }

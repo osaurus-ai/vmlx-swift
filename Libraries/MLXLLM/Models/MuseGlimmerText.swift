@@ -370,8 +370,14 @@ private class MuseGlimmerAttention: Module {
             let totalN = prefix + L
             let elemBytes = q.dtype == .float32 ? 4 : 2
             let dequantBytes = 2 * nKVHeads * totalN * headDim * elemBytes
+            let useFusedQ8Matrix = QuantizedFlashDecodeAttention.isQ8MatrixVerifyEligible(
+                queries: q,
+                quantizedKeys: quantizedKeys,
+                groupSize: quantizedKVCache.groupSize,
+                bits: quantizedKVCache.bits,
+                mode: quantizedKVCache.mode)
             let preferNativeMMA =
-                L >= 4 && totalN >= 2048
+                !useFusedQ8Matrix && L >= 4 && totalN >= 2048
                 && dequantBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes
             let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
                 preferNativeMMA

@@ -459,8 +459,19 @@ struct DFlash2WidthChooser {
 
     /// Cost the decision uses for width `w` in the current bucket.
     private func costOf(_ w: Int) -> Double? {
-        let own = lazyExploration
-            ? costs.estimatedCost(of: w, bucket: costBucket) : costs.cost(of: w, bucket: costBucket)
+        let own: Double? = {
+            if lazyExploration {
+                if let est = costs.estimatedCost(of: w, bucket: costBucket) { return est }
+            } else if let direct = costs.cost(of: w, bucket: costBucket) {
+                return direct
+            }
+            if saturatesStepUp, costBucket > 0, w == 1 {
+                // AR cost at longer context is at least as high as bucket 0; reuse bucket 0's
+                // measured AR baseline as a conservative bound instead of stalling on an AR burst.
+                return costs.cost(of: 1, bucket: 0)
+            }
+            return nil
+        }()
         guard boundsCostsByWiderRungs, w > 1, let own else { return own }
         return widths.filter { $0 > w }
             .compactMap { costs.cost(of: $0, bucket: costBucket) }
@@ -470,7 +481,13 @@ struct DFlash2WidthChooser {
     /// The width that must be timed before rates can be compared, if any.
     private func untimedWidth() -> Int? {
         if lazyExploration {
-            if widths.contains(1), !costs.isMeasured(width: 1, bucket: costBucket) { return 1 }
+            let skipLongContextARProbe =
+                saturatesStepUp && costBucket > 0 && costs.cost(of: 1, bucket: 0) != nil
+            if !skipLongContextARProbe, widths.contains(1),
+                !costs.isMeasured(width: 1, bucket: costBucket)
+            {
+                return 1
+            }
             if widths.contains(where: { costOf($0) == nil }) {
                 return costOf(initialSpeculative) == nil
                     ? initialSpeculative : widths.first { costOf($0) == nil }

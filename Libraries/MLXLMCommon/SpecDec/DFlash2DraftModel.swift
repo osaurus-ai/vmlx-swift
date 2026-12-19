@@ -1005,6 +1005,22 @@ extension DFlash2CandidateSelector {
             candidates = MLX.where(c32 .>= prefix, c32 + gap, c32)
         }
         let projected = hiddenProjection(hidden)  // [1, L, R]
+        let candidates32 = candidates[0].asType(.int32)
+        let denseCodebooks =
+            type(of: predecessorCodebook) == Embedding.self
+            && type(of: successorCodebook) == Embedding.self
+        if denseCodebooks,
+            let fused = DFlash2Kernels.latticeEdges(
+                predecessorWeight: predecessorCodebook.weight,
+                successorWeight: successorCodebook.weight,
+                projected: projected[0],
+                candidates: candidates32,
+                anchorId: anchorIds)
+        {
+            return DFlash2LatticeArrays(
+                candidates: candidates32, unary: unary[0], rootEdges: fused.rootEdges,
+                edges: fused.edges, postSoftcap: postSoftcap)
+        }
         let computeDType = projected.dtype
         let successorRaw = successorCodebook(candidates)  // [1, L, K, R]
         let successor = successorRaw.dtype == computeDType ? successorRaw : successorRaw.asType(computeDType)
@@ -1021,7 +1037,7 @@ extension DFlash2CandidateSelector {
             edges = matmul(left, right).asType(.float32)  // [1, L-1, K, K]
         }
         return DFlash2LatticeArrays(
-            candidates: candidates[0].asType(.int32), unary: unary[0], rootEdges: rootEdges[0],
+            candidates: candidates32, unary: unary[0], rootEdges: rootEdges[0],
             edges: edges?[0], postSoftcap: postSoftcap)
     }
 }

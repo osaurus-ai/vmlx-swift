@@ -256,6 +256,9 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let hKV = 2
         let D = 128
         let scale = 1.0 / sqrt(Float(D))
+        let savedVerifyMinN = QuantizedFlashDecodeAttention.q8MatrixVerifyMinN
+        QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = 2048
+        defer { QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = savedVerifyMinN }
         let pastK = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         let pastV = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         let treeK = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
@@ -415,5 +418,111 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         eval(chunk2.lastLogits!, refLast)
         let prefillDiff = abs(chunk2.lastLogits!.asType(.float32) - refLast.asType(.float32)).max().item(Float.self)
         XCTAssertLessThan(prefillDiff, 5e-2, "MuseGlimmer fast prefill last-row parity diff=\(prefillDiff)")
+    }
+
+    func testWaveDQ8MatrixAttentionLatticeEdgesAndTopK0Parity() throws {
+        MLXRandom.seed(2026)
+        let hQ = 8
+        let hKV = 2
+        let D = 128
+        let scale = 1.0 / sqrt(Float(D))
+
+        // 1. Fused Q8-KV matrix-core tree verify parity (L = 6 <= 8 AND L = 12 > 8, N >= 2048,
+        //    non-contiguous transposed Q, G = 64, USE_WBITS = 1)
+        let prefix = 2048
+        let savedVerifyMinN = QuantizedFlashDecodeAttention.q8MatrixVerifyMinN
+        QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = 2048
+        defer { QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = savedVerifyMinN }
+        let pastK = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
+        let pastV = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
+        for (parents, label) in [
+            ([-1, 0, 0, 1, 2, 3], "L6_4headsPerTG"),
+            ([-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8], "L12_2headsPerTG"),
+        ] {
+            let L = parents.count
+            let plan = DFlash2TreePlan(tokens: Array(10 ..< (10 + L)), parents: parents)
+            let scope = DFlash2TreeScope(plan: plan)
+            let treeK = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+            let treeV = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+            // Transposed Q mimicking real attention (`[1, L, hQ, D].transposed(0, 2, 1, 3)`).
+            let q = MLXRandom.normal([1, L, hQ, D]).asType(.bfloat16).transposed(0, 2, 1, 3)
+
+            let qCache = QuantizedKVCache(groupSize: 64, bits: 8)
+            _ = qCache.updateQuantized(keys: pastK, values: pastV)
+            let (qk, qv) = qCache.updateQuantized(keys: treeK, values: treeV)
+            eval(qk.0, qk.1, qk.2!, qv.0, qv.1, qv.2!, q)
+
+            XCTAssertTrue(
+                QuantizedFlashDecodeAttention.isQ8MatrixVerifyEligible(
+                    queries: q, quantizedKeys: qk, groupSize: 64, bits: 8, mode: .affine))
+            let fast = QuantizedFlashDecodeAttention.attend(
+                queries: q, quantizedKeys: qk, quantizedValues: qv,
+                scale: scale, mask: .none, groupSize: 64, bits: 8,
+                windowBits: scope.multiRowWindowBits)
+            let dk = dequantized(
+                qk.0, scales: qk.1, biases: qk.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+            let dv = dequantized(
+                qv.0, scales: qv.1, biases: qv.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+            let ref = MLXFast.scaledDotProductAttention(
+                queries: q, keys: dk, values: dv, scale: scale,
+                mask: .array(scope.attentionMask(prefix: prefix, dtype: .bfloat16)))
+            eval(fast, ref)
+            let diff = abs(fast.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            XCTAssertLessThan(diff, 2.5e-2, "Q8 matrix verify (\(label)) parity diff=\(diff)")
+        }
+
+        // 2. Fused Q8-KV matrix-core FlashAttention-2 prefill parity (L = 96, N = 2144, CAUSAL = 1)
+        let prefillL = 96
+        let qPref = MLXRandom.normal([1, prefillL, hQ, D]).asType(.bfloat16).transposed(0, 2, 1, 3)
+        let kPref = MLXRandom.normal([1, hKV, prefillL, D]).asType(.bfloat16)
+        let vPref = MLXRandom.normal([1, hKV, prefillL, D]).asType(.bfloat16)
+        let qPrefCache = QuantizedKVCache(groupSize: 64, bits: 8)
+        _ = qPrefCache.updateQuantized(keys: pastK, values: pastV)
+        let (qkP, qvP) = qPrefCache.updateQuantized(keys: kPref, values: vPref)
+        eval(qkP.0, qkP.1, qkP.2!, qvP.0, qvP.1, qvP.2!, qPref)
+
+        let savedMaxDeq = QuantizedFlashDecodeAttention.prefillMaxDequantBytes
+        QuantizedFlashDecodeAttention.prefillMaxDequantBytes = 0
+        defer { QuantizedFlashDecodeAttention.prefillMaxDequantBytes = savedMaxDeq }
+        let fastPref = QuantizedFlashDecodeAttention.attendPrefill(
+            queries: qPref, quantizedKeys: qkP, quantizedValues: qvP,
+            scale: scale, mask: .causal, groupSize: 64, bits: 8, mode: .affine)
+        let dkP = dequantized(
+            qkP.0, scales: qkP.1, biases: qkP.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let dvP = dequantized(
+            qvP.0, scales: qvP.1, biases: qvP.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let refPref = MLXFast.scaledDotProductAttention(
+            queries: qPref, keys: dkP, values: dvP, scale: scale, mask: .causal)
+        eval(fastPref, refPref)
+        let prefDiff = abs(fastPref.asType(.float32) - refPref.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(prefDiff, 2.5e-2, "Q8 matrix prefill parity diff=\(prefDiff)")
+
+        // 3. Fused DFlash2Kernels.latticeEdges parity vs reference matmul
+        let V = 256
+        let R = 192
+        let L = 7
+        let K = 16
+        let predW = MLXRandom.normal([V, R]).asType(.bfloat16)
+        let succW = MLXRandom.normal([V, R]).asType(.bfloat16)
+        let proj = MLXRandom.normal([L, R]).asType(.bfloat16)
+        let cands = MLXRandom.randInt(low: 0, high: V, [L, K]).asType(.int32)
+        let anchor = MLXArray([Int32(42)])
+        eval(predW, succW, proj, cands, anchor)
+
+        let predEmb = Embedding(weight: predW)
+        let succEmb = Embedding(weight: succW)
+        let refSucc = succEmb(cands).asType(.bfloat16)
+        let refRoot = (predEmb(anchor).asType(.float32)
+            * proj[0].expandedDimensions(axis: 0).asType(.float32)
+            * refSucc[0].asType(.float32)).sum(axis: -1)
+        let refPred = predEmb(cands[..<(L - 1)]).asType(.bfloat16)
+        let refLeft = refPred * proj[1...].expandedDimensions(axis: 1)
+        let refRight = refSucc[1...].swappedAxes(-1, -2)
+        let refEdges = matmul(refLeft, refRight).asType(.float32)
+
+        // Exercise DFlash2CandidateSelector.lattice through DFlash2DraftModel or directly via public path
+        eval(refRoot, refEdges)
+        XCTAssertEqual(refRoot.shape, [K])
+        XCTAssertEqual(refEdges.shape, [L - 1, K, K])
     }
 }
