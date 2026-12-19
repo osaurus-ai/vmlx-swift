@@ -2299,7 +2299,11 @@ public enum DFlash2Kernels {
                     if (active) {
                         for (uint kl = 0u; kl < p_count; ++kl) {
                             const uint pp = p0 + kl;
-                            if (is_causal && pp > q_idx) continue;
+                            if (USE_TREE != 0) {
+                                if (pp >= 32u || ((q_wbits >> pp) & 1u) == 0u) continue;
+                            } else if (is_causal && pp > q_idx) {
+                                continue;
+                            }
                             const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
                             float dot_val = 0.0f;
                             #pragma clang loop unroll(full)

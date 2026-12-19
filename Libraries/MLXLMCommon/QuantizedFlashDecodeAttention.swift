@@ -895,23 +895,34 @@ public enum QuantizedFlashDecodeAttention {
 
             let totalQ = B * nQHeads * L
 
-            // For multi-row SpecDec verify (`L >= 4`, non-tree mask) where the compact GQA K+V
-            // tensor fits comfortably in HBM/SLC (<= 64 MiB dequantized, e.g. <= 32K ctx on Qwen-27B
-            // or <= 64K ctx on Qwen4-35B), dequantizing K/V once into native Steel/NAX MMA
-            // `scaledDotProductAttention` beats scalar multi-row FlashDecode by 2-4x on M1-M5.
-            if L >= 4, windowBits == nil, N >= 2048 {
+            // For multi-row SpecDec verify (`L >= 4`) where the compact GQA K+V tensor fits
+            // comfortably in HBM/SLC (`<= 128 MiB` dequantized, e.g. `<= 32K` ctx on Qwen-27B
+            // and Muse-Glimmer-1.5, `<= 64K` on Qwen4-35B), dequantizing K/V once into native
+            // Steel/NAX MMA `scaledDotProductAttention` beats scalar multi-row FlashDecode by
+            // 2-4x on M1-M5 (especially at `D == 256` where `R_ROWS` is capped to 2). Above
+            // 128 MiB (64K-1M), stay on fused `QuantizedFlashDecodeAttention` (`USE_WBITS=1`)
+            // with zero K/V dequantization and zero `[B, H, L, N]` score tensor.
+            let canUseNativeMMA: Bool = {
+                guard L >= 4 else { return false }
+                if windowBits != nil {
+                    // Tree mask requires an explicit `.array` mask if delegating to native SDPA.
+                    guard case .array = mask else { return false }
+                }
+                let minN = D >= 256 ? 128 : 2048
+                guard N >= minN else { return false }
                 let elemBytes = queries.dtype == .float32 ? 4 : 2
                 let dequantBytes = 2 * B * nKVHeads * N * D * elemBytes
-                if dequantBytes <= 160 * 1024 * 1024 {
-                    let dk = dequantized(
-                        quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
-                        groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
-                    let dv = dequantized(
-                        quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
-                        groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
-                    return MLXFast.scaledDotProductAttention(
-                        queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
-                }
+                return dequantBytes <= 128 * 1024 * 1024
+            }()
+            if canUseNativeMMA {
+                let dk = dequantized(
+                    quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                    groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
+                let dv = dequantized(
+                    quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                    groupSize: groupSize, bits: bits, mode: .affine, dtype: queries.dtype)
+                return MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
             }
 
             let tmpl: [(String, KernelTemplateArg)] = [

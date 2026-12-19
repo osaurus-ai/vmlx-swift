@@ -367,11 +367,19 @@ private class MuseGlimmerAttention: Module {
             let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
                 keys: k, values: v)
             let wbits = L <= 16 ? scope.multiRowWindowBits : nil
+            let totalN = prefix + L
+            let elemBytes = q.dtype == .float32 ? 4 : 2
+            let dequantBytes = 2 * nKVHeads * totalN * headDim * elemBytes
+            let preferNativeMMA = L >= 4 && totalN >= 2048 && dequantBytes <= 128 * 1024 * 1024
+            let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
+                preferNativeMMA
+                ? .array(scope.attentionMask(prefix: prefix, dtype: q.dtype))
+                : .none
             if QuantizedFlashDecodeAttention.isEligible(
                 queries: q,
                 quantizedKeys: quantizedKeys,
                 quantizedValues: quantizedValues,
-                mask: .none,
+                mask: attnMask,
                 groupSize: quantizedKVCache.groupSize,
                 bits: quantizedKVCache.bits,
                 mode: quantizedKVCache.mode,
@@ -382,7 +390,7 @@ private class MuseGlimmerAttention: Module {
                     quantizedKeys: quantizedKeys,
                     quantizedValues: quantizedValues,
                     scale: scale,
-                    mask: .none,
+                    mask: attnMask,
                     groupSize: quantizedKVCache.groupSize,
                     bits: quantizedKVCache.bits,
                     windowBits: wbits)
@@ -711,6 +719,10 @@ extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel
     DFlash2WidthLadderPolicy, PrefixCacheInvariantModel, ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public var recommendedPrefillStepSize: Int? {
+        LaneQMM.available() ? 1024 : 512
+    }
 
     public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? { nil }
 

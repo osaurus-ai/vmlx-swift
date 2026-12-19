@@ -111,6 +111,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
     public var vocabularySize: Int { config.textConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var loraLayers: [Module] { languageModel.loraLayers }
+    public var recommendedPrefillStepSize: Int? { languageModel.recommendedPrefillStepSize }
 
     /// What this instance actually carries — not what the bundle advertises. The bundle-level
     /// claim lives in `ModelRuntimeCapabilitySnapshot.supportsVision` and answers a different

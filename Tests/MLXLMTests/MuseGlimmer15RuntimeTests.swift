@@ -282,6 +282,27 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let qMaxDiff = abs(fastQTree.asType(.float32) - refQTree.asType(.float32)).max().item(Float.self)
         XCTAssertLessThan(qMaxDiff, 2.5e-2, "QuantizedFlashDecodeAttention tree windowBits parity diff=\(qMaxDiff)")
 
+        // 1b. QuantizedFlashDecodeAttention tree windowBits parity in Split-KV mode (`N = 1030 > 512`, `mask = .none` forces fused USE_WBITS=1)
+        let longPrefix = 1024
+        let longPastK = MLXRandom.normal([1, hKV, longPrefix, D]).asType(.bfloat16)
+        let longPastV = MLXRandom.normal([1, hKV, longPrefix, D]).asType(.bfloat16)
+        let qCacheLong = QuantizedKVCache(groupSize: 64, bits: 8)
+        _ = qCacheLong.updateQuantized(keys: longPastK, values: longPastV)
+        let (qkL, qvL) = qCacheLong.updateQuantized(keys: treeK, values: treeV)
+        eval(qkL.0, qkL.1, qkL.2!, qvL.0, qvL.1, qvL.2!)
+        let fastQTreeSplit = QuantizedFlashDecodeAttention.attend(
+            queries: q, quantizedKeys: qkL, quantizedValues: qvL,
+            scale: scale, mask: .none, groupSize: 64, bits: 8,
+            windowBits: scope.multiRowWindowBits)
+        let dkL = dequantized(qkL.0, scales: qkL.1, biases: qkL.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let dvL = dequantized(qvL.0, scales: qvL.1, biases: qvL.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let refQTreeSplit = MLXFast.scaledDotProductAttention(
+            queries: q, keys: dkL, values: dvL, scale: scale,
+            mask: .array(scope.attentionMask(prefix: longPrefix, dtype: .bfloat16)))
+        eval(fastQTreeSplit, refQTreeSplit)
+        let qSplitDiff = abs(fastQTreeSplit.asType(.float32) - refQTreeSplit.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(qSplitDiff, 2.5e-2, "QuantizedFlashDecodeAttention split-KV tree windowBits parity diff=\(qSplitDiff)")
+
         // 2. Zero-copy in-place compactTreeWindow parity on KVCacheSimple AND QuantizedKVCache
         let keptRows = [0, 2, 4]  // non-contiguous branch!
         let simple = KVCacheSimple()
@@ -336,6 +357,34 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         eval(fastRot, refRot)
         let rotDiff = abs(fastRot.asType(.float32) - refRot.asType(.float32)).max().item(Float.self)
         XCTAssertLessThan(rotDiff, 2.5e-2, "Zero-copy ringBlockAttention tree verify parity diff=\(rotDiff)")
+
+        // 3b. Zero-copy RotatingKVCache.stagedTreeVerifyAttention parity in Split-KV mode
+        // (`activeCtx >= 256`, `numSplits > 1`, wrapped ring with `slidingWindow = 512`).
+        let rotSplit = RotatingKVCache(maxSize: 512, keep: 0)
+        let kSplitFill = MLXRandom.normal([1, hKV, 540, D]).asType(.bfloat16)
+        let vSplitFill = MLXRandom.normal([1, hKV, 540, D]).asType(.bfloat16)
+        _ = rotSplit.update(keys: kSplitFill, values: vSplitFill)
+        eval(rotSplit.state)
+        let fastRotSplit = rotSplit.stagedTreeVerifyAttention(
+            queries: q, keys: treeK, values: treeV, scale: scale, scope: scope, slidingWindow: 512)
+        let (pastSK2, pastSV2) = rotSplit.temporallyOrderedKV()!
+        let ctxLen2 = pastSK2.dim(2)
+        XCTAssertGreaterThanOrEqual(ctxLen2, 256)
+        var refMask2 = scope.attentionMask(prefix: ctxLen2, dtype: .bfloat16)
+        let colIdx2 = MLXArray(0 ..< (ctxLen2 + L)).reshaped(1, 1, 1, ctxLen2 + L)
+        let tooOld2 = (colIdx2 .< Int32(ctxLen2)) .&& ((Int32(ctxLen2) + depths - colIdx2) .>= Int32(512))
+        refMask2 = MLX.where(tooOld2, MLXArray(-Float.infinity).asType(.bfloat16), refMask2)
+        let refRotSplit = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: concatenated([pastSK2, treeK], axis: 2),
+            values: concatenated([pastSV2, treeV], axis: 2),
+            scale: scale,
+            mask: .array(refMask2))
+        eval(fastRotSplit, refRotSplit)
+        let rotSplitDiff = abs(fastRotSplit.asType(.float32) - refRotSplit.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(
+            rotSplitDiff, 2.5e-2,
+            "Zero-copy ringBlockAttention split-KV (numSplits>1) tree verify parity diff=\(rotSplitDiff)")
 
         // 4. MuseGlimmerTextModel DFlash2FastPrefillModel skips intermediate lmHead
         let tinyJSON = """
