@@ -370,7 +370,9 @@ private class MuseGlimmerAttention: Module {
             let totalN = prefix + L
             let elemBytes = q.dtype == .float32 ? 4 : 2
             let dequantBytes = 2 * nKVHeads * totalN * headDim * elemBytes
-            let preferNativeMMA = L >= 4 && totalN >= 2048 && dequantBytes <= 128 * 1024 * 1024
+            let preferNativeMMA =
+                L >= 4 && totalN >= 2048
+                && dequantBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes
             let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
                 preferNativeMMA
                 ? .array(scope.attentionMask(prefix: prefix, dtype: q.dtype))
