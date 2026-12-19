@@ -4337,8 +4337,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         var qAtDraft: [Double] = []
         for r in 0 ..< rows {
             let lo = r * k
-            let dist = SpeculativeTopKAcceptance.distribution(
+            guard let dist = SpeculativeTopKAcceptance.exactDistribution(
                 ids: idRows[lo ..< lo + k], logprobs: lpRows[lo ..< lo + k], filter: filter)
+            else {
+                // Rare flat-entropy row on topK == 0: fall back to full-vocab verifier cleanly.
+                return nil
+            }
             p.append(dist)
             guard r < drafts.count else { continue }
             if let qSparseIdsHost, let qSparseProbsHost, qSparseK > 0 {

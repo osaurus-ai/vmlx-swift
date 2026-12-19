@@ -2671,6 +2671,114 @@ public enum DFlash2Kernels {
         return logits
     }
 
+    /// Single-dispatch fused DFlash 2 draft-tree lattice edge scorer: computes BOTH
+    /// `rootEdges [K]` and `edges [L-1, K, K]` directly from dense codebook weights + projected
+    /// hidden states + candidate IDs with ZERO `[1, L, K, R]` embedding gathers or intermediate
+    /// tensors. Works across M1-M5 (pure Metal 3 simdgroup reduction, `R <= 512`).
+    private static let latticeEdgesKernel = MLXFast.metalKernel(
+        name: "vmlx_dflash2_lattice_edges_v1",
+        inputNames: ["pred_w", "succ_w", "proj", "cands", "anchor"],
+        outputNames: ["root_edges", "edges"],
+        source: """
+            const uint lane = thread_position_in_threadgroup.x;
+            const uint j    = threadgroup_position_in_grid.y;
+            const uint pos  = threadgroup_position_in_grid.z;
+            const uint K    = uint(cands_shape[1]);
+            const uint L    = uint(cands_shape[0]);
+            const uint R    = uint(proj_shape[1]);
+            if (j >= K || pos >= L) return;
+
+            const int c_succ = cands[pos * K + j];
+            const size_t succ_off = size_t(c_succ) * size_t(R);
+            const size_t proj_off = size_t(pos) * size_t(R);
+
+            if (pos == 0u) {
+                const int a = anchor[0];
+                const size_t pred_off = size_t(a) * size_t(R);
+                float acc = 0.0f;
+                for (uint r = lane; r < R; r += 32u) {
+                    acc = fma(float(pred_w[pred_off + r]) * float(proj[proj_off + r]),
+                              float(succ_w[succ_off + r]), acc);
+                }
+                const float total = simd_sum(acc);
+                if (lane == 0u) {
+                    root_edges[j] = total;
+                }
+                return;
+            }
+
+            // Cache `proj[pos, r] * succ_w[c_succ, r]` in registers (<= 16 floats/lane for R <= 512).
+            float hs[16];
+            uint n_chunks = 0u;
+            for (uint r = lane; r < R && n_chunks < 16u; r += 32u, ++n_chunks) {
+                hs[n_chunks] = float(proj[proj_off + r]) * float(succ_w[succ_off + r]);
+            }
+
+            const uint prev_base = (pos - 1u) * K;
+            const size_t out_base = size_t(pos - 1u) * size_t(K) * size_t(K) + size_t(j);
+            for (uint i = 0u; i < K; ++i) {
+                const int c_pred = cands[prev_base + i];
+                const size_t pred_off = size_t(c_pred) * size_t(R);
+                float acc = 0.0f;
+                uint idx = 0u;
+                for (uint r = lane; r < R; r += 32u, ++idx) {
+                    const float hs_val = (idx < 16u)
+                        ? hs[idx]
+                        : (float(proj[proj_off + r]) * float(succ_w[succ_off + r]));
+                    acc = fma(float(pred_w[pred_off + r]), hs_val, acc);
+                }
+                const float total = simd_sum(acc);
+                if (lane == 0u) {
+                    edges[out_base + size_t(i) * size_t(K)] = total;
+                }
+            }
+            """,
+        header: metalHeader,
+        ensureRowContiguous: true)
+
+    /// Execute single-dispatch fused lattice edge scoring for dense BF16/FP16/FP32 codebooks.
+    static func latticeEdges(
+        predecessorWeight: MLXArray,
+        successorWeight: MLXArray,
+        projected: MLXArray,
+        candidates: MLXArray,
+        anchorId: MLXArray
+    ) -> (rootEdges: MLXArray, edges: MLXArray?)? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu else { return nil }
+        let dtype = projected.dtype
+        guard [.bfloat16, .float16, .float32].contains(dtype),
+            predecessorWeight.dtype == dtype,
+            successorWeight.dtype == dtype,
+            projected.ndim == 2,
+            candidates.ndim == 2,
+            projected.dim(0) == candidates.dim(0),
+            projected.dim(1) == predecessorWeight.dim(1),
+            projected.dim(1) == successorWeight.dim(1)
+        else { return nil }
+        let l = candidates.dim(0)
+        let k = candidates.dim(1)
+        guard l >= 1, k >= 1 else { return nil }
+        let edgeDepth = Swift.max(1, l - 1)
+        let outs = latticeEdgesKernel(
+            [
+                predecessorWeight,
+                successorWeight,
+                projected,
+                candidates.asType(.int32),
+                anchorId.reshaped(1).asType(.int32),
+            ],
+            template: [("T", dtype)],
+            grid: (32, k, l),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[k], [edgeDepth, k, k]],
+            outputDTypes: [.float32, .float32])
+        return (outs[0], l > 1 ? outs[1] : nil)
+        #else
+        return nil
+        #endif
+    }
+
     /// Losslessly applies `presence_penalty` and `repetition_penalty` to single-row `[1, 1, V]`
     /// AR burst logits with `extraTokens` (the `0...32` lazy GPU tokens already sampled in this
     /// burst) without reading any token back to the host. Bit-identical to `applyPenalties`.
