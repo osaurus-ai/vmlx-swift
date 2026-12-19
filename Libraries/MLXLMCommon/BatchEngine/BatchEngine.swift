@@ -3855,7 +3855,7 @@ public actor BatchEngine {
             )
             return nil
         }
-        if liveEntries.count >= 8 {
+        if liveEntries.count >= 2 {
             LaneQMM.installForSpeculativeOrBatchedTarget(context.model)
         }
         guard !liveEntries.isEmpty else { return }

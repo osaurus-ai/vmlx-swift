@@ -34,6 +34,18 @@ bool vmlx_q8_kv_append(
     int group_size,
     mlx_stream stream);
 
+/// Single-launch Metal 3 in-place tree-row compaction for 4D KV buffers `[B, H, Cap, D]`.
+/// Donates `buf` when refcount == 1 (ZERO 100K buffer copy) and compacts strictly-ascending
+/// `kept_rows[0..<keep]` (window-relative) into `[start ..< start + keep]` in place.
+/// Returns false on unsupported shapes/dtypes or non-Metal builds.
+bool vmlx_compact_tree_rows(
+    mlx_array* out_buf,
+    mlx_array buf,
+    int start,
+    const int* kept_rows,
+    int keep,
+    mlx_stream stream);
+
 #ifdef __cplusplus
 }
 #endif

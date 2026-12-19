@@ -614,6 +614,11 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .xmlFunction
         }
 
+        // Muse Glimmer 1.0 / 1.5 emits Onyx ATEM tool calls.
+        if normalized.hasPrefix("muse_glimmer") || compact.hasPrefix("museglimmer") {
+            return .atem
+        }
+
         return nil
     }
 

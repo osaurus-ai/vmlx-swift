@@ -15,7 +15,9 @@ public final class JANGHDenseModelPreparation {
     private var pathInputs: [String: Int] = [:]
 
     /// Model types whose dense JANGH bundles make every decoder MLP projection (gate/up/down) a codebook bank.
-    static let denseAllProjectionModelTypes: Set<String> = ["qwen3_5", "ricursive"]
+    static let denseAllProjectionModelTypes: Set<String> = [
+        "qwen3_5", "ricursive", "muse_glimmer", "muse_glimmer_text",
+    ]
 
     /// Dense Qwen3.5-family JANGH (Qwen3.8-27B JANGH2) and Ripple (ricursive) JANGH2: all 3 MLP projections of every decoder layer are
     /// one-expert codebook banks (gate/up hidden->intermediate, down intermediate->hidden). Mirrors vMLX

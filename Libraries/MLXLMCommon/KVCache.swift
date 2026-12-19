@@ -715,11 +715,24 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         let start = offset - window
         let keep = keptRows.count
         if keptRows != Array(0 ..< keep) {
-            let index = MLXArray(keptRows.map { Int32(start + $0) })
-            let movedKeys = take(keys[.ellipsis, ..<offset, 0...], index, axis: 2)
-            let movedValues = take(values[.ellipsis, ..<offset, 0...], index, axis: 2)
-            self.keys?[.ellipsis, start ..< (start + keep), 0...] = movedKeys
-            self.values?[.ellipsis, start ..< (start + keep), 0...] = movedValues
+            self.keys = nil
+            self.values = nil
+            if let ck = compactTreeRowsInPlace(keys, start: start, keptRows: keptRows),
+                let cv = compactTreeRowsInPlace(values, start: start, keptRows: keptRows)
+            {
+                self.keys = ck
+                self.values = cv
+            } else {
+                var kMut = keys
+                var vMut = values
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let movedKeys = take(kMut[.ellipsis, ..<offset, 0...], index, axis: 2)
+                let movedValues = take(vMut[.ellipsis, ..<offset, 0...], index, axis: 2)
+                kMut[.ellipsis, start ..< (start + keep), 0...] = movedKeys
+                vMut[.ellipsis, start ..< (start + keep), 0...] = movedValues
+                self.keys = kMut
+                self.values = vMut
+            }
         }
         offset = start + keep
         return true
@@ -1521,12 +1534,172 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         }
     }
 
+    private var stagedVerifyKeys: MLXArray?
+    private var stagedVerifyValues: MLXArray?
+
+    public var hasPendingStagedVerify: Bool {
+        stagedVerifyKeys != nil && stagedVerifyValues != nil
+    }
+
+    public func clearStagedVerify() {
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+    }
+
+    /// Non-mutating staged verify attention for DFlash 2 chain verify on sliding-window rings.
+    /// Leaves the committed circular buffer (`keys`/`values`/`offset`/`idx`) completely untouched
+    /// so speculative verification stays exact and rollback-safe past `maxCacheSize` (2K–1M tokens).
+    /// Calls the fused Metal `DFlash2Kernels.ringBlockAttention` kernel with zero ring copy whenever
+    /// eligible, and falls back to exact temporal-order SDPA otherwise.
+    public func stagedVerifyAttention(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        slidingWindow: Int
+    ) -> MLXArray {
+        self.stagedVerifyKeys = keys
+        self.stagedVerifyValues = values
+
+        if let view = rawRingView(), view.contextLength > 0,
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: view.keys,
+                contextValues: view.values,
+                proposalKeys: keys,
+                proposalValues: values,
+                keepCount: view.keepCount,
+                ringStart: view.ringStart,
+                ringCapacity: view.ringCapacity,
+                contextLength: view.contextLength,
+                scale: scale,
+                isCausal: true,
+                slidingWindow: slidingWindow
+            )
+        {
+            return fast
+        }
+
+        let blockLen = keys.dim(2)
+        if let (pastK, pastV) = temporallyOrderedKV(), pastK.dim(2) > 0 {
+            let ctxLen = pastK.dim(2)
+            let fullK = concatenated([pastK, keys], axis: 2)
+            let fullV = concatenated([pastV, values], axis: 2)
+            let totalK = ctxLen + blockLen
+            // Logical positions: past[j] = j, block[r] = ctxLen + r.
+            // Row r attends to column c iff c <= ctxLen + r && (ctxLen + r - c) < slidingWindow.
+            let qPos = (MLXArray(0 ..< blockLen) + Int32(ctxLen)).reshaped(blockLen, 1)
+            let kPos = MLXArray(0 ..< totalK).reshaped(1, totalK)
+            let allowed = (kPos .<= qPos) .&& ((qPos - kPos) .< Int32(slidingWindow))
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: fullK, values: fullV, scale: scale,
+                mask: .array(allowed))
+        }
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: values, scale: scale,
+            mask: blockLen == 1 ? .none : .causal)
+    }
+
+    /// Non-mutating staged tree verify attention for DFlash 2 tree verify (`DFlash2TreeScope`).
+    /// Preserves exact sliding-window bounds per tree node depth without mutating the ring.
+    public func stagedTreeVerifyAttention(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        scope: DFlash2TreeScope,
+        slidingWindow: Int
+    ) -> MLXArray {
+        self.stagedVerifyKeys = keys
+        self.stagedVerifyValues = values
+
+        if let view = rawRingView(), view.contextLength > 0,
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: view.keys,
+                contextValues: view.values,
+                proposalKeys: keys,
+                proposalValues: values,
+                keepCount: view.keepCount,
+                ringStart: view.ringStart,
+                ringCapacity: view.ringCapacity,
+                contextLength: view.contextLength,
+                scale: scale,
+                isCausal: true,
+                slidingWindow: slidingWindow > 0 ? slidingWindow : nil,
+                treeWindowBits: scope.multiRowWindowBits,
+                treeDepths: scope.depthsArray
+            )
+        {
+            return fast
+        }
+
+        let blockLen = keys.dim(2)
+        let fullK: MLXArray
+        let fullV: MLXArray
+        let ctxLen: Int
+        if let (pastK, pastV) = temporallyOrderedKV(), pastK.dim(2) > 0 {
+            ctxLen = pastK.dim(2)
+            fullK = concatenated([pastK, keys], axis: 2)
+            fullV = concatenated([pastV, values], axis: 2)
+        } else {
+            ctxLen = 0
+            fullK = keys
+            fullV = values
+        }
+
+        // Start from the tree's additive mask `[1, 1, blockLen, ctxLen + blockLen]`, then mask out
+        // any prefix columns that fall outside each tree node's `slidingWindow` given its depth.
+        var maskArr = scope.attentionMask(prefix: ctxLen, dtype: queries.dtype)
+        if ctxLen > 0, slidingWindow > 0 {
+            let maxDepth = scope.plan.depths.max() ?? 0
+            if ctxLen + maxDepth >= slidingWindow {
+                let depths = MLXArray(scope.plan.depths.map(Int32.init)).reshaped(1, 1, blockLen, 1)
+                let colIdx = MLXArray(0 ..< (ctxLen + blockLen)).reshaped(1, 1, 1, ctxLen + blockLen)
+                // Prefix col `c < ctxLen` has distance `(ctxLen + depth) - c`; keep iff `< slidingWindow`.
+                let inPrefix = colIdx .< Int32(ctxLen)
+                let tooOld = inPrefix .&& ((Int32(ctxLen) + depths - colIdx) .>= Int32(slidingWindow))
+                let negInf = MLXArray(-Float.infinity).asType(queries.dtype)
+                maskArr = MLX.where(tooOld, negInf, maskArr)
+            }
+        }
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: fullK, values: fullV, scale: scale,
+            mask: .array(maskArr))
+    }
+
+    /// Commit the accepted prefix `[0 ..< acceptedInputs)` from a staged verify into the ring.
+    public func commitStagedVerify(acceptedInputs: Int) -> Bool {
+        guard let sk = stagedVerifyKeys, let sv = stagedVerifyValues else { return false }
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+        guard acceptedInputs > 0, acceptedInputs <= sk.dim(2) else { return acceptedInputs == 0 }
+        let kSlice = acceptedInputs == sk.dim(2) ? sk : sk[.ellipsis, ..<acceptedInputs, 0...]
+        let vSlice = acceptedInputs == sv.dim(2) ? sv : sv[.ellipsis, ..<acceptedInputs, 0...]
+        _ = self.update(keys: kSlice, values: vSlice)
+        return true
+    }
+
+    /// Commit selected tree rows `keptRows` from a staged tree verify into the ring.
+    public func commitStagedVerify(keptRows: [Int]) -> Bool {
+        guard let sk = stagedVerifyKeys, let sv = stagedVerifyValues else { return false }
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+        guard !keptRows.isEmpty else { return true }
+        let idxArr = MLXArray(keptRows.map(Int32.init))
+        let kSel = sk[.ellipsis, idxArr, 0...]
+        let vSel = sv[.ellipsis, idxArr, 0...]
+        _ = self.update(keys: kSel, values: vSel)
+        return true
+    }
+
     public override var isTrimmable: Bool {
         return offset < maxCacheSize
     }
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {
+        guard !hasPendingStagedVerify else { return 0 }
         guard isTrimmable, n > 0 else { return 0 }
         let trimmed = Swift.min(n, Swift.min(offset, idx))
         offset -= trimmed
@@ -1992,8 +2165,24 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let start = offset - window
         let keep = keptRows.count
         if keptRows != Array(0 ..< keep) {
-            let index = MLXArray(keptRows.map { Int32(start + $0) })
-            func compactTuple(_ t: inout (MLXArray, MLXArray, MLXArray?)) {
+            self.keys = nil
+            self.values = nil
+            func compactTupleInPlace(_ t: inout (MLXArray, MLXArray, MLXArray?)) -> Bool {
+                guard let c0 = compactTreeRowsInPlace(t.0, start: start, keptRows: keptRows),
+                    let c1 = compactTreeRowsInPlace(t.1, start: start, keptRows: keptRows)
+                else { return false }
+                if let b = t.2 {
+                    guard let c2 = compactTreeRowsInPlace(b, start: start, keptRows: keptRows) else {
+                        return false
+                    }
+                    t = (c0, c1, c2)
+                } else {
+                    t = (c0, c1, nil)
+                }
+                return true
+            }
+            func compactTupleFallback(_ t: inout (MLXArray, MLXArray, MLXArray?)) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
                 let m0 = take(t.0[.ellipsis, ..<offset, 0...], index, axis: 2)
                 let m1 = take(t.1[.ellipsis, ..<offset, 0...], index, axis: 2)
                 t.0[.ellipsis, start ..< (start + keep), 0...] = m0
@@ -2004,8 +2193,12 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
                     t.2 = b
                 }
             }
-            compactTuple(&currentKeys)
-            compactTuple(&currentValues)
+            if !compactTupleInPlace(&currentKeys) {
+                compactTupleFallback(&currentKeys)
+            }
+            if !compactTupleInPlace(&currentValues) {
+                compactTupleFallback(&currentValues)
+            }
             self.keys = currentKeys
             self.values = currentValues
         }
@@ -2886,8 +3079,18 @@ public func quantizedScaledDotProductAttention(
     mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
     groupSize: Int = 64,
     bits: Int = 8,
-    mode: QuantizationMode = .affine
+    mode: QuantizationMode = .affine,
+    windowBits: MLXArray? = nil
 ) -> MLXArray {
+    let resolvedWindowBits: MLXArray? = {
+        if let windowBits { return windowBits }
+        if case .array = mask, let treeScope = DFlash2TreeScope.current,
+            queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
+        {
+            return treeScope.multiRowWindowBits
+        }
+        return nil
+    }()
     if QuantizedFlashDecodeAttention.isEligible(
         queries: queries,
         quantizedKeys: quantizedKeys,
@@ -2895,7 +3098,8 @@ public func quantizedScaledDotProductAttention(
         mask: mask,
         groupSize: groupSize,
         bits: bits,
-        mode: mode)
+        mode: mode,
+        windowBits: resolvedWindowBits)
     {
         return QuantizedFlashDecodeAttention.attend(
             queries: queries,
@@ -2904,7 +3108,8 @@ public func quantizedScaledDotProductAttention(
             scale: scale,
             mask: mask,
             groupSize: groupSize,
-            bits: bits)
+            bits: bits,
+            windowBits: resolvedWindowBits)
     }
 
     if QuantizedFlashDecodeAttention.isPrefillEligible(

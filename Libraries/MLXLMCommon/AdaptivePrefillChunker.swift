@@ -37,11 +37,13 @@ public struct AdaptivePrefillChunker: Sendable {
     public let enabled: Bool
     public let targetChunkSeconds: Double
     private let modelInitialCap: Int
+    private let isHybridSparseGlobal: Bool
     private var durationBoundedStep: Int
 
     public init(
         requestedStep: Int,
         layerCount: Int,
+        fullAttentionLayerCount: Int? = nil,
         isMetal3: Bool? = nil,
         activeBytes: Int? = nil,
         enabled: Bool? = nil,
@@ -51,12 +53,17 @@ public struct AdaptivePrefillChunker: Sendable {
         let metal3 = isMetal3 ?? !LaneQMM.available()
         let active = activeBytes ?? Memory.activeMemory
         let isEnabled = enabled ?? Self.isEnabledByDefault
+        let fullCount = fullAttentionLayerCount ?? layerCount
 
         self.requestedStep = clampedRequested
         self.isMetal3 = metal3
         self.enabled = isEnabled
         self.targetChunkSeconds = max(0.05, targetChunkSeconds ?? Self.defaultTargetChunkSeconds)
         self.durationBoundedStep = clampedRequested
+        // Hybrid architectures (sliding-window / linear-attention where <= half of layers attend
+        // globally, e.g. Muse-Glimmer 13/52, Qwen3.5/3.8 16/64, Gemma 4) carry 2-4x less O(chunk*past)
+        // attention cost per chunk than all-global Transformers.
+        self.isHybridSparseGlobal = layerCount >= 8 && fullCount > 0 && fullCount * 2 <= layerCount
 
         if isEnabled && metal3 {
             let fourteenGiB = 14 * 1024 * 1024 * 1024
@@ -90,9 +97,15 @@ public struct AdaptivePrefillChunker: Sendable {
         enabled: Bool? = nil,
         targetChunkSeconds: Double? = nil
     ) {
+        let fullCount = cache.reduce(into: 0) { count, layer in
+            if !(layer is RotatingKVCache) && !(layer is ArraysCache) {
+                count += 1
+            }
+        }
         self.init(
             requestedStep: requestedStep,
             layerCount: cache.count,
+            fullAttentionLayerCount: fullCount,
             isMetal3: isMetal3,
             activeBytes: activeBytes,
             enabled: enabled,
@@ -112,6 +125,11 @@ public struct AdaptivePrefillChunker: Sendable {
             else if pastTokens >= 65_536 { base = min(requestedStep, 64) }
             else if pastTokens >= 32_768 { base = min(requestedStep, 128) }
             else if pastTokens >= 16_384 { base = min(requestedStep, 256) }
+            else { base = requestedStep }
+        } else if isHybridSparseGlobal {
+            if pastTokens >= 131_072 { base = min(requestedStep, 256) }
+            else if pastTokens >= 65_536 { base = min(requestedStep, 512) }
+            else if pastTokens >= 32_768 { base = min(requestedStep, 1024) }
             else { base = requestedStep }
         } else {
             if pastTokens >= 131_072 { base = min(requestedStep, 128) }
@@ -133,9 +151,16 @@ public struct AdaptivePrefillChunker: Sendable {
     }
 
     /// Feed back the measured wall-clock duration of a completed chunk (`MLX.eval(cache)`).
-    /// Shrinks subsequent chunks whenever a chunk runs past `targetChunkSeconds`.
+    /// Shrinks subsequent chunks whenever a chunk runs past `targetChunkSeconds`, and allows
+    /// gentle recovery if subsequent chunks finish well below budget (e.g. after a 1-time JIT spike).
     public mutating func observe(chunkTokens: Int, elapsedSeconds: Double) {
-        guard enabled, chunkTokens > 1, elapsedSeconds > targetChunkSeconds else { return }
+        guard enabled, chunkTokens > 1 else { return }
+        if elapsedSeconds <= targetChunkSeconds {
+            if elapsedSeconds < targetChunkSeconds * 0.40 && durationBoundedStep < requestedStep {
+                durationBoundedStep = min(requestedStep, max(durationBoundedStep + 64, durationBoundedStep * 2))
+            }
+            return
+        }
         let minFloor = elapsedSeconds >= targetChunkSeconds * 2.0 ? 16 : 32
         guard chunkTokens > minFloor else {
             durationBoundedStep = min(durationBoundedStep, minFloor)

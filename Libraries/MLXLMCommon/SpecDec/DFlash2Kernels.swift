@@ -1993,8 +1993,8 @@ public enum DFlash2Kernels {
     /// `[L, ctxLen + L]` Bool mask materialization across every DFlash2/dSpark drafter layer on
     /// both M5 NAX and M1-M4 Metal 3 (`<= 8 KB` TG SRAM for BF16/FP16).
     private static let ringBlockAttnSinglePassKernel = MLXFast.metalKernel(
-        name: "vmlx_dflash2_ring_attn_1pass",
-        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta"],
+        name: "vmlx_dflash2_ring_attn_1pass_v2",
+        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta", "tree_wbits", "tree_depths"],
         outputNames: ["out"],
         source: """
             constexpr uint D_PER_LANE = uint(HEAD_DIM) / 32u;
@@ -2023,8 +2023,10 @@ public enum DFlash2Kernels {
             const bool active = qg < (gqa * L);
             const uint hq     = hkv * gqa + (active ? (qg / L) : 0u);
             const uint q_idx  = active ? (qg % L) : 0u;
+            const int q_depth = (USE_TREE != 0) ? tree_depths[q_idx] : int(q_idx);
+            const uint q_wbits = (USE_TREE != 0) ? tree_wbits[q_idx] : 0u;
             const int q_ctx_min = (sliding_w > 0)
-                ? max(0, int(ctx_len) + int(q_idx) - sliding_w + 1)
+                ? max(0, int(ctx_len) + q_depth - sliding_w + 1)
                 : 0;
 
             float q_reg[D_PER_LANE];
@@ -2119,7 +2121,11 @@ public enum DFlash2Kernels {
                 if (active) {
                     for (uint kl = 0u; kl < p_count; ++kl) {
                         const uint pp = p0 + kl;
-                        if (is_causal && pp > q_idx) continue;
+                        if (USE_TREE != 0) {
+                            if (pp >= 32u || ((q_wbits >> pp) & 1u) == 0u) continue;
+                        } else if (is_causal && pp > q_idx) {
+                            continue;
+                        }
                         const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
                         float dot_val = 0.0f;
                         #pragma clang loop unroll(full)
@@ -2156,8 +2162,8 @@ public enum DFlash2Kernels {
 
     /// Wave 9B Split-KV Stage 1 for long DFlash2/dSpark context (`activeCtx >= 256`, `numSplits > 1`).
     private static let ringBlockAttnSplitStage1Kernel = MLXFast.metalKernel(
-        name: "vmlx_dflash2_ring_attn_split_s1",
-        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta"],
+        name: "vmlx_dflash2_ring_attn_split_s1_v2",
+        inputNames: ["q", "ctx_k", "ctx_v", "prop_k", "prop_v", "scale_buf", "meta", "tree_wbits", "tree_depths"],
         outputNames: ["part_o", "part_m", "part_l"],
         source: """
             constexpr uint D_PER_LANE = uint(HEAD_DIM) / 32u;
@@ -2189,8 +2195,10 @@ public enum DFlash2Kernels {
             const bool active = qg < (gqa * L);
             const uint hq     = hkv * gqa + (active ? (qg / L) : 0u);
             const uint q_idx  = active ? (qg % L) : 0u;
+            const int q_depth = (USE_TREE != 0) ? tree_depths[q_idx] : int(q_idx);
+            const uint q_wbits = (USE_TREE != 0) ? tree_wbits[q_idx] : 0u;
             const int q_ctx_min = (sliding_w > 0)
-                ? max(0, int(ctx_len) + int(q_idx) - sliding_w + 1)
+                ? max(0, int(ctx_len) + q_depth - sliding_w + 1)
                 : 0;
 
             float q_reg[D_PER_LANE];
@@ -2291,7 +2299,11 @@ public enum DFlash2Kernels {
                     if (active) {
                         for (uint kl = 0u; kl < p_count; ++kl) {
                             const uint pp = p0 + kl;
-                            if (is_causal && pp > q_idx) continue;
+                            if (USE_TREE != 0) {
+                                if (pp >= 32u || ((q_wbits >> pp) & 1u) == 0u) continue;
+                            } else if (is_causal && pp > q_idx) {
+                                continue;
+                            }
                             const uint sh_off = kl * uint(HEAD_DIM) + lane * D_PER_LANE;
                             float dot_val = 0.0f;
                             #pragma clang loop unroll(full)
@@ -2402,7 +2414,9 @@ public enum DFlash2Kernels {
         contextLength: Int,
         scale: Float,
         isCausal: Bool,
-        slidingWindow: Int?
+        slidingWindow: Int?,
+        treeWindowBits: MLXArray? = nil,
+        treeDepths: MLXArray? = nil
     ) -> MLXArray? {
         guard ringBlockAttentionEnabled else { return nil }
         #if canImport(Metal)
@@ -2421,6 +2435,8 @@ public enum DFlash2Kernels {
         let l = queries.dim(2)
         let headDim = queries.dim(3)
         let hkv = contextKeys.dim(1)
+        let useTree = treeWindowBits != nil && treeDepths != nil
+        if useTree, l > 32 { return nil }
         guard b >= 1, l >= 1, l <= 64, hkv >= 1, hq >= hkv, hq.isMultiple(of: hkv),
             headDim == 64 || headDim == 128 || headDim == 256,
             contextLength > 0, ringCapacity >= contextLength,
@@ -2461,14 +2477,17 @@ public enum DFlash2Kernels {
             Int32(globalCtxMin),
             Int32(numSplits),
         ])
+        let wbitsArr = treeWindowBits ?? MLXArray([UInt32(0)])
+        let depthsArr = treeDepths ?? MLXArray([Int32(0)])
 
         if numSplits == 1 {
             return ringBlockAttnSinglePassKernel(
-                [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta],
+                [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta, wbitsArr, depthsArr],
                 template: [
                     ("T", dtype),
                     ("HEAD_DIM", headDim),
                     ("TILE_K", tileK),
+                    ("USE_TREE", useTree ? 1 : 0),
                 ],
                 grid: (256, qTiles, b * hkv),
                 threadGroup: (256, 1, 1),
@@ -2477,11 +2496,12 @@ public enum DFlash2Kernels {
         }
 
         let stage1 = ringBlockAttnSplitStage1Kernel(
-            [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta],
+            [queries, contextKeys, contextValues, proposalKeys, proposalValues, scaleBuf, meta, wbitsArr, depthsArr],
             template: [
                 ("T", dtype),
                 ("HEAD_DIM", headDim),
                 ("TILE_K", tileK),
+                ("USE_TREE", useTree ? 1 : 0),
             ],
             grid: (256, qTiles * numSplits, b * hkv),
             threadGroup: (256, 1, 1),

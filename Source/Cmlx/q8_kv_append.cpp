@@ -218,7 +218,146 @@ class Q8KVAppendPrimitive final : public Primitive {
   int group_size_;
 };
 
+static const char* kCompactTreeRowsMetalSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct CompactTreeParams {
+  int kept[32];
+  int start;
+  int keep;
+  int cap;
+  int row_u16s;
+  int bh_count;
+};
+
+kernel void vmlx_compact_tree_rows_u16(
+    device ushort* buf [[buffer(0)]],
+    constant CompactTreeParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint total = uint(p.bh_count) * uint(p.row_u16s);
+  if (gid >= total) return;
+  const uint bh = gid / uint(p.row_u16s);
+  const uint c  = gid % uint(p.row_u16s);
+  device ushort* head_base = buf + size_t(bh) * size_t(p.cap) * size_t(p.row_u16s) + size_t(c);
+  for (int i = 0; i < p.keep; ++i) {
+    const int src = p.kept[i];
+    if (src != i) {
+      head_base[size_t(p.start + i) * size_t(p.row_u16s)] =
+          head_base[size_t(p.start + src) * size_t(p.row_u16s)];
+    }
+  }
+}
+)";
+
+struct CompactTreeParamsHost {
+  int kept[32];
+  int start;
+  int keep;
+  int cap;
+  int row_u16s;
+  int bh_count;
+};
+
+class CompactTreeRowsPrimitive final : public Primitive {
+ public:
+  CompactTreeRowsPrimitive(Stream stream, int start, std::vector<int> kept)
+      : Primitive(stream), start_(start), kept_(std::move(kept)) {}
+
+  const char* name() const override { return "CompactTreeRows"; }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("CompactTreeRows requires Metal.");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    const auto& buf = inputs[0];
+    const auto& s = this->stream();
+
+    // Donate buffer in-place when refcount == 1 (ZERO full-KV copy!).
+    CopyType ctype = buf.flags().row_contiguous ? CopyType::Vector : CopyType::General;
+    copy_gpu(buf, outputs[0], ctype, s);
+
+    const int B = outputs[0].shape(0);
+    const int H = outputs[0].shape(1);
+    const int cap = outputs[0].shape(2);
+    const int D = outputs[0].shape(3);
+    const int row_bytes = D * static_cast<int>(outputs[0].itemsize());
+    const int row_u16s = row_bytes / 2;
+    const int bh_count = B * H;
+    const uint32_t total = static_cast<uint32_t>(bh_count * row_u16s);
+    if (total == 0 || kept_.empty()) {
+      return;
+    }
+
+    CompactTreeParamsHost params{};
+    for (size_t i = 0; i < kept_.size(); ++i) {
+      params.kept[i] = kept_[i];
+    }
+    params.start = start_;
+    params.keep = static_cast<int>(kept_.size());
+    params.cap = cap;
+    params.row_u16s = row_u16s;
+    params.bh_count = bh_count;
+
+    auto& d = metal::device(s.device);
+    auto* lib = d.get_library("vmlx_compact_tree_rows_v1", [] {
+      return std::string(kCompactTreeRowsMetalSource);
+    });
+    auto* kernel = d.get_kernel("vmlx_compact_tree_rows_u16", lib);
+    auto& encoder = metal::get_command_encoder(s);
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_output_array(outputs[0], 0);
+    encoder.set_bytes(params, 1);
+    const uint32_t tg = std::min<uint32_t>(256u, total);
+    encoder.dispatch_threads(MTL::Size(total, 1, 1), MTL::Size(tg, 1, 1));
+  }
+
+ private:
+  int start_;
+  std::vector<int> kept_;
+};
+
 } // namespace
+
+extern "C" bool vmlx_compact_tree_rows(
+    mlx_array* out_buf,
+    mlx_array buf_c,
+    int start,
+    const int* kept_rows,
+    int keep,
+    mlx_stream requested) {
+  try {
+    using namespace mlx::core;
+    if (!kept_rows || keep <= 0 || keep > 32) return false;
+    auto buf = mlx_array_get_(buf_c);
+    const auto stream = mlx_stream_get_(requested);
+    if (stream.device.type != Device::gpu) return false;
+    if (buf.ndim() != 4) return false;
+    const int cap = buf.shape(2);
+    const int D = buf.shape(3);
+    const int row_bytes = D * static_cast<int>(buf.itemsize());
+    if (buf.shape(0) <= 0 || buf.shape(1) <= 0 || cap <= 0 || row_bytes <= 0 || (row_bytes % 2) != 0) {
+      return false;
+    }
+    if (start < 0 || start + keep > cap) return false;
+    std::vector<int> kept(static_cast<size_t>(keep));
+    for (int i = 0; i < keep; ++i) {
+      const int r = kept_rows[i];
+      // Strictly ascending guarantees kept[i] >= i, making in-place compaction race-free.
+      if (r < i || start + r >= cap || (i > 0 && r <= kept[static_cast<size_t>(i - 1)])) {
+        return false;
+      }
+      kept[static_cast<size_t>(i)] = r;
+    }
+    auto prim = std::make_shared<CompactTreeRowsPrimitive>(stream, start, std::move(kept));
+    auto outs = array::make_arrays({buf.shape()}, {buf.dtype()}, prim, {buf});
+    mlx_array_set_(*out_buf, outs[0]);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 
 extern "C" bool vmlx_q8_kv_append(
     mlx_array* out_kw,
@@ -304,6 +443,11 @@ extern "C" bool vmlx_q8_kv_append(
     mlx_array*, mlx_array*, mlx_array*, mlx_array*, mlx_array*, mlx_array*,
     mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array, mlx_array,
     int, int, mlx_stream) {
+  return false;
+}
+
+extern "C" bool vmlx_compact_tree_rows(
+    mlx_array*, mlx_array, int, const int*, int, mlx_stream) {
   return false;
 }
 

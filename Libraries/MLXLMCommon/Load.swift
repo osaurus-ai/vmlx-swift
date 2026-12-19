@@ -26,56 +26,22 @@ private func isPreservedMTPWeightKey(_ key: String) -> Bool {
         || lower.contains(".mtp_layers.")
 }
 
-private func loadSafetensorsHeaderNamesForBaseLoad(_ url: URL) throws -> [String] {
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-
-    guard let lengthData = try handle.read(upToCount: 8), lengthData.count == 8 else {
-        return []
-    }
-    var headerLength: UInt64 = 0
-    for (index, byte) in lengthData.enumerated() {
-        headerLength |= UInt64(byte) << UInt64(index * 8)
-    }
-    guard headerLength > 0, headerLength <= 64 * 1024 * 1024 else {
-        return []
-    }
-    guard let headerData = try handle.read(upToCount: Int(headerLength)),
-        headerData.count == Int(headerLength),
-        let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
-    else {
-        return []
-    }
-    return header.keys.filter { $0 != "__metadata__" }
+private struct SafetensorsShardHeaderScan: Sendable {
+    let missingBytes: Int64?
+    let headerNames: [String]
 }
 
-/// A bundle whose shard files are shorter than their headers declare.
-public struct TruncatedSafetensorsError: LocalizedError {
-    public let description: String
-    public var errorDescription: String? { description }
-}
-
-/// Bytes a safetensors file is short of what its own header declares, or nil
-/// when the file is complete (or its header cannot be parsed).
-///
-/// Weights are memory-mapped, so a shard truncated by an interrupted download
-/// does NOT fail to load: the tensors whose data falls past end-of-file map to
-/// pages that read as zeros on most boots and as leftover garbage on some, with
-/// the outcome fixed for the lifetime of the mapping. A model in that state
-/// produces subtly degraded output most of the time and complete token soup the
-/// rest, deterministically per launch — which reads exactly like a
-/// nondeterministic runtime/concurrency bug and is nearly impossible to
-/// attribute from the output alone. Concrete case: a DeepSeek-V4-Flash bundle
-/// with 8 of 102 shards short by ~301 MB total spent days looking like a race
-/// in the MoE routing path; ~20% of launches produced gibberish from the first
-/// sampled token, and the other 80% silently dropped a shared-expert
-/// contribution. Checking the length is cheap and turns that whole class into
-/// one obvious message at load.
-func safetensorsMissingByteCount(_ url: URL) -> Int64? {
-    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+/// Single-pass shard header scan: opens the shard once, parses the JSON header once,
+/// verifies declared tensor byte bounds against the symlink-resolved file size, and
+/// returns the tensor key names for load planning.
+private func scanSafetensorsShardHeader(_ url: URL) -> SafetensorsShardHeaderScan {
+    guard let handle = try? FileHandle(forReadingFrom: url) else {
+        return SafetensorsShardHeaderScan(missingBytes: nil, headerNames: [])
+    }
     defer { try? handle.close() }
-    guard let lengthData = try? handle.read(upToCount: 8), lengthData.count == 8
-    else { return nil }
+    guard let lengthData = try? handle.read(upToCount: 8), lengthData.count == 8 else {
+        return SafetensorsShardHeaderScan(missingBytes: nil, headerNames: [])
+    }
     var headerLength: UInt64 = 0
     for (index, byte) in lengthData.enumerated() {
         headerLength |= UInt64(byte) << UInt64(index * 8)
@@ -84,31 +50,44 @@ func safetensorsMissingByteCount(_ url: URL) -> Int64? {
         let headerData = try? handle.read(upToCount: Int(headerLength)),
         headerData.count == Int(headerLength),
         let header = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any]
-    else { return nil }
+    else {
+        return SafetensorsShardHeaderScan(missingBytes: nil, headerNames: [])
+    }
 
+    var names: [String] = []
+    names.reserveCapacity(header.count)
     var maxEnd: UInt64 = 0
     for (name, value) in header where name != "__metadata__" {
-        guard let entry = value as? [String: Any],
+        names.append(name)
+        if let entry = value as? [String: Any],
             let offsets = entry["data_offsets"] as? [Any],
             offsets.count == 2,
             let end = (offsets[1] as? NSNumber)?.uint64Value
-        else { continue }
-        maxEnd = max(maxEnd, end)
+        {
+            maxEnd = max(maxEnd, end)
+        }
     }
-    guard maxEnd > 0 else { return nil }
 
-    let declared = Int64(8 + headerLength + maxEnd)
-    // Resolve symlinks before stat-ing. `attributesOfItem(atPath:)` does NOT follow links, so a
-    // symlinked shard reports the length of the TARGET PATH STRING (a few dozen bytes) rather than
-    // the file's real size. The bundle then looks catastrophically truncated and the caller is told
-    // to re-download it — advice that is both wrong and expensive, since symlinking shards is a
-    // normal way to share one set of weights between config variants.
-    guard let size = (try? FileManager.default.attributesOfItem(
-        atPath: url.resolvingSymlinksInPath().path))?[.size]
-        as? NSNumber
-    else { return nil }
-    let actual = size.int64Value
-    return actual < declared ? declared - actual : nil
+    var missing: Int64? = nil
+    if maxEnd > 0,
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: url.resolvingSymlinksInPath().path))?[.size] as? NSNumber
+    {
+        let declared = Int64(8 + headerLength + maxEnd)
+        let actual = size.int64Value
+        if actual < declared { missing = declared - actual }
+    }
+    return SafetensorsShardHeaderScan(missingBytes: missing, headerNames: names)
+}
+
+/// A bundle whose shard files are shorter than their headers declare.
+public struct TruncatedSafetensorsError: LocalizedError {
+    public let description: String
+    public var errorDescription: String? { description }
+}
+
+func safetensorsMissingByteCount(_ url: URL) -> Int64? {
+    scanSafetensorsShardHeader(url).missingBytes
 }
 
 private func modelIndexContainsPreservedMTPWeight(at modelDirectory: URL) -> Bool? {
@@ -553,9 +532,41 @@ public func loadWeights(
         // so without this the only symptom is degraded or garbage output that
         // looks like a runtime bug. `VMLX_ALLOW_TRUNCATED_SHARDS=1` downgrades
         // this to a warning for deliberate partial-bundle experiments.
+        // Single-pass parallel shard header scan: opens & parses each shard header ONCE
+        // across up to 8 workers, producing both truncation checks and tensor-key lists.
+        final class ShardScanBox: @unchecked Sendable {
+            let lock = NSLock()
+            var scans: [SafetensorsShardHeaderScan]
+            init(count: Int) {
+                self.scans = Array(
+                    repeating: SafetensorsShardHeaderScan(missingBytes: nil, headerNames: []),
+                    count: count)
+            }
+            func set(_ scan: SafetensorsShardHeaderScan, at idx: Int) {
+                lock.lock()
+                scans[idx] = scan
+                lock.unlock()
+            }
+        }
+        let scanBox = ShardScanBox(count: allShardURLs.count)
+        let shardURLsSnapshot = allShardURLs
+        if shardURLsSnapshot.count >= 2 {
+            let workers = Swift.min(8, shardURLsSnapshot.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                var idx = worker
+                while idx < shardURLsSnapshot.count {
+                    scanBox.set(scanSafetensorsShardHeader(shardURLsSnapshot[idx]), at: idx)
+                    idx += workers
+                }
+            }
+        } else if shardURLsSnapshot.count == 1 {
+            scanBox.set(scanSafetensorsShardHeader(shardURLsSnapshot[0]), at: 0)
+        }
+        let shardScans = scanBox.scans
+
         var truncatedShards: [(String, Int64)] = []
-        for url in allShardURLs {
-            if let missing = safetensorsMissingByteCount(url) {
+        for (idx, url) in allShardURLs.enumerated() {
+            if let missing = shardScans[idx].missingBytes {
                 truncatedShards.append((url.lastPathComponent, missing))
             }
         }
@@ -623,9 +634,9 @@ public func loadWeights(
         }
         var plannedShards: [ShardLoadPlan] = []
         plannedShards.reserveCapacity(allShardURLs.count)
-        for url in allShardURLs {
+        for (idx, url) in allShardURLs.enumerated() {
             let isPrestackedShard = url.lastPathComponent == "jangpress-prestacked.safetensors"
-            let headerNames = (try? loadSafetensorsHeaderNamesForBaseLoad(url)) ?? []
+            let headerNames = shardScans[idx].headerNames
             var excludedKeys = Set<String>()
             if !headerNames.isEmpty {
                 for key in headerNames {

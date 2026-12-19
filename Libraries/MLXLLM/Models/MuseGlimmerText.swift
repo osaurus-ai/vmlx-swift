@@ -190,6 +190,27 @@ enum MuseGlimmerMath {
     static func scalelessRMSNorm(_ x: MLXArray, eps: Float) -> MLXArray {
         MLXFast.rmsNorm(x, weight: unitGain(dim: x.dim(-1), dtype: x.dtype), eps: eps)
     }
+
+    /// Cached constant gain vector `[dim]` filled with `value` — folds `qk_scale_factor`
+    /// directly into `MLXFast.rmsNorm` instead of launching a separate full-tensor multiply
+    /// on every layer (saves 52 dispatches per step).
+    static func scaledGain(dim: Int, value: Float, dtype: DType) -> MLXArray {
+        let key = "\(dim)-\(value.bitPattern)-\(dtype)"
+        onesLock.lock()
+        defer { onesLock.unlock() }
+        if let cached = onesCache[key] { return cached }
+        let vec = MLXArray.full([dim], values: MLXArray(value)).asType(dtype)
+        onesCache[key] = vec
+        return vec
+    }
+
+    static func scaledRMSNorm(_ x: MLXArray, scale: Float, eps: Float) -> MLXArray {
+        MLXFast.rmsNorm(x, weight: scaledGain(dim: x.dim(-1), value: scale, dtype: x.dtype), eps: eps)
+    }
+}
+
+private let _museCompiledSwiGLU: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(shapeless: true) {
+    gate, up in silu(gate) * up
 }
 
 // MARK: - Attention
@@ -201,6 +222,8 @@ private class MuseGlimmerAttention: Module {
     let scale: Float
     let qkScaleFactor: Float
     let rmsNormEps: Float
+    let slidingWindow: Int
+    let ropeThetaValue: Float?
 
     @ModuleInfo(key: "q_proj") var queryProj: Linear
     @ModuleInfo(key: "k_proj") var keyProj: Linear
@@ -221,6 +244,8 @@ private class MuseGlimmerAttention: Module {
         self.scale = pow(Float(config.headDim), -0.5)
         self.qkScaleFactor = config.qkScaleFactor
         self.rmsNormEps = config.rmsNormEps
+        self.slidingWindow = config.slidingWindow
+        self.ropeThetaValue = config.ropeTheta(layerIdx)
 
         self._queryProj.wrappedValue = Linear(dim, nHeads * headDim, bias: false)
         self._keyProj.wrappedValue = Linear(dim, nKVHeads * headDim, bias: false)
@@ -228,7 +253,7 @@ private class MuseGlimmerAttention: Module {
         self._outputProj.wrappedValue = Linear(nHeads * headDim, dim, bias: false)
         self._gateProj.wrappedValue = Linear(dim, nHeads * headDim, bias: false)
 
-        if let theta = config.ropeTheta(layerIdx) {
+        if let theta = self.ropeThetaValue {
             self.rope = initializeRope(
                 dims: config.headDim, base: theta, traditional: false,
                 scalingConfig: nil, maxPositionEmbeddings: config.maxPositionEmbeddings)
@@ -239,19 +264,45 @@ private class MuseGlimmerAttention: Module {
         super.init()
     }
 
+    private func projectQKVGate(_ x: MLXArray) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray) {
+        let rawQ: MLXArray
+        let rawGate: MLXArray
+        if let (fq, fg) = LaneQMM.fusedDual(x, first: queryProj, second: gateProj) {
+            rawQ = fq
+            rawGate = fg
+        } else {
+            rawQ = queryProj(x)
+            rawGate = gateProj(x)
+        }
+        let rawK: MLXArray
+        let rawV: MLXArray
+        if let (fk, fv) = LaneQMM.fusedDual(x, first: keyProj, second: valueProj) {
+            rawK = fk
+            rawV = fv
+        } else {
+            rawK = keyProj(x)
+            rawV = valueProj(x)
+        }
+        return (rawQ, rawK, rawV, rawGate)
+    }
+
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache? = nil
     ) -> MLXArray {
+        if let scope = DFlash2TreeScope.current, let cache, x.dim(0) == 1 {
+            return treeAttention(x, cache: cache, scope: scope)
+        }
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = queryProj(x).reshaped(B, L, nHeads, headDim).transposed(0, 2, 1, 3)
-        var keys = keyProj(x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
-        let values = valueProj(x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        let (rawQ, rawK, rawV, rawGate) = projectQKVGate(x)
+        var queries = rawQ.reshaped(B, L, nHeads, headDim).transposed(0, 2, 1, 3)
+        var keys = rawK.reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        let values = rawV.reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
 
-        // Scaleless QK-norm, then the asymmetric factor on Q only.
-        queries = MuseGlimmerMath.scalelessRMSNorm(queries, eps: rmsNormEps) * qkScaleFactor
+        // Scaleless QK-norm with `qkScaleFactor` folded directly into Q's RMSNorm weight.
+        queries = MuseGlimmerMath.scaledRMSNorm(queries, scale: qkScaleFactor, eps: rmsNormEps)
         keys = MuseGlimmerMath.scalelessRMSNorm(keys, eps: rmsNormEps)
 
         // NoPE layers skip rotary entirely.
@@ -260,24 +311,132 @@ private class MuseGlimmerAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, cache: cache)
         }
 
-        let attn = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values,
-            cache: cache, scale: scale, mask: mask
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, nHeads * headDim)
+        let attnOut: MLXArray
+        if NativeMTPVerifierStatePolicy.requestVerifierMode
+            == NativeMTPVerifierStatePolicy.Mode.inputCaptureStaged.rawValue,
+            let rot = cache as? RotatingKVCache
+        {
+            attnOut = rot.stagedVerifyAttention(
+                queries: queries, keys: keys, values: values,
+                scale: scale, slidingWindow: slidingWindow)
+        } else {
+            attnOut = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values,
+                cache: cache, scale: scale, mask: mask)
+        }
+
+        let attn = attnOut
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, nHeads * headDim)
 
         // Gate reads the layer input, not the attention output.
-        return outputProj(attn * sigmoid(gateProj(x)))
+        return outputProj(attn * sigmoid(rawGate))
+    }
+
+    private func treeAttention(_ x: MLXArray, cache: KVCache, scope: DFlash2TreeScope) -> MLXArray {
+        let L = x.dim(1)
+        let prefix = cache.offset
+        let (rawQ, rawK, rawV, rawGate) = projectQKVGate(x)
+        var q = MuseGlimmerMath.scaledRMSNorm(
+            rawQ.reshaped(1, L, nHeads, headDim).transposed(0, 2, 1, 3),
+            scale: qkScaleFactor, eps: rmsNormEps)
+        var k = MuseGlimmerMath.scalelessRMSNorm(
+            rawK.reshaped(1, L, nKVHeads, headDim).transposed(0, 2, 1, 3),
+            eps: rmsNormEps)
+        let v = rawV.reshaped(1, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
+
+        if let theta = ropeThetaValue {
+            let positions = scope.ropePositions(prefix: prefix)
+            func rotate(_ t: MLXArray) -> MLXArray {
+                let rows = t.transposed(2, 1, 0, 3)
+                let rotated = MLXFast.RoPE(
+                    rows, dimensions: headDim, traditional: false,
+                    base: theta, scale: 1.0, offset: positions)
+                return rotated.transposed(2, 1, 0, 3)
+            }
+            q = rotate(q)
+            k = rotate(k)
+        }
+
+        let o: MLXArray
+        if let rot = cache as? RotatingKVCache {
+            o = rot.stagedTreeVerifyAttention(
+                queries: q, keys: k, values: v,
+                scale: scale, scope: scope, slidingWindow: slidingWindow)
+        } else if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
+            let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
+                keys: k, values: v)
+            let wbits = L <= 16 ? scope.multiRowWindowBits : nil
+            let totalN = prefix + L
+            let elemBytes = q.dtype == .float32 ? 4 : 2
+            let dequantBytes = 2 * nKVHeads * totalN * headDim * elemBytes
+            let preferNativeMMA =
+                L >= 4 && totalN >= 2048
+                && dequantBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes
+            let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
+                preferNativeMMA
+                ? .array(scope.attentionMask(prefix: prefix, dtype: q.dtype))
+                : .none
+            if QuantizedFlashDecodeAttention.isEligible(
+                queries: q,
+                quantizedKeys: quantizedKeys,
+                quantizedValues: quantizedValues,
+                mask: attnMask,
+                groupSize: quantizedKVCache.groupSize,
+                bits: quantizedKVCache.bits,
+                mode: quantizedKVCache.mode,
+                windowBits: wbits)
+            {
+                o = QuantizedFlashDecodeAttention.attend(
+                    queries: q,
+                    quantizedKeys: quantizedKeys,
+                    quantizedValues: quantizedValues,
+                    scale: scale,
+                    mask: attnMask,
+                    groupSize: quantizedKVCache.groupSize,
+                    bits: quantizedKVCache.bits,
+                    windowBits: wbits)
+            } else {
+                o = quantizedScaledDotProductAttention(
+                    queries: q,
+                    quantizedKeys: quantizedKeys,
+                    quantizedValues: quantizedValues,
+                    scale: scale,
+                    mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)),
+                    groupSize: quantizedKVCache.groupSize,
+                    bits: quantizedKVCache.bits,
+                    mode: quantizedKVCache.mode,
+                    windowBits: wbits)
+            }
+        } else if type(of: cache) == KVCacheSimple.self, L >= 2, L <= 16,
+            MultiRowDecodeAttention.active
+        {
+            let (cachedKeys, cachedValues) = cache.update(keys: k, values: v)
+            if MultiRowDecodeAttention.eligible(queries: q, keys: cachedKeys, values: cachedValues) {
+                o = MultiRowDecodeAttention.attend(
+                    queries: q, keys: cachedKeys, values: cachedValues, scale: scale,
+                    windowBits: scope.multiRowWindowBits)
+            } else {
+                o = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: cachedKeys, values: cachedValues, scale: scale,
+                    mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
+            }
+        } else {
+            o = attentionWithCacheUpdate(
+                queries: q, keys: k, values: v, cache: cache, scale: scale,
+                mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
+        }
+        let attn = o.transposed(0, 2, 1, 3).reshaped(1, L, nHeads * headDim)
+        return outputProj(attn * sigmoid(rawGate))
     }
 }
 
 // MARK: - MLP
 
 private class MuseGlimmerMLP: Module, UnaryLayer {
-    @ModuleInfo(key: "gate_proj") var gateProj: Linear
-    @ModuleInfo(key: "up_proj") var upProj: Linear
-    @ModuleInfo(key: "down_proj") var downProj: Linear
+    @ModuleInfo(key: "gate_proj") var gateProj: UnaryLayer
+    @ModuleInfo(key: "up_proj") var upProj: UnaryLayer
+    @ModuleInfo(key: "down_proj") var downProj: UnaryLayer
 
     init(dimensions: Int, hiddenDimensions: Int) {
         self._gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
@@ -287,7 +446,25 @@ private class MuseGlimmerMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        if let gateDense = gateProj as? JANGHDenseLinear,
+            let upDense = upProj as? JANGHDenseLinear
+        {
+            if let downDense = downProj as? JANGHDenseLinear {
+                return JANGHDenseLinear.fusedMLP(
+                    gate: gateDense, up: upDense, down: downDense,
+                    input: x, swiglu: _museCompiledSwiGLU)
+            }
+            let activated = JANGHDenseLinear.fusedGateUpSiLU(
+                gate: gateDense, up: upDense, input: x, swiglu: _museCompiledSwiGLU)
+            return downProj(activated)
+        }
+        if let gateLin = gateProj as? Linear,
+            let upLin = upProj as? Linear,
+            let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateLin, up: upLin)
+        {
+            return downProj(fused)
+        }
+        return downProj(_museCompiledSwiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -374,6 +551,17 @@ public class MuseGlimmerModelInner: Module {
     public func callAsFunction(
         _ inputs: MLXArray?, inputEmbedding: MLXArray? = nil, cache: [KVCache?]? = nil
     ) -> MLXArray {
+        callAsFunctionCapturing(
+            inputs, inputEmbedding: inputEmbedding, cache: cache, captureLayerIDs: []
+        ).0
+    }
+
+    public func callAsFunctionCapturing(
+        _ inputs: MLXArray?,
+        inputEmbedding: MLXArray? = nil,
+        cache: [KVCache?]? = nil,
+        captureLayerIDs: Set<Int>
+    ) -> (MLXArray, [Int: MLXArray]) {
         var h: MLXArray
         if let inputEmbedding {
             // Callers pass already-normed embeddings (see `embed`); vision
@@ -390,17 +578,28 @@ public class MuseGlimmerModelInner: Module {
         let slidingMask = createAttentionMask(
             h: h, cache: cache?[firstSliding] ?? nil, windowSize: config.slidingWindow)
 
+        var captured: [Int: MLXArray] = [:]
+        if !captureLayerIDs.isEmpty {
+            captured.reserveCapacity(captureLayerIDs.count)
+        }
+
         for (i, layer) in layers.enumerated() {
             let mask = config.isSliding(i) ? slidingMask : fullMask
             h = layer(h, mask: mask, cache: cache?[i] ?? nil)
+            if captureLayerIDs.contains(i) {
+                captured[i] = h
+            }
         }
-        return norm(h)
+        return (norm(h), captured)
     }
 }
 
 public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo public var model: MuseGlimmerModelInner
     @ModuleInfo(key: "lm_head") public var lmHead: Linear
+
+    /// Dense JANGH2 tensor names served out of `JANGHMappedBanks` (dropped in `sanitize`).
+    public var customDenseTensorNames: Set<String> = []
 
     public let config: MuseGlimmerTextConfiguration
     public var vocabularySize: Int { config.vocabularySize }
@@ -414,7 +613,10 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-        let out = model(inputs, cache: cache)
+        var out = model(inputs, cache: cache)
+        if PrefillLastRowLogitsScope.isActive, out.ndim == 3, out.dim(1) > 1 {
+            out = out[0..., (-1)..., 0...]
+        }
         return MuseGlimmerTextModel.applyLogitTail(lmHead(out), config: config)
     }
 
@@ -436,8 +638,11 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
         // just the former.
         var out: [String: MLXArray] = [:]
         for (key, value) in weights {
+            if customDenseTensorNames.contains(key) { continue }
             if key.hasPrefix("language_model.") {
-                out[String(key.dropFirst("language_model.".count))] = value
+                let stripped = String(key.dropFirst("language_model.".count))
+                if customDenseTensorNames.contains(stripped) { continue }
+                out[stripped] = value
             } else if !key.hasPrefix("model.vision_") {
                 out[key] = value
             }
@@ -509,4 +714,128 @@ extension MuseGlimmerTextModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
     }
+}
+
+extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel,
+    TokenEmbedderModel, DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel,
+    DFlash2WidthLadderPolicy, PrefixCacheInvariantModel, ToolCallTurnBoundaryModel
+{
+    public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public var recommendedPrefillStepSize: Int? {
+        LaneQMM.available() ? 1024 : 512
+    }
+
+    public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? { nil }
+
+    public func dflash2PrefillChunk(
+        session: AnyObject?,
+        tokens: [Int],
+        range: Range<Int>,
+        nextRange: Range<Int>?,
+        cache: [KVCache],
+        captureLayerIDs: Set<Int>,
+        needsLastLogits: Bool
+    ) -> (lastLogits: MLXArray?, capturedHiddenStates: [Int: MLXArray]) {
+        let chunk = MLXArray(tokens[range].map { Int32($0) }).reshaped(1, range.count)
+        let (h, captured) = model.callAsFunctionCapturing(
+            chunk, cache: cache, captureLayerIDs: captureLayerIDs)
+        guard needsLastLogits else {
+            return (nil, captured)
+        }
+        let finalRow = h.dim(1) > 1 ? h[0..., (-1)..., 0...] : h
+        return (projectToLogits(finalRow), captured)
+    }
+
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]?,
+        captureLayerIDs: Set<Int>
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        let (out, captured) = model.callAsFunctionCapturing(
+            inputs, cache: cache, captureLayerIDs: captureLayerIDs)
+        let projected: MLXArray
+        if PrefillLastRowLogitsScope.isActive, out.ndim == 3, out.dim(1) > 1 {
+            projected = projectToLogits(out[0..., (-1)..., 0...])
+        } else {
+            projected = projectToLogits(out)
+        }
+        return (projected, captured)
+    }
+
+    public func embed(_ tokenIds: MLXArray) -> MLXArray {
+        model.embed(tokenIds)
+    }
+
+    public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
+        MuseGlimmerTextModel.applyLogitTail(lmHead(hidden), config: config)
+    }
+
+    public func projectToDraftLogits(_ hidden: MLXArray) -> MLXArray {
+        let raw = DFlash2ProposalHeadCache.project(hidden: hidden, target: self) ?? lmHead(hidden)
+        return MuseGlimmerTextModel.applyLogitTail(raw, config: config)
+    }
+
+    public func commitVerifiedBlock(cache: [KVCache], acceptedInputs: Int) -> Bool {
+        commitStagedVerifiedBlock(cache: cache, acceptedInputs: acceptedInputs, blockLength: acceptedInputs)
+    }
+
+    public func commitStagedVerifiedBlock(
+        cache: [KVCache], acceptedInputs: Int, blockLength: Int
+    ) -> Bool {
+        for layer in cache {
+            if let rot = layer as? RotatingKVCache, rot.hasPendingStagedVerify {
+                guard rot.commitStagedVerify(acceptedInputs: acceptedInputs) else { return false }
+            }
+        }
+        return true
+    }
+
+    public var dflash2WidthLadder: [Int] {
+        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" { return [5, 8] }
+        return LaneQMM.available() ? [4, 8, 12, 16] : [4, 8, 12]
+    }
+    public var dflash2BoundsCostsByWiderRungs: Bool { true }
+    public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
+
+    public func dflash2TreeForward(
+        _ inputs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>, scope: DFlash2TreeScope
+    ) -> (MLXArray, [Int: MLXArray]) {
+        DFlash2TreeScope.with(scope) {
+            let (h, captured) = model.callAsFunctionCapturing(
+                inputs, cache: cache, captureLayerIDs: captureLayerIDs)
+            return (projectToLogits(h), captured)
+        }
+    }
+
+    public func dflash2CommitTree(cache: [KVCache], scope: DFlash2TreeScope, keptRows: [Int]) -> Bool {
+        let window = scope.plan.rows
+        for layer in cache {
+            if let rot = layer as? RotatingKVCache {
+                guard rot.commitStagedVerify(keptRows: keptRows) else { return false }
+            } else if let kv = layer as? KVCacheSimple {
+                guard kv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else if let qkv = layer as? QuantizedKVCache {
+                guard qkv.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else if let tq = layer as? TurboQuantKVCache {
+                guard tq.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func dflash2SupportsTree(cache: [KVCache]) -> Bool {
+        !cache.isEmpty && cache.allSatisfy {
+            type(of: $0) == KVCacheSimple.self
+                || $0 is QuantizedKVCache
+                || $0 is TurboQuantKVCache
+                || $0 is RotatingKVCache
+        }
+    }
+
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { true }
+    public var maximumKVSizeIsCacheStateInvariant: Bool { true }
 }

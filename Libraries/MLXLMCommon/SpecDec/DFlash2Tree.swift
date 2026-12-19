@@ -119,12 +119,33 @@ public final class DFlash2TreeScope: @unchecked Sendable {
     public init(plan: DFlash2TreePlan) { self.plan = plan }
 
     private var windowBitsCache: MLXArray?
+    private var depthsArrayCache: MLXArray?
+    private var ropePositionsCache: (prefix: Int, positions: MLXArray)?
     /// The tree's window visibility as MultiRowDecodeAttention window bits (built once per plan).
     public var multiRowWindowBits: MLXArray {
         if let windowBitsCache { return windowBitsCache }
         let bits = MultiRowDecodeAttention.windowBits(plan.windowVisibility)
         windowBitsCache = bits
         return bits
+    }
+
+    /// The tree's per-row depths as `Int32` `[W]` (built once per plan).
+    public var depthsArray: MLXArray {
+        if let depthsArrayCache { return depthsArrayCache }
+        let arr = MLXArray(plan.depths.map(Int32.init))
+        depthsArrayCache = arr
+        return arr
+    }
+
+    /// Cached per-row RoPE positions `Int32(prefix + positionDelta + depth)` shared across layers.
+    public func ropePositions(prefix: Int) -> MLXArray {
+        if let ropePositionsCache, ropePositionsCache.prefix == prefix {
+            return ropePositionsCache.positions
+        }
+        let base = prefix + positionDelta
+        let positions = MLXArray(plan.depths.map { Int32(base + $0) })
+        ropePositionsCache = (prefix, positions)
+        return positions
     }
 
     public func attentionMask(prefix: Int, dtype: DType) -> MLXArray {
