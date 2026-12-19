@@ -241,4 +241,130 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         XCTAssertEqual(textPartition.modelType, "muse_glimmer_text")
         XCTAssertEqual(textPartition.customModules.count, 3)
     }
+
+    func testWaveATreeFlashDecodeInPlaceCompactAndZeroCopyRingParity() throws {
+        MLXRandom.seed(1337)
+        // Branching 6-node tree: 0 -> 1 -> 3 -> 5, 0 -> 2 -> 4
+        let parents = [-1, 0, 0, 1, 2, 3]
+        let plan = DFlash2TreePlan(tokens: [10, 11, 12, 13, 14, 15], parents: parents)
+        let scope = DFlash2TreeScope(plan: plan)
+
+        // 1. QuantizedFlashDecodeAttention tree windowBits parity (INT8 g64, N = 70, L = 6, D = 128)
+        let prefix = 64
+        let L = 6
+        let hQ = 4
+        let hKV = 2
+        let D = 128
+        let scale = 1.0 / sqrt(Float(D))
+        let pastK = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
+        let pastV = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
+        let treeK = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+        let treeV = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+        let q = MLXRandom.normal([1, hQ, L, D]).asType(.bfloat16)
+
+        let qCache = QuantizedKVCache(groupSize: 64, bits: 8)
+        _ = qCache.updateQuantized(keys: pastK, values: pastV)
+        let (qk, qv) = qCache.updateQuantized(keys: treeK, values: treeV)
+        eval(qk.0, qk.1, qk.2!, qv.0, qv.1, qv.2!)
+
+        let fastQTree = DFlash2TreeScope.with(scope) {
+            quantizedScaledDotProductAttention(
+                queries: q, quantizedKeys: qk, quantizedValues: qv,
+                scale: scale, mask: .array(scope.attentionMask(prefix: prefix, dtype: .bfloat16)),
+                groupSize: 64, bits: 8, mode: .affine)
+        }
+        let dk = dequantized(qk.0, scales: qk.1, biases: qk.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let dv = dequantized(qv.0, scales: qv.1, biases: qv.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+        let refQTree = MLXFast.scaledDotProductAttention(
+            queries: q, keys: dk, values: dv, scale: scale,
+            mask: .array(scope.attentionMask(prefix: prefix, dtype: .bfloat16)))
+        eval(fastQTree, refQTree)
+        let qMaxDiff = abs(fastQTree.asType(.float32) - refQTree.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(qMaxDiff, 2.5e-2, "QuantizedFlashDecodeAttention tree windowBits parity diff=\(qMaxDiff)")
+
+        // 2. Zero-copy in-place compactTreeWindow parity on KVCacheSimple AND QuantizedKVCache
+        let keptRows = [0, 2, 4]  // non-contiguous branch!
+        let simple = KVCacheSimple()
+        _ = simple.update(keys: pastK, values: pastV)
+        let (fullSK, fullSV) = simple.update(keys: treeK, values: treeV)
+        eval(fullSK, fullSV)
+        let refIdx = MLXArray(keptRows.map { Int32(prefix + $0) })
+        let expectedSK = concatenated([pastK, take(fullSK, refIdx, axis: 2)], axis: 2)
+        let expectedSV = concatenated([pastV, take(fullSV, refIdx, axis: 2)], axis: 2)
+        XCTAssertTrue(simple.compactTreeWindow(window: L, keptRows: keptRows))
+        XCTAssertEqual(simple.offset, prefix + keptRows.count)
+        let (gotSK, gotSV) = simple.readKV()!
+        eval(gotSK, gotSV, expectedSK, expectedSV)
+        XCTAssertEqual(abs(gotSK.asType(.float32) - expectedSK.asType(.float32)).max().item(Float.self), 0.0)
+        XCTAssertEqual(abs(gotSV.asType(.float32) - expectedSV.asType(.float32)).max().item(Float.self), 0.0)
+
+        let expectedQK0 = take(qk.0, refIdx, axis: 2)
+        let expectedQV0 = take(qv.0, refIdx, axis: 2)
+        eval(expectedQK0, expectedQV0)
+        XCTAssertTrue(qCache.compactTreeWindow(window: L, keptRows: keptRows))
+        XCTAssertEqual(qCache.offset, prefix + keptRows.count)
+        let qState = qCache.state
+        let gotTailK0 = qState[0][.ellipsis, prefix ..< (prefix + keptRows.count), 0...]
+        let gotTailV0 = qState[3][.ellipsis, prefix ..< (prefix + keptRows.count), 0...]
+        eval(gotTailK0, gotTailV0)
+        XCTAssertEqual(abs(gotTailK0.asType(.int32) - expectedQK0.asType(.int32)).max().item(Int32.self), 0)
+        XCTAssertEqual(abs(gotTailV0.asType(.int32) - expectedQV0.asType(.int32)).max().item(Int32.self), 0)
+
+        // 3. Zero-copy RotatingKVCache.stagedTreeVerifyAttention parity past wrap (slidingWindow = 16)
+        let rot = RotatingKVCache(maxSize: 16, keep: 0)
+        for _ in 0 ..< 22 {
+            let k1 = MLXRandom.normal([1, hKV, 1, D]).asType(.bfloat16)
+            let v1 = MLXRandom.normal([1, hKV, 1, D]).asType(.bfloat16)
+            _ = rot.update(keys: k1, values: v1)
+        }
+        eval(rot.state)
+        let fastRot = rot.stagedTreeVerifyAttention(
+            queries: q, keys: treeK, values: treeV, scale: scale, scope: scope, slidingWindow: 16)
+        let (pastRK, pastRV) = rot.temporallyOrderedKV()!
+        let ctxLen = pastRK.dim(2)
+        var refMask = scope.attentionMask(prefix: ctxLen, dtype: .bfloat16)
+        let depths = MLXArray(plan.depths.map(Int32.init)).reshaped(1, 1, L, 1)
+        let colIdx = MLXArray(0 ..< (ctxLen + L)).reshaped(1, 1, 1, ctxLen + L)
+        let tooOld = (colIdx .< Int32(ctxLen)) .&& ((Int32(ctxLen) + depths - colIdx) .>= Int32(16))
+        refMask = MLX.where(tooOld, MLXArray(-Float.infinity).asType(.bfloat16), refMask)
+        let refRot = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: concatenated([pastRK, treeK], axis: 2),
+            values: concatenated([pastRV, treeV], axis: 2),
+            scale: scale,
+            mask: .array(refMask))
+        eval(fastRot, refRot)
+        let rotDiff = abs(fastRot.asType(.float32) - refRot.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(rotDiff, 2.5e-2, "Zero-copy ringBlockAttention tree verify parity diff=\(rotDiff)")
+
+        // 4. MuseGlimmerTextModel DFlash2FastPrefillModel skips intermediate lmHead
+        let tinyJSON = """
+        {
+          "hidden_size": 64, "num_hidden_layers": 4, "intermediate_size": 128,
+          "num_attention_heads": 4, "head_dim": 16, "rms_norm_eps": 1e-6,
+          "vocab_size": 64, "num_key_value_heads": 2, "sliding_window": 16,
+          "rope_theta": 10000.0, "qk_scale_factor": 3.87,
+          "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+        }
+        """
+        let tinyCfg = try JSONDecoder().decode(MuseGlimmerTextConfiguration.self, from: Data(tinyJSON.utf8))
+        let tinyModel = MuseGlimmerTextModel(tinyCfg)
+        let fastCache = tinyModel.newCache(parameters: nil)
+        let toks = [1, 2, 3, 4, 5, 6]
+        let chunk1 = tinyModel.dflash2PrefillChunk(
+            session: nil, tokens: toks, range: 0 ..< 4, nextRange: 4 ..< 6,
+            cache: fastCache, captureLayerIDs: [1], needsLastLogits: false)
+        XCTAssertNil(chunk1.lastLogits)
+        XCTAssertEqual(chunk1.capturedHiddenStates[1]?.shape, [1, 4, 64])
+        let chunk2 = tinyModel.dflash2PrefillChunk(
+            session: nil, tokens: toks, range: 4 ..< 6, nextRange: nil,
+            cache: fastCache, captureLayerIDs: [1], needsLastLogits: true)
+        XCTAssertEqual(chunk2.lastLogits?.shape, [1, 1, 64])
+        let refCache = tinyModel.newCache(parameters: nil)
+        let refFull = tinyModel(MLXArray(toks.map(Int32.init)).reshaped(1, 6), cache: refCache)
+        let refLast = refFull[0..., (-1)..., 0...]
+        eval(chunk2.lastLogits!, refLast)
+        let prefillDiff = abs(chunk2.lastLogits!.asType(.float32) - refLast.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(prefillDiff, 5e-2, "MuseGlimmer fast prefill last-row parity diff=\(prefillDiff)")
+    }
 }

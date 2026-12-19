@@ -361,14 +361,38 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
     }
 }
 
-extension MuseGlimmer: HiddenStateCaptureModel, TokenEmbedderModel, DFlash2MediaPrefillModel,
-    DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel, DFlash2WidthLadderPolicy,
-    PrefixCacheInvariantModel, MediaItemPrefixCacheModel, ToolCallTurnBoundaryModel
+extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEmbedderModel,
+    DFlash2MediaPrefillModel, DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel,
+    DFlash2WidthLadderPolicy, PrefixCacheInvariantModel, MediaItemPrefixCacheModel,
+    ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
     public var dflash2SupportsRestoredMediaSuffix: Bool { true }
     public var dflash2PositionDelta: Int { 0 }
     public func dflash2ResetPositionState() {}
+
+    public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? {
+        languageModel.dflash2MakePrefillSession(tokens: tokens, cache: cache)
+    }
+
+    public func dflash2PrefillChunk(
+        session: AnyObject?,
+        tokens: [Int],
+        range: Range<Int>,
+        nextRange: Range<Int>?,
+        cache: [KVCache],
+        captureLayerIDs: Set<Int>,
+        needsLastLogits: Bool
+    ) -> (lastLogits: MLXArray?, capturedHiddenStates: [Int: MLXArray]) {
+        languageModel.dflash2PrefillChunk(
+            session: session,
+            tokens: tokens,
+            range: range,
+            nextRange: nextRange,
+            cache: cache,
+            captureLayerIDs: captureLayerIDs,
+            needsLastLogits: needsLastLogits)
+    }
 
     public func callAsFunction(
         _ inputs: MLXArray,
@@ -439,9 +463,11 @@ extension MuseGlimmer: HiddenStateCaptureModel, TokenEmbedderModel, DFlash2Media
         let suffixTokens = inputIds[0..., start...].reshaped(-1).asArray(Int.self)
 
         let embeddings: MLXArray
+        let embeddingsBaseOffset: Int
         if start > 0, !input.cacheHitSuffixContainsMediaPlaceholder(suffixTokens) {
-            // Restored prefix already contains every media item; suffix is pure text.
-            embeddings = languageModel.model.embed(inputIds)
+            // Restored prefix already contains every media item; embed ONLY the text suffix.
+            embeddings = languageModel.model.embed(inputIds[0..., start...])
+            embeddingsBaseOffset = start
         } else {
             var allPixels: MLXArray?
             var allFrames: [THW] = []
@@ -458,6 +484,7 @@ extension MuseGlimmer: HiddenStateCaptureModel, TokenEmbedderModel, DFlash2Media
                 inputIds: inputIds,
                 pixelValues: allPixels,
                 frames: allFrames.isEmpty ? nil : allFrames)
+            embeddingsBaseOffset = 0
         }
 
         let step = Swift.max(
@@ -479,7 +506,9 @@ extension MuseGlimmer: HiddenStateCaptureModel, TokenEmbedderModel, DFlash2Media
             } else if total - end == 1 {
                 end = total
             }
-            let chunk = embeddings[0..., offset ..< end, 0...]
+            let localStart = offset - embeddingsBaseOffset
+            let localEnd = end - embeddingsBaseOffset
+            let chunk = embeddings[0..., localStart ..< localEnd, 0...]
             let (h, captured) = languageModel.model.callAsFunctionCapturing(
                 nil, inputEmbedding: chunk, cache: cache, captureLayerIDs: captureLayerIDs)
             eval(cache)
@@ -492,7 +521,7 @@ extension MuseGlimmer: HiddenStateCaptureModel, TokenEmbedderModel, DFlash2Media
                 boundaryFired = true
                 onBoundary()
             }
-            if chunksRun % 2 == 0, offset < total {
+            if chunksRun % 16 == 0, offset < total {
                 Memory.clearCache()
             }
         }

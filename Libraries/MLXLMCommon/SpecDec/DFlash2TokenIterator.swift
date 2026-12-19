@@ -1357,9 +1357,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 } else {
                     let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
                         .reshaped(1, take)
-                    let out = target.callAsFunction(
-                        chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
-                        recordPrefixCommitStates: false)
+                    let out = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                        target.callAsFunction(
+                            chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],
+                            recordPrefixCommitStates: false)
+                    }
                     try error.check()
                     logits = out.logits
                     captured = out.capturedHiddenStates
@@ -1487,11 +1489,27 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         RuntimeDiagnostics.write(Data(line.utf8))
     }
 
+    /// Bucket verify/AR timing costs by context depth so 32K-100K long-context verify costs
+    /// are tracked independently from 140-token prewarm and short-context turns.
+    private static func contextCostBucket(for offset: Int) -> Int {
+        switch offset {
+        case ..<4_096: return 0
+        case ..<16_384: return 1
+        case ..<32_768: return 2
+        case ..<65_536: return 3
+        default: return 4
+        }
+    }
+
     /// One draft → verify → accept cycle. Returns false when nothing more
     /// can be produced.
     private mutating func runCycle() -> Bool {
         pendingTokens.removeAll(keepingCapacity: true)
         pendingIndex = 0
+        if widthChooser != nil {
+            let ctxOffset = cache.first?.offset ?? (promptTokenIds.count + tokenCount)
+            widthChooser?.setCostBucket(Self.contextCostBucket(for: ctxOffset))
+        }
 
         let budget = maxTokens.map { $0 - tokenCount } ?? Int.max
         guard budget > 0 else { return false }

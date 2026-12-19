@@ -161,12 +161,22 @@ public func attentionWithCacheUpdate(
             return false
         }()
         if queries.dim(2) >= 2, MultiRowDecodeAttention.active, multiRowCacheEligible,
-            MultiRowDecodeAttention.eligible(queries: queries, keys: cachedKeys, values: cachedValues),
-            MultiRowDecodeAttention.maskAllowed(
-                mask, queryLength: queries.dim(2), keyLength: cachedKeys.dim(2))
+            MultiRowDecodeAttention.eligible(queries: queries, keys: cachedKeys, values: cachedValues)
         {
-            return MultiRowDecodeAttention.attend(
-                queries: queries, keys: cachedKeys, values: cachedValues, scale: scale)
+            if case .array = mask, type(of: cache) == KVCacheSimple.self,
+                let treeScope = DFlash2TreeScope.current,
+                queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
+            {
+                return MultiRowDecodeAttention.attend(
+                    queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                    windowBits: treeScope.multiRowWindowBits)
+            }
+            if MultiRowDecodeAttention.maskAllowed(
+                mask, queryLength: queries.dim(2), keyLength: cachedKeys.dim(2))
+            {
+                return MultiRowDecodeAttention.attend(
+                    queries: queries, keys: cachedKeys, values: cachedValues, scale: scale)
+            }
         }
 
         // Stage 2 (iter 9): when the caller passes `.none`, give the cache

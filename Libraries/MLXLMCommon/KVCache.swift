@@ -715,11 +715,24 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         let start = offset - window
         let keep = keptRows.count
         if keptRows != Array(0 ..< keep) {
-            let index = MLXArray(keptRows.map { Int32(start + $0) })
-            let movedKeys = take(keys[.ellipsis, ..<offset, 0...], index, axis: 2)
-            let movedValues = take(values[.ellipsis, ..<offset, 0...], index, axis: 2)
-            self.keys?[.ellipsis, start ..< (start + keep), 0...] = movedKeys
-            self.values?[.ellipsis, start ..< (start + keep), 0...] = movedValues
+            self.keys = nil
+            self.values = nil
+            if let ck = compactTreeRowsInPlace(keys, start: start, keptRows: keptRows),
+                let cv = compactTreeRowsInPlace(values, start: start, keptRows: keptRows)
+            {
+                self.keys = ck
+                self.values = cv
+            } else {
+                var kMut = keys
+                var vMut = values
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let movedKeys = take(kMut[.ellipsis, ..<offset, 0...], index, axis: 2)
+                let movedValues = take(vMut[.ellipsis, ..<offset, 0...], index, axis: 2)
+                kMut[.ellipsis, start ..< (start + keep), 0...] = movedKeys
+                vMut[.ellipsis, start ..< (start + keep), 0...] = movedValues
+                self.keys = kMut
+                self.values = vMut
+            }
         }
         offset = start + keep
         return true
@@ -1600,6 +1613,27 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         self.stagedVerifyKeys = keys
         self.stagedVerifyValues = values
 
+        if let view = rawRingView(), view.contextLength > 0,
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: view.keys,
+                contextValues: view.values,
+                proposalKeys: keys,
+                proposalValues: values,
+                keepCount: view.keepCount,
+                ringStart: view.ringStart,
+                ringCapacity: view.ringCapacity,
+                contextLength: view.contextLength,
+                scale: scale,
+                isCausal: true,
+                slidingWindow: slidingWindow > 0 ? slidingWindow : nil,
+                treeWindowBits: scope.multiRowWindowBits,
+                treeDepths: scope.depthsArray
+            )
+        {
+            return fast
+        }
+
         let blockLen = keys.dim(2)
         let fullK: MLXArray
         let fullV: MLXArray
@@ -2131,8 +2165,24 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let start = offset - window
         let keep = keptRows.count
         if keptRows != Array(0 ..< keep) {
-            let index = MLXArray(keptRows.map { Int32(start + $0) })
-            func compactTuple(_ t: inout (MLXArray, MLXArray, MLXArray?)) {
+            self.keys = nil
+            self.values = nil
+            func compactTupleInPlace(_ t: inout (MLXArray, MLXArray, MLXArray?)) -> Bool {
+                guard let c0 = compactTreeRowsInPlace(t.0, start: start, keptRows: keptRows),
+                    let c1 = compactTreeRowsInPlace(t.1, start: start, keptRows: keptRows)
+                else { return false }
+                if let b = t.2 {
+                    guard let c2 = compactTreeRowsInPlace(b, start: start, keptRows: keptRows) else {
+                        return false
+                    }
+                    t = (c0, c1, c2)
+                } else {
+                    t = (c0, c1, nil)
+                }
+                return true
+            }
+            func compactTupleFallback(_ t: inout (MLXArray, MLXArray, MLXArray?)) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
                 let m0 = take(t.0[.ellipsis, ..<offset, 0...], index, axis: 2)
                 let m1 = take(t.1[.ellipsis, ..<offset, 0...], index, axis: 2)
                 t.0[.ellipsis, start ..< (start + keep), 0...] = m0
@@ -2143,8 +2193,12 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
                     t.2 = b
                 }
             }
-            compactTuple(&currentKeys)
-            compactTuple(&currentValues)
+            if !compactTupleInPlace(&currentKeys) {
+                compactTupleFallback(&currentKeys)
+            }
+            if !compactTupleInPlace(&currentValues) {
+                compactTupleFallback(&currentValues)
+            }
             self.keys = currentKeys
             self.values = currentValues
         }
@@ -3025,8 +3079,18 @@ public func quantizedScaledDotProductAttention(
     mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
     groupSize: Int = 64,
     bits: Int = 8,
-    mode: QuantizationMode = .affine
+    mode: QuantizationMode = .affine,
+    windowBits: MLXArray? = nil
 ) -> MLXArray {
+    let resolvedWindowBits: MLXArray? = {
+        if let windowBits { return windowBits }
+        if case .array = mask, let treeScope = DFlash2TreeScope.current,
+            queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
+        {
+            return treeScope.multiRowWindowBits
+        }
+        return nil
+    }()
     if QuantizedFlashDecodeAttention.isEligible(
         queries: queries,
         quantizedKeys: quantizedKeys,
@@ -3034,7 +3098,8 @@ public func quantizedScaledDotProductAttention(
         mask: mask,
         groupSize: groupSize,
         bits: bits,
-        mode: mode)
+        mode: mode,
+        windowBits: resolvedWindowBits)
     {
         return QuantizedFlashDecodeAttention.attend(
             queries: queries,
@@ -3043,7 +3108,8 @@ public func quantizedScaledDotProductAttention(
             scale: scale,
             mask: mask,
             groupSize: groupSize,
-            bits: bits)
+            bits: bits,
+            windowBits: resolvedWindowBits)
     }
 
     if QuantizedFlashDecodeAttention.isPrefillEligible(

@@ -290,13 +290,39 @@ enum DiskCacheBlockStore {
             throw DiskCacheIntegrityError.incompleteFile("malformed vmlx_blocks_v1 manifest")
         }
 
-        var loadedBlocks: [[String: MLXArray]] = []
-        loadedBlocks.reserveCapacity(manifest.blocks.count)
-        for blockHash in manifest.blocks {
+        final class ParallelBlockReadBox: @unchecked Sendable {
+            let lock = NSLock()
+            var results: [[String: MLXArray]?]
+            var firstError: Error? = nil
+            init(count: Int) { self.results = Array(repeating: nil, count: count) }
+            var hasError: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return firstError != nil
+            }
+            func setError(_ err: Error) {
+                lock.lock()
+                if firstError == nil { firstError = err }
+                lock.unlock()
+            }
+            func setResult(_ arrays: [String: MLXArray], at idx: Int) {
+                lock.lock()
+                results[idx] = arrays
+                lock.unlock()
+            }
+        }
+        let blockCount = manifest.blocks.count
+        let readBox = ParallelBlockReadBox(count: blockCount)
+        let blockHashes = manifest.blocks
+        let loadBlock: @Sendable (Int) -> Void = { idx in
+            if readBox.hasError { return }
+            let blockHash = blockHashes[idx]
             let blockURL = blocksDir.appendingPathComponent("\(blockHash).safetensors")
             guard FileManager.default.fileExists(atPath: blockURL.path) else {
-                throw DiskCacheIntegrityError.corruptBlock(
-                    blockHash: blockHash, reason: "missing kv block \(blockHash.prefix(12))")
+                readBox.setError(
+                    DiskCacheIntegrityError.corruptBlock(
+                        blockHash: blockHash, reason: "missing kv block \(blockHash.prefix(12))"))
+                return
             }
             let res: SafetensorsByteWriter.ReadResult
             do {
@@ -307,18 +333,44 @@ enum DiskCacheBlockStore {
             } catch let readErr as SafetensorsByteWriter.ReadError {
                 switch readErr {
                 case .truncated, .malformedHeader, .offsetOutOfBounds:
-                    throw DiskCacheIntegrityError.corruptBlock(
-                        blockHash: blockHash, reason: "\(readErr)")
+                    readBox.setError(
+                        DiskCacheIntegrityError.corruptBlock(
+                            blockHash: blockHash, reason: "\(readErr)"))
                 default:
-                    throw readErr
+                    readBox.setError(readErr)
                 }
+                return
+            } catch {
+                readBox.setError(error)
+                return
             }
             if !res.nonFinite.isEmpty {
-                throw DiskCacheIntegrityError.corruptBlock(
-                    blockHash: blockHash,
-                    reason: "non-finite tensors \(res.nonFinite.prefix(3).joined(separator: ","))")
+                readBox.setError(
+                    DiskCacheIntegrityError.corruptBlock(
+                        blockHash: blockHash,
+                        reason: "non-finite tensors \(res.nonFinite.prefix(3).joined(separator: ","))"))
+                return
             }
-            loadedBlocks.append(res.arrays)
+            readBox.setResult(res.arrays, at: idx)
+        }
+        if blockCount >= 2 {
+            // Bounded concurrency (<= 4 workers) saturates NVMe read queues on 32K-100K
+            // restores without spiking temporary read buffers on 16 GB Macs.
+            let workers = Swift.min(4, blockCount)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                var idx = worker
+                while idx < blockCount {
+                    loadBlock(idx)
+                    idx += workers
+                }
+            }
+        } else if blockCount == 1 {
+            loadBlock(0)
+        }
+        if let firstError = readBox.firstError { throw firstError }
+        var loadedBlocks: [[String: MLXArray]] = readBox.results.compactMap { $0 }
+        guard loadedBlocks.count == blockCount else {
+            throw DiskCacheIntegrityError.incompleteFile("failed to load all kv blocks")
         }
 
         var out: [String: MLXArray] = [:]

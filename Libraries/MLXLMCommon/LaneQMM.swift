@@ -661,7 +661,11 @@ extension LaneQMM {
                 "[Metal3LaneQMM] drafter wrapped=\(count) (0 MiB SBt)\n".utf8))
             return
         }
-        let report = install(model: module, tile: true, untiledMinRows: minRows)
+        // Keep drafter weights untiled so `fusedDual` (wk+wv) and `fusedGateUpSwiGLU`
+        // (gate+up+SiLU) execute in 1 Metal 4 NAX launch per pair instead of 4-5 unfused
+        // dispatches, and eliminate cold-load re-tiling overhead on pre-quantized drafters.
+        let tileDrafter = ProcessInfo.processInfo.environment["VMLX_LANE_QMM_DRAFTER_TILE"] == "1"
+        let report = install(model: module, tile: tileDrafter, untiledMinRows: minRows)
         RuntimeDiagnostics.write(Data(
             "[LaneQMM] drafter lane=\(report.lane) tiled=\(report.tiled) skipped=\(report.skipped)\n".utf8))
     }
@@ -1150,9 +1154,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                     preboundXSum: boundXSumKernel, preboundMain16: boundMain16Kernel,
                     preboundSK: boundSK)
             }
-        } else if !laneTiled, !Self.propagatePromotedOutput, let biases,
+        } else if !Self.propagatePromotedOutput, let biases,
             let fast = PrefillQMMNAX.matmul(
-                x, weight: weight, scales: scales, biases: biases,
+                x,
+                weight: laneTiled ? LaneQMM.untileWeight(weight, bits: bits, group: laneGroup) : weight,
+                scales: scales, biases: biases,
                 groupSize: groupSize, bits: bits,
                 precastScalesBF16: laneScalesBF16,
                 precastBiasesBF16: laneBiasesBF16)

@@ -268,7 +268,8 @@ public enum QuantizedFlashDecodeAttention {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         groupSize: Int,
         bits: Int,
-        mode: QuantizationMode
+        mode: QuantizationMode,
+        windowBits: MLXArray? = nil
     ) -> Bool {
         #if canImport(Metal)
             guard enabled, Device.defaultDevice().deviceType == .gpu else { return false }
@@ -278,6 +279,8 @@ public enum QuantizedFlashDecodeAttention {
             switch mask {
             case .none, .causal:
                 break
+            case .array:
+                guard windowBits != nil else { return false }
             default:
                 return false
             }

@@ -346,8 +346,7 @@ private class MuseGlimmerAttention: Module {
         let v = rawV.reshaped(1, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
 
         if let theta = ropeThetaValue {
-            let positions = MLXArray(
-                scope.plan.depths.map { Int32(prefix + scope.positionDelta + $0) })
+            let positions = scope.ropePositions(prefix: prefix)
             func rotate(_ t: MLXArray) -> MLXArray {
                 let rows = t.transposed(2, 1, 0, 3)
                 let rotated = MLXFast.RoPE(
@@ -364,6 +363,54 @@ private class MuseGlimmerAttention: Module {
             o = rot.stagedTreeVerifyAttention(
                 queries: q, keys: k, values: v,
                 scale: scale, scope: scope, slidingWindow: slidingWindow)
+        } else if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
+            let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
+                keys: k, values: v)
+            let wbits = L <= 16 ? scope.multiRowWindowBits : nil
+            if QuantizedFlashDecodeAttention.isEligible(
+                queries: q,
+                quantizedKeys: quantizedKeys,
+                quantizedValues: quantizedValues,
+                mask: .none,
+                groupSize: quantizedKVCache.groupSize,
+                bits: quantizedKVCache.bits,
+                mode: quantizedKVCache.mode,
+                windowBits: wbits)
+            {
+                o = QuantizedFlashDecodeAttention.attend(
+                    queries: q,
+                    quantizedKeys: quantizedKeys,
+                    quantizedValues: quantizedValues,
+                    scale: scale,
+                    mask: .none,
+                    groupSize: quantizedKVCache.groupSize,
+                    bits: quantizedKVCache.bits,
+                    windowBits: wbits)
+            } else {
+                o = quantizedScaledDotProductAttention(
+                    queries: q,
+                    quantizedKeys: quantizedKeys,
+                    quantizedValues: quantizedValues,
+                    scale: scale,
+                    mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)),
+                    groupSize: quantizedKVCache.groupSize,
+                    bits: quantizedKVCache.bits,
+                    mode: quantizedKVCache.mode,
+                    windowBits: wbits)
+            }
+        } else if type(of: cache) == KVCacheSimple.self, L >= 2, L <= 16,
+            MultiRowDecodeAttention.active
+        {
+            let (cachedKeys, cachedValues) = cache.update(keys: k, values: v)
+            if MultiRowDecodeAttention.eligible(queries: q, keys: cachedKeys, values: cachedValues) {
+                o = MultiRowDecodeAttention.attend(
+                    queries: q, keys: cachedKeys, values: cachedValues, scale: scale,
+                    windowBits: scope.multiRowWindowBits)
+            } else {
+                o = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: cachedKeys, values: cachedValues, scale: scale,
+                    mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
+            }
         } else {
             o = attentionWithCacheUpdate(
                 queries: q, keys: k, values: v, cache: cache, scale: scale,
@@ -659,11 +706,32 @@ extension MuseGlimmerTextModel: LoRAModel {
     }
 }
 
-extension MuseGlimmerTextModel: HiddenStateCaptureModel, TokenEmbedderModel,
-    DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel, DFlash2WidthLadderPolicy,
-    PrefixCacheInvariantModel, ToolCallTurnBoundaryModel
+extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel,
+    TokenEmbedderModel, DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel,
+    DFlash2WidthLadderPolicy, PrefixCacheInvariantModel, ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
+
+    public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? { nil }
+
+    public func dflash2PrefillChunk(
+        session: AnyObject?,
+        tokens: [Int],
+        range: Range<Int>,
+        nextRange: Range<Int>?,
+        cache: [KVCache],
+        captureLayerIDs: Set<Int>,
+        needsLastLogits: Bool
+    ) -> (lastLogits: MLXArray?, capturedHiddenStates: [Int: MLXArray]) {
+        let chunk = MLXArray(tokens[range].map { Int32($0) }).reshaped(1, range.count)
+        let (h, captured) = model.callAsFunctionCapturing(
+            chunk, cache: cache, captureLayerIDs: captureLayerIDs)
+        guard needsLastLogits else {
+            return (nil, captured)
+        }
+        let finalRow = h.dim(1) > 1 ? h[0..., (-1)..., 0...] : h
+        return (projectToLogits(finalRow), captured)
+    }
 
     public func callAsFunction(
         _ inputs: MLXArray,

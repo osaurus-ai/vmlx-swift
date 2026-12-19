@@ -229,8 +229,13 @@ public enum DFlash2Warmup {
         let nPrefill = 140
         let promptTokens = MLXArray((0 ..< nPrefill).map { Int32(100 + (($0 * 7) % min(1000, vocab - 101))) })
             .reshaped(1, nPrefill)
-        let prefillOut = target(promptTokens, cache: cache, captureLayerIDs: captureLayerIDs)
-        let lastLogits = prefillOut.logits[0..., (nPrefill - 1)..., 0...]
+        let prefillOut = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+            target(promptTokens, cache: cache, captureLayerIDs: captureLayerIDs)
+        }
+        let lastLogits =
+            prefillOut.logits.dim(1) > 1
+            ? prefillOut.logits[0..., (prefillOut.logits.dim(1) - 1)..., 0...]
+            : prefillOut.logits
         if let f1 = SpeculativeTopKAcceptance.Filter(temperature: 1.0, topP: 0.95, topK: 20, minP: 0) {
             var token1Filter = f1
             token1Filter.nucleusWithinTopK = false

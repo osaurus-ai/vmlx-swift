@@ -51,3 +51,30 @@ public func q8KVAppendInPlace(
     _ = mlx_array_free(oVB)
     return nil
 }
+
+/// Single-launch Metal 3 in-place tree-row compaction for a 4D KV buffer `[B, H, Cap, D]`.
+///
+/// Drop the owning cache reference before calling so `buf` has refcount == 1 and MLX donates
+/// the entire buffer in-place with ZERO 100K-row memcpy. Returns `nil` on unsupported layouts
+/// or non-Metal builds.
+public func compactTreeRowsInPlace(
+    _ buf: MLXArray,
+    start: Int,
+    keptRows: [Int],
+    stream: StreamOrDevice = .default
+) -> MLXArray? {
+    guard !keptRows.isEmpty, keptRows.count <= 32 else { return nil }
+    var out = mlx_array_new()
+    let kept32 = keptRows.map(Int32.init)
+    let ok = kept32.withUnsafeBufferPointer { ptr in
+        withExtendedLifetime((buf, stream)) {
+            vmlx_compact_tree_rows(
+                &out, buf.ctx, Int32(start), ptr.baseAddress, Int32(kept32.count), stream.ctx)
+        }
+    }
+    if ok {
+        return MLXArray(out)
+    }
+    _ = mlx_array_free(out)
+    return nil
+}

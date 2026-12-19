@@ -287,7 +287,8 @@ private class MuseGlimmerVisionAttention: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, rotary: MLXArray
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cosT: MLXArray, sinT: MLXArray
     ) -> MLXArray {
         let L = x.dim(0)
 
@@ -295,8 +296,8 @@ private class MuseGlimmerVisionAttention: Module {
         var k = kProj(x).reshaped(L, numHeads, headDim)
         let v = vProj(x).reshaped(L, numHeads, headDim)
 
-        q = MuseGlimmerVisionRoPE.apply(q, freqs: rotary)
-        k = MuseGlimmerVisionRoPE.apply(k, freqs: rotary)
+        q = MuseGlimmerVisionRoPE.applyPrecomputed(q, cosT: cosT, sinT: sinT)
+        k = MuseGlimmerVisionRoPE.applyPrecomputed(k, cosT: cosT, sinT: sinT)
 
         let qh = q.reshaped(1, L, numHeads, headDim).transposed(0, 2, 1, 3)
         let kh = k.reshaped(1, L, numHeads, headDim).transposed(0, 2, 1, 3)
@@ -346,9 +347,10 @@ private class MuseGlimmerVisionBlock: Module {
     }
 
     func callAsFunction(
-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, rotary: MLXArray
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cosT: MLXArray, sinT: MLXArray
     ) -> MLXArray {
-        var h = x + attention(norm1(x), mask: mask, rotary: rotary)
+        var h = x + attention(norm1(x), mask: mask, cosT: cosT, sinT: sinT)
         h = h + mlp(norm2(h))
         return h
     }
@@ -367,11 +369,18 @@ enum MuseGlimmerVisionRoPE {
     /// `freqs` is `(L, headDim/2)`; duplicated to `(L, headDim)` and applied
     /// per head. This is the split-half (NeoX/Qwen) pairing: element `i` is
     /// rotated against element `i + headDim/2`.
-    static func apply(_ x: MLXArray, freqs: MLXArray) -> MLXArray {
+    static func precompute(freqs: MLXArray, dtype: DType) -> (cosT: MLXArray, sinT: MLXArray) {
         let doubled = concatenated([freqs, freqs], axis: -1).expandedDimensions(axis: 1)
-        let cosT = cos(doubled).asType(x.dtype)
-        let sinT = sin(doubled).asType(x.dtype)
-        return (x * cosT) + (rotateHalf(x) * sinT)
+        return (cos(doubled).asType(dtype), sin(doubled).asType(dtype))
+    }
+
+    static func applyPrecomputed(_ x: MLXArray, cosT: MLXArray, sinT: MLXArray) -> MLXArray {
+        (x * cosT) + (rotateHalf(x) * sinT)
+    }
+
+    static func apply(_ x: MLXArray, freqs: MLXArray) -> MLXArray {
+        let (cosT, sinT) = precompute(freqs: freqs, dtype: x.dtype)
+        return applyPrecomputed(x, cosT: cosT, sinT: sinT)
     }
 
 }
@@ -448,9 +457,10 @@ public class MuseGlimmerVisionModel: Module {
         let order = MLXArray(windowIndex)
         h = h[order, 0...]
         let rot = rotaryEmb[order, 0...]
+        let (cosT, sinT) = MuseGlimmerVisionRoPE.precompute(freqs: rot, dtype: h.dtype)
 
         for (i, layer) in layers.enumerated() {
-            h = layer(h, mask: config.isWindowed(i) ? windowMask : fullMask, rotary: rot)
+            h = layer(h, mask: config.isWindowed(i) ? windowMask : fullMask, cosT: cosT, sinT: sinT)
             probe?("layer\(i)", h)
         }
 
