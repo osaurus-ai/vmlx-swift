@@ -256,6 +256,9 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let hKV = 2
         let D = 128
         let scale = 1.0 / sqrt(Float(D))
+        let savedVerifyMinN = QuantizedFlashDecodeAttention.q8MatrixVerifyMinN
+        QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = 2048
+        defer { QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = savedVerifyMinN }
         let pastK = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         let pastV = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         let treeK = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
@@ -427,6 +430,9 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         // 1. Fused Q8-KV matrix-core tree verify parity (L = 6 <= 8 AND L = 12 > 8, N >= 2048,
         //    non-contiguous transposed Q, G = 64, USE_WBITS = 1)
         let prefix = 2048
+        let savedVerifyMinN = QuantizedFlashDecodeAttention.q8MatrixVerifyMinN
+        QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = 2048
+        defer { QuantizedFlashDecodeAttention.q8MatrixVerifyMinN = savedVerifyMinN }
         let pastK = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         let pastV = MLXRandom.normal([1, hKV, prefix, D]).asType(.bfloat16)
         for (parents, label) in [
@@ -475,9 +481,9 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let (qkP, qvP) = qPrefCache.updateQuantized(keys: kPref, values: vPref)
         eval(qkP.0, qkP.1, qkP.2!, qvP.0, qvP.1, qvP.2!, qPref)
 
-        let savedMinN = QuantizedFlashDecodeAttention.q8MatrixPrefillMinN
-        QuantizedFlashDecodeAttention.q8MatrixPrefillMinN = 1024
-        defer { QuantizedFlashDecodeAttention.q8MatrixPrefillMinN = savedMinN }
+        let savedMaxDeq = QuantizedFlashDecodeAttention.prefillMaxDequantBytes
+        QuantizedFlashDecodeAttention.prefillMaxDequantBytes = 0
+        defer { QuantizedFlashDecodeAttention.prefillMaxDequantBytes = savedMaxDeq }
         let fastPref = QuantizedFlashDecodeAttention.attendPrefill(
             queries: qPref, quantizedKeys: qkP, quantizedValues: qvP,
             scale: scale, mask: .causal, groupSize: 64, bits: 8, mode: .affine)

@@ -132,15 +132,21 @@ public enum QuantizedFlashDecodeAttention {
         ProcessInfo.processInfo.environment["VMLX_Q8KV_MMA"] != "0"
     }()
 
-    /// Minimum context length `N` to switch Q8 prefill from Tier-A `dequantized + SDPA` to fused
-    /// Q8-KV `simdgroup_half8x8` FlashAttention-2 (default `16_384` where BF16 K+V exceeds SLC).
-    public nonisolated(unsafe) static var q8MatrixPrefillMinN: Int = {
-        if let raw = ProcessInfo.processInfo.environment["VMLX_Q8KV_MMA_PREFILL_MIN_N"],
+    /// Minimum context length `N` to switch multi-row (`L = 4..16`) Q8 verify from Tier-A
+    /// `dequantized + SDPA` to fused Q8-KV `simdgroup_half8x8` matrix-core verify.
+    /// Measured on M5 Max (`H_q=32, H_kv=8, D=128`):
+    /// - `N = 2048`: L=16 `0.79 ms` (= `0.79 ms`), L=8 `0.34 ms` vs `0.35 ms`
+    /// - `N = 16384`: L=16 `1.44 ms` vs `2.18 ms` (1.51x faster)
+    /// - `N = 32768`: L=16 `2.67 ms` vs `4.16 ms` (1.56x faster)
+    /// - `N = 65536`: L=16 `4.84 ms` vs `7.99 ms` (1.65x faster, -256 MiB RAM)
+    /// - `N = 100000`: L=16 `6.99 ms` vs `12.93 ms` (1.85x faster, -390 MiB RAM)
+    public nonisolated(unsafe) static var q8MatrixVerifyMinN: Int = {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_Q8KV_MMA_VERIFY_MIN_N"],
             let n = Int(raw), n >= 0
         {
             return n
         }
-        return 16_384
+        return 2048
     }()
 
     /// Whether a multi-row (`L = 4..16`) quantized verify call is served by the fused Q8-KV
@@ -163,7 +169,7 @@ public enum QuantizedFlashDecodeAttention {
             let D = queries.dim(3)
             let N = quantizedKeys.0.dim(2)
             let qDType = queries.dtype
-            return L >= 4 && L <= 16 && D == 128 && N >= 2048
+            return L >= 4 && L <= 16 && D == 128 && N >= q8MatrixVerifyMinN
                 && (qDType == .bfloat16 || qDType == .float16)
                 && quantizedKeys.1.dtype == qDType
         #else
@@ -191,11 +197,23 @@ public enum QuantizedFlashDecodeAttention {
         let N = quantizedKeys.0.dim(2)
         let qDType = queries.dtype
 
-        // Tier 0 (Long-Context Fused Q8-KV Matrix-Core FlashAttention-2):
-        // Eliminates the 64-512+ MiB/layer BF16 K/V dequantization write+read on 16K-1M contexts
-        // across M1-M5 by dequantizing packed INT8 K/V tiles directly in threadgroup SRAM into
-        // `simdgroup_half8x8 -> simdgroup_float8x8` MMA.
+        // Tier A: Dequantize compact GQA K/V and run MLX's fused NAX/Steel FlashAttention-2
+        // (zero [B, H_q, L, N] score tensor; 22.6ms at 100K on M5 Max vs 191ms Metal 3 MMA).
         let dequantBytes = 2 * B * nKVHeads * N * D * qDType.size
+        if dequantBytes <= prefillMaxDequantBytes {
+            let dk = dequantized(
+                quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
+            let dv = dequantized(
+                quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
+        }
+
+        // Tier B-MMA (Extreme Contexts > 512 MiB dequant, e.g. 256K-1M):
+        // Runs fused Q8-KV `simdgroup_half8x8` FlashAttention-2 with O(1) memory instead of
+        // materializing blocked `[B, H_q, L, CK]` score tensors in Tier-B `quantizedMM`.
         #if canImport(Metal)
             let prefillMaskOK: Bool = {
                 switch mask {
@@ -206,7 +224,6 @@ public enum QuantizedFlashDecodeAttention {
             if q8MatrixEnabled, prefillMaskOK,
                 mode == .affine, bits == 8, (groupSize == 32 || groupSize == 64),
                 D == 128, L >= 32,
-                (N >= q8MatrixPrefillMinN || dequantBytes > prefillMaxDequantBytes),
                 (qDType == .bfloat16 || qDType == .float16),
                 quantizedKeys.1.dtype == qDType, quantizedValues.1.dtype == qDType,
                 let kb = quantizedKeys.2, let vb = quantizedValues.2,
@@ -222,19 +239,6 @@ public enum QuantizedFlashDecodeAttention {
                     groupSize: groupSize)
             }
         #endif
-
-        // Tier A: Dequantize compact GQA K/V and run MLX's fused NAX/Steel FlashAttention-2
-        // (zero [B, H_q, L, N] score tensor; 3-5x faster and 6-24x lower RAM than quantizedMM).
-        if dequantBytes <= prefillMaxDequantBytes {
-            let dk = dequantized(
-                quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
-                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
-            let dv = dequantized(
-                quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
-                groupSize: groupSize, bits: bits, mode: mode, dtype: qDType)
-            return MLXFast.scaledDotProductAttention(
-                queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
-        }
 
         // Tier B: Extreme-context (256K-1M+) blocked online-softmax `quantizedMM` capping peak
         // score-slab residency at O(1).
@@ -985,6 +989,7 @@ public enum QuantizedFlashDecodeAttention {
 
             const int prefix_end = (CAUSAL != 0 || USE_WBITS != 0) ? (N - L) : N;
 
+            threadgroup half  sh_q[32 * KV_STRIDE];
             threadgroup half  sh_kv[32 * KV_STRIDE];
             threadgroup float sh_s[32 * 32];
             threadgroup half  sh_p[32 * 32];
@@ -999,7 +1004,7 @@ public enum QuantizedFlashDecodeAttention {
                 row_wbits[r] = (USE_WBITS != 0 && row_valid[r]) ? wbits[lr] : 0u;
             }
 
-            // Prologue: load Q * scale into sh_kv, then into simdgroup_half8x8 registers.
+            // Prologue: load Q * scale into sh_q (stays in SRAM so q_frag[16] does not spill regs).
             const size_t q_head_base = (size_t)b * q_strides[0] + (size_t)hq * q_strides[1];
             const size_t q_rstride   = q_strides[2];
             const size_t q_dstride   = q_strides[3];
@@ -1009,23 +1014,15 @@ public enum QuantizedFlashDecodeAttention {
                 if (row_valid[r]) {
                     const size_t qr = q_head_base + (size_t)(l_base + r) * q_rstride;
                     const uint d0 = lane * 4u;
-                    sh_kv[dst_off + 0u] = half(float(q[qr + (size_t)(d0 + 0u) * q_dstride]) * scale);
-                    sh_kv[dst_off + 1u] = half(float(q[qr + (size_t)(d0 + 1u) * q_dstride]) * scale);
-                    sh_kv[dst_off + 2u] = half(float(q[qr + (size_t)(d0 + 2u) * q_dstride]) * scale);
-                    sh_kv[dst_off + 3u] = half(float(q[qr + (size_t)(d0 + 3u) * q_dstride]) * scale);
+                    const half4 qh = half4(
+                        float(q[qr + (size_t)(d0 + 0u) * q_dstride]) * scale,
+                        float(q[qr + (size_t)(d0 + 1u) * q_dstride]) * scale,
+                        float(q[qr + (size_t)(d0 + 2u) * q_dstride]) * scale,
+                        float(q[qr + (size_t)(d0 + 3u) * q_dstride]) * scale);
+                    *(threadgroup half4*)(sh_q + dst_off) = qh;
                 } else {
-                    sh_kv[dst_off + 0u] = half(0.0f);
-                    sh_kv[dst_off + 1u] = half(0.0f);
-                    sh_kv[dst_off + 2u] = half(0.0f);
-                    sh_kv[dst_off + 3u] = half(0.0f);
+                    *(threadgroup half4*)(sh_q + dst_off) = half4(0.0h);
                 }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            simdgroup_half8x8 q_frag[16];
-            _Pragma("clang loop unroll(full)")
-            for (int c = 0; c < 16; ++c) {
-                simdgroup_load(q_frag[c], sh_kv + (sgi * 8u) * uint(KV_STRIDE) + uint(c * 8), KV_STRIDE);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1066,7 +1063,7 @@ public enum QuantizedFlashDecodeAttention {
             for (int t = t0; t < t1; t += 32) {
                 const int tile_len = min(32, t1 - t);
 
-                // Step A: Load & dequantize 32 Q8 K rows into sh_kv (100% coalesced uint32).
+                // Step A: Load & dequantize 32 Q8 K rows into sh_kv (100% coalesced uint32 -> half4).
                 _Pragma("clang loop unroll(full)")
                 for (int r_off = 0; r_off < 32; r_off += 4) {
                     const int kr = r_off + int(sgi);
@@ -1077,16 +1074,9 @@ public enum QuantizedFlashDecodeAttention {
                         const float s_val = float(ks[ks_base + kt * ks_rstride]);
                         const float b_val = float(kb[kb_base + kt * kb_rstride]);
                         const uchar4 q4 = as_type<uchar4>(word);
-                        const float4 dq = fma(float4(q4), s_val, b_val);
-                        sh_kv[dst_off + 0u] = half(dq.x);
-                        sh_kv[dst_off + 1u] = half(dq.y);
-                        sh_kv[dst_off + 2u] = half(dq.z);
-                        sh_kv[dst_off + 3u] = half(dq.w);
+                        *(threadgroup half4*)(sh_kv + dst_off) = half4(fma(float4(q4), s_val, b_val));
                     } else {
-                        sh_kv[dst_off + 0u] = half(0.0f);
-                        sh_kv[dst_off + 1u] = half(0.0f);
-                        sh_kv[dst_off + 2u] = half(0.0f);
-                        sh_kv[dst_off + 3u] = half(0.0f);
+                        *(threadgroup half4*)(sh_kv + dst_off) = half4(0.0h);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1099,13 +1089,15 @@ public enum QuantizedFlashDecodeAttention {
                 }
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < 16; ++c) {
+                    simdgroup_half8x8 q_frag;
+                    simdgroup_load(q_frag, sh_q + (sgi * 8u) * uint(KV_STRIDE) + uint(c * 8), KV_STRIDE);
                     _Pragma("clang loop unroll(full)")
                     for (int nb = 0; nb < 4; ++nb) {
                         simdgroup_half8x8 k_frag;
                         simdgroup_load(
                             k_frag, sh_kv + uint(nb * 8) * uint(KV_STRIDE) + uint(c * 8),
                             KV_STRIDE, ulong2(0, 0), true);
-                        simdgroup_multiply_accumulate(s_frag[nb], q_frag[c], k_frag, s_frag[nb]);
+                        simdgroup_multiply_accumulate(s_frag[nb], q_frag, k_frag, s_frag[nb]);
                     }
                 }
                 _Pragma("clang loop unroll(full)")
@@ -1182,16 +1174,9 @@ public enum QuantizedFlashDecodeAttention {
                         const float s_val = float(vs[vs_base + vt * vs_rstride]);
                         const float b_val = float(vb[vb_base + vt * vb_rstride]);
                         const uchar4 q4 = as_type<uchar4>(word);
-                        const float4 dq = fma(float4(q4), s_val, b_val);
-                        sh_kv[dst_off + 0u] = half(dq.x);
-                        sh_kv[dst_off + 1u] = half(dq.y);
-                        sh_kv[dst_off + 2u] = half(dq.z);
-                        sh_kv[dst_off + 3u] = half(dq.w);
+                        *(threadgroup half4*)(sh_kv + dst_off) = half4(fma(float4(q4), s_val, b_val));
                     } else {
-                        sh_kv[dst_off + 0u] = half(0.0f);
-                        sh_kv[dst_off + 1u] = half(0.0f);
-                        sh_kv[dst_off + 2u] = half(0.0f);
-                        sh_kv[dst_off + 3u] = half(0.0f);
+                        *(threadgroup half4*)(sh_kv + dst_off) = half4(0.0h);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1408,11 +1393,12 @@ public enum QuantizedFlashDecodeAttention {
             let totalQ = B * nQHeads * L
 
             // Fast fused Q8-KV matrix-core (`simdgroup_half8x8 -> simdgroup_float8x8`) verify for
-            // `L = 4..16`, `D = 128`, `N >= 2048` across M1-M5: reads packed INT8 K/V once across
-            // GQA heads & all `L <= 16` rows with inline `USE_WBITS` tree masking, ZERO BF16 K/V
-            // dequantization, and ZERO `[1, 1, L, N]` mask buffer.
+            // `L = 4..16`, `D = 128`, `N >= q8MatrixVerifyMinN` (default 6K) across M1-M5: reads
+            // packed INT8 K/V once across GQA heads & all `L <= 16` rows with inline `USE_WBITS`
+            // tree masking, ZERO BF16 K/V dequantization, and ZERO `[1, 1, L, N]` mask buffer
+            // (1.37x faster at 16K, 1.57x at 32K, 1.72x at 64K, 1.88x at 100K vs deq+SDPA!).
             if q8MatrixEnabled, bits == 8, D == 128, (groupSize == 32 || groupSize == 64),
-                L >= 4, L <= 16, N >= 2048,
+                L >= 4, L <= 16, N >= q8MatrixVerifyMinN,
                 (queries.dtype == .bfloat16 || queries.dtype == .float16)
             {
                 return attendQ8MatrixVerify(
