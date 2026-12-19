@@ -474,17 +474,19 @@ private final class FluxVAEDecoder {
 
     /// latents (1,16,h/8,w/8) → image (1,3,H,W) in [0,1].
     func decode(_ latents: MLXArray) -> MLXArray {
-        let scaled = latents / MLXArray(Float(0.3611)) + MLXArray(Float(0.1159))
-        var h = convIn(scaled.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        h = midResnet1(midAttn(midResnet0(h)))
-        for block in upBlocks {
-            for r in block.resnets { h = r(h) }
-            if let up = block.up { h = up(h) }
+        TiledVAEDecode.decode2D(latents, spatialScale: 8) { tile in
+            let scaled = tile / MLXArray(Float(0.3611)) + MLXArray(Float(0.1159))
+            var h = convIn(scaled.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            h = midResnet1(midAttn(midResnet0(h)))
+            for block in upBlocks {
+                for r in block.resnets { h = r(h) }
+                if let up = block.up { h = up(h) }
+            }
+            h = normOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            h = silu(h)
+            h = convOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            return VAEDecoder.postprocess(h)
         }
-        h = normOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        h = silu(h)
-        h = convOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        return VAEDecoder.postprocess(h)
     }
 }
 
@@ -546,8 +548,8 @@ final class FluxSchnellPipeline {
         guard width % 16 == 0, height % 16 == 0 else {
             throw FluxError.invalidRequest("Flux width/height must be divisible by 16")
         }
-        let promptEmbeds = t5(tokenizers.t5Ids(prompt))       // (1, 256, 4096)
-        let pooled = clip(tokenizers.clipIds(prompt))          // (1, 768)
+        let promptEmbeds = t5(tokenizers.t5Ids(prompt)).asType(.bfloat16)       // (1, 256, 4096)
+        let pooled = clip(tokenizers.clipIds(prompt)).asType(.bfloat16)          // (1, 768)
         FluxSchnellPipeline.dbg("t5", promptEmbeds)
         FluxSchnellPipeline.dbg("clip", pooled)
 
@@ -560,8 +562,8 @@ final class FluxSchnellPipeline {
         for step in 0 ..< steps {
             try FluxInterruptScope.check()
             let timestep = scheduler.sigmas[step] * 1000.0
-            let noise = transformer(latents: latents, promptEmbeds: promptEmbeds, pooled: pooled,
-                                    timestep: timestep, height: height, width: width)
+            let noise = transformer(latents: latents.asType(.bfloat16), promptEmbeds: promptEmbeds, pooled: pooled,
+                                    timestep: timestep, height: height, width: width).asType(.float32)
             latents = scheduler.step(latent: latents, velocity: noise, stepIndex: step)
             eval(latents)
             preview?.emit(step: step + 1) {

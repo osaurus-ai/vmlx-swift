@@ -89,9 +89,10 @@ enum SafetensorsByteWriter {
         return out
     }
 
-    /// Smallest run worth a separate write; below it (or with more runs than this) a view is copied
-    /// like before rather than written in many tiny pieces.
-    static let minimumRunBytes = 64 << 10
+    /// Smallest run worth a separate write; 4 KiB avoids synchronous `asData(access: .copy)`
+    /// CPU-heap duplication on QuantizedKVCache scales/biases (e.g. 16 KiB per KV head) while
+    /// keeping `writev` iovec counts far below `IOV_MAX` (1024).
+    static let minimumRunBytes = 4 << 10
     static let maximumRuns = 65_536
 
     static func payload(of array: MLXArray) -> Payload? {

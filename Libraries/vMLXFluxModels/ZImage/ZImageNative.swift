@@ -523,7 +523,7 @@ private final class ZImageTextEncoder {
     func encode(inputIds: MLXArray) -> MLXArray {
         let batch = inputIds.dim(0)
         let seqLen = inputIds.dim(1)
-        var hiddenStates = embedTokens(inputIds).asType(.float32)
+        var hiddenStates = embedTokens(inputIds).asType(.bfloat16)
         let position = MLXArray((0..<seqLen).map(Float.init))
         let freqs = matmul(position.reshaped([seqLen, 1]), invFreq.reshaped([1, invFreq.dim(0)]))
         let emb = concatenated([freqs, freqs], axis: -1)
@@ -1099,16 +1099,18 @@ private final class ZImageVAEDecoder {
     }
 
     func decode(_ latents: MLXArray) -> MLXArray {
-        let scaled = latents / MLXArray(ZImageNative.vaeScale) + MLXArray(ZImageNative.vaeShift)
-        var hidden = convIn(scaled.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        hidden = midBlock(hidden)
-        for block in upBlocks {
-            hidden = block(hidden)
+        TiledVAEDecode.decode2D(latents, spatialScale: 8) { tile in
+            let scaled = tile / MLXArray(ZImageNative.vaeScale) + MLXArray(ZImageNative.vaeShift)
+            var hidden = convIn(scaled.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            hidden = midBlock(hidden)
+            for block in upBlocks {
+                hidden = block(hidden)
+            }
+            hidden = normOut(hidden.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            hidden = silu(hidden)
+            hidden = convOut(hidden.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            return VAEDecoder.postprocess(hidden)
         }
-        hidden = normOut(hidden.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        hidden = silu(hidden)
-        hidden = convOut(hidden.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        return VAEDecoder.postprocess(hidden)
     }
 }
 

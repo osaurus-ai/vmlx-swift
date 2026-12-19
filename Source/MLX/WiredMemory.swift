@@ -86,7 +86,13 @@ public func modelResidencyWiredTarget(
 ) -> Int? {
     guard modelBytes > 0, physicalMemory > 0 else { return nil }
     let gib = 1024 * 1024 * 1024
-    let headroom = max(16 * gib, Int((Double(modelBytes) * 0.30).rounded()))
+    // On <= 32 GiB Macs, scale residency headroom proportionally to the model rather
+    // than enforcing a 16 GiB floor — otherwise loading a small 100–500 MB auxiliary
+    // model alongside a large model pins 8–15 GiB of arbitrary MLX allocations into
+    // the shared MTLResidencySet. >= 48 GiB Macs keep the full 16 GiB floor unchanged.
+    let headroom = physicalMemory <= 32 * gib
+        ? min(16 * gib, max(512 * 1024 * 1024, Int((Double(modelBytes) * 0.30).rounded())))
+        : max(16 * gib, Int((Double(modelBytes) * 0.30).rounded()))
     // Keep at least this much PHYSICAL RAM reclaimable for the OS + decode
     // transients: 35% of RAM, floored at 8 GB (enough for the OS, the app and a
     // model's KV/scratch spike on small Macs) and capped at 24 GB. The OS does

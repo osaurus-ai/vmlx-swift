@@ -114,7 +114,7 @@ struct BatchSlot {
 
     /// The original full input, preserved for VLM `prepare()` which needs image data.
     /// Also used for seeding the logit processor with the full prompt tokens.
-    let originalInput: LMInput
+    var originalInput: LMInput
 
     /// Remaining prompt tokens to process during prefill.
     var pendingTokens: MLXArray

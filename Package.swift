@@ -1064,7 +1064,7 @@ let package = Package(
         ),
         .target(
             name: "vMLXFluxVideo",
-            dependencies: ["vMLXFluxKit", "MLX", "MLXNN", "MLXRandom", "VMLXTokenizers"],
+            dependencies: ["vMLXFluxKit", "MLXLMCommon", "MLX", "MLXNN", "MLXRandom", "VMLXTokenizers"],
             path: "Libraries/vMLXFluxVideo"
         ),
         .target(

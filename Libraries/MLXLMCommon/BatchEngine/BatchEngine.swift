@@ -1690,9 +1690,14 @@ public actor BatchEngine {
         soloFastPathID = nil
         soloFastPathTask = nil
         soloFastPathHadMedia = false
-        if shouldPurgeMediaWorkingSet {
+        if shouldPurgeMediaWorkingSet
+            || Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes()
+        {
             Memory.clearCache()
             stepsSinceMemoryPurge = 0
+        }
+        if waitQueue.isEmpty && activeSlots.isEmpty {
+            requestIdlePayloadPurge()
         }
         if !isShutdown && !waitQueue.isEmpty {
             ensureLoopRunning()
@@ -2004,13 +2009,19 @@ public actor BatchEngine {
             //    clearing inside `finishSlot` is too early and lets successive
             //    short media turns accumulate the allocator's released working
             //    set until the generic 256-step purge.
+            let finishedAnySlot = activeSlots.contains { $0.isFinished }
             let finishedLargeSlot = activeSlots.contains {
                 $0.isFinished && ($0.originalInput.hasMediaContent || $0.promptTokenCount >= 4096)
             }
             activeSlots.removeAll { $0.isFinished }
-            if finishedLargeSlot {
+            if finishedLargeSlot
+                || (finishedAnySlot
+                    && Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes())
+            {
                 Memory.clearCache()
                 stepsSinceMemoryPurge = 0
+                requestIdlePayloadPurge()
+            } else if finishedAnySlot && activeSlots.isEmpty && waitQueue.isEmpty {
                 requestIdlePayloadPurge()
             }
 
@@ -2357,7 +2368,7 @@ public actor BatchEngine {
                     && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
                 let reserveUntil = slot.cachePromptTokenIds.count
                 for layer in slot.cache {
-                    (layer as? KVCacheSimple)?.reserveRows(until: reserveUntil)
+                    (layer as? AppendOnlyRowsCache)?.reserveRows(until: reserveUntil)
                 }
                 activeSlots[slotIndex] = slot
                 return try stepPrefillAfterCacheLookup(
@@ -2755,7 +2766,7 @@ public actor BatchEngine {
             && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
         let reserveUntil = slot.cachePromptTokenIds.count
         for layer in slot.cache {
-            (layer as? KVCacheSimple)?.reserveRows(until: reserveUntil)
+            (layer as? AppendOnlyRowsCache)?.reserveRows(until: reserveUntil)
         }
         activeSlots[slotIndex] = slot
         try stepPrefillAfterCacheLookup(
@@ -2841,7 +2852,20 @@ public actor BatchEngine {
     /// rejects an exact post-prefill restore, so excluding warmups here causes the
     /// immediately following visible request to prefill the same prefix again.
     private func canDeferAppendOnlyCheckpoint(_ slot: BatchSlot) -> Bool {
-        slot.parameters.kvBits == nil && slot.parameters.kvMode == .none
+        let kvModeCompatible: Bool
+        switch slot.parameters.kvMode {
+        case .none:
+            kvModeCompatible = true
+        case .affine(let bits, _):
+            // Default INT8 KV (bits >= 8) stores the same quantized representation
+            // that live decode produces after `maybeQuantizeKVCache`, so deferring
+            // prompt views avoids holding a full FP16 copy through decode and
+            // avoids double-quantizing at turn end.
+            kvModeCompatible = bits >= 8 && !slot.cache.contains { $0 is ZayaCCACache }
+        case .fp8, .turboQuant:
+            kvModeCompatible = false
+        }
+        return slot.parameters.kvBits == nil && kvModeCompatible
             && (!slot.parameters.enableCompiledBatchDecode || compiledDecodeDeniedForModel)
             && cacheCoordinator?.usesPagedTier != true
             && cacheCoordinator?.isHybrid == false
@@ -3321,6 +3345,12 @@ public actor BatchEngine {
 
         slot.phase = .decode
         slot.pendingPrefillInput = nil
+        if !slot.cache.contains(where: { $0 is RotatingKVCache }) {
+            // Release preprocessed image/video/audio Float32 Metal buffers now that
+            // prefill has encoded them into KV state (rotating-KV boundary replays
+            // still keep media tensors until turn finalization).
+            slot.originalInput = slot.originalInput.strippingPreparedMediaPayloads()
+        }
         slot.decodeStartTime = Date()
         slot.pendingTokens = MLXArray([Int32]()) // clear
 
@@ -4229,7 +4259,10 @@ public actor BatchEngine {
                 // live cache are both still resident. A prefix-cache entry only ever
                 // speeds up some later request — it must never be able to take the
                 // host down, so if the copies won't fit, don't make them.
-                guard CacheStoreBudget.canStore(snapshot) else {
+                guard CacheStoreBudget.canStore(
+                    snapshot,
+                    ownsSnapshot: slot.appendOnlyPromptCheckpoint != nil || cacheIsPrefixViews(snapshot))
+                else {
                     let gib = Double(CacheStoreBudget.cacheBytes(snapshot)) / 1_073_741_824
                     Self.logger.info(
                         """
@@ -4839,7 +4872,9 @@ public actor BatchEngine {
         // chat requests skip the extra C call (~100us) while long-context
         // or document-QA requests reclaim the pool at request boundaries.
         let longContextPurgeThreshold = 4096
-        if slot.promptTokenCount >= longContextPurgeThreshold {
+        if slot.promptTokenCount >= longContextPurgeThreshold
+            || Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes()
+        {
             Memory.clearCache()
             // Reset the global counter too so we don't double-purge on the
             // next scheduling tick.

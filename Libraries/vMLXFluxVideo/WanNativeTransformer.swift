@@ -24,20 +24,41 @@ final class WanNativeTransformer {
         for i in 0..<layers { _ = try self.weights.tensor("blocks.\(i).modulation") }
     }
 
-    private func rope(_ x: MLXArray, t: Int, h: Int, w: Int) -> MLXArray {
+    private var cachedRopeGrid: (Int, Int, Int)?
+    private var cachedRopeParts: [(start: Int, count: Int, cos: MLXArray, sin: MLXArray)] = []
+
+    private func ropeTables(t: Int, h: Int, w: Int) -> [(start: Int, count: Int, cos: MLXArray, sin: MLXArray)] {
+        if let g = cachedRopeGrid, g.0 == t && g.1 == h && g.2 == w {
+            return cachedRopeParts
+        }
         let d = dim / heads, dh = 2 * (d / 6), dt = d - 2 * dh
         let parts = [(0, dt, 0), (dt, dh, 1), (dt + dh, dh, 2)]
-        return concatenated(parts.map { start, count, axis in
+        let built: [(start: Int, count: Int, cos: MLXArray, sin: MLXArray)] = parts.map { start, count, axis in
             var positions: [Float] = []
+            positions.reserveCapacity(t * h * w)
             for frame in 0..<t { for row in 0..<h { for column in 0..<w {
                 positions.append(Float(axis == 0 ? frame : (axis == 1 ? row : column)))
             } } }
             let frequencies = exp(-log(Float(10000)) * MLXArray(0..<(count / 2)).asType(.float32) * (2 / Float(count)))
             let angles = MLXArray(positions).reshaped([1, t * h * w, 1, 1]) * frequencies
-            let v = x[.ellipsis, start..<(start + count)].reshaped([1, t * h * w, heads, count / 2, 2])
+            let c = cos(angles), s = sin(angles)
+            eval(c, s)
+            return (start, count, c, s)
+        }
+        cachedRopeGrid = (t, h, w)
+        cachedRopeParts = built
+        return built
+    }
+
+    private func rope(_ x: MLXArray, t: Int, h: Int, w: Int) -> MLXArray {
+        let tables = ropeTables(t: t, h: h, w: w)
+        let seq = t * h * w
+        return concatenated(tables.map { part in
+            let v = x[.ellipsis, part.start..<(part.start + part.count)].reshaped([1, seq, heads, part.count / 2, 2])
             let even = v[.ellipsis, 0], odd = v[.ellipsis, 1]
-            return stacked([even * cos(angles) - odd * sin(angles), even * sin(angles) + odd * cos(angles)], axis: -1)
-                .reshaped([1, t * h * w, heads, count]).asType(x.dtype)
+            let c = part.cos.asType(x.dtype), s = part.sin.asType(x.dtype)
+            return stacked([even * c - odd * s, even * s + odd * c], axis: -1)
+                .reshaped([1, seq, heads, part.count])
         }, axis: -1)
     }
 
@@ -98,7 +119,9 @@ final class WanNativeTransformer {
             x = x + (try attention(prefix + ".cross_attn", x: crossInput, context: text, grid: (t, h, w), imageContext: imageContext))
             let z = (try weights.norm(nil, x)) * (1 + e[0..., 4, 0...]) + e[0..., 3, 0...]
             x = x + (try weights.linear(prefix + ".ffn.2", geluApproximate(weights.linear(prefix + ".ffn.0", z)))) * e[0..., 5, 0...]
-            eval(x)
+            if (index + 1) % 6 == 0 || index + 1 == layers {
+                eval(x)
+            }
         }
         let e = try weights.tensor("head.modulation") + timeEmbedding.expandedDimensions(axis: 1)
         x = try weights.linear("head.head", weights.norm(nil, x) * (1 + e[0..., 1, 0...]) + e[0..., 0, 0...])

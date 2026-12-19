@@ -3353,6 +3353,16 @@ public enum PrefillQMMNAX {
         {
             return int8Fast
         }
+        // Non-NAX Metal 3 (M1–M4) prefill & diffusion matmul: route `m >= 17` through
+        // `Metal3LaneQMM` (`vmlx_m3pref` native `simdgroup_half8x8`) so M1–M4 Macs avoid
+        // emulated BF16 GEMM across both LLM prefill and diffusion DiT/text-encoder linears.
+        if m >= 17, !LaneQMM.available(),
+            let metal3Fast = Metal3LaneQMM.matmul(
+                x, weight: weight, scales: scales, biases: biases,
+                bits: bits, groupSize: groupSize)
+        {
+            return metal3Fast
+        }
         // Mixed-precision (`bf16 x f16-scales`) fast paths for smaller M or non-NAX Metal 3.
         guard x.dtype == .bfloat16, scales.dtype == .float16 else { return nil }
         if bits == 8,

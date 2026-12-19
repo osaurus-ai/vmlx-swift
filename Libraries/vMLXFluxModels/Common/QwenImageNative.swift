@@ -817,15 +817,17 @@ final class Qwen3DVAEDecoder {
 
     /// latents (1, 16, h/8, w/8) NCHW → image (1, 3, H, W) in [0,1].
     func decode(_ latents: MLXArray) -> MLXArray {
-        let meanA = MLXArray(Qwen3DVAEStats.mean, [1, 16, 1, 1])
-        let stdA = MLXArray(Qwen3DVAEStats.std, [1, 16, 1, 1])
-        var h = latents * stdA + meanA
-        h = postQuant(h)
-        h = convIn(h)
-        h = midRes1(midAttn(midRes0(h)))
-        for u in up { h = u(h) }
-        h = convOut(silu(qvL2Norm(h, weight: normOut)))
-        return VAEDecoder.postprocess(h)
+        TiledVAEDecode.decode2D(latents, spatialScale: 8) { tile in
+            let meanA = MLXArray(Qwen3DVAEStats.mean, [1, 16, 1, 1])
+            let stdA = MLXArray(Qwen3DVAEStats.std, [1, 16, 1, 1])
+            var h = tile * stdA + meanA
+            h = postQuant(h)
+            h = convIn(h)
+            h = midRes1(midAttn(midRes0(h)))
+            for u in up { h = u(h) }
+            h = convOut(silu(qvL2Norm(h, weight: normOut)))
+            return VAEDecoder.postprocess(h)
+        }
     }
 }
 
@@ -892,8 +894,9 @@ final class QwenImagePipeline {
             // QwenTimeEmbed applies the ×1000 scale internally (QwenTimesteps scale=1000),
             // so pass the RAW sigma here (not sigma×1000) to avoid double-scaling.
             let t = scheduler.sigmas[step]
-            let np = transformer(latents: latents, promptEmbeds: promptEmbeds, timestep: t, latentH: latH, latentW: latW)
-            let nn = transformer(latents: latents, promptEmbeds: negEmbeds, timestep: t, latentH: latH, latentW: latW)
+            let latBF16 = latents.asType(.bfloat16)
+            let np = transformer(latents: latBF16, promptEmbeds: promptEmbeds.asType(.bfloat16), timestep: t, latentH: latH, latentW: latW).asType(.float32)
+            let nn = transformer(latents: latBF16, promptEmbeds: negEmbeds.asType(.bfloat16), timestep: t, latentH: latH, latentW: latW).asType(.float32)
             let guided = QwenGuidance.computeGuidedNoise(
                 positive: np,
                 negative: nn,

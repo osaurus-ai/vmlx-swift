@@ -1157,7 +1157,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
             + inputForPrepare.text.tokens.size
         for layer in self.cache {
-            (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+            (layer as? AppendOnlyRowsCache)?.reserveRows(until: reservedPromptRows)
         }
         // A restored prompt prefills only its tail, so priming alone would leave the head without the restored
         // part. Load the head rows an earlier request primed for it (`NativeMTPHeadRowStore`) into the caches the

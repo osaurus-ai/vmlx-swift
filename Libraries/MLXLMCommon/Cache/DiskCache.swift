@@ -669,7 +669,8 @@ public final class DiskCache: @unchecked Sendable {
                 "INSERT OR REPLACE INTO kv_block_refs (entry_hash, block_hash, block_index) VALUES (?, ?, ?)",
                 [.text(entryHash), .text(bHash), .int(Int64(idx))])
         }
-        _gcOrphanBlocksLocked()
+        // Orphan block GC is performed by quota eviction passes (off the hot publish path),
+        // not synchronously inside `_recordBlockRefsLocked` while holding `MLXDiskCacheIOLock`.
     }
 
     private func _unlinkEntryBlockRefsLocked(hash: String) {
@@ -727,13 +728,13 @@ public final class DiskCache: @unchecked Sendable {
         _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(blockHash)])
     }
 
-    /// Garbage-collect 0-ref rows in `kv_blocks` once (skipping any block pinned by an in-flight
-    /// write-behind store, and only removing the SQLite row when the file is actually gone).
-    /// Returns the total block bytes freed from disk.
+    /// Stage 0-ref `kv_blocks` rows for off-lock deletion by atomically renaming
+    /// `<blockHash>.safetensors` -> `<blockHash>.<uuid>.evict.rm` under `lock` and
+    /// deleting their `kv_blocks` index rows inside the caller's transaction.
+    /// Returns staged `.evict.rm` URLs to unlink AFTER releasing all locks.
     @discardableResult
-    private func _gcOrphanBlocksLocked() -> Int64 {
-        guard db != nil, indexHasV2Columns else { return 0 }
-        // Self-heal dangling refs if `cache_entries` was cleared externally.
+    private func _stageOrphanBlocksForOffLockUnlinkLocked() -> (stagedURLs: [URL], freedBytes: Int64) {
+        guard db != nil, indexHasV2Columns else { return ([], 0) }
         _runLocked("DELETE FROM kv_block_refs WHERE entry_hash NOT IN (SELECT hash FROM cache_entries)")
         var orphaned: [(hash: String, size: Int64)] = []
         _queryLocked(
@@ -747,24 +748,62 @@ public final class DiskCache: @unchecked Sendable {
                 orphaned.append((String(cString: ptr), _indexedBytesLocked(stmt, 1)))
             }
         }
+        var staged: [URL] = []
         var freedBytes: Int64 = 0
         for (bHash, bSize) in orphaned {
-            // Protect blocks pinned by in-flight write-behind stores before their refs commit.
             if (inFlightReferencedBlockHashes[bHash] ?? 0) > 0 {
                 continue
             }
             let bURL = blocksDir.appendingPathComponent("\(bHash).safetensors")
-            switch Self.removeRegularFile(at: bURL) {
-            case .removed, .missing:
+            switch Self.stageRegularFileForUnlink(at: bURL) {
+            case .staged(let rmURL):
+                validatedBlocks.remove(bHash)
+                _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(bHash)])
+                staged.append(rmURL)
+                freedBytes = IndexedBytes.sum(freedBytes, bSize)
+            case .missing:
                 validatedBlocks.remove(bHash)
                 _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(bHash)])
                 freedBytes = IndexedBytes.sum(freedBytes, bSize)
-            case .notRegularFile, .failed:
-                // Keep the `kv_blocks` row accounted until the file can be removed.
+            case .failed:
                 break
             }
         }
+        return (staged, freedBytes)
+    }
+
+    /// Garbage-collect 0-ref rows in `kv_blocks` once (skipping any block pinned by an in-flight
+    /// write-behind store, and only removing the SQLite row when the file is actually gone).
+    /// Returns the total block bytes freed from disk.
+    @discardableResult
+    private func _gcOrphanBlocksLocked() -> Int64 {
+        let (staged, freedBytes) = _stageOrphanBlocksForOffLockUnlinkLocked()
+        for rmURL in staged {
+            _ = Self.unlinkFile(at: rmURL)
+        }
         return freedBytes
+    }
+
+    /// Snapshot the exact 4K-block reference graph for `DiskQuotaPlanner` true marginal
+    /// byte reclamation (so shared blocks are subtracted only when their last reference leaves).
+    func quotaBlockInventory() -> (refsByEntry: [String: [String]], sizesByBlock: [String: Int64]) {
+        guard db != nil, indexHasV2Columns else { return ([:], [:]) }
+        lock.lock()
+        defer { lock.unlock() }
+        var blockSizes: [String: Int64] = [:]
+        _queryLocked("SELECT block_hash, file_size FROM kv_blocks") { stmt in
+            if let ptr = sqlite3_column_text(stmt, 0) {
+                blockSizes[String(cString: ptr)] = _indexedBytesLocked(stmt, 1)
+            }
+        }
+        guard !blockSizes.isEmpty else { return ([:], [:]) }
+        var refsByEntry: [String: [String]] = [:]
+        _queryLocked("SELECT entry_hash, block_hash FROM kv_block_refs") { stmt in
+            if let ep = sqlite3_column_text(stmt, 0), let bp = sqlite3_column_text(stmt, 1) {
+                refsByEntry[String(cString: ep), default: []].append(String(cString: bp))
+            }
+        }
+        return (refsByEntry, blockSizes)
     }
 
     private func _releaseBlockRefsForEntryLocked(hash: String) {
@@ -965,9 +1004,10 @@ public final class DiskCache: @unchecked Sendable {
     private(set) var lastWriteBehindMs: Double = 0
 
     /// Bytes allowed in flight before a store waits for older writes (back-pressure: the old
-    /// synchronous behavior, never a refusal). One eighth of physical memory.
+    /// synchronous behavior, never a refusal). Uses `physicalMemory / 8` on spacious Macs and
+    /// caps against GPU working-set headroom on tight 16 GB Macs.
     static var inflightByteBudget: Int {
-        inflightByteBudgetOverrideForTesting ?? Int(ProcessInfo.processInfo.physicalMemory / 8)
+        inflightByteBudgetOverrideForTesting ?? MLXAllocatorPolicy.inflightDiskWriteBudgetBytes()
     }
     nonisolated(unsafe) static var inflightByteBudgetOverrideForTesting: Int?
 
@@ -1058,7 +1098,8 @@ public final class DiskCache: @unchecked Sendable {
             return nil
         }
         if let physicalFootprintBytes, physicalMemoryBytes > 0 {
-            let ceiling = Int(Double(physicalMemoryBytes) * residentPhysicalMemoryFraction)
+            let ceiling = Int(clamping: MLXAllocatorPolicy.residentCacheProcessCeilingBytes(
+                physicalMemory: physicalMemoryBytes))
             let footprint = Int(clamping: physicalFootprintBytes)
             if footprint <= ceiling {
                 return residentBudget
@@ -1332,17 +1373,12 @@ public final class DiskCache: @unchecked Sendable {
                     let fileSize =
                         (try? FileManager.default.attributesOfItem(atPath: finalURL.path))?[.size]
                         as? Int ?? 0
-                    let insertResult = _insertEntryLocked(
-                        hash: hash, tokenCount: tokenCount, fileSize: fileSize,
-                        chainId: entry.chainId, kind: entry.rowKind, replayChunkSize: replayChunkSize)
-                    if insertResult != SQLITE_DONE {
-                        _ = Self.removeRegularFile(at: finalURL)
-                        validatedFiles.removeValue(forKey: hash)
-                        _dropResidentLocked(hash)
-                        failedIndexWrites += 1
-                        outcome = "index-insert-failed"
-                    } else {
-                        if let blockPlan {
+                    var insertResult: Int32 = SQLITE_ERROR
+                    _withImmediateTransactionLocked {
+                        insertResult = _insertEntryLocked(
+                            hash: hash, tokenCount: tokenCount, fileSize: fileSize,
+                            chainId: entry.chainId, kind: entry.rowKind, replayChunkSize: replayChunkSize)
+                        if insertResult == SQLITE_DONE, let blockPlan {
                             blockStoreHits += blockPlan.reusedBlockCount
                             blockStoreWrites += blockPlan.missingBlocks.count
                             _recordBlockRefsLocked(
@@ -1350,6 +1386,14 @@ public final class DiskCache: @unchecked Sendable {
                                 allBlockHashes: blockPlan.allBlockHashes,
                                 writtenBlockSizes: writtenBlockSizes)
                         }
+                    }
+                    if insertResult != SQLITE_DONE {
+                        _ = Self.removeRegularFile(at: finalURL)
+                        validatedFiles.removeValue(forKey: hash)
+                        _dropResidentLocked(hash)
+                        failedIndexWrites += 1
+                        outcome = "index-insert-failed"
+                    } else {
                         if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                             validatedFiles[hash] = ValidatedRecord(
                                 file: fingerprint, layout: layout, recurrentGeometry: geometry)
@@ -1571,6 +1615,10 @@ public final class DiskCache: @unchecked Sendable {
         // legacy WAL indexes on open.
         Self.executeSQL(db, "PRAGMA mmap_size=0")
         Self.executeSQL(db, "PRAGMA journal_mode=TRUNCATE")
+        // Rebuildable cache: `synchronous=NORMAL` in TRUNCATE mode eliminates
+        // redundant APFS `F_FULLFSYNC` container flushes on every turn store while
+        // remaining atomic against process crashes and preserving mmap_size=0 SIGBUS safety.
+        Self.executeSQL(db, "PRAGMA synchronous=NORMAL")
         // SQLite transitions a legacy WAL database out of WAL mode under an
         // exclusive lock, but may leave the now-unused `-shm` file behind when
         // closing the non-WAL handle. Remove the orphan only when the database
@@ -1790,20 +1838,6 @@ public final class DiskCache: @unchecked Sendable {
         // full at this point the store is written synchronously instead of queued.
         var behind = writesBehind && allowWriteBehind
         var payloadReservation: DiskWriterPayloadBudget.Reservation?
-        if behind {
-            let bytes = arrays.values.reduce(0) { partial, array in
-                let (sum, overflow) = partial.addingReportingOverflow(array.nbytes)
-                return overflow ? Int.max : sum
-            }
-            payloadReservation = DiskWriterPayloadBudget.shared.reserve(
-                bytes: bytes, limit: Self.inflightByteBudget)
-            if payloadReservation == nil {
-                behind = false
-                lock.lock()
-                writeBehindBudgetFallbacks += 1
-                lock.unlock()
-            }
-        }
         let rowKind = Self.rowKind(
             stableRoot: isStableRoot, resumeBoundary: isResumeBoundary, postAnswer: isPostAnswer)
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
@@ -1952,10 +1986,27 @@ public final class DiskCache: @unchecked Sendable {
             })
         let behindTensors: [SafetensorsByteWriter.Tensor]?
         if behind {
+            let candidateTensors: [SafetensorsByteWriter.Tensor]?
             if let blockPlan {
-                behindTensors = blockPlan.missingBlocks.flatMap(\.tensors) + blockPlan.tailTensors
+                candidateTensors = blockPlan.missingBlocks.flatMap(\.tensors) + blockPlan.tailTensors
             } else {
-                behindTensors = SafetensorsByteWriter.tensors(from: arrays)
+                candidateTensors = SafetensorsByteWriter.tensors(from: arrays)
+            }
+            if let candidateTensors {
+                // Charge only the actual new delta bytes written to SSD when 4K blocks are
+                // deduplicated, avoiding false synchronous fallbacks on 16 GB Macs.
+                let reserveBytes = blockPlan?.totalNewBytes ?? candidateTensors.reduce(0) { $0 + $1.byteCount }
+                payloadReservation = DiskWriterPayloadBudget.shared.reserve(
+                    bytes: reserveBytes, limit: Self.inflightByteBudget)
+                if payloadReservation != nil {
+                    behindTensors = candidateTensors
+                } else {
+                    behind = false
+                    writeBehindBudgetFallbacks += 1
+                    behindTensors = nil
+                }
+            } else {
+                behindTensors = nil
             }
         } else {
             behindTensors = nil
@@ -2135,10 +2186,22 @@ public final class DiskCache: @unchecked Sendable {
                 fileSize = 0
             }
 
-            let insertResult = _insertEntryLocked(
-                hash: hash, tokenCount: tokenCount, fileSize: fileSize,
-                chainId: chainId,
-                kind: rowKind, replayChunkSize: replayChunkSize)
+            var insertResult: Int32 = SQLITE_ERROR
+            _withImmediateTransactionLocked {
+                insertResult = _insertEntryLocked(
+                    hash: hash, tokenCount: tokenCount, fileSize: fileSize,
+                    chainId: chainId,
+                    kind: rowKind, replayChunkSize: replayChunkSize)
+                if insertResult == SQLITE_DONE, let blockPlan {
+                    blockStoreHits += blockPlan.reusedBlockCount
+                    blockStoreWrites += blockPlan.missingBlocks.count
+                    _recordBlockRefsLocked(
+                        entryHash: hash,
+                        allBlockHashes: blockPlan.allBlockHashes,
+                        writtenBlockSizes: syncWrittenBlockSizes)
+                    syncCommittedBlocks = true
+                }
+            }
             guard insertResult == SQLITE_DONE else {
                 // The payload is published but has no row, so no quota pass
                 // could ever see or evict it. Take it back rather than leak it.
@@ -2152,15 +2215,6 @@ public final class DiskCache: @unchecked Sendable {
                 return
             }
             trace.mark("index-insert")
-            if let blockPlan {
-                blockStoreHits += blockPlan.reusedBlockCount
-                blockStoreWrites += blockPlan.missingBlocks.count
-                _recordBlockRefsLocked(
-                    entryHash: hash,
-                    allBlockHashes: blockPlan.allBlockHashes,
-                    writtenBlockSizes: syncWrittenBlockSizes)
-                syncCommittedBlocks = true
-            }
             if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                 validatedFiles[hash] = ValidatedRecord(
                     file: fingerprint, layout: Self.payloadLayout(arrays),
@@ -2914,7 +2968,10 @@ public final class DiskCache: @unchecked Sendable {
     /// `retiringInvalidRecords: false` is for a reader that must not write —
     /// the stats poll: what names nothing is left out all the same, and is
     /// retired by the next quota pass instead.
-    func quotaEntries(retiringInvalidRecords: Bool = true) -> [DiskCacheQuotaEntry] {
+    func quotaEntries(
+        retiringInvalidRecords: Bool = true,
+        includeBlockShares: Bool = true
+    ) -> [DiskCacheQuotaEntry] {
         guard let db else { return [] }
         lock.lock()
         defer { lock.unlock() }
@@ -2930,7 +2987,7 @@ public final class DiskCache: @unchecked Sendable {
         var invalid = InvalidRecords()
         defer { if retiringInvalidRecords { _retireInvalidRecordsLocked(invalid) } }
         let rowsAreOpaque = indexIsFromANewerBuild
-        let blockBytesByEntry = indexHasV2Columns ? _blockBytesByEntryLocked() : [:]
+        let blockBytesByEntry = (includeBlockShares && indexHasV2Columns) ? _blockBytesByEntryLocked() : [:]
         var stmt: OpaquePointer?
         let sql = indexHasV2Columns
             ? """
@@ -4105,17 +4162,46 @@ public final class DiskCache: @unchecked Sendable {
     /// leaves the accounting with the row or is unlinked from a row that
     /// stays, and one that was not removed outlives its row as an unlinked
     /// companion.
+    private enum StageForUnlinkResult {
+        case staged(URL)
+        case missing
+        case failed
+    }
+
+    /// Atomically move a regular file to a sibling `<name>.<uuid>.evict.rm` path so
+    /// the original path is immediately vacated under lock in O(1) metadata time, while
+    /// the expensive APFS extent-freeing `unlink(2)` runs outside all locks.
+    private static func stageRegularFileForUnlink(at url: URL) -> StageForUnlinkResult {
+        switch pathState(at: url) {
+        case .missing:
+            return .missing
+        case .regularFile:
+            let rmURL = url.deletingLastPathComponent()
+                .appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).evict.rm")
+            if renameFile(from: url, to: rmURL) == 0 {
+                return .staged(rmURL)
+            }
+            switch removeRegularFile(at: url) {
+            case .removed, .missing:
+                return .missing
+            case .notRegularFile, .failed:
+                return .failed
+            }
+        case .notRegularFile, .unreadable:
+            return .failed
+        }
+    }
+
     @discardableResult
     func removeQuotaEntries(
         hashes: Set<String>, removedCompanions: Set<String> = []
     ) -> Set<String> {
         guard !hashes.isEmpty else { return [] }
 
-        // Process victims in bounded batches: each batch batches all SQLite
-        // index updates into ONE WAL transaction (avoiding hundreds of
-        // per-row autocommit commits on large evictions) while releasing
-        // `MLXDiskCacheIOLock` between batches so concurrent main-chat
-        // fetches/stores are not starved behind a multi-hundred-file sweep.
+        // Never hold `MLXDiskCacheIOLock` or `DiskCache.lock` across APFS extent-freeing
+        // `unlink(2)` calls: rename victim files to `.evict.rm` in microseconds under `lock`,
+        // commit one SQLite transaction per batch, release `lock`, and unlink the staged
+        // `.evict.rm` files off-lock so active prefill/restore/tokenization never stalls.
         let orderedHashes = Array(hashes)
         let batchSize = 32
         var removed = Set<String>()
@@ -4127,20 +4213,26 @@ public final class DiskCache: @unchecked Sendable {
             let batch = orderedHashes[start..<end]
             start = end
 
-            MLXDiskCacheIOLock.shared.lock()
+            var stagedToUnlink: [URL] = []
+            stagedToUnlink.reserveCapacity(batch.count)
+
             lock.lock()
             _withImmediateTransactionLocked {
                 for hash in batch {
-                    // Not a payload hash: no path, no file, and nothing "evicted"
-                    // — it is not in the returned set, so no bytes are reported as
-                    // reclaimed for it. `quotaEntries()` never offers such a value
-                    // (it retires the row that carries it, by rowid); this is the
-                    // second layer, and a String cannot address that row anyway.
                     guard let url = safetensorsURL(for: hash) else {
                         Self.reportInvalidIndexValue(hash, kind: .hash)
                         continue
                     }
-                    let payloadGone = Self.removeCacheFile(at: url)
+                    let payloadGone: Bool
+                    switch Self.stageRegularFileForUnlink(at: url) {
+                    case .staged(let rmURL):
+                        stagedToUnlink.append(rmURL)
+                        payloadGone = true
+                    case .missing:
+                        payloadGone = true
+                    case .failed:
+                        payloadGone = false
+                    }
                     validatedFiles.removeValue(forKey: hash)
                     _dropResidentLocked(hash)
 
@@ -4166,11 +4258,15 @@ public final class DiskCache: @unchecked Sendable {
                             [.text(hash)])
                     }
                 }
-                // Run the 0-ref `kv_blocks` GC once per 32-entry batch instead of 32x per batch.
-                _gcOrphanBlocksLocked()
+                let orphanStage = _stageOrphanBlocksForOffLockUnlinkLocked()
+                stagedToUnlink.append(contentsOf: orphanStage.stagedURLs)
             }
             lock.unlock()
-            MLXDiskCacheIOLock.shared.unlock()
+
+            // Unlink staged files completely off-lock.
+            for rmURL in stagedToUnlink {
+                _ = Self.unlinkFile(at: rmURL)
+            }
         }
         return removed
     }
@@ -4943,6 +5039,10 @@ public final class DiskCache: @unchecked Sendable {
         var removed = 0
         var unreadable = 0
         for name in names {
+            if name.hasSuffix(".evict.rm") {
+                if unlinkFile(at: cacheDir.appendingPathComponent(name)) == 0 { removed += 1 }
+                continue
+            }
             let isUnpublished = isUnpublishedPayloadName(name)
             guard isUnpublished || isPublishedPayloadName(name) else { continue }
             let url = cacheDir.appendingPathComponent(name)
@@ -4969,6 +5069,10 @@ public final class DiskCache: @unchecked Sendable {
             DiskCacheBlockStore.blocksDirectoryName, isDirectory: true)
         if let blockNames = try? FileManager.default.contentsOfDirectory(atPath: blocksSubdir.path) {
             for name in blockNames {
+                if name.hasSuffix(".evict.rm") {
+                    if unlinkFile(at: blocksSubdir.appendingPathComponent(name)) == 0 { removed += 1 }
+                    continue
+                }
                 let isUnpublished = isUnpublishedBlockName(name)
                 guard isUnpublished || isPublishedBlockName(name) else { continue }
                 let url = blocksSubdir.appendingPathComponent(name)
@@ -5427,24 +5531,43 @@ public final class DiskCache: @unchecked Sendable {
         guard let chainId else { return }
         lock.lock()
         let pending = capacityPressureByChain[chainId]
+        guard let pending, db != nil else {
+            lock.unlock()
+            return
+        }
+        // Single targeted SQL check instead of re-scanning all `cache_entries` + `kv_blocks`.
+        var retained = false
+        if indexHasV2Columns {
+            let maxCap = Int64(maxSizeBytes)
+            let mk = modelKey ?? ""
+            let companionClause = requiresCompanion ? "AND companion_key IS NOT NULL" : ""
+            let replayClause = indexHasReplayChunkColumn ? "AND (replay_chunk_size IS NULL OR replay_chunk_size <= 0)" : ""
+            let sql = """
+                SELECT 1 FROM cache_entries
+                WHERE chain_id = ?1
+                  AND COALESCE(model_key, '') = ?2
+                  AND kind != 1
+                  \(replayClause)
+                  AND token_count >= ?3
+                  AND (file_size + COALESCE(companion_bytes, 0)) <= ?4
+                  \(companionClause)
+                LIMIT 1
+                """
+            _queryLocked(
+                sql,
+                [.text(chainId), .text(mk), .int(Int64(pending.tipTokenCount)), .int(maxCap)]
+            ) { _ in
+                retained = true
+            }
+        }
+        if retained, capacityPressureByChain[chainId]?.sequence == pending.sequence {
+            DiskCachePressureHistory.resolve(
+                rootKey: pressureRoot, modelKey: modelKey, chain: chainId, sequence: pending.sequence)
+            if lastPressureEvent?.chainId == chainId, lastPressureEvent?.kind == .activeTipDropped {
+                lastPressureEvent = nil
+            }
+        }
         lock.unlock()
-        guard let pending else { return }
-        let retained = quotaEntries(retiringInvalidRecords: false).contains {
-            $0.chainId == chainId && ($0.modelKey ?? "") == (modelKey ?? "")
-                && !$0.isStableRoot && !$0.isCanonicalCheckpoint
-                && $0.tokenCount >= pending.tipTokenCount
-                && IndexedBytes.sum($0.bytes, $0.companionBytes) <= Int64(maxSizeBytes)
-                && (!requiresCompanion || $0.companionKey != nil)
-        }
-        guard retained else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        guard capacityPressureByChain[chainId]?.sequence == pending.sequence else { return }
-        DiskCachePressureHistory.resolve(
-            rootKey: pressureRoot, modelKey: modelKey, chain: chainId, sequence: pending.sequence)
-        if lastPressureEvent?.chainId == chainId, lastPressureEvent?.kind == .activeTipDropped {
-            lastPressureEvent = nil
-        }
     }
 
     /// Refresh the existing eviction timestamp without replacing the row or
@@ -5703,24 +5826,29 @@ public final class DiskCache: @unchecked Sendable {
         // be deleted keeps its row (see `removeQuotaEntries`); it is tried
         // once per pass and its bytes are not made up for by evicting more.
         let blockBytesByEntry = indexHasV2Columns ? _blockBytesByEntryLocked() : [:]
+        var stagedToUnlink: [URL] = []
         @discardableResult
         func evict(_ entry: (hash: String, url: URL, fileSize: Int64)) -> Int64 {
             validatedFiles.removeValue(forKey: entry.hash)
             _dropResidentLocked(entry.hash)
-            guard Self.removeCacheFile(at: entry.url) else { return 0 }
+            switch Self.stageRegularFileForUnlink(at: entry.url) {
+            case .staged(let rmURL):
+                stagedToUnlink.append(rmURL)
+            case .missing:
+                break
+            case .failed:
+                return 0
+            }
             _deleteEntryLocked(hash: entry.hash, deferBlockGC: true)
-            let freedBlocks = _gcOrphanBlocksLocked()
             evictions += 1
-            return IndexedBytes.sum(entry.fileSize, freedBlocks)
+            return IndexedBytes.sum(entry.fileSize, blockBytesByEntry[entry.hash] ?? 0)
         }
         var remaining: Int64 = indexHasV2Columns ? _blockPayloadBytesLocked() : 0
         _withImmediateTransactionLocked {
             for entry in oldestFirst {
                 let effectiveSize = IndexedBytes.sum(entry.fileSize, blockBytesByEntry[entry.hash] ?? 0)
                 if effectiveSize > offeredCap {
-                    let freed = evict(entry)
-                    let freedBlocks = IndexedBytes.difference(freed, entry.fileSize)
-                    remaining = IndexedBytes.difference(remaining, freedBlocks)
+                    _ = evict(entry)
                 } else {
                     remaining = IndexedBytes.sum(remaining, entry.fileSize)
                 }
@@ -5732,6 +5860,11 @@ public final class DiskCache: @unchecked Sendable {
                 let freed = evict(entry)
                 remaining = IndexedBytes.difference(remaining, freed > 0 ? freed : entry.fileSize)
             }
+            let orphanStage = _stageOrphanBlocksForOffLockUnlinkLocked()
+            stagedToUnlink.append(contentsOf: orphanStage.stagedURLs)
+        }
+        for rmURL in stagedToUnlink {
+            _ = Self.unlinkFile(at: rmURL)
         }
     }
 }

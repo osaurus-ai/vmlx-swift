@@ -6857,6 +6857,7 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
             // encoder's lazy intermediates alongside the language trunk.
             try Task.checkCancellation()
             MLX.eval(inputEmbeddings, positions)
+            MLX.Memory.clearCache()
             var offset = 0
             while offset + currentPrefillStep < promptTokenCount {
                 try Task.checkCancellation()
@@ -6932,7 +6933,7 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                     elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                if MLX.Memory.cacheMemory > 2_147_483_648 {
+                if MLX.Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes() {
                     MLX.Memory.clearCache()
                 }
                 currentPrefillStep = prefillChunker?.nextChunkSize(

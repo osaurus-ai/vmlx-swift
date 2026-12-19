@@ -73,7 +73,14 @@ public struct AdaptivePrefillChunker: Sendable {
         } else {
             self.modelInitialCap = clampedRequested
         }
+        // Constrained GPU working-set headroom (e.g. 9.5–10 GB model on a 16 GB Mac):
+        // bound chunk size so transient attention/MLP scratch fits inside the wired
+        // working-set budget. Zero effect on 24–192 GB Macs with >= 2 GiB headroom.
+        self.tightWorkingSetHeadroom = isEnabled
+            && MLXAllocatorPolicy.workingSetHeadroomBytes(activeBytes: active) < 2 * 1024 * 1024 * 1024
     }
+
+    private let tightWorkingSetHeadroom: Bool
 
     public init(
         requestedStep: Int,
@@ -99,18 +106,23 @@ public struct AdaptivePrefillChunker: Sendable {
     /// Upper bound on chunk size at the given accumulated KV context length (`pastTokens`).
     public func contextBoundedStep(pastTokens: Int) -> Int {
         guard enabled else { return requestedStep }
+        let base: Int
         if isMetal3 {
-            if pastTokens >= 131_072 { return min(requestedStep, 32) }
-            if pastTokens >= 65_536 { return min(requestedStep, 64) }
-            if pastTokens >= 32_768 { return min(requestedStep, 128) }
-            if pastTokens >= 16_384 { return min(requestedStep, 256) }
-            return requestedStep
+            if pastTokens >= 131_072 { base = min(requestedStep, 32) }
+            else if pastTokens >= 65_536 { base = min(requestedStep, 64) }
+            else if pastTokens >= 32_768 { base = min(requestedStep, 128) }
+            else if pastTokens >= 16_384 { base = min(requestedStep, 256) }
+            else { base = requestedStep }
         } else {
-            if pastTokens >= 131_072 { return min(requestedStep, 128) }
-            if pastTokens >= 65_536 { return min(requestedStep, 256) }
-            if pastTokens >= 32_768 { return min(requestedStep, 512) }
-            return requestedStep
+            if pastTokens >= 131_072 { base = min(requestedStep, 128) }
+            else if pastTokens >= 65_536 { base = min(requestedStep, 256) }
+            else if pastTokens >= 32_768 { base = min(requestedStep, 512) }
+            else { base = requestedStep }
         }
+        if tightWorkingSetHeadroom {
+            return pastTokens >= 8_192 ? min(base, 128) : min(base, 256)
+        }
+        return base
     }
 
     /// Effective chunk size for the next prefill chunk at `pastTokens`.

@@ -529,7 +529,9 @@ final class QwenImage21Transformer {
                 cached: cachedPass ? cache![index] : nil, extract: extract)
             x = next
             if let stored { cache!.append(stored) }
-            eval(x)
+            if (index + 1) % 4 == 0 || index + 1 == blocks.count {
+                eval(x)
+            }
         }
         let scale = Self.selectRows(normOutLinear(silu(time)), mask: mask)
         let out = projOut(q21Scaled(MLXFast.layerNorm(x, weight: nil, bias: nil, eps: 1e-6), scale))
@@ -598,10 +600,11 @@ final class Q21TextLayer {
             ks = repeated(ks.expandedDimensions(axis: 2), count: rep, axis: 2).reshaped([b, heads, s, headDim])
             vs = repeated(vs.expandedDimensions(axis: 2), count: rep, axis: 2).reshaped([b, heads, s, headDim])
         }
+        let attnMask = mask.dtype == qs.dtype ? mask : mask.asType(qs.dtype)
         let attended = MLXFast.scaledDotProductAttention(
-            queries: qs.asType(.float32), keys: ks.asType(.float32), values: vs.asType(.float32),
-            scale: 1 / Float(headDim).squareRoot(), mask: .array(mask)
-        ).asType(qs.dtype)
+            queries: qs, keys: ks, values: vs,
+            scale: 1 / Float(headDim).squareRoot(), mask: .array(attnMask)
+        )
         let h = x + o(attended.transposed(0, 2, 1, 3).reshaped([b, s, heads * headDim]))
         let m = normalize(h, weight: postNorm, eps: eps)
         return h + down(silu(gate(m)) * up(m))

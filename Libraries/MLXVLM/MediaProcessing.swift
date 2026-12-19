@@ -236,6 +236,7 @@ public enum MediaProcessing {
                 image, toBitmap: ptr.baseAddress!, rowBytes: bytesPerRow, bounds: image.extent,
                 format: format, colorSpace: nil)
         }
+        unmanagedContext.clearCaches()
         return (data, width, height)
     }
 

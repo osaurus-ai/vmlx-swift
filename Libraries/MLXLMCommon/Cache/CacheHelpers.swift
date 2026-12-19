@@ -129,12 +129,24 @@ func makeDiskStoreCache(
     // `maybeQuantizeKVCache` is a no-op — avoid duplicating the entire cache.
     // Note: `maybeQuantizeKVCache` operates on top-level `KVCacheSimple` layers
     // (it does not recurse into `CacheList`), so only check top-level layers here.
-    let hasUnquantizedSimpleLayer = snapshot.contains { layer in
-        layer is KVCacheSimple && !(layer is NonQuantizableKVCache) && !(layer is QSAKVCache)
+    let hasQuantizableLayer = snapshot.contains { layer in
+        if layer is KVCacheSimple && !(layer is NonQuantizableKVCache) && !(layer is QSAKVCache) {
+            return true
+        }
+        if case .turboQuant = kvMode, let zaya = layer as? ZayaCCACache, !zaya.usesTurboQuantKV {
+            return true
+        }
+        return false
     }
-    guard hasUnquantizedSimpleLayer else { return snapshot }
+    guard hasQuantizableLayer else { return snapshot }
 
-    var diskCache = snapshot.map { $0.copy() }
+    // `maybeQuantizeKVCache` replaces `KVCacheSimple` slots with newly constructed
+    // `QuantizedKVCache` / `TurboQuantKVCache` objects without mutating the source
+    // `KVCacheSimple` buffers. Only `ZayaCCACache` mutates in place — avoid deep-copying
+    // the entire FP16 KV cache (600 MiB – 2+ GiB) right before quantizing it.
+    var diskCache = snapshot.map { layer in
+        (layer is ZayaCCACache) ? layer.copy() : layer
+    }
     maybeQuantizeKVCache(
         cache: &diskCache,
         kvBits: kvBits,

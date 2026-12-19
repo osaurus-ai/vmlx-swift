@@ -135,6 +135,17 @@ public enum ImageIO {
         prefix: String = "vmlx",
         atomic: Bool = false
     ) throws -> URL {
+        try writeImage(tensor, format: .png, outputDir: outputDir, prefix: prefix, atomic: atomic)
+    }
+
+    /// Save an image tensor in PNG, JPEG, or WebP format to `dir/<prefix>-<uuid>.<ext>`.
+    public static func writeImage(
+        _ tensor: MLXArray,
+        format: ImageFormat,
+        outputDir: URL,
+        prefix: String = "vmlx",
+        atomic: Bool = false
+    ) throws -> URL {
         #if canImport(AppKit)
         guard tensor.ndim == 4 || tensor.ndim == 3 else {
             throw FluxError.invalidRequest(
@@ -187,7 +198,6 @@ public enum ImageIO {
         ) else {
             throw FluxError.invalidRequest("failed to create NSBitmapImageRep")
         }
-        // Copy pixel data into the rep.
         if let ptr = rep.bitmapData {
             bytes.withUnsafeBufferPointer { src in
                 if let base = src.baseAddress {
@@ -195,18 +205,47 @@ public enum ImageIO {
                 }
             }
         }
-        guard let pngData = rep.representation(using: .png, properties: [:]) else {
-            throw FluxError.invalidRequest("failed to PNG-encode image")
+        let encodedData: Data
+        let ext: String
+        switch format {
+        case .png:
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                throw FluxError.invalidRequest("failed to PNG-encode image")
+            }
+            encodedData = data
+            ext = "png"
+        case .jpeg:
+            guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else {
+                throw FluxError.invalidRequest("failed to JPEG-encode image")
+            }
+            encodedData = data
+            ext = "jpg"
+        case .webp:
+            guard let cgImage = rep.cgImage else {
+                throw FluxError.invalidRequest("failed to extract CGImage for WebP encoding")
+            }
+            let mutable = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                mutable, "org.webmproject.webp" as CFString, 1, nil)
+            else {
+                throw FluxError.invalidRequest("WebP encoding is unavailable on this OS")
+            }
+            CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw FluxError.invalidRequest("failed to WebP-encode image")
+            }
+            encodedData = mutable as Data
+            ext = "webp"
         }
 
         try FileManager.default.createDirectory(
             at: outputDir, withIntermediateDirectories: true)
-        let filename = "\(prefix)-\(UUID().uuidString).png"
+        let filename = "\(prefix)-\(UUID().uuidString).\(ext)"
         let url = outputDir.appendingPathComponent(filename)
-        try pngData.write(to: url, options: atomic ? .atomic : [])
+        try encodedData.write(to: url, options: atomic ? .atomic : [])
         return url
         #else
-        throw FluxError.notImplemented("ImageIO.writePNG requires AppKit")
+        throw FluxError.notImplemented("ImageIO.writeImage requires AppKit")
         #endif
     }
 }

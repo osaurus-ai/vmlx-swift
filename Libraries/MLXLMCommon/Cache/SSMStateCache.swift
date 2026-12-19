@@ -173,9 +173,20 @@ public final class SSMStateCache: @unchecked Sendable {
         // Append to end (most recently used position)
         entries.append((key: key, states: copies, isComplete: isComplete))
 
-        // Evict oldest if over capacity
-        if entries.count > maxEntries {
+        // Evict oldest if over entry count OR headroom-aware byte budget (always keeping
+        // the newly inserted entry so the active turn's SSM state is never dropped).
+        while entries.count > maxEntries {
             entries.removeFirst()
+        }
+        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
+        if entries.count > 1 {
+            var totalBytes = entries.reduce(0) { acc, entry in
+                acc + entry.states.reduce(0) { $0 + $1.nbytes }
+            }
+            while entries.count > 1 && totalBytes > byteBudget {
+                let evicted = entries.removeFirst()
+                totalBytes -= evicted.states.reduce(0) { $0 + $1.nbytes }
+            }
         }
         disk = diskStore
         lock.unlock()
@@ -387,6 +398,16 @@ public final class SSMStateCache: @unchecked Sendable {
 
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Release all but the most recently stored in-memory SSM entry (lock-safe during
+    /// active generation under macOS memory pressure).
+    public func trimToLatest() {
+        lock.lock()
+        if entries.count > 1 {
+            entries.removeFirst(entries.count - 1)
+        }
+        lock.unlock()
     }
 
     /// Encode an Int array as `[a,b,c]` UTF-8 bytes — byte-identical to
