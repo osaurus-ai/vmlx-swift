@@ -1521,12 +1521,151 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         }
     }
 
+    private var stagedVerifyKeys: MLXArray?
+    private var stagedVerifyValues: MLXArray?
+
+    public var hasPendingStagedVerify: Bool {
+        stagedVerifyKeys != nil && stagedVerifyValues != nil
+    }
+
+    public func clearStagedVerify() {
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+    }
+
+    /// Non-mutating staged verify attention for DFlash 2 chain verify on sliding-window rings.
+    /// Leaves the committed circular buffer (`keys`/`values`/`offset`/`idx`) completely untouched
+    /// so speculative verification stays exact and rollback-safe past `maxCacheSize` (2K–1M tokens).
+    /// Calls the fused Metal `DFlash2Kernels.ringBlockAttention` kernel with zero ring copy whenever
+    /// eligible, and falls back to exact temporal-order SDPA otherwise.
+    public func stagedVerifyAttention(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        slidingWindow: Int
+    ) -> MLXArray {
+        self.stagedVerifyKeys = keys
+        self.stagedVerifyValues = values
+
+        if let view = rawRingView(), view.contextLength > 0,
+            let fast = DFlash2Kernels.ringBlockAttention(
+                queries: queries,
+                contextKeys: view.keys,
+                contextValues: view.values,
+                proposalKeys: keys,
+                proposalValues: values,
+                keepCount: view.keepCount,
+                ringStart: view.ringStart,
+                ringCapacity: view.ringCapacity,
+                contextLength: view.contextLength,
+                scale: scale,
+                isCausal: true,
+                slidingWindow: slidingWindow
+            )
+        {
+            return fast
+        }
+
+        let blockLen = keys.dim(2)
+        if let (pastK, pastV) = temporallyOrderedKV(), pastK.dim(2) > 0 {
+            let ctxLen = pastK.dim(2)
+            let fullK = concatenated([pastK, keys], axis: 2)
+            let fullV = concatenated([pastV, values], axis: 2)
+            let totalK = ctxLen + blockLen
+            // Logical positions: past[j] = j, block[r] = ctxLen + r.
+            // Row r attends to column c iff c <= ctxLen + r && (ctxLen + r - c) < slidingWindow.
+            let qPos = (MLXArray(0 ..< blockLen) + Int32(ctxLen)).reshaped(blockLen, 1)
+            let kPos = MLXArray(0 ..< totalK).reshaped(1, totalK)
+            let allowed = (kPos .<= qPos) .&& ((qPos - kPos) .< Int32(slidingWindow))
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: fullK, values: fullV, scale: scale,
+                mask: .array(allowed))
+        }
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: values, scale: scale,
+            mask: blockLen == 1 ? .none : .causal)
+    }
+
+    /// Non-mutating staged tree verify attention for DFlash 2 tree verify (`DFlash2TreeScope`).
+    /// Preserves exact sliding-window bounds per tree node depth without mutating the ring.
+    public func stagedTreeVerifyAttention(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        scope: DFlash2TreeScope,
+        slidingWindow: Int
+    ) -> MLXArray {
+        self.stagedVerifyKeys = keys
+        self.stagedVerifyValues = values
+
+        let blockLen = keys.dim(2)
+        let fullK: MLXArray
+        let fullV: MLXArray
+        let ctxLen: Int
+        if let (pastK, pastV) = temporallyOrderedKV(), pastK.dim(2) > 0 {
+            ctxLen = pastK.dim(2)
+            fullK = concatenated([pastK, keys], axis: 2)
+            fullV = concatenated([pastV, values], axis: 2)
+        } else {
+            ctxLen = 0
+            fullK = keys
+            fullV = values
+        }
+
+        // Start from the tree's additive mask `[1, 1, blockLen, ctxLen + blockLen]`, then mask out
+        // any prefix columns that fall outside each tree node's `slidingWindow` given its depth.
+        var maskArr = scope.attentionMask(prefix: ctxLen, dtype: queries.dtype)
+        if ctxLen > 0, slidingWindow > 0 {
+            let maxDepth = scope.plan.depths.max() ?? 0
+            if ctxLen + maxDepth >= slidingWindow {
+                let depths = MLXArray(scope.plan.depths.map(Int32.init)).reshaped(1, 1, blockLen, 1)
+                let colIdx = MLXArray(0 ..< (ctxLen + blockLen)).reshaped(1, 1, 1, ctxLen + blockLen)
+                // Prefix col `c < ctxLen` has distance `(ctxLen + depth) - c`; keep iff `< slidingWindow`.
+                let inPrefix = colIdx .< Int32(ctxLen)
+                let tooOld = inPrefix .&& ((Int32(ctxLen) + depths - colIdx) .>= Int32(slidingWindow))
+                let negInf = MLXArray(-Float.infinity).asType(queries.dtype)
+                maskArr = MLX.where(tooOld, negInf, maskArr)
+            }
+        }
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: fullK, values: fullV, scale: scale,
+            mask: .array(maskArr))
+    }
+
+    /// Commit the accepted prefix `[0 ..< acceptedInputs)` from a staged verify into the ring.
+    public func commitStagedVerify(acceptedInputs: Int) -> Bool {
+        guard let sk = stagedVerifyKeys, let sv = stagedVerifyValues else { return false }
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+        guard acceptedInputs > 0, acceptedInputs <= sk.dim(2) else { return acceptedInputs == 0 }
+        let kSlice = acceptedInputs == sk.dim(2) ? sk : sk[.ellipsis, ..<acceptedInputs, 0...]
+        let vSlice = acceptedInputs == sv.dim(2) ? sv : sv[.ellipsis, ..<acceptedInputs, 0...]
+        _ = self.update(keys: kSlice, values: vSlice)
+        return true
+    }
+
+    /// Commit selected tree rows `keptRows` from a staged tree verify into the ring.
+    public func commitStagedVerify(keptRows: [Int]) -> Bool {
+        guard let sk = stagedVerifyKeys, let sv = stagedVerifyValues else { return false }
+        stagedVerifyKeys = nil
+        stagedVerifyValues = nil
+        guard !keptRows.isEmpty else { return true }
+        let idxArr = MLXArray(keptRows.map(Int32.init))
+        let kSel = sk[.ellipsis, idxArr, 0...]
+        let vSel = sv[.ellipsis, idxArr, 0...]
+        _ = self.update(keys: kSel, values: vSel)
+        return true
+    }
+
     public override var isTrimmable: Bool {
         return offset < maxCacheSize
     }
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {
+        guard !hasPendingStagedVerify else { return 0 }
         guard isTrimmable, n > 0 else { return 0 }
         let trimmed = Swift.min(n, Swift.min(offset, idx))
         offset -= trimmed

@@ -575,6 +575,14 @@ public final class VLMModelFactory: ModelFactory {
         if let qwen35JANGHPreparation {
             configData = qwen35JANGHPreparation.dense.ordinaryConfiguration
         }
+        let museGlimmerJANGHPreparation =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil && qwen35JANGHPreparation == nil)
+            ? try MuseGlimmerJANGHPreparation.loadIfDeclared(
+                directory: modelDirectory, configurationData: configData)
+            : nil
+        if let museGlimmerJANGHPreparation {
+            configData = museGlimmerJANGHPreparation.dense.ordinaryConfiguration
+        }
         // Nemotron-H relu2 JANGH banks (Nemotron 3.5 Bolt). Its bundle also
         // ships config_omni.json, so it constructs through NemotronHOmni below.
         let nemotronJANGHPreparation =
@@ -853,6 +861,10 @@ public final class VLMModelFactory: ModelFactory {
                 model = try qwen35JANGHPreparation.construct(
                     configurationData: mergedConfigData,
                     requesting: configuration.requestedModalities)
+            } else if let museGlimmerJANGHPreparation {
+                model = try museGlimmerJANGHPreparation.construct(
+                    configurationData: mergedConfigData,
+                    requesting: configuration.requestedModalities)
             } else if let qwen35MoEJANGHPreparation {
                 model = try qwen35MoEJANGHPreparation.construct(
                     configurationData: mergedConfigData,
@@ -1008,12 +1020,14 @@ public final class VLMModelFactory: ModelFactory {
             // gs. Without it, MXFP4 omni fell back to `jangConfig.blockSize`'s
             // default 64 instead of the actual gs=32, mis-inferring layers
             // and causing mid-prefill rmsNorm shape traps.
-            quantization: (jangHPreparation != nil || bailingV3JANGHPreparation != nil || jangConfig != nil)
+            quantization: (jangHPreparation != nil || bailingV3JANGHPreparation != nil
+                || museGlimmerJANGHPreparation != nil || jangConfig != nil)
                 ? baseConfig.quantizationContainer?.quantization : nil,
             perLayerQuantization: baseConfig.perLayerQuantization,
             // Custom v2 banks already have an authoritative typed contract. Keep
             // their ordinary modes explicit, bypassing legacy JANG shape inference.
-            jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil) ? jangConfig : nil,
+            jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil
+                && museGlimmerJANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
         loadTiming.mark("weights")
 

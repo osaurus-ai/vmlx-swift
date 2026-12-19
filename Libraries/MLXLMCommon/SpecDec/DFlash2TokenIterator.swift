@@ -413,6 +413,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     static func unservableReason(
         _ parameters: GenerateParameters, input: LMInput? = nil, model: Any? = nil
     ) -> String? {
+        // Non-conforming targets must fall back cleanly to AR instead of throwing
+        // `drafterTargetMismatch` inside BatchEngine (which surfaces as an empty cancelled stream).
+        if let model, !(model is any DFlash2Target) {
+            return "target model does not conform to DFlash2Target"
+        }
         // Media is prefilled through the target's own vision path
         // (`DFlash2MediaPrefillModel`) and then drafted/verified as text at the media-shifted
         // positions. A target without that path cannot consume the merged embeddings.
@@ -682,10 +687,16 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // per-step state has no way back from a rejected block. Refuse up
         // front rather than corrupting the cache mid-turn.
         let hasUntrimmableState = self.cache.contains { !$0.isTrimmable }
+        let supportsStagedRotating = target is DFlash2StagedVerifyRollbackModel
         if hasUntrimmableState, !target.supportsCapturingPrefixCommitRecording {
             throw DFlash2RuntimeError.targetLacksPrefixCommitRecording
         }
-        if hasUntrimmableState, self.cache.contains(where: { !($0 is MambaCache) && !$0.isTrimmable })
+        if hasUntrimmableState,
+            self.cache.contains(where: {
+                !($0 is MambaCache)
+                    && !(supportsStagedRotating && $0 is RotatingKVCache)
+                    && !$0.isTrimmable
+            })
         {
             throw DFlash2RuntimeError.targetLacksPrefixCommitRecording
         }
@@ -1515,10 +1526,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             }
             return steps > 0
         }
-        let rotatingNearWrap = cache.contains { layer in
-            guard let rot = layer as? RotatingKVCache else { return false }
-            return rot.offset + bs >= rot.maxCacheSize
-        }
+        let rotatingNearWrap =
+            !useStagedVerify
+            && cache.contains { layer in
+                guard let rot = layer as? RotatingKVCache else { return false }
+                return rot.offset + bs >= rot.maxCacheSize
+            }
         if bs <= 1 || drafterDisabled || rotatingNearWrap {
             // No speculation possible (budget, disabled drafter, or a sliding
             // RotatingKVCache that has reached/wrapped its window and cannot
@@ -2405,7 +2418,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         for layer in cache where layer.isTrimmable {
             _ = layer.trim(flight.verifyRows)
         }
-        for layer in cache { (layer as? MambaCache)?.clearVerifyStaging() }
+        for layer in cache {
+            (layer as? MambaCache)?.clearVerifyStaging()
+            (layer as? RotatingKVCache)?.clearStagedVerify()
+        }
         stagedWarmedSizes.removeAll(keepingCapacity: true)
         // Replaced staging arrays invalidate every trace that captured them.
         compiledVerify.removeAll(keepingCapacity: true)
@@ -2552,12 +2568,18 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         guard !compiledVerify.isEmpty || !stagedWarmedSizes.isEmpty else { return }
         compiledVerify.removeAll(keepingCapacity: false)
         stagedWarmedSizes.removeAll(keepingCapacity: false)
-        for layer in cache { (layer as? MambaCache)?.clearVerifyStaging() }
+        for layer in cache {
+            (layer as? MambaCache)?.clearVerifyStaging()
+            (layer as? RotatingKVCache)?.clearStagedVerify()
+        }
     }
 
     private mutating func changeBlockSize(from: Int, to: Int, settled: Bool) {
         adaptiveBlockSize = to
-        for layer in cache { (layer as? MambaCache)?.clearVerifyStaging() }
+        for layer in cache {
+            (layer as? MambaCache)?.clearVerifyStaging()
+            (layer as? RotatingKVCache)?.clearStagedVerify()
+        }
         compiledVerify.removeAll(keepingCapacity: true)
         stagedWarmedSizes.removeAll(keepingCapacity: true)
         traceBlockChange(from: from, to: to, settled: settled)

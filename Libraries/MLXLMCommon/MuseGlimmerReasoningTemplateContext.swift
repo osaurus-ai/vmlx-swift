@@ -54,28 +54,38 @@ public enum MuseGlimmerReasoningTemplateContext {
         guard applies(to: modelType) else { return additionalContext }
         var context = additionalContext ?? [:]
 
-        // An explicit `reasoning_strength` from the caller is already in the
-        // template's own vocabulary — normalise it but never re-derive it from
-        // `reasoning_effort`, which would let a generic default override a
-        // deliberate per-model choice.
+        // Support BOTH Muse Glimmer 1.0 (`reasoning_strength`, default `high`)
+        // AND Muse Glimmer 1.5 (`reasoning_effort`, default `xhigh`, throws if
+        // given anything outside low/medium/high/xhigh). Normalize any incoming
+        // control to the canonical 4-level vocabulary, populate both template
+        // keys identically, and drop `enable_thinking` so cacheScopeSalt never
+        // fragments identical rendered prompts.
         if let explicit = (context["reasoning_strength"] as? String)?.lowercased(),
             !explicit.isEmpty
         {
-            context["reasoning_strength"] = normalized(explicit)
+            let level = normalized(explicit)
+            context["reasoning_strength"] = level
+            context["reasoning_effort"] = level
+            context.removeValue(forKey: "enable_thinking")
             return context
         }
 
         if let requested = (context["reasoning_effort"] as? String)?.lowercased(),
             !requested.isEmpty
         {
-            context["reasoning_strength"] = normalized(requested)
+            let level = normalized(requested)
+            context["reasoning_strength"] = level
+            context["reasoning_effort"] = level
+            context.removeValue(forKey: "enable_thinking")
         } else if let enable = context["enable_thinking"] as? Bool {
             // No channel to switch off, so "off" is the floor, not absence.
-            context["reasoning_strength"] = enable ? "high" : "low"
+            let level = enable ? "high" : "low"
+            context["reasoning_strength"] = level
+            context["reasoning_effort"] = level
+            context.removeValue(forKey: "enable_thinking")
         }
-        // With neither present, leave the key unset and let the template's own
-        // `high` default apply — the documented behaviour for an undeclared
-        // request.
+        // With neither present, leave both keys unset so 1.0's `high` default
+        // and 1.5's `xhigh` default each apply natively from the bundle template.
         return context.isEmpty ? nil : context
     }
 
