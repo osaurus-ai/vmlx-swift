@@ -443,4 +443,79 @@ final class DFlash2WidthChooserTests: XCTestCase {
             treeKeptRows: Array(0 ..< min(probeW, 5)), treeLeafHadChild: false)
         XCTAssertGreaterThan(chooser.width, 1, "winning recovery probe must stay speculative")
     }
+
+    // MARK: - Opt-in width policies (#766)
+
+    /// `boundsCostsByWiderRungs`: a stale slow narrow rung's effective cost is bounded by an
+    /// observed faster wider rung, while leaving AR (width 1) and the widest rung unchanged.
+    func testBoundsCostsByWiderRungsCapsStaleNarrowRungOnly() {
+        func makeChooser(boundsByWider: Bool) -> DFlash2WidthChooser {
+            let costs = DFlash2WidthCostTable()
+            // Warm bucket 0: AR = 0.010s, width 4 stale/spiked = 0.050s, width 16 measured = 0.020s.
+            for _ in 0 ..< 4 {
+                costs.observe(width: 1, seconds: 0.010, bucket: 0)
+                costs.observe(width: 4, seconds: 0.050, bucket: 0)
+                costs.observe(width: 16, seconds: 0.020, bucket: 0)
+            }
+            costs.markWarm([1, 4, 16])
+            var chooser = DFlash2WidthChooser(
+                widths: [1, 4, 16], costs: costs, boundsCostsByWiderRungs: boundsByWider)
+            // Observe 1 accepted draft (2 tokens/cycle) at width 4 so expectedTokens(4) > 1.
+            chooser.observe(verifyWidth: 4, tokens: 2, seconds: 0.050)
+            chooser.observe(verifyWidth: 16, tokens: 2, seconds: 0.020)
+            chooser.observe(verifyWidth: 1, tokens: 1, seconds: 0.010)
+            return chooser
+        }
+
+        let disabled = makeChooser(boundsByWider: false)
+        let enabled = makeChooser(boundsByWider: true)
+
+        // AR (width 1) and widest rung (width 16) rates are completely unchanged.
+        XCTAssertEqual(disabled.rate(1)!, enabled.rate(1)!, accuracy: 1e-9)
+        XCTAssertEqual(disabled.rate(16)!, enabled.rate(16)!, accuracy: 1e-9)
+        // Stale narrow rung (width 4) rate jumps sharply because its 0.050s cost is capped by width 16's 0.020s.
+        XCTAssertGreaterThan(enabled.rate(4)!, disabled.rate(4)! * 2.0)
+    }
+
+    /// `probesWhileEvidenceIsThin`: when early evidence is thin (< thinEvidenceTrials) and the
+    /// chooser fell back to AR, it issues a provisional probe after `thinEvidenceProbeSteps` (4)
+    /// AR cycles, keeps disabled behavior unchanged, and stops provisional probing once evidence
+    /// is established.
+    func testProbesWhileEvidenceIsThinProbesAfterFourARStepsThenStopsWhenEstablished() {
+        func arCyclesUntilFirstProbe(probesThin: Bool, preSeededTrials: Int) -> Int? {
+            let costs = DFlash2WidthCostTable()
+            for _ in 0 ..< 4 {
+                costs.observe(width: 1, seconds: 0.010, bucket: 0)
+                costs.observe(width: 8, seconds: 0.025, bucket: 0)
+            }
+            var chooser = DFlash2WidthChooser(
+                widths: [1, 8], costs: costs, probesWhileEvidenceIsThin: probesThin)
+            // Record `preSeededTrials` losing speculative cycles so chooser drops to AR.
+            for _ in 0 ..< preSeededTrials {
+                chooser.observe(verifyWidth: 8, tokens: 1, seconds: 0.025)
+            }
+            chooser.observe(verifyWidth: 1, tokens: 1, seconds: 0.010)
+            guard chooser.width == 1 else { return nil }
+            for step in 1 ... 12 {
+                chooser.observe(verifyWidth: 1, tokens: 1, seconds: 0.010)
+                if chooser.width > 1 { return step }
+            }
+            return nil
+        }
+
+        // Thin evidence (1 trial < thinEvidenceTrials): probes at 4th AR cycle (3 more after initial AR).
+        let thinProbe = arCyclesUntilFirstProbe(probesThin: true, preSeededTrials: 1)
+        XCTAssertNotNil(thinProbe, "must probe quickly while acceptance evidence is thin")
+        XCTAssertLessThanOrEqual(thinProbe ?? 99, DFlash2WidthChooser.thinEvidenceProbeSteps)
+
+        // Disabled policy: must NOT issue provisional 4-step probe (waits for standard 32-step backoff).
+        XCTAssertNil(
+            arCyclesUntilFirstProbe(probesThin: false, preSeededTrials: 1),
+            "disabled policy must wait for standard probe interval")
+
+        // Established evidence (>= thinEvidenceTrials): stops provisional 4-step probing.
+        XCTAssertNil(
+            arCyclesUntilFirstProbe(probesThin: true, preSeededTrials: 8),
+            "established evidence must stop provisional thin-evidence probing")
+    }
 }

@@ -65,6 +65,38 @@ public protocol LogitProcessor {
     mutating func didSample(token: MLXArray)
 }
 
+/// Composes two logit processors sequentially (`first` then `second`) while
+/// delegating `independentCopy()` to both inner processors. Does not conform to
+/// ``ConstraintFailureReporting`` so ordinary request-local processors never
+/// masquerade as grammar-constrained structured output.
+private struct ChainedLogitProcessor: LogitProcessor {
+    private var first: any LogitProcessor
+    private var second: any LogitProcessor
+
+    init(first: any LogitProcessor, second: any LogitProcessor) {
+        self.first = first
+        self.second = second
+    }
+
+    mutating func prompt(_ prompt: MLXArray) {
+        first.prompt(prompt)
+        second.prompt(prompt)
+    }
+
+    func process(logits: MLXArray) -> MLXArray {
+        second.process(logits: first.process(logits: logits))
+    }
+
+    func independentCopy() -> Self {
+        Self(first: first.independentCopy(), second: second.independentCopy())
+    }
+
+    mutating func didSample(token: MLXArray) {
+        first.didSample(token: token)
+        second.didSample(token: token)
+    }
+}
+
 /// Parameters for text generation, see ``TokenIterator``.
 ///
 /// This produces:
@@ -2070,7 +2102,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         skipDiskBackedToolPromptSeedBoundary: Bool = false,
         prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil,
         tokenizer: (any Tokenizer)? = nil,
-        stopTokenIDs: Set<Int> = []
+        stopTokenIDs: Set<Int> = [],
+        extraLogitProcessor: (any LogitProcessor)? = nil
     ) throws {
         _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
 
@@ -2120,7 +2153,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             coordinator.setPagedIncompatible(requestsPagedIncompatibleKV)
         }
 
-        self.processor = effectiveParameters.processor()
+        let parameterProcessor = effectiveParameters.processor()
+        if let extraLogitProcessor {
+            if let parameterProcessor {
+                self.processor = ChainedLogitProcessor(first: parameterProcessor, second: extraLogitProcessor)
+            } else {
+                self.processor = extraLogitProcessor
+            }
+        } else {
+            self.processor = parameterProcessor
+        }
         if let schema = effectiveParameters.jsonSchema {
             guard let tokenizer else {
                 throw GenerationFailure(
@@ -5876,13 +5918,16 @@ public func generateTask(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     extraStopStrings: [String] = [],
     promptTail: String? = nil,
-    toolSchemas: [ToolSpec]? = nil
+    toolSchemas: [ToolSpec]? = nil,
+    parseChatMarkup: Bool = true
 ) -> (AsyncStream<Generation>, Task<Void, Never>) {
     let structuredOutput = iterator.structuredOutputComplete != nil
     let effectivePromptTail =
-        promptTail
-        ?? _decodePromptTail(
-            tokenIds: iterator.promptTokenIds, tokenizer: tokenizer, tokens: 64)
+        parseChatMarkup
+        ? (promptTail
+            ?? _decodePromptTail(
+                tokenIds: iterator.promptTokenIds, tokenizer: tokenizer, tokens: 64))
+        : nil
     let effectiveStopStrings =
         structuredOutput
         ? []
@@ -5907,11 +5952,14 @@ public func generateTask(
             tokenizer: tokenizer,
             format: modelConfiguration.toolCallFormat ?? .json,
             tools: toolSchemas,
-            reasoningParser: ReasoningParser.forPrompt(
-                stampName: modelConfiguration.reasoningParserName,
-                promptTail: effectivePromptTail),
+            reasoningParser: parseChatMarkup
+                ? ReasoningParser.forPrompt(
+                    stampName: modelConfiguration.reasoningParserName,
+                    promptTail: effectivePromptTail)
+                : nil,
             stopStringMatcher: StopStringMatcher(stopStrings: effectiveStopStrings),
-            structuredOutput: structuredOutput
+            structuredOutput: structuredOutput,
+            parseChatMarkup: parseChatMarkup
         )
     )
 }
@@ -5934,12 +5982,15 @@ public func generateTaskDeferred(
     extraStopStrings: [String] = [],
     promptTail: String? = nil,
     toolSchemas: [ToolSpec]? = nil,
-    structuredOutput: Bool = false
+    structuredOutput: Bool = false,
+    parseChatMarkup: Bool = true
 ) -> (AsyncStream<Generation>, Task<Void, Never>) {
     let effectivePromptTail =
-        promptTail
-        ?? _decodePromptTail(
-            tokenIds: promptTokenIds, tokenizer: tokenizer, tokens: 64)
+        parseChatMarkup
+        ? (promptTail
+            ?? _decodePromptTail(
+                tokenIds: promptTokenIds, tokenizer: tokenizer, tokens: 64))
+        : nil
     let effectiveStopStrings =
         structuredOutput
         ? []
@@ -5960,11 +6011,14 @@ public func generateTaskDeferred(
             tokenizer: tokenizer,
             format: modelConfiguration.toolCallFormat ?? .json,
             tools: toolSchemas,
-            reasoningParser: ReasoningParser.forPrompt(
-                stampName: modelConfiguration.reasoningParserName,
-                promptTail: effectivePromptTail),
+            reasoningParser: parseChatMarkup
+                ? ReasoningParser.forPrompt(
+                    stampName: modelConfiguration.reasoningParserName,
+                    promptTail: effectivePromptTail)
+                : nil,
             stopStringMatcher: StopStringMatcher(stopStrings: effectiveStopStrings),
-            structuredOutput: structuredOutput
+            structuredOutput: structuredOutput,
+            parseChatMarkup: parseChatMarkup
         )
     )
 }
@@ -7054,7 +7108,8 @@ struct TextToolTokenLoopHandler: TokenLoopHandler, @unchecked Sendable {
         tools: [[String: any Sendable]]? = nil,
         reasoningParser: ReasoningParser? = nil,
         stopStringMatcher: StopStringMatcher = StopStringMatcher(stopStrings: []),
-        structuredOutput: Bool = false
+        structuredOutput: Bool = false,
+        parseChatMarkup: Bool = true
     ) {
         detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
         let activeTools = tools?.isEmpty == false ? tools : nil
@@ -7064,8 +7119,8 @@ struct TextToolTokenLoopHandler: TokenLoopHandler, @unchecked Sendable {
         // whose tool schema rides in the system prompt sends an empty `tools`
         // field — and without a processor the raw `<|tool_call>…<tool_call|>`
         // envelope leaks verbatim into visible text. Mirrors BatchEngine.
-        if structuredOutput {
-            // JSON string values may contain protocol markers literally.
+        if structuredOutput || !parseChatMarkup {
+            // JSON string values and literal text completions may contain protocol markers verbatim.
             toolCallProcessor = nil
         } else if let activeTools {
             toolCallProcessor = ToolCallProcessor(format: format, tools: activeTools)
@@ -7074,7 +7129,7 @@ struct TextToolTokenLoopHandler: TokenLoopHandler, @unchecked Sendable {
         } else {
             toolCallProcessor = nil
         }
-        self.reasoningParser = structuredOutput ? nil : reasoningParser
+        self.reasoningParser = (structuredOutput || !parseChatMarkup) ? nil : reasoningParser
         // Grammar-approved EOS, not a substring inside JSON, ends this response.
         self.stopStringMatcher =
             structuredOutput ? StopStringMatcher(stopStrings: []) : stopStringMatcher

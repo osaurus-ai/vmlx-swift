@@ -1553,6 +1553,7 @@ public enum NativeMTPPhaseDiagnostics {
 
     public static var enabled: Bool {
         RuntimeEnvironment.value("VMLX_NATIVE_MTP_PHASE_DIAG") == "1"
+            || RuntimeEnvironment.value("VMLINUX_NATIVE_MTP_PHASE_DIAG") == "1"
     }
 
     public static func reset() {
