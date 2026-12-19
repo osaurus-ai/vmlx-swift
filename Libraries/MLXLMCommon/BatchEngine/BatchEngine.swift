@@ -2789,14 +2789,28 @@ public actor BatchEngine {
     }
 
     /// Split the still-unprocessed prompt at an arbitrary index. Same metadata
-    /// contract as ``splitPrefillInputBeforeFinalToken`` — the head keeps
-    /// request metadata, the tail is text-only, and callers admit this path
-    /// only for non-media inputs.
+    /// contract as ``splitPrefillInputBeforeFinalToken``: the head keeps
+    /// request metadata, the tail is text-only. A media payload goes with the
+    /// side that holds its placeholder tokens, and a split with placeholders on
+    /// both sides is refused (as `TokenIterator.boundarySplit`): the payload
+    /// cannot be partitioned.
     private func splitPrefillInput(
         _ input: LMInput, at split: Int
     ) -> (head: LMInput?, tail: LMInput)? {
         let size = input.text.tokens.size
         guard size > 0, split >= 0, split < size else { return nil }
+
+        var mediaInHead = false
+        var mediaInTail = false
+        if input.hasMediaContent {
+            guard let mediaTokenIds = input.mediaTokenIds, !mediaTokenIds.isEmpty else { return nil }
+            let ids = input.text.tokenIds ?? input.text.tokens.reshaped(-1).asArray(Int.self)
+            guard ids.count == size else { return nil }
+            let media = Set(mediaTokenIds)
+            mediaInHead = ids[..<split].contains(where: media.contains)
+            mediaInTail = ids[split...].contains(where: media.contains)
+            guard mediaInHead != mediaInTail else { return nil }
+        }
 
         var flatMask: MLXArray? = nil
         if let mask = input.text.mask {
@@ -2817,9 +2831,9 @@ public actor BatchEngine {
                     tokens: flat[..<split][.newAxis, 0...],
                     mask: flatMask.map { maskSlice($0[..<split]) },
                     tokenIds: headTokenIds),
-                image: input.image,
-                video: input.video,
-                audio: input.audio,
+                image: mediaInTail ? nil : input.image,
+                video: mediaInTail ? nil : input.video,
+                audio: mediaInTail ? nil : input.audio,
                 mediaTokenIds: input.mediaTokenIds,
                 cacheScopeSalt: input.cacheScopeSalt,
                 cachePrefixTokenCounts: input.cachePrefixTokenCounts,
@@ -2833,6 +2847,10 @@ public actor BatchEngine {
                 tokens: flat[split...][.newAxis, 0...],
                 mask: flatMask.map { maskSlice($0[split...]) },
                 tokenIds: tailTokenIds),
+            image: mediaInTail ? input.image : nil,
+            video: mediaInTail ? input.video : nil,
+            audio: mediaInTail ? input.audio : nil,
+            mediaTokenIds: mediaInTail ? input.mediaTokenIds : nil,
             cacheScopeSalt: input.cacheScopeSalt,
             cachePromptIntent: input.cachePromptIntent,
             cacheRestorePolicy: input.cacheRestorePolicy,
@@ -2939,7 +2957,6 @@ public actor BatchEngine {
             guard cacheCoordinator?.isHybrid == true,
                 cacheCoordinator?.canPersistBoundaries == true,
                 slot.originalInput.cachePromptIntent != .auxiliary,
-                !inputForPrepare.hasMediaContent,
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.diskSeedSnapshot == nil
             else { return nil }
@@ -2952,10 +2969,9 @@ public actor BatchEngine {
         let prefillCuts: [Int] = {
             let fullLen = slot.cachePromptTokenIds.count
             let processed = fullLen - inputForPrepare.text.tokens.size
-            // Media restored with the prefix is behind every cut; only media still to prefill
-            // keeps the prompt whole (as the strip boundary above).
+            // Media prompts are cut too, as the solo path cuts them: `splitPrefillInput` keeps a
+            // payload with its placeholders and refuses a cut through them.
             guard processed >= 0,
-                !inputForPrepare.hasMediaContent,
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil,
                 !slot.cache.contains(where: { $0 is HybridPoolCache }),
@@ -3345,10 +3361,12 @@ public actor BatchEngine {
 
         slot.phase = .decode
         slot.pendingPrefillInput = nil
-        if !slot.cache.contains(where: { $0 is RotatingKVCache }) {
+        if !slot.cache.contains(where: { $0 is RotatingKVCache })
+            && cacheCoordinator?.isHybrid != true
+        {
             // Release preprocessed image/video/audio Float32 Metal buffers now that
-            // prefill has encoded them into KV state (rotating-KV boundary replays
-            // still keep media tensors until turn finalization).
+            // prefill has encoded them into KV state (rotating-KV and hybrid boundary
+            // replays still keep media tensors until turn finalization).
             slot.originalInput = slot.originalInput.strippingPreparedMediaPayloads()
         }
         slot.decodeStartTime = Date()

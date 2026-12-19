@@ -43,14 +43,21 @@ public final class BlockHashMap: @unchecked Sendable {
         parentHash: String?,
         tokenIds: [Int],
         modelKey: String?,
-        mediaSalt: String?
+        mediaSalt: String?,
+        requireBoundaryCompanion: Bool = false,
+        maxTokens: Int? = nil
     ) -> CacheBlock? {
+        let upperBound = maxTokens.map { min($0, tokenIds.count) } ?? (tokenIds.count - 1)
+        guard upperBound > 0 else { return nil }
         var best: CacheBlock?
         for block in map.values {
+            if requireBoundaryCompanion, block.boundaryCompanionData == nil {
+                continue
+            }
             let stored = block.tokenIds
             guard !stored.isEmpty,
                   stored.count < block.blockSize,
-                  stored.count < tokenIds.count,
+                  stored.count <= upperBound,
                   tokenIds.prefix(stored.count).elementsEqual(stored),
                   block.blockHash == CacheBlock.computeBlockHash(
                       parentHash: parentHash,

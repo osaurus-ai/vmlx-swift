@@ -417,7 +417,8 @@ public extension LMInput {
             mediaTokenIds: mediaTokenIds, cacheScopeSalt: cacheScopeSalt,
             cachePromptIntent: cachePromptIntent, cacheRestorePolicy: cacheRestorePolicy,
             toolSchemas: toolSchemas,
-            canonicalRequiredToolContext: canonicalRequiredToolContext)
+            canonicalRequiredToolContext: canonicalRequiredToolContext,
+            hadMediaContent: keepMedia)
     }
 
     /// Whether a hybrid-cache snapshot taken at `boundary` can safely carry

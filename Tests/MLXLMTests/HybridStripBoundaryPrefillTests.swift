@@ -542,6 +542,48 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         }
     }
 
+    /// An image after the system prompt: the solo path cuts at the stable seed and at the strip boundary, with the
+    /// image's payload on the piece that holds its placeholders. The batch scheduler prefilled a media prompt in one
+    /// piece and rebuilt both boundaries after the answer by replaying the prompt (3.4-5.6 s per image request on
+    /// Qwen3.8 Flash-Next in Osaurus), and native MTP, which cuts like the solo path, then differed from it.
+    func testContinuousBatchingCutsAMediaPromptWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + [99, 99] + userTurn + genPromptSuffix
+        let history = prompt.count - genPromptSuffix.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+            XCTAssertEqual(solo.cuts, [system.count - 1, history], "window \(step): the solo path's cuts")
+            XCTAssertEqual(solo.mediaFlags, [false, true, false], "window \(step): the solo path's payload")
+            XCTAssertEqual(batched.schedule, solo.schedule,
+                "window \(step): the batch scheduler must cut a media prompt where the solo path does")
+            XCTAssertEqual(batched.mediaFlags, solo.mediaFlags,
+                "window \(step): the payload rides on the same piece")
+            // The strip boundary is rebuilt from the state captured at its cut, so it is not replayed. The seed
+            // before the image still is: a trim of the post-image prompt snapshot would carry the image's media
+            // positions (Qwen4Exp), so the store replays that prefix instead (`keepsMedia`, b4511a3c).
+            XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count + system.count - 1,
+                "window \(step): the prompt once plus the pre-image seed; the strip boundary must not be replayed")
+        }
+    }
+
+    /// Placeholders on both sides of the stable boundary: the payload cannot be split, so neither path cuts there.
+    func testContinuousBatchingSkipsACutThroughMediaAsTheSoloPathDoes() async throws {
+        let system = [1, 99, 3, 4, 5]
+        let prompt = system + [11, 99, 13, 14, 15, 16, 17] + genPromptSuffix
+        let history = prompt.count - genPromptSuffix.count
+        let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: 512,
+            prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+        let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: 512,
+            prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+        XCTAssertEqual(solo.cuts, [history], "the solo path cuts only at the strip boundary")
+        XCTAssertEqual(solo.mediaFlags, [true, false])
+        XCTAssertEqual(batched.cuts, solo.cuts)
+        XCTAssertEqual(batched.mediaFlags, solo.mediaFlags)
+    }
+
     /// With another slot decoding, the scheduler prefills a long prompt one window per step so that
     /// slot keeps streaming. A cut inside the first window (a short system prompt's seed) must not
     /// turn that off: the step ends its chunk on the cut instead.
@@ -607,10 +649,12 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
     /// The chunk sizes `BatchEngine.generate` forwards to cover `prompt` on a fresh hybrid disk
     /// coordinator (or none): the solo fast path at `maxBatchSize` 1, the batch scheduler above
     /// it (the app's continuous batching).
+    /// `media`: placeholder token ids; the prompt then carries an image. `cuts` are the prompt offsets at which
+    /// one `prepare` call ends and the next begins, and `mediaFlags` says which call carried the payload.
     private func prefillSchedule(
         prompt: [Int], maxBatchSize: Int, step: Int,
-        prefixCounts: [Int] = [], stableCounts: [Int] = [], cached: Bool = true
-    ) async throws -> (schedule: [Int], forwarded: [Int]) {
+        prefixCounts: [Int] = [], stableCounts: [Int] = [], cached: Bool = true, media: [Int]? = nil
+    ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool]) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
         tempDirs.append(directory)
@@ -630,7 +674,13 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                 processor: processor, tokenizer: processor.tokenizer)
             let engine = BatchEngine(
                 context: context, maxBatchSize: maxBatchSize, cacheCoordinator: coordinator)
-            let input = LMInput(
+            let input = media.map { placeholders in
+                LMInput(
+                    text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
+                        tokenIds: prompt),
+                    image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
+                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+            } ?? LMInput(
                 tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
                 cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
             let stream = await engine.generate(
@@ -644,7 +694,14 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                 defer { total += size }
                 return total < prompt.count
             })
-            return (schedule, model.forwarded)
+            // The prepare calls that cover the prompt (a store-time replay would add more).
+            var covered = 0
+            let segments = Array(model.prepareTokenSegments.prefix { segment in
+                defer { covered += segment.count }
+                return covered < prompt.count
+            })
+            let cuts = Array(segments.dropLast().reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.count) })
+            return (schedule, model.forwarded, cuts, Array(model.prepareMediaFlags.prefix(segments.count)))
         }
     }
 

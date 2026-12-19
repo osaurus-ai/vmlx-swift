@@ -229,12 +229,38 @@ public struct DFlash2Configuration: Sendable {
         }
         self.ropeTraditional = (any("rope_is_neox_style") as? Bool).map { !$0 } ?? false
         self.hasConfidenceHead = (any("enable_confidence_head") as? Bool) ?? false
-        let noRope = (root["no_rope_layers"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        var parsedNoRope: [Int] = []
+        if let rawNoRope = root["no_rope_layers"] {
+            guard let array = rawNoRope as? [Any] else {
+                throw DFlash2LoadError.targetMismatch("no_rope_layers must be an array of integers")
+            }
+            for element in array {
+                #if canImport(Darwin)
+                    guard let number = element as? NSNumber,
+                        CFGetTypeID(number) != CFBooleanGetTypeID()
+                    else {
+                        throw DFlash2LoadError.targetMismatch("no_rope_layers entries must be integers")
+                    }
+                #else
+                    guard !(element is Bool), let number = element as? NSNumber else {
+                        throw DFlash2LoadError.targetMismatch("no_rope_layers entries must be integers")
+                    }
+                #endif
+                let doubleValue = number.doubleValue
+                guard doubleValue.isFinite,
+                    doubleValue.rounded(.towardZero) == doubleValue,
+                    let intValue = Int(exactly: doubleValue)
+                else {
+                    throw DFlash2LoadError.targetMismatch("no_rope_layers entries must be exact integers")
+                }
+                parsedNoRope.append(intValue)
+            }
+        }
         let layerCount = self.numHiddenLayers
-        guard noRope.allSatisfy({ $0 >= 0 && $0 < layerCount }) else {
+        guard parsedNoRope.allSatisfy({ $0 >= 0 && $0 < layerCount }) else {
             throw DFlash2LoadError.targetMismatch("no_rope_layers names a layer outside the drafter")
         }
-        self.noRopeLayers = Set(noRope)
+        self.noRopeLayers = Set(parsedNoRope)
         self.dflash = inner
     }
 }

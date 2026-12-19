@@ -409,7 +409,7 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// in-RAM tier for this coordinator (i.e. paged caching is enabled and NOT
     /// superseded by `isPagedIncompatible` or `usesExactBoundaryResidentRAMTier`).
     public var usesPagedTier: Bool {
-        pagedCache != nil && !isPagedIncompatible && !usesExactBoundaryResidentRAMTier
+        (pagedCache?.maxBlocks ?? 0) > 1 && !isPagedIncompatible && !usesExactBoundaryResidentRAMTier
     }
 
     /// Live stats for the exact-boundary in-RAM tier (disk-backed resident RAM
@@ -761,7 +761,9 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// boundary snapshot — the hybrid stripped boundary in particular costs a
     /// retained cache copy or, failing that, a whole extra prefill.
     public var canPersistBoundaries: Bool {
-        (pagedCache != nil && !isPagedIncompatible) || diskCache != nil || usesExactBoundaryResidentRAMTier
+        ((pagedCache?.maxBlocks ?? 0) > 1 && !isPagedIncompatible)
+            || diskCache != nil
+            || usesExactBoundaryResidentRAMTier
     }
 
     /// 2026-05-04: mark the model as paged-incompatible (DSV4 hybrid pool
@@ -1057,7 +1059,12 @@ public final class CacheCoordinator: @unchecked Sendable {
         for probe in pagedProbes {
         if !skipPaged,
            let pagedCache,
-           let result = pagedCache.fetchPrefix(tokens: probe.tokens, mediaSalt: probe.salt)
+           let result = pagedCache.fetchPrefix(
+               tokens: probe.tokens,
+               mediaSalt: probe.salt,
+               requireBoundaryCompanion: requiresPagedBoundaryCompanion,
+               allowExactMatch: probe.tokens.count < tokens.count
+           )
         {
             let probeSalt = probe.salt
             var matchedBlocks = result.blocks

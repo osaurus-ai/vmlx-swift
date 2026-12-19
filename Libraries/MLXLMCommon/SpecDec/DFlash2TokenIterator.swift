@@ -2959,7 +2959,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     }
 
     /// Prompt suffix (rows prefilled by this request) up to which a regenerate is cheap enough to re-prefill.
-    private static let promptEntrySkipSuffixRows = 512
+    static let promptEntrySkipSuffixRows = 512
 
     /// Stable template boundaries (the system prompt) this request prefilled past, as views of the finished cache: a
     /// new chat with the same system prompt restores them instead of prefilling it. A boundary at or inside the
