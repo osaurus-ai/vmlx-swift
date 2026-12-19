@@ -43,6 +43,11 @@ public protocol Tokenizer: Sendable {
     /// tokenizers retain the generic streaming decoder.
     var incrementalByteLevelDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)? { get }
 
+    /// A true result guarantees that decoding through this ID and decoding
+    /// subsequent IDs separately yields exactly the same UTF-8 as decoding
+    /// them together, with special tokens kept. Nil requires full replay.
+    var isDecodingBoundary: (@Sendable (Int) -> Bool)? { get }
+
     func encode(text: String, addSpecialTokens: Bool) -> [Int]
     /// Optional encoding for models that separate literal text from trusted control markers.
     func encodeOrdinaryText(_ text: String) throws -> [Int]
@@ -944,6 +949,8 @@ extension Tokenizer {
     public var grammarTokenVocabulary: GrammarTokenVocabulary? { nil }
     public var incrementalByteLevelDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)? { nil }
 
+    public var isDecodingBoundary: (@Sendable (Int) -> Bool)? { nil }
+
     public func encode(text: String) -> [Int] {
         encode(text: text, addSpecialTokens: true)
     }
@@ -1005,10 +1012,14 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
     var segment = ""
     private let byteDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)?
     private var byteState = IncrementalByteLevelState()
+    private let isBoundary: (@Sendable (Int) -> Bool)?
+    // Already decoded but still withheld for the normal grapheme holdback.
+    private var heldPrefix = ""
 
     public init(tokenizer: any Tokenizer) {
         self.tokenizer = tokenizer
         self.byteDecoder = tokenizer.incrementalByteLevelDecoder
+        self.isBoundary = byteDecoder == nil ? tokenizer.isDecodingBoundary : nil
     }
 
     public mutating func append(token: Int) {
@@ -1020,6 +1031,7 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
     }
 
     mutating func startNewSegment() {
+        heldPrefix = ""
         let lastToken = segmentTokens.last
         segmentTokens.removeAll()
         if let lastToken {
@@ -1042,13 +1054,22 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
 
     private mutating func emitDecodedSegment(_ tokens: [Int], holdBackTail: Bool) -> String? {
         var newSegment = tokenizer.decode(tokenIds: tokens)
+        if !heldPrefix.isEmpty { newSegment = heldPrefix + newSegment }
+        var nextPrefix: String?
         if holdBackTail {
-            guard newSegment.count > Self.trailingHoldbackCharacters else {
+            // After compaction an unchanged tail still has an emitted prefix.
+            // Full replay returns an empty chunk (not nil) on that step.
+            let count = newSegment.count
+            guard count > Self.trailingHoldbackCharacters
+                || (count == Self.trailingHoldbackCharacters && !heldPrefix.isEmpty) else {
                 return nil
             }
             let stableEnd = newSegment.index(
                 newSegment.endIndex,
                 offsetBy: -Self.trailingHoldbackCharacters)
+            if let isBoundary, let last = tokens.last, isBoundary(last) {
+                nextPrefix = String(newSegment[stableEnd...])
+            }
             newSegment = String(newSegment[..<stableEnd])
         }
 
@@ -1119,6 +1140,12 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
 
         if !holdBackTail && new.hasSuffix("\n") {
             startNewSegment()
+        } else if let nextPrefix {
+            // Compact only after all emission guards succeed. On a deferred
+            // grapheme or shrink the original baseline is still required.
+            heldPrefix = nextPrefix
+            segmentTokens.removeAll()
+            segment = ""
         } else {
             self.segment = newSegment
         }

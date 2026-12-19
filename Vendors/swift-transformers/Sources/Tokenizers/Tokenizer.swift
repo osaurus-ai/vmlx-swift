@@ -279,6 +279,11 @@ public protocol Tokenizer: Sendable {
     /// Generation retains special tokens, matching skipSpecialTokens=false.
     var incrementalByteLevelDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)? { get }
 
+    /// A true result guarantees that decoding through this ID and decoding
+    /// subsequent IDs separately yields exactly the same UTF-8 as decoding
+    /// them together, with special tokens kept. Nil requires full replay.
+    var isDecodingBoundary: (@Sendable (Int) -> Bool)? { get }
+
     /// Tokenizes the input text into a sequence of tokens.
     ///
     /// - Parameter text: The input text to tokenize
@@ -471,6 +476,8 @@ public protocol Tokenizer: Sendable {
 
 extension Tokenizer {
     public var incrementalByteLevelDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)? { nil }
+
+    public var isDecodingBoundary: (@Sendable (Int) -> Bool)? { nil }
     public var hasChatTemplate: Bool { false }
     public func configuredChatTemplate(forTools: Bool) -> String? { nil }
 
@@ -565,6 +572,30 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
     private let tokenizerConfig: Config
 
     private let cleanUpTokenizationSpaces: Bool
+
+    public var isDecodingBoundary: (@Sendable (Int) -> Bool)? {
+        // Only a token-local replacement followed by byte fallback and
+        // concatenation. Additional filters (e.g. Strip) can span a cut.
+        guard type(of: self) == PreTrainedTokenizer.self,
+              let pipeline = decoder as? DecoderSequence,
+              pipeline.decoders.count == 3,
+              let replace = pipeline.decoders[0] as? ReplaceDecoder,
+              case .string("▁", " ")? = replace.pattern,
+              pipeline.decoders[1] is ByteFallbackDecoder,
+              pipeline.decoders[2] is FuseDecoder else { return nil }
+
+        return { [self] id in
+            // A terminal <0xHH> run is invisible until a literal closes it.
+            // These ASCII endings are literals unaffected by replacement,
+            // and cannot participate in any cleanUp(text:) substitution.
+            guard let byte = model.convertIdToToken(id)?.utf8.last else { return false }
+            switch byte {
+            case 10, 48...57, 65...90: return true
+            case 97...122: return !"emnrstv".utf8.contains(byte)
+            default: return false
+            }
+        }
+    }
 
     public var incrementalByteLevelDecoder: (@Sendable (Int) -> ByteLevelDecodingPiece)? {
         // Do not bypass subclass overrides, decoder sequences, or cleanup rules.
