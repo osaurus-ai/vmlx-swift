@@ -174,4 +174,71 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         XCTAssertTrue(vCfg.useIJPosEncoding)
         XCTAssertEqual(vCfg.videoCompressionRatio, 4)
     }
+
+    func testMuseGlimmerJANGHConfigurationPartitionAdmitsVLMAndText() throws {
+        let jangtq: [String: Any] = [
+            "version": 2,
+            "packing": "lsb-bitstream",
+            "scale_dtype": "float16",
+            "rotation": "hadamard32",
+            "codebook_family": "odd-cubic",
+            "codebooks": [
+                "2": [
+                    "alpha": 0.8929999999999999,
+                    "beta": 0.05065,
+                    "levels": [
+                        -1.5104438066482544,
+                        -0.4528312385082245,
+                        0.4528312385082245,
+                        1.5104438066482544,
+                    ],
+                ]
+            ],
+        ]
+        let vlmPlan: [String: Any] = [
+            "bits": 8,
+            "group_size": 64,
+            "mode": "affine",
+            "language_model.model.layers.0.mlp.gate_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+            "language_model.model.layers.0.mlp.up_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+            "language_model.model.layers.0.mlp.down_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+        ]
+        let vlmConfig: [String: Any] = [
+            "model_type": "muse_glimmer",
+            "quantization": vlmPlan,
+            "quantization_config": vlmPlan,
+            "jangtq": jangtq,
+        ]
+        let sidecar: [String: Any] = [
+            "format": "jangtq2",
+            "format_version": 2,
+            "jangtq": jangtq,
+            "quantization_summary": ["profile": "JANGH2"],
+        ]
+        let vlmPartition = try JANGHConfigurationPartition(
+            configuration: JSONSerialization.data(withJSONObject: vlmConfig),
+            sidecar: JSONSerialization.data(withJSONObject: sidecar))
+        XCTAssertEqual(vlmPartition.modelType, "muse_glimmer")
+        XCTAssertEqual(vlmPartition.customModules.count, 3)
+
+        let textPlan: [String: Any] = [
+            "bits": 8,
+            "group_size": 64,
+            "mode": "affine",
+            "model.layers.0.mlp.gate_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+            "model.layers.0.mlp.up_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+            "model.layers.0.mlp.down_proj": ["bits": 2, "rotation": "hadamard32", "mode": "jangtq2"],
+        ]
+        let textConfig: [String: Any] = [
+            "model_type": "muse_glimmer_text",
+            "quantization": textPlan,
+            "quantization_config": textPlan,
+            "jangtq": jangtq,
+        ]
+        let textPartition = try JANGHConfigurationPartition(
+            configuration: JSONSerialization.data(withJSONObject: textConfig),
+            sidecar: JSONSerialization.data(withJSONObject: sidecar))
+        XCTAssertEqual(textPartition.modelType, "muse_glimmer_text")
+        XCTAssertEqual(textPartition.customModules.count, 3)
+    }
 }

@@ -262,30 +262,34 @@ struct JANGHConfigurationPartition: Sendable {
         // one-expert codebook bank at `language_model.model.layers.L.mlp.{gate,up,down}_proj` (complete
         // triples are enforced by JANGHFormatContract). Nothing else may be custom in such a bundle.
         let denseQwen35 = modelType == "qwen3_5"
+        // Dense Muse-Glimmer (1.5 / 1.0) JANGH2: every decoder MLP projection is a one-expert codebook bank at
+        // `language_model.model.layers.L.mlp.{gate,up,down}_proj` (VLM) or `model.layers.L.mlp.{gate,up,down}_proj` (text).
+        let denseMuseGlimmerVLM = modelType == "muse_glimmer"
+        let denseMuseGlimmerText = modelType == "muse_glimmer_text"
         // Dense Ripple (ricursive) JANGH2: every decoder MLP projection at `model.layers.L.mlp.{gate,up,down}_proj` is a
         // one-expert codebook bank; attention, embeddings and the head stay affine.
         let denseRicursive = modelType == "ricursive"
         for name in customModules {
             if denseK2 { continue } // Exact down-only namespace was validated by the format contract.
-            if denseRicursive {
+            if denseRicursive || denseMuseGlimmerText {
                 let parts = name.split(separator: ".", omittingEmptySubsequences: false)
                 guard parts.count == 5, parts[0] == "model", parts[1] == "layers",
                     let layer = Int(parts[2]), layer >= 0, String(layer) == String(parts[2]),
                     parts[3] == "mlp",
                     ["gate_proj", "up_proj", "down_proj"].contains(String(parts[4]))
                 else {
-                    throw Failure.invalid("unsupported dense ricursive JANGH module path \(name)")
+                    throw Failure.invalid("unsupported dense \(modelType) JANGH module path \(name)")
                 }
                 continue
             }
-            if denseQwen35 {
+            if denseQwen35 || denseMuseGlimmerVLM {
                 let parts = name.split(separator: ".", omittingEmptySubsequences: false)
                 guard parts.count == 6, parts[0] == "language_model", parts[1] == "model",
                     parts[2] == "layers", let layer = Int(parts[3]), layer >= 0,
                     String(layer) == String(parts[3]), parts[4] == "mlp",
                     ["gate_proj", "up_proj", "down_proj"].contains(String(parts[5]))
                 else {
-                    throw Failure.invalid("unsupported dense qwen3_5 JANGH module path \(name)")
+                    throw Failure.invalid("unsupported dense \(modelType) JANGH module path \(name)")
                 }
                 continue
             }
