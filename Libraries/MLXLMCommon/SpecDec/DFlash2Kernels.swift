@@ -2671,6 +2671,7 @@ public enum DFlash2Kernels {
         return logits
     }
 
+    #if canImport(Metal)
     /// Single-dispatch fused DFlash 2 draft-tree lattice edge scorer: computes BOTH
     /// `rootEdges [K]` and `edges [L-1, K, K]` directly from dense codebook weights + projected
     /// hidden states + candidate IDs with ZERO `[1, L, K, R]` embedding gathers or intermediate
@@ -2735,6 +2736,7 @@ public enum DFlash2Kernels {
             """,
         header: metalHeader,
         ensureRowContiguous: true)
+    #endif
 
     /// Execute single-dispatch fused lattice edge scoring for dense BF16/FP16/FP32 codebooks.
     static func latticeEdges(
