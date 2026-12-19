@@ -18,7 +18,9 @@ struct AppendOnlyPromptCheckpoint {
     }
 
     static func isAppendOnly(_ cache: KVCache) -> Bool {
-        type(of: cache) == KVCacheSimple.self || cache is AttentionSinkKVCache
+        type(of: cache) == KVCacheSimple.self
+            || cache is AttentionSinkKVCache
+            || type(of: cache) == QuantizedKVCache.self
     }
 
     /// Source is immutable for the remainder of finalization. No view from this
@@ -39,16 +41,34 @@ struct AppendOnlyPromptCheckpoint {
 /// Slice first, then optionally seal only the requested rows. Generic copy()
 /// followed by trim retains full-prompt allocations for much shorter files.
 func appendOnlyPrefix(_ layer: KVCache, count: Int, owned: Bool) -> KVCache? {
-    guard AppendOnlyPromptCheckpoint.isAppendOnly(layer), let simple = layer as? KVCacheSimple,
-          count > 0, count <= simple.offset, let keys = simple.keys, let values = simple.values else { return nil }
-    let result: KVCacheSimple
-    if let sink = simple as? AttentionSinkKVCache {
-        result = AttentionSinkKVCache(headCount: sink.headCount, headDimension: sink.headDimension)
-    } else { result = KVCacheSimple() }
-    result.step = simple.step
-    let state = [keys[.ellipsis, ..<count, 0...], values[.ellipsis, ..<count, 0...]]
-    result.state = owned ? state.map(ownedStateCopy) : state
-    return result
+    guard AppendOnlyPromptCheckpoint.isAppendOnly(layer), count > 0, count <= layer.offset else {
+        return nil
+    }
+    if let simple = layer as? KVCacheSimple {
+        guard let keys = simple.keys, let values = simple.values else { return nil }
+        let result: KVCacheSimple
+        if let sink = simple as? AttentionSinkKVCache {
+            result = AttentionSinkKVCache(headCount: sink.headCount, headDimension: sink.headDimension)
+        } else { result = KVCacheSimple() }
+        result.step = simple.step
+        let state = [keys[.ellipsis, ..<count, 0...], values[.ellipsis, ..<count, 0...]]
+        result.state = owned ? state.map(ownedStateCopy) : state
+        return result
+    }
+    if let quantized = layer as? QuantizedKVCache {
+        guard let keys = quantized.keys, let values = quantized.values else { return nil }
+        let slice: (MLXArray) -> MLXArray = { array in
+            let view = array[.ellipsis, ..<count, 0...]
+            return owned ? ownedStateCopy(view) : view
+        }
+        let result = QuantizedKVCache(
+            groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+        result.keys = (slice(keys.0), slice(keys.1), keys.2.map(slice))
+        result.values = (slice(values.0), slice(values.1), values.2.map(slice))
+        result.offset = count
+        return result
+    }
+    return nil
 }
 
 func compactPromptPrefix(_ cache: [KVCache], count: Int) -> [KVCache]? {

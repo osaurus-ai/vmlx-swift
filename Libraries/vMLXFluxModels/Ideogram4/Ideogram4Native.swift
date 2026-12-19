@@ -590,21 +590,23 @@ private final class Ideogram4Attention {
         var k = normK(projected[0..., 0..., 1, 0..., 0...]).transposed(0, 2, 1, 3)
         let v = projected[0..., 0..., 2, 0..., 0...].transposed(0, 2, 1, 3)
         (q, k) = Ideogram4MRoPE.apply(q, k, cos: cos, sin: sin)
+        let attnDType: DType = (x.dtype == .bfloat16 || x.dtype == .float16) ? x.dtype : .float32
         let sameSegment = segmentIDs.expandedDimensions(axis: 2) .== segmentIDs.expandedDimensions(axis: 1)
         let mask = MLX.where(
             sameSegment.expandedDimensions(axis: 1),
-            MLXArray.zeros([1, 1, seq, seq], dtype: .float32),
+            MLXArray.zeros([1, 1, seq, seq], dtype: attnDType),
             MLXArray.full(
                 [1, 1, seq, seq],
-                values: MLXArray(-Float.greatestFiniteMagnitude, dtype: .float32),
-                dtype: .float32))
+                values: MLXArray(attnDType == .float16 ? Float(-65000) : -1e9, dtype: attnDType),
+                dtype: attnDType))
         let attended = MLX.scaledDotProductAttention(
-            queries: q.asType(.float32),
-            keys: k.asType(.float32),
-            values: v.asType(.float32),
+            queries: q.dtype == attnDType ? q : q.asType(attnDType),
+            keys: k.dtype == attnDType ? k : k.asType(attnDType),
+            values: v.dtype == attnDType ? v : v.asType(attnDType),
             scale: Float(1.0 / sqrt(256.0)),
             mask: mask)
-        let merged = attended.asType(x.dtype).transposed(0, 2, 1, 3).reshaped([1, seq, 4608])
+        let merged = (attended.dtype == x.dtype ? attended : attended.asType(x.dtype))
+            .transposed(0, 2, 1, 3).reshaped([1, seq, 4608])
         return out(merged)
     }
 }
@@ -680,21 +682,23 @@ private final class Ideogram4VAE {
     }
 
     func decode(_ latents: MLXArray) -> MLXArray {
-        var h = postQuant(latents.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        h = convIn(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        h = midRes1(midAttention(midRes0(h)))
-        for block in upBlocks {
-            for resnet in block.resnets {
-                h = resnet(h)
+        TiledVAEDecode.decode2D(latents, spatialScale: 8) { tile in
+            var h = postQuant(tile.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            h = convIn(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            h = midRes1(midAttention(midRes0(h)))
+            for block in upBlocks {
+                for resnet in block.resnets {
+                    h = resnet(h)
+                }
+                if let upsampler = block.upsampler {
+                    h = upsampler(h)
+                }
             }
-            if let upsampler = block.upsampler {
-                h = upsampler(h)
-            }
+            h = normOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            h = silu(h)
+            h = convOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
+            return VAEDecoder.postprocess(h)
         }
-        h = normOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        h = silu(h)
-        h = convOut(h.transposed(0, 2, 3, 1)).transposed(0, 3, 1, 2)
-        return VAEDecoder.postprocess(h)
     }
 }
 

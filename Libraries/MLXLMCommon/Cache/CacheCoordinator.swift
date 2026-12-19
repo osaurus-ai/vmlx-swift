@@ -159,6 +159,79 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// `residentEntryBytes > 0` (user toggled Keep Cache in RAM with SSD cache off).
     let memoryBoundaryStore: ExactBoundaryMemoryStore?
 
+    /// Active restore hashes temporarily pinned while `resolveSSMStates` runs before
+    /// `touchSuccessfulDiskRestore`, preventing a self-triggered quota pass from evicting
+    /// the entry currently being restored.
+    private let activeRestorePinsLock = OSAllocatedUnfairLock(initialState: [String: Int]())
+
+    /// Dedicated low-priority background queue for coalesced SSD quota eviction so
+    /// rotating multi-turn chats never stall `writerQueue` or inference behind eviction.
+    private let evictionQueue = DispatchQueue(label: "vmlx.disk-cache.eviction", qos: .utility)
+    private let pendingEvictions = DispatchGroup()
+    private let evictionScheduleLock = OSAllocatedUnfairLock(
+        initialState: (scheduled: false, activeChain: String?.none, usesCombined: true, isHybrid: false))
+
+    private func pinRestoreHash(_ hash: String) {
+        activeRestorePinsLock.withLock { $0[hash, default: 0] += 1 }
+    }
+
+    private func unpinRestoreHash(_ hash: String) {
+        activeRestorePinsLock.withLock { pins in
+            guard let count = pins[hash] else { return }
+            if count <= 1 {
+                pins.removeValue(forKey: hash)
+            } else {
+                pins[hash] = count - 1
+            }
+        }
+    }
+
+    private func currentPinnedRestoreHashes() -> Set<String> {
+        activeRestorePinsLock.withLock { Set($0.keys) }
+    }
+
+    /// Coalesce background quota eviction onto `evictionQueue` (at `.utility` QoS) so 2–5
+    /// boundary saves in one turn trigger at most ONE off-critical-path eviction pass,
+    /// while `waitForPendingDiskWrites()` still drains it deterministically.
+    private func scheduleBackgroundQuotaPass(
+        activeChain: String?,
+        usesCombinedQuota: Bool,
+        isHybrid: Bool
+    ) {
+        let shouldDispatch = evictionScheduleLock.withLock { state -> Bool in
+            state.activeChain = activeChain ?? state.activeChain
+            state.usesCombined = usesCombinedQuota
+            state.isHybrid = isHybrid
+            if state.scheduled { return false }
+            state.scheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        pendingEvictions.enter()
+        evictionQueue.async { [self] in
+            defer { pendingEvictions.leave() }
+            while true {
+                let job = evictionScheduleLock.withLock { state -> (activeChain: String?, usesCombined: Bool, isHybrid: Bool)? in
+                    guard state.scheduled else { return nil }
+                    let current = (state.activeChain, state.usesCombined, state.isHybrid)
+                    state.scheduled = false
+                    state.activeChain = nil
+                    return current
+                }
+                guard let job else { break }
+                if job.usesCombined {
+                    CombinedDiskCacheQuotaLock.shared.lock()
+                    enforceCombinedDiskQuotaLocked(activeChain: job.activeChain)
+                    CombinedDiskCacheQuotaLock.shared.unlock()
+                } else {
+                    enforceCombinedDiskQuota(activeChain: job.activeChain)
+                }
+                diskCache?.reconcileCapacityPressure(
+                    chainId: job.activeChain, requiresCompanion: job.isHybrid)
+            }
+        }
+    }
+
     /// Whether the model has hybrid (attention + SSM) layers.
     private var _isHybrid: Bool = false
 
@@ -1101,6 +1174,10 @@ public final class CacheCoordinator: @unchecked Sendable {
                     return nil
                 }
                 let prefix = boundary == tokens.count ? tokens : Array(prefixSlice)
+                let candidateHash = precomputedHash
+                    ?? DiskCache.hashTokens(prefix, modelKey: diskCache.modelKey, mediaSalt: probeSalt)
+                pinRestoreHash(candidateHash)
+                defer { unpinRestoreHash(candidateHash) }
                 // When the v2 payload carries recurrent state natively in-file
                 // (`mamba_{i}_state0/1`, ZAYA CCA) and no separate sidecar is
                 // required, skip the `SSMStateCache` / `SSMCompanionDiskStore`
@@ -1516,9 +1593,9 @@ public final class CacheCoordinator: @unchecked Sendable {
     ) {
         guard let diskCache else { return }
         let recency = Date()
-        CombinedDiskCacheQuotaLock.shared.lock()
-        defer { CombinedDiskCacheQuotaLock.shared.unlock() }
-
+        // Do NOT take `CombinedDiskCacheQuotaLock` here: `DiskCache.touchRecency` /
+        // `assignChain` use `DiskCache.lock` (microseconds, never held across `unlink(2)`),
+        // so Turn N+1's fetch never stalls behind a background eviction pass.
         _ = diskCache.touchRecency(
             tokens: matchedTokens,
             mediaSalt: mediaSalt,
@@ -1559,9 +1636,8 @@ public final class CacheCoordinator: @unchecked Sendable {
               matchedTokenCount <= requestTokens.count
         else { return }
         let recency = Date()
-        CombinedDiskCacheQuotaLock.shared.lock()
-        defer { CombinedDiskCacheQuotaLock.shared.unlock() }
-
+        // Touching stable checkpoints uses only `DiskCache.lock` / companion mtime — never
+        // stall active chat restore behind a background quota eviction pass.
         let stableBoundaries = Set(preferredDiskBoundaries.compactMap { boundary in
             let storedBoundary = skipExactDiskBoundary && boundary > 1 ? boundary - 1 : boundary
             return storedBoundary > 0 && storedBoundary <= matchedTokenCount
@@ -1946,14 +2022,19 @@ public final class CacheCoordinator: @unchecked Sendable {
                     allowWriteBehind: !storesCompanion,
                     afterPublish: { [self] finalizedChainId in
                         if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.lock() }
-                        defer { if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.unlock() } }
                         adoptEarlyCompanion(tokens: tokens, mediaSalt: mediaSalt)
-                        if usesCombinedQuota {
-                            enforceCombinedDiskQuotaLocked(activeChain: finalizedChainId)
+                        let needsQuotaPass = !usesCombinedQuota
+                            || diskCache.usageBytes() > Int64(max(1, diskCache.maxSizeBytes))
+                        if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.unlock() }
+                        if needsQuotaPass {
+                            scheduleBackgroundQuotaPass(
+                                activeChain: finalizedChainId,
+                                usesCombinedQuota: usesCombinedQuota,
+                                isHybrid: isHybrid)
                         } else {
-                            enforceCombinedDiskQuota(activeChain: finalizedChainId)
+                            diskCache.reconcileCapacityPressure(
+                                chainId: finalizedChainId, requiresCompanion: isHybrid)
                         }
-                        diskCache.reconcileCapacityPressure(chainId: finalizedChainId, requiresCompanion: isHybrid)
                     })
                 if !deferred, !storesCompanion {
                     adoptEarlyCompanion(tokens: tokens, mediaSalt: mediaSalt)
@@ -2157,7 +2238,9 @@ public final class CacheCoordinator: @unchecked Sendable {
             Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         }
 
-        let kvEntries = diskCache.quotaEntries()
+        let blockInventory = diskCache.quotaBlockInventory()
+        let usesBlockAccounting = !blockInventory.sizesByBlock.isEmpty
+        let kvEntries = diskCache.quotaEntries(includeBlockShares: !usesBlockAccounting)
         let legacy = diskCache.legacyCompanions()
         var rows: [QuotaRow] = []
         rows.reserveCapacity(kvEntries.count + legacy.count)
@@ -2216,7 +2299,11 @@ public final class CacheCoordinator: @unchecked Sendable {
         // reported in ``DiskCacheStats/opaqueBytes``.
         var planCap = maxBytes
         if diskCache.indexIsFromANewerBuild {
-            let understood = IndexedBytes.total(rows.lazy.map(\.bytes))
+            let ownUnderstood = IndexedBytes.total(rows.lazy.map(\.bytes))
+            let blockUnderstood = usesBlockAccounting
+                ? IndexedBytes.total(blockInventory.sizesByBlock.values)
+                : 0
+            let understood = IndexedBytes.sum(ownUnderstood, blockUnderstood)
             let opaque = IndexedBytes.difference(diskCache.usageBytes(), understood)
             planCap = IndexedBytes.difference(maxBytes, opaque)
             diskCache.noteOpaqueBytes(opaque, capBytes: maxBytes)
@@ -2225,7 +2312,10 @@ public final class CacheCoordinator: @unchecked Sendable {
         let selectStart = DispatchTime.now().uptimeNanoseconds
         let plan = DiskQuotaPlanner.plan(
             rows: rows, capBytes: planCap, activeChain: activeChain,
-            activeModelKey: diskCache.modelKey, protectedChains: Self.protectedChains)
+            activeModelKey: diskCache.modelKey, protectedChains: Self.protectedChains,
+            blockRefs: blockInventory.refsByEntry,
+            blockSizes: blockInventory.sizesByBlock,
+            pinnedRowIds: currentPinnedRestoreHashes())
         let selectMs = msSince(selectStart)
         guard !plan.evict.isEmpty else { return }
 
@@ -2289,6 +2379,9 @@ public final class CacheCoordinator: @unchecked Sendable {
                 evictedGroups += 1
                 evictedBytes = IndexedBytes.sum(evictedBytes, legacyBytes[key] ?? 0)
             }
+        }
+        if usesBlockAccounting, removedKV.count == evictKV.count, companionsStillOnDisk.isEmpty {
+            evictedBytes = plan.evictedBytes
         }
         let totalMs = msSince(passStart)
         let lostRows = removedKV.union(kvEntries.compactMap { kv in
@@ -2474,12 +2567,23 @@ public final class CacheCoordinator: @unchecked Sendable {
         nativeMTPHeadRows.removeAll()
     }
 
-    /// Wait for disk stores still being written in the background (``DiskCache`` write-behind) to
-    /// reach disk and the index. Unload, shutdown and app quit call this so an entry published as
-    /// stored is durable before the process lets go of it. A timeout only logs.
+    /// Release volatile RAM caches that are safely lock-protected even while a generation
+    /// is active (SSD-backed resident entries, exact-boundary RAM copies, and older SSM entries).
+    public func releaseMemoryPressureCaches() {
+        diskCache?.releaseResidentEntries()
+        memoryBoundaryStore?.releaseAll()
+        ssmStateCache.trimToLatest()
+    }
+
+    /// Wait for disk stores still being written in the background (``DiskCache`` write-behind)
+    /// and any coalesced background quota eviction passes to complete.
     @discardableResult
     public func waitForPendingDiskWrites(timeout: TimeInterval = 30) -> Bool {
-        diskCache?.waitForPendingWrites(timeout: timeout) ?? true
+        let deadline = Date().addingTimeInterval(timeout)
+        let writesOK = diskCache?.waitForPendingWrites(timeout: timeout) ?? true
+        let remaining = max(0, deadline.timeIntervalSinceNow)
+        let evictionsOK = pendingEvictions.wait(timeout: .now() + remaining) == .success
+        return writesOK && evictionsOK
     }
 
     /// Clear all cache tiers, releasing all cached data.

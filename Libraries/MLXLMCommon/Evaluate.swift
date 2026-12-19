@@ -2697,7 +2697,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
             + inputForPrepare.text.tokens.size
         for layer in self.cache {
-            (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+            (layer as? AppendOnlyRowsCache)?.reserveRows(until: reservedPromptRows)
         }
         self.promptPrefillTime = try measure {
             try MLXPressGenerationProfile.time("prompt.prepare_total") {
@@ -2724,11 +2724,25 @@ public struct TokenIterator: TokenIteratorProtocol {
         // exact DSV4 replay can consume safely. Keep one retained snapshot,
         // not both N-1 and the deliberately skipped exact prompt boundary.
         if retainsPromptSnapshotForStores {
-            // Append-only caches under aligned prefill (MiniMax-M3): the prompt rows never change after this point (decode
-            // and DSpark verify append past them, rollbacks trim back to them), so the end-of-turn stores take views of the
-            // finished cache instead of a copy held through the whole decode (4.5 GiB at 35k tokens on M3.1, and a
-            // second copy per boundary store).
-            if alignedPrefillPlan != nil, Self.promptSnapshotViewsEnabled,
+            // Append-only caches: the prompt rows never change after this point (decode and
+            // DSpark verify append past them, rollbacks trim back to them), so the end-of-turn
+            // stores take views of the finished cache instead of holding a full deep copy
+            // through decode (saves 0.6–4.5 GiB across default INT8 and raw FP16 KV).
+            let deferrableKVMode: Bool = {
+                guard effectiveParameters.kvBits == nil else { return false }
+                switch effectiveParameters.kvMode {
+                case .none:
+                    return true
+                case .affine(let bits, _):
+                    return bits >= 8 && !self.cache.contains { $0 is ZayaCCACache }
+                case .fp8, .turboQuant:
+                    return false
+                }
+            }()
+            let usesCompiledDecode = effectiveParameters.enableCompiledDecode
+                && !Self.compiledDecodeDenied(for: model)
+            if (alignedPrefillPlan != nil || (deferrableKVMode && !usesCompiledDecode)),
+                Self.promptSnapshotViewsEnabled,
                 cacheBoundaryLeafOffsets(self.cache).allSatisfy({ $0 == promptTokenIds.count }),
                 cacheSupportsPrefixViews(self.cache, rows: promptTokenIds.count)
             {
@@ -4409,7 +4423,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                             kvMode: selectivePromptBoundaryDiskKVMode(
                                 cache: seedSnapshot,
                                 requested: kvMode,
-                                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier), ownsSnapshot: true)
+                                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
+                            isResumeBoundary: true, ownsSnapshot: true)
                     }
                 }
                 // Cross-turn reuse boundary for hybrid-SSM models (qwen3.5 /

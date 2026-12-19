@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import MLX
+import MLXLMCommon
 import MLXRandom
 import vMLXFluxKit
 
@@ -28,6 +29,7 @@ public final class WANModel: VideoGenerator, @unchecked Sendable {
     private let fixedSigmas: [Float]?
 
     public init(modelPath: URL, quantize: Int?, version: Version) async throws {
+        PrefillQMMNAX.installQuantizedLinearHook()
         guard version == .wan21 else { throw FluxError.notImplemented("Wan 2.2 dual-transformer routing") }
         self.modelPath = modelPath; self.quantize = quantize; self.version = version
         let configURL = modelPath.appendingPathComponent("config.json")

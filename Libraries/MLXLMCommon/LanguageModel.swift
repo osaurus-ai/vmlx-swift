@@ -75,6 +75,9 @@ public struct LMInput {
     public let video: ProcessedVideo?
     public let audio: ProcessedAudio?
     public let mediaTokenIds: [Int]?
+    /// Preserves media identity after `strippingPreparedMediaPayloads()` drops heavy
+    /// preprocessed pixel/waveform tensors once prefill completes.
+    let hadMediaContent: Bool
 
     /// Optional request-scope cache-key salt independent of media bytes.
     ///
@@ -275,13 +278,15 @@ public struct LMInput {
         cachePromptIntent: CachePromptIntent = .generation,
         cacheRestorePolicy: CacheRestorePolicy = .standard,
         toolSchemas: [ToolSpec]? = nil,
-        canonicalRequiredToolContext: CanonicalRequiredToolContext? = nil
+        canonicalRequiredToolContext: CanonicalRequiredToolContext? = nil,
+        hadMediaContent: Bool = false
     ) {
         self.text = text
         self.image = image
         self.video = video
         self.audio = audio
         self.mediaTokenIds = mediaTokenIds
+        self.hadMediaContent = hadMediaContent || image != nil || video != nil || audio != nil
         self.cacheScopeSalt = cacheScopeSalt
         self.cachePrefixTokenCounts = cachePrefixTokenCounts
         self.cacheStablePrefixTokenCounts = cacheStablePrefixTokenCounts
@@ -290,6 +295,27 @@ public struct LMInput {
         self.cacheRestorePolicy = cacheRestorePolicy
         self.toolSchemas = toolSchemas
         self.canonicalRequiredToolContext = canonicalRequiredToolContext
+    }
+
+    /// Release preprocessed image/video/audio Metal buffers after `model.prepare` has
+    /// encoded them into KV state, while preserving `hasMediaContent`, salts, and boundaries.
+    func strippingPreparedMediaPayloads() -> LMInput {
+        guard image != nil || video != nil || audio != nil else { return self }
+        return LMInput(
+            text: text,
+            image: nil,
+            video: nil,
+            audio: nil,
+            mediaTokenIds: mediaTokenIds,
+            cacheScopeSalt: cacheScopeSalt,
+            cachePrefixTokenCounts: cachePrefixTokenCounts,
+            cacheStablePrefixTokenCounts: cacheStablePrefixTokenCounts,
+            cachePreFinalUserBoundary: cachePreFinalUserBoundary,
+            cachePromptIntent: cachePromptIntent,
+            cacheRestorePolicy: cacheRestorePolicy,
+            toolSchemas: toolSchemas,
+            canonicalRequiredToolContext: canonicalRequiredToolContext,
+            hadMediaContent: true)
     }
 
     public func withToolSchemas(_ schemas: [ToolSpec]?) -> LMInput {
@@ -354,7 +380,7 @@ public extension LMInput {
     /// or audio tensors. Partial cache hits that split that span must fall
     /// back to full prefill.
     var hasMediaContent: Bool {
-        image != nil || video != nil || audio != nil
+        hadMediaContent || image != nil || video != nil || audio != nil
     }
 
     /// Build a fresh-prefill input for an exact cache boundary. Opaque media

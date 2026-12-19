@@ -1072,8 +1072,18 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // Append-only caches keep the prompt rows untouched through decode (verify appends past them, rollbacks trim
         // back to them), so the end-of-turn store takes views of the finished cache instead of a copy held through
         // the whole decode (5 GB at 15.5k tokens on Ripple). Same rule as `TokenIterator.deferredPromptSnapshotRows`.
-        let requestsCompressedKV = effectiveParameters.kvMode != .none || effectiveParameters.kvBits != nil
-        if storesPromptBoundary, hybridStripBoundary == nil, !requestsCompressedKV,
+        let deferrableKVMode: Bool = {
+            guard effectiveParameters.kvBits == nil else { return false }
+            switch effectiveParameters.kvMode {
+            case .none:
+                return true
+            case .affine(let bits, _):
+                return bits >= 8 && !self.cache.contains { $0 is ZayaCCACache }
+            case .fp8, .turboQuant:
+                return false
+            }
+        }()
+        if storesPromptBoundary, hybridStripBoundary == nil, deferrableKVMode,
             TokenIterator.promptSnapshotViewsEnabled,
             cacheBoundaryLeafOffsets(self.cache).allSatisfy({ $0 == promptTokenIds.count }),
             cacheSupportsPrefixViews(self.cache, rows: promptTokenIds.count)
@@ -1272,7 +1282,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let initialOffset = cache.first?.offset ?? 0
             let totalReservedRows = initialOffset + tokens.count
             for layer in cache {
-                (layer as? KVCacheSimple)?.reserveRows(until: totalReservedRows)
+                (layer as? AppendOnlyRowsCache)?.reserveRows(until: totalReservedRows)
             }
             let fastPrefillTarget = target as? DFlash2FastPrefillModel
             let fastPrefillSession = fastPrefillTarget?.dflash2MakePrefillSession(
@@ -1383,7 +1393,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     // Only purge the MLX buffer pool when it actually grows large (>2 GiB)
                     // so consecutive 2K prefill chunks reuse warm Metal buffers instead of
                     // thrashing OS page allocation on every chunk.
-                    if Memory.cacheMemory > 2_147_483_648 {
+                    if Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes() {
                         Memory.clearCache()
                     }
                     progressHandler?(end)

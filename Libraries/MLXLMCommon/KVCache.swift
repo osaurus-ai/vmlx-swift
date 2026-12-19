@@ -97,10 +97,13 @@ public protocol AppendOnlyRowsCache: KVCache {
     var isPrefixView: Bool { get }
     /// Whether this instance really is append-only (a conforming base class can have subclasses that are not).
     var supportsPrefixViews: Bool { get }
+    /// Pre-size the next capacity growth up to `until` total rows (avoiding repeated concatenations).
+    func reserveRows(until: Int?)
 }
 
 extension AppendOnlyRowsCache {
     public var supportsPrefixViews: Bool { true }
+    public func reserveRows(until: Int?) {}
 }
 
 /// Plain K/V caches append and trim only; subclasses that rotate, chunk or quantize are excluded by exact type, as in
@@ -111,6 +114,18 @@ extension KVCacheSimple: AppendOnlyRowsCache {
     public func prefixView(rows: Int) -> any KVCache {
         guard let view = appendOnlyPrefix(self, count: rows, owned: false) as? KVCacheSimple else {
             preconditionFailure("KVCacheSimple prefix view of \(rows) rows, cache has \(offset)")
+        }
+        view.isPrefixView = true
+        return view
+    }
+}
+
+extension QuantizedKVCache: AppendOnlyRowsCache {
+    public var supportsPrefixViews: Bool { AppendOnlyPromptCheckpoint.isAppendOnly(self) }
+
+    public func prefixView(rows: Int) -> any KVCache {
+        guard let view = appendOnlyPrefix(self, count: rows, owned: false) as? QuantizedKVCache else {
+            preconditionFailure("QuantizedKVCache prefix view of \(rows) rows, cache has \(offset)")
         }
         view.isPrefixView = true
         return view
@@ -634,11 +649,12 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
                 needed = Swift.max(needed, until - previous)
                 reservedRowsUntil = nil
             } else if let currentKeys = self.keys {
-                // Geometric-then-capped growth (2x up to +16384 rows per step) eliminates
-                // O(N^2 / 256) multi-TB copies at 128K-1M context while keeping short prompts
-                // (<= 256) at exact `step = 256` granularity.
+                // Headroom-aware geometric growth: keeps 2x up to +16384 rows on spacious
+                // hosts (>= 4 GiB GPU working-set headroom) and caps incremental growth on
+                // constrained hosts (e.g. 9.5–10 GB model on 16 GB Mac) to avoid 2x KV waste.
                 let currentCap = currentKeys.dim(2)
-                let targetCap = Swift.min(Swift.max(step, currentCap * 2), currentCap + 16_384)
+                let targetCap = MLXAllocatorPolicy.kvGrowthTargetCapacity(
+                    currentCap: currentCap, step: step)
                 needed = Swift.max(needed, targetCap - previous)
             }
             let nSteps = (step + needed - 1) / step
@@ -941,7 +957,8 @@ public class QSAKVCache: KVCacheSimple {
             if let until = reservedRowsUntil {
                 targetEnd = max(targetEnd, until)
             } else if sameLayout, indexerStorageCapacity > 0 {
-                let geomCap = min(max(quantum, indexerStorageCapacity * 2), indexerStorageCapacity + 16_384)
+                let geomCap = MLXAllocatorPolicy.kvGrowthTargetCapacity(
+                    currentCap: indexerStorageCapacity, step: quantum)
                 targetEnd = max(targetEnd, geomCap)
             }
             let capacity = ((targetEnd + quantum - 1) / quantum) * quantum
@@ -1656,6 +1673,10 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
     public let groupSize: Int
     public let bits: Int
     public let mode: QuantizationMode
+    /// Set on a cache made by ``prefixView(rows:)`` (``AppendOnlyRowsCache``).
+    public internal(set) var isPrefixView = false
+    /// Optional capacity hint so prefill or restore+append allocates target rows in one growth.
+    public private(set) var reservedRowsUntil: Int?
 
     public init(groupSize: Int = 64, bits: Int = 8, mode: QuantizationMode = .affine) {
         self.groupSize = groupSize
@@ -1663,6 +1684,10 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         self.step = 256
         self.mode = mode
         super.init()
+    }
+
+    public func reserveRows(until: Int?) {
+        reservedRowsUntil = until.flatMap { $0 > offset ? $0 : nil }
     }
 
     public override func innerState() -> [MLXArray] {
@@ -1696,10 +1721,17 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         return (treeMap(transform, tuple1), treeMap(transform, tuple2))
     }
 
-    /// Create initial quantized tuples (like Python's init_quant)
+    /// Create initial quantized tuples without allocating a 2x-larger temporary float buffer.
     private func initQuant(dim: Int, shape: [Int], dtype: DType) -> (MLXArray, MLXArray, MLXArray?)
     {
-        // Create temporary zero arrays and quantize them using native MLX Swift
+        if mode == .affine, groupSize > 0, dim > 0, (dim * bits) % 32 == 0, dim % groupSize == 0 {
+            let packedDim = (dim * bits) / 32
+            let groupDim = dim / groupSize
+            let wq = MLXArray.zeros(shape + [packedDim], dtype: .uint32)
+            let scales = MLXArray.zeros(shape + [groupDim], dtype: dtype)
+            let biases = MLXArray.zeros(shape + [groupDim], dtype: dtype)
+            return (wq, scales, biases)
+        }
         let tempArray = MLXArray.zeros(shape + [dim], dtype: dtype)
         let quantized = quantized(tempArray, groupSize: groupSize, bits: bits, mode: mode)
 
@@ -1747,13 +1779,18 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let vHeadDim = values.dim(3)
         let prev = offset
 
-        // Check if we need to expand the cache (geometric-then-capped growth avoids O(N^2) copies at 32K–1M).
+        // Check if we need to expand the cache (headroom-aware geometric growth avoids O(N^2) copies
+        // on spacious hosts and avoids 2x KV capacity doubling on 16 GB constrained Macs).
         if self.keys == nil || (prev + numSteps) > self.keys!.0.dim(-2) {
             let existingCap = self.keys?.0.dim(-2) ?? 0
             let required = prev + numSteps
             let targetCap: Int
-            if existingCap > 0 {
-                let geomCap = min(max(step, existingCap * 2), existingCap + 16_384)
+            if let until = reservedRowsUntil {
+                targetCap = max(required, until)
+                reservedRowsUntil = nil
+            } else if existingCap > 0 {
+                let geomCap = MLXAllocatorPolicy.kvGrowthTargetCapacity(
+                    currentCap: existingCap, step: step)
                 targetCap = max(required, geomCap)
             } else {
                 targetCap = required

@@ -96,7 +96,7 @@ extension LLMModel {
                 PrefillProgressReporter.reportCompletedUnits(
                     input.text.tokens.size - flatTokens.size)
                 try error.check()
-                if Memory.cacheMemory > 2_147_483_648 {
+                if Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes() {
                     Memory.clearCache()
                 }
                 currentStep = chunker.nextChunkSize(

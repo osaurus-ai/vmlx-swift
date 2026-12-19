@@ -1447,6 +1447,12 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
         var currentStep = chunker?.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
         if prefillStepSize > 0, tokenCount > currentStep {
+            if input.image != nil || input.audio != nil {
+                // Materialize vision/audio embeddings and release tower scratch buffers
+                // before entering the language trunk chunk loop.
+                MLX.eval(emb)
+                MLX.Memory.clearCache()
+            }
             var offset = 0
             while offset + currentStep < tokenCount {
                 // Bound the orphan-producer window on client disconnect —
@@ -1466,7 +1472,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
                     elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                if MLX.Memory.cacheMemory > 2_147_483_648 {
+                if MLX.Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes() {
                     MLX.Memory.clearCache()
                 }
                 currentStep = chunker?.nextChunkSize(

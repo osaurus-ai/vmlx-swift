@@ -97,6 +97,15 @@ public enum ImageMemoryEstimator {
         default: decodeMaps = 2
         }
         var decode = pixels * batch * Double(vaeChannels * decodeMaps + 3) * bytesPerActivation
+        if ["z-image-turbo", "flux1-schnell", "qwen-image", "qwen-image-edit", "ideogram"].contains(family),
+            TiledVAEDecode.shouldTile(latentHeight: max(1, height / 8), latentWidth: max(1, width / 8), spatialScale: 8)
+        {
+            // Tiled 512px VAE decode bounds transient convolution workspace to a single
+            // 512×512 tile plus the compact FP32 RGB accumulation canvas.
+            let tilePixels = Double(min(width, 512)) * Double(min(height, 512))
+            decode = (tilePixels * Double(vaeChannels * decodeMaps + 3) + pixels * 8.0)
+                * bytesPerActivation * batch
+        }
         if family == "seedvr2" {
             // SeedVR2VAETiling evaluates at most a 512px decoder tile, even
             // for a large output. Its convolution workspace dominates small

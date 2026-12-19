@@ -845,7 +845,12 @@ public func loadWeights(
     // inference performance is unaffected.
     let priorCacheLimit = MLX.Memory.cacheLimit
     // Sanitization may reduce a large pool, never raise a caller's ceiling.
-    MLX.Memory.cacheLimit = min(priorCacheLimit, 1 * 1024 * 1024 * 1024)
+    // On <= 16 GiB hosts, cap load-time intermediate recycling at 256 MiB so a
+    // 9.5–10 GB model stays below the GPU wired working-set limit during load.
+    let sanitizeCacheCap = HostPhysicalMemory.bytes <= (16 << 30)
+        ? 256 * 1024 * 1024
+        : 1 * 1024 * 1024 * 1024
+    MLX.Memory.cacheLimit = min(priorCacheLimit, sanitizeCacheCap)
     defer {
         MLX.Memory.cacheLimit = priorCacheLimit
     }
@@ -1468,11 +1473,14 @@ public func loadWeights(
                 ))
         }
         if !headUpdates.isEmpty {
+            let paths = headUpdates.map(\.0)
+            let modules = headUpdates.map(\.1)
             try model.update(modules: ModuleChildren.unflattened(headUpdates), verify: .none)
-            MLX.eval(model)
+            headUpdates.removeAll()
+            MLX.eval(modules)
             MLX.Memory.clearCache()
             LoadDiagnostics.write(Data(
-                "[Load] quantized tied embedding head bits=\(headBits) gs=\(headGroupSize) paths=\(headUpdates.map(\.0))\n".utf8))
+                "[Load] quantized tied embedding head bits=\(headBits) gs=\(headGroupSize) paths=\(paths)\n".utf8))
         }
     }
 
@@ -1827,6 +1835,9 @@ private func bfloat16ConversionChunkLimit() -> Int {
         let mb = Int(raw), mb > 0
     {
         return mb * 1024 * 1024
+    }
+    if HostPhysicalMemory.bytes <= (16 << 30) {
+        return 128 * 1024 * 1024
     }
     return 256 * 1024 * 1024
 }

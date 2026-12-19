@@ -16,6 +16,7 @@
 
 import Foundation
 @preconcurrency import MLX
+import MLXLMCommon
 import MLXNN
 import vMLXFluxKit
 
@@ -177,6 +178,8 @@ final class MFluxLinear {
     private let weight: MLXArray
     private let scales: MLXArray?
     private let biases: MLXArray?
+    private let scalesBF16: MLXArray?
+    private let biasesBF16: MLXArray?
     private let weightScale: MLXArray?
     private let nf4Absmax: MLXArray?
     private let nf4QuantMap: MLXArray?
@@ -211,6 +214,13 @@ final class MFluxLinear {
         self.weight = weight
         self.scales = scales
         self.biases = biases
+        if let scales, scales.dtype == .float16, let biases, biases.dtype == .float16 {
+            self.scalesBF16 = scales.asType(.bfloat16)
+            self.biasesBF16 = biases.asType(.bfloat16)
+        } else {
+            self.scalesBF16 = nil
+            self.biasesBF16 = nil
+        }
         self.weightScale = weightScale
         self.nf4Absmax = nf4Absmax
         self.nf4QuantMap = nf4QuantMap
@@ -276,20 +286,32 @@ final class MFluxLinear {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y: MLXArray
         if let scales {
-            y = QuantizedLinear.acceleratedAffineMatmul(
-                x, weight: weight, scales: scales, biases: biases,
-                groupSize: groupSize, bits: bits)
+            if let biases, let scalesBF16, let biasesBF16, x.dtype == .bfloat16,
+                let fast = PrefillQMMNAX.matmul(
+                    x, weight: weight, scales: scales, biases: biases,
+                    groupSize: groupSize, bits: bits,
+                    precastScalesBF16: scalesBF16, precastBiasesBF16: biasesBF16)
+            {
+                y = fast
+            } else {
+                y = QuantizedLinear.acceleratedAffineMatmul(
+                    x, weight: weight, scales: scales, biases: biases,
+                    groupSize: groupSize, bits: bits)
+            }
         } else if let weightScale {
-            let decoded = mfluxFromFP8(weight, dtype: .float32) * weightScale.asType(.float32)[0..., .newAxis]
-            y = matmul(x.asType(.float32), decoded.T)
+            let computeDType: DType = (x.dtype == .bfloat16 || x.dtype == .float16) ? x.dtype : .float32
+            let decoded = (mfluxFromFP8(weight, dtype: computeDType) * weightScale.asType(computeDType)[0..., .newAxis])
+            y = matmul(x.dtype == computeDType ? x : x.asType(computeDType), decoded.T)
         } else if let nf4Absmax, let nf4QuantMap {
+            let computeDType: DType = (x.dtype == .bfloat16 || x.dtype == .float16) ? x.dtype : .float32
             let decoded = MFluxBNBNF4.dequantizedMatrix(
                 weight: weight,
                 absmax: nf4Absmax,
                 quantMap: nf4QuantMap,
                 outputDimensions: outputDimensions,
                 inputDimensions: inputDimensions)
-            y = matmul(x.asType(.float32), decoded.T)
+            let wCast = decoded.dtype == computeDType ? decoded : decoded.asType(computeDType)
+            y = matmul(x.dtype == computeDType ? x : x.asType(computeDType), wCast.T)
         } else {
             y = matmul(x, weight.T)
         }

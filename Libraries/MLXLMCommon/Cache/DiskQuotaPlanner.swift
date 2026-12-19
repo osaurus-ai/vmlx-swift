@@ -231,28 +231,75 @@ enum DiskQuotaPlanner {
 
     static func plan(
         rows: [QuotaRow], capBytes: Int64, activeChain: String?, activeModelKey: String? = nil,
-        protectedChains: Set<String> = []
+        protectedChains: Set<String> = [],
+        blockRefs: [String: [String]] = [:],
+        blockSizes: [String: Int64] = [:],
+        pinnedRowIds: Set<String> = []
     ) -> QuotaPlan {
         assert(Set(rows.map(\.id)).count == rows.count, "QuotaRow ids must be unique")
-        let totalBefore = IndexedBytes.total(rows.lazy.map(\.bytes))
+        let usesBlockAccounting = !blockSizes.isEmpty
+        var blockRefCounts: [String: Int] = [:]
+        var blockTotalBytes: Int64 = 0
+        if usesBlockAccounting {
+            blockRefCounts.reserveCapacity(blockSizes.count)
+            for (bHash, bSize) in blockSizes {
+                blockTotalBytes = IndexedBytes.sum(blockTotalBytes, bSize)
+                blockRefCounts[bHash] = 0
+            }
+            for row in rows {
+                if let refs = blockRefs[row.id] {
+                    for bHash in refs where blockSizes[bHash] != nil {
+                        blockRefCounts[bHash, default: 0] += 1
+                    }
+                }
+            }
+        }
+        let ownTotal = IndexedBytes.total(rows.lazy.map(\.bytes))
+        let totalBefore = usesBlockAccounting ? IndexedBytes.sum(ownTotal, blockTotalBytes) : ownTotal
         var total = totalBefore
         var evict: [String] = []
+        var evictSet: Set<String> = []
         var event: DiskCachePressureEvent?
+
+        func effectiveRowBytes(_ row: QuotaRow) -> Int64 {
+            guard usesBlockAccounting, let refs = blockRefs[row.id], !refs.isEmpty else {
+                return row.bytes
+            }
+            var sum = row.bytes
+            for bHash in refs {
+                if let bSize = blockSizes[bHash] {
+                    sum = IndexedBytes.sum(sum, bSize)
+                }
+            }
+            return sum
+        }
 
         func finish() -> QuotaPlan {
             QuotaPlan(
-                evict: evict, evictedBytes: totalBefore - total,
+                evict: evict, evictedBytes: IndexedBytes.difference(totalBefore, total),
                 totalBefore: totalBefore, totalAfter: total, event: event,
                 activeModelKey: activeModelKey)
         }
         /// Evicts from `candidates`, in order, until `total <= goal`.
         /// Returns whether it took anything.
-        func drain(_ candidates: [QuotaRow], to goal: Int64) -> Bool {
+        func drain(_ candidates: [QuotaRow], to goal: Int64, allowPinned: Bool = false) -> Bool {
             var took = false
             for row in candidates {
                 if total <= goal { break }
+                if !allowPinned && pinnedRowIds.contains(row.id) { continue }
+                if !evictSet.insert(row.id).inserted { continue }
                 evict.append(row.id)
                 total = IndexedBytes.difference(total, row.bytes)
+                if usesBlockAccounting, let refs = blockRefs[row.id] {
+                    for bHash in refs {
+                        guard let count = blockRefCounts[bHash], count > 0 else { continue }
+                        let next = count - 1
+                        blockRefCounts[bHash] = next
+                        if next == 0, let bSize = blockSizes[bHash] {
+                            total = IndexedBytes.difference(total, bSize)
+                        }
+                    }
+                }
                 took = true
             }
             return took
@@ -267,22 +314,29 @@ enum DiskQuotaPlanner {
             .filter { isChainRow($0) && !$0.isCanonicalCheckpoint && chainKey($0) == activeKey }
             .max(by: tipOrder)
 
-        // 2. Rows that can never fit.
-        let oversized = rows.filter { $0.bytes > capBytes }.sorted(by: oldestFirst)
+        // 2. Rows that can never fit (measured with their own bytes + referenced blocks).
+        let oversized = rows.filter { effectiveRowBytes($0) > capBytes }.sorted(by: oldestFirst)
         if let tip = activeTipBefore, oversized.contains(where: { $0.id == tip.id }) {
             event = DiskCachePressureEvent(
                 kind: .activeTipDropped, chainId: activeChain,
-                tipBytes: tip.bytes, capBytes: capBytes)
+                tipBytes: effectiveRowBytes(tip), capBytes: capBytes)
         }
-        _ = drain(oversized, to: .min)
+        _ = drain(oversized, to: .min, allowPinned: true)
         if totalBefore == .max {
             // A total that saturated on the way up is a lower bound, and what
             // was taken off it says nothing about what is left: count that.
-            total = IndexedBytes.total(rows.lazy.filter { $0.bytes <= capBytes }.map(\.bytes))
+            let remainingOwn = IndexedBytes.total(
+                rows.lazy.filter { effectiveRowBytes($0) <= capBytes }.map(\.bytes))
+            let remainingBlocks = usesBlockAccounting
+                ? IndexedBytes.total(blockRefCounts.compactMap { bHash, count in
+                    count > 0 ? blockSizes[bHash] : nil
+                })
+                : 0
+            total = IndexedBytes.sum(remainingOwn, remainingBlocks)
         }
         guard total > capBytes else { return finish() }
 
-        let fitting = rows.filter { $0.bytes <= capBytes }
+        let fitting = rows.filter { effectiveRowBytes($0) <= capBytes }
         let chains = Dictionary(grouping: fitting.filter(isChainRow), by: chainKey)
             .mapValues { members -> Chain in
                 let tip = members.max(by: tipOrder)!
@@ -311,8 +365,17 @@ enum DiskQuotaPlanner {
                     recency: members.reduce(-Double.infinity) { max($0, $1.recency) })
             }
         func isProtectedKey(_ key: ChainKey) -> Bool {
-            guard case .named(let chainId, _) = key else { return false }
-            return protectedChains.contains(chainId)
+            guard case .named(let chainId, let modelNamespace) = key else { return false }
+            guard protectedChains.contains(chainId) else { return false }
+            // Scope protection to the currently active model (or legacy un-namespaced rows)
+            // so stale entries from an unloaded model for an open chat tab cannot displace
+            // the currently loaded model's active cache.
+            if let activeModelKey, !activeModelKey.isEmpty,
+               !modelNamespace.isEmpty, modelNamespace != activeModelKey
+            {
+                return false
+            }
+            return true
         }
         let active = activeKey.flatMap { chains[$0] }
         let activeIsProtected = activeKey.map(isProtectedKey) ?? false
@@ -390,6 +453,12 @@ enum DiskQuotaPlanner {
                 trimmedActive = true
             }
             _ = drain(protectedColdTipsAndFallbacks, to: capBytes)
+        }
+        // Final fallback: only if pinned active-restore rows alone still exceed cap.
+        if total > capBytes && !pinnedRowIds.isEmpty {
+            _ = drain(
+                fitting.filter { pinnedRowIds.contains($0.id) }.sorted(by: oldestFirst),
+                to: capBytes, allowPinned: true)
         }
 
         // 5. The pressure event.

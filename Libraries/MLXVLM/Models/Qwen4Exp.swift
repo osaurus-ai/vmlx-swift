@@ -6479,7 +6479,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                         beganWithEmptyCache: beganWithEmptyCache)
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(offset)
-                    if MLX.Memory.cacheMemory > 2_147_483_648 {
+                    if MLX.Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes() {
                         MLX.Memory.clearCache()
                     }
                     currentStep = chunker?.nextChunkSize(

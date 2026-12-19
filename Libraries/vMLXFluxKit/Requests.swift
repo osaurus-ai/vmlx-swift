@@ -24,6 +24,7 @@ public struct ImageGenRequest: Sendable {
     public var previewInterval: Int?
     public var previewMaxPixel: Int
     public var adapters: [FluxAdapter]
+    public var turbo: Bool?
 
     public init(
         prompt: String,
@@ -40,7 +41,8 @@ public struct ImageGenRequest: Sendable {
         outputDir: URL,
         outputFormat: ImageFormat = .png,
         sampler: String? = nil, scheduler: String? = nil, shift: Float? = nil,
-        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = []
+        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = [],
+        turbo: Bool? = nil
     ) {
         self.prompt = prompt
         self.negativePrompt = negativePrompt
@@ -61,6 +63,7 @@ public struct ImageGenRequest: Sendable {
         self.previewInterval = previewInterval
         self.previewMaxPixel = previewMaxPixel
         self.adapters = adapters
+        self.turbo = turbo
     }
 }
 
@@ -86,6 +89,7 @@ public struct ImageEditRequest: Sendable {
     public var previewInterval: Int?
     public var previewMaxPixel: Int
     public var adapters: [FluxAdapter]
+    public var turbo: Bool?
 
     public init(
         prompt: String,
@@ -100,7 +104,8 @@ public struct ImageEditRequest: Sendable {
         outputDir: URL,
         outputFormat: ImageFormat = .png,
         sampler: String? = nil, scheduler: String? = nil, shift: Float? = nil,
-        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = [], interrupt: FluxInterrupt? = nil
+        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = [], interrupt: FluxInterrupt? = nil,
+        turbo: Bool? = nil
     ) {
         self.interrupt = interrupt
         self.prompt = prompt
@@ -121,6 +126,7 @@ public struct ImageEditRequest: Sendable {
         self.previewInterval = previewInterval
         self.previewMaxPixel = previewMaxPixel
         self.adapters = adapters
+        self.turbo = turbo
     }
 
     public init(
@@ -136,7 +142,8 @@ public struct ImageEditRequest: Sendable {
         outputDir: URL,
         outputFormat: ImageFormat = .png,
         sampler: String? = nil, scheduler: String? = nil, shift: Float? = nil,
-        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = [], interrupt: FluxInterrupt? = nil
+        previewInterval: Int? = nil, previewMaxPixel: Int = 256, adapters: [FluxAdapter] = [], interrupt: FluxInterrupt? = nil,
+        turbo: Bool? = nil
     ) throws {
         guard let sourceImage = sourceImages.first else {
             throw FluxError.invalidRequest("ImageEditRequest requires at least one source image")
@@ -160,6 +167,7 @@ public struct ImageEditRequest: Sendable {
         self.previewInterval = previewInterval
         self.previewMaxPixel = previewMaxPixel
         self.adapters = adapters
+        self.turbo = turbo
     }
 }
 
@@ -208,6 +216,7 @@ public struct VideoGenRequest: Sendable {
     public var guidance: Float
     public var seed: UInt64?
     public var outputDir: URL
+    public var turbo: Bool?
 
     public init(
         prompt: String,
@@ -219,7 +228,8 @@ public struct VideoGenRequest: Sendable {
         steps: Int = 50,
         guidance: Float = 5.0,
         seed: UInt64? = nil,
-        outputDir: URL, sourceImage: URL? = nil, interrupt: FluxInterrupt? = nil
+        outputDir: URL, sourceImage: URL? = nil, interrupt: FluxInterrupt? = nil,
+        turbo: Bool? = nil
     ) {
         self.sourceImage = sourceImage
         self.interrupt = interrupt
@@ -233,6 +243,7 @@ public struct VideoGenRequest: Sendable {
         self.guidance = guidance
         self.seed = seed
         self.outputDir = outputDir
+        self.turbo = turbo
     }
 }
 
