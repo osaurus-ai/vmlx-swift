@@ -1,5 +1,7 @@
 // Copyright © 2024 Apple Inc.
 
+import Cmlx
+import CmlxGraphShim
 import Foundation
 import MLX
 import MLXNN
@@ -32,6 +34,39 @@ import MLXNN
 /// )
 /// ```
 ///
+/// Native hardware-skipping causal sliding-window SDPA backed by MLX Steel's `window_size`
+/// function constant (`steel_attention_nax.h` on M5+, `steel_attention.h` on M1–M4). Eliminates
+/// `[T_q, T_kv]` boolean mask allocation/reads and skips masked-out K blocks in hardware.
+public enum WindowedSDPA {
+    public static var enabled: Bool {
+        RuntimeEnvironment.value("VMLX_WINDOWED_SDPA") != "0"
+    }
+
+    public static func attend(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        windowSize: Int
+    ) -> MLXArray? {
+        guard enabled,
+            !CompiledDecodeTrace.isActive,
+            windowSize > 0,
+            queries.ndim == 4, keys.ndim == 4, values.ndim == 4,
+            queries.dim(2) > 1,
+            keys.dim(2) >= queries.dim(2),
+            vmlx_graph_array_is_tracer(queries.ctx.ctx) == 0,
+            vmlx_graph_array_is_tracer(keys.ctx.ctx) == 0,
+            vmlx_graph_array_is_tracer(values.ctx.ctx) == 0
+        else { return nil }
+        var outCtx: VMLXGraphArray? = nil
+        let rc = vmlx_fast_sdpa_windowed(
+            &outCtx, queries.ctx.ctx, keys.ctx.ctx, values.ctx.ctx, scale, Int32(windowSize))
+        guard rc == 0, let outCtx else { return nil }
+        return MLXArray(mlx_array(ctx: outCtx))
+    }
+}
+
 /// Interface for Key/Value cache for LLMs.
 ///
 /// See ``LanguageModel/newCache(parameters:)``
@@ -1089,7 +1124,7 @@ public class QSAKVCache: KVCacheSimple {
 ///   them. External callers still cannot touch these; the class remains
 ///   public with public API members only.
 public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
-    internal var keep: Int
+    public internal(set) var keep: Int
     internal var keys: MLXArray?
     internal var values: MLXArray?
     internal var maxCacheSize: Int
@@ -1691,6 +1726,62 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         let vSel = sv[.ellipsis, idxArr, 0...]
         _ = self.update(keys: kSel, values: vSel)
         return true
+    }
+
+    /// Exact number of past KV rows that `stagedTreeVerifyAttentionSDPA(..., maxPast:)` will
+    /// prepend to the staged tree rows without mutating or copying the ring.
+    public func stagedTreeVerifyPastLength(maxPast: Int? = nil) -> Int {
+        guard let k = self.keys else { return 0 }
+        let orderedLen: Int
+        if idx == k.dim(2) || idx < offset {
+            orderedLen = k.dim(2)
+        } else {
+            orderedLen = idx
+        }
+        let rawPast = Swift.min(offset, orderedLen)
+        if keep == 0, let maxPast, maxPast >= 0 {
+            return Swift.min(rawPast, maxPast)
+        }
+        return rawPast
+    }
+
+    /// Fast-path `MLXFast.scaledDotProductAttention` tree verify for high-GQA (`>= 8`) wide
+    /// verify blocks (`L >= 12`) on Metal 4 NAX where Steel Flash Attention beats scalar
+    /// `ringBlockAttention` by 1.5–2.0x while sharing one precomputed sliding tree mask across layers.
+    public func stagedTreeVerifyAttentionSDPA(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXArray,
+        maxPast: Int? = nil
+    ) -> MLXArray {
+        self.stagedVerifyKeys = keys
+        self.stagedVerifyValues = values
+        let fullK: MLXArray
+        let fullV: MLXArray
+        if var (pastK, pastV) = temporallyOrderedKV(), pastK.dim(2) > 0 {
+            if keep == 0, let maxPast, maxPast >= 0, pastK.dim(2) > maxPast {
+                if maxPast == 0 {
+                    fullK = keys
+                    fullV = values
+                } else {
+                    let start = pastK.dim(2) - maxPast
+                    pastK = pastK[.ellipsis, start..., 0...]
+                    pastV = pastV[.ellipsis, start..., 0...]
+                    fullK = concatenated([pastK, keys], axis: 2)
+                    fullV = concatenated([pastV, values], axis: 2)
+                }
+            } else {
+                fullK = concatenated([pastK, keys], axis: 2)
+                fullV = concatenated([pastV, values], axis: 2)
+            }
+        } else {
+            fullK = keys
+            fullV = values
+        }
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: fullK, values: fullV, scale: scale, mask: .array(mask))
     }
 
     public override var isTrimmable: Bool {

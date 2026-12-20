@@ -2711,6 +2711,10 @@ public enum PrefillQMMNAX {
         let minM = q8SingleRowEnabled ? 1 : 2
         let maxM = Swift.min(16, Swift.max(q8MultiRowMaxRows, q8GateUpMaxRows))
         guard m >= minM, m <= maxM else { return nil }
+        // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats scalar multi-row GEMV
+        // by 2–4x on wide dense MLPs (`N >= 4096`, `M >= 5`). Keep scalar fused SwiGLU for
+        // M1–M4 Metal 3, mixed `float16` scales, small shared experts (`N < 4096`), and `M <= 4`.
+        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128
@@ -2844,6 +2848,9 @@ public enum PrefillQMMNAX {
         let minM = q6FusedSingleRowEnabled ? 1 : 2
         let maxM = 16
         guard m >= minM, m <= maxM else { return nil }
+        // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats `q6MultiRowGateUpSwiGLU`
+        // by 1.5–4.0x on wide dense MLPs (`N >= 4096`, `M >= 5`; e.g. 0.61 ms vs 2.41 ms at M=16).
+        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128
@@ -3343,10 +3350,14 @@ public enum PrefillQMMNAX {
         if m <= 16, FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) {
             return nil
         }
-        // M5+ NAX K-amortized INT8xINT8 -> INT32 prefill: Cmlx `qmm_int_nax` already serves
-        // `bits in {4, 6, 8}, groupSize >= 64` at 70+ TOPS once scales are BF16-cast below,
-        // so only route formats Cmlx `qmm_int_nax` doesn't cover (`bits in {2, 3}` or `gs == 32`).
-        if (![4, 6, 8].contains(bits) || groupSize < 64),
+        // M5+ NAX K-amortized INT8xINT8 -> INT32 prefill:
+        // - Always route formats Cmlx `qmm_int_nax` does not cover (`bits in {2, 3}` or `gs == 32`).
+        // - For `bits in {4, 6, 8}, groupSize >= 64`, route large prefill chunks (`m >= 512` with
+        //   GPU headroom) through our two-stage cooperative `execution_simdgroups<8|16>` NAX GEMM
+        //   (`108–115+ TOPS` on M5 Max vs `65 TOPS` Cmlx `qmm_int_nax`).
+        let routeInt8NAX = ![4, 6, 8].contains(bits) || groupSize < 64
+            || AffinePrefillInt8NAX.twoStageEligible(m: m, n: n, k: k)
+        if routeInt8NAX,
             let int8Fast = AffinePrefillInt8NAX.matmul(
                 x, weight: weight, scales: scales, biases: biases,
                 groupSize: groupSize, bits: bits, outlierGuard: true)

@@ -181,6 +181,7 @@ public enum DFlash2Warmup {
             LaneQMM.installForDFlash2Target(target)
         }
         LaneQMM.installForDFlash2Drafter(drafter)
+        AffinePrefillInt8NAX.prewarmTwoStageKernels(outDType: drafter.nativeComputeDType)
 
         let widths = DFlash2WidthChooser.plan(
             trained: config.blockSize,

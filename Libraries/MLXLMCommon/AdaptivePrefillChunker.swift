@@ -28,6 +28,17 @@ public struct AdaptivePrefillChunker: Sendable {
         return 0.75
     }()
 
+    /// Metal 4 NAX GPUs sustain larger 2048-token chunks smoothly around ~1.0–1.4s while still
+    /// staying safely below macOS's ~2s IOGPU interactivity deadline.
+    public static let defaultNAXTargetChunkSeconds: Double = {
+        if let raw = RuntimeEnvironment.value("VMLX_PREFILL_TARGET_CHUNK_SECONDS"),
+            let parsed = Double(raw), parsed > 0.05
+        {
+            return parsed
+        }
+        return 1.60
+    }()
+
     public static var isEnabledByDefault: Bool {
         RuntimeEnvironment.value("VMLX_ADAPTIVE_PREFILL_CHUNKING") != "0"
     }
@@ -58,7 +69,8 @@ public struct AdaptivePrefillChunker: Sendable {
         self.requestedStep = clampedRequested
         self.isMetal3 = metal3
         self.enabled = isEnabled
-        self.targetChunkSeconds = max(0.05, targetChunkSeconds ?? Self.defaultTargetChunkSeconds)
+        let defaultBudget = metal3 ? Self.defaultTargetChunkSeconds : Self.defaultNAXTargetChunkSeconds
+        self.targetChunkSeconds = max(0.05, targetChunkSeconds ?? defaultBudget)
         self.durationBoundedStep = clampedRequested
         // Hybrid architectures (sliding-window / linear-attention where <= half of layers attend
         // globally, e.g. Muse-Glimmer 13/52, Qwen3.5/3.8 16/64, Gemma 4) carry 2-4x less O(chunk*past)
@@ -156,7 +168,7 @@ public struct AdaptivePrefillChunker: Sendable {
     public mutating func observe(chunkTokens: Int, elapsedSeconds: Double) {
         guard enabled, chunkTokens > 1 else { return }
         if elapsedSeconds <= targetChunkSeconds {
-            if elapsedSeconds < targetChunkSeconds * 0.40 && durationBoundedStep < requestedStep {
+            if elapsedSeconds < targetChunkSeconds * 0.65 && durationBoundedStep < requestedStep {
                 durationBoundedStep = min(requestedStep, max(durationBoundedStep + 64, durationBoundedStep * 2))
             }
             return
