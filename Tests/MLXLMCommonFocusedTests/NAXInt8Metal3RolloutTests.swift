@@ -480,4 +480,77 @@ final class NAXInt8Metal3RolloutTests: XCTestCase {
                          stock.ms, int8.ms, stock.ms / int8.ms, err))
         }
     }
+
+    func testTwoStageCooperativeInt8NAXAllBitsOutliersAndFusedSwiGLU() throws {
+        try requireGPU()
+        guard AffinePrefillInt8NAX.twoStageEnabled else {
+            throw XCTSkip("Two-stage cooperative INT8 NAX unavailable on this GPU")
+        }
+
+        // 1. All bit widths {2, 3, 4, 6, 8}, groupSizes {32, 64, 128}, BF16 & F16 scales,
+        //    including non-multiple-of-256 M (513) and BM=512 path (1024 x 12288 skipped to keep CI fast,
+        //    exercising BM=256 and tail boundaries thoroughly).
+        let cases: [(bits: Int, gs: Int, m: Int, n: Int, k: Int, scDType: DType)] = [
+            (2, 128, 513, 256, 512, .bfloat16),
+            (3, 64, 513, 320, 512, .float16),
+            (4, 64, 513, 384, 512, .bfloat16),
+            (6, 64, 513, 384, 512, .bfloat16),
+            (8, 64, 513, 320, 512, .bfloat16),
+            (4, 32, 512, 256, 512, .float16),
+            (6, 128, 512, 256, 512, .bfloat16),
+        ]
+        for c in cases {
+            MLXRandom.seed(100 + UInt64(c.bits))
+            let x = (MLXRandom.normal([c.m, c.k], dtype: .float32) * 0.5).asType(.bfloat16)
+            let (wq, sc, bi) = makeAffineWeights(
+                n: c.n, k: c.k, bits: c.bits, groupSize: c.gs, scaleDType: c.scDType)
+            let ref = quantizedMM(
+                x.asType(.float32), wq,
+                scales: sc.asType(.float32), biases: bi.asType(.float32),
+                transpose: true, groupSize: c.gs, bits: c.bits, mode: .affine)
+            let got = try XCTUnwrap(
+                AffinePrefillInt8NAX.matmul(
+                    x, weight: wq, scales: sc, biases: bi,
+                    groupSize: c.gs, bits: c.bits, outlierGuard: true))
+            MLX.eval(ref, got)
+            let err = relL2(got, ref)
+            XCTAssertLessThan(
+                err, 0.015,
+                "2-stage bits=\(c.bits) gs=\(c.gs) m=\(c.m) n=\(c.n) relL2=\(err)")
+        }
+
+        // 2. Exact 4-outlier KL-gate + shared PreQuantizedInput + fusedGateUpSwiGLUPreQuantized
+        //    on non-multiple-of-256 M=513 with 60x outliers on row 7 & row 512.
+        let m = 513, k = 512, n = 384
+        MLXRandom.seed(2026)
+        var host = (MLXRandom.normal([m, k], dtype: .float32) * 0.4).asArray(Float.self)
+        for r in [7, 255, 512] {
+            host[r * k + 13] = 60.0
+            host[r * k + 199] = -45.0
+        }
+        let x = MLXArray(host, [1, m, k]).asType(.bfloat16)
+        let (wg, sg, bg) = makeAffineWeights(n: n, k: k, bits: 6, groupSize: 64, scaleDType: .bfloat16)
+        let (wu, su, bu) = makeAffineWeights(n: n, k: k, bits: 6, groupSize: 64, scaleDType: .bfloat16)
+        let gateLin = QuantizedLinear(weight: wg, bias: nil, scales: sg, biases: bg, groupSize: 64, bits: 6, mode: .affine)
+        let upLin = QuantizedLinear(weight: wu, bias: nil, scales: su, biases: bu, groupSize: 64, bits: 6, mode: .affine)
+
+        let pq = try XCTUnwrap(AffinePrefillInt8NAX.quantizeInput(x, outlierGuard: true))
+        let fusedAct = try XCTUnwrap(
+            AffinePrefillInt8NAX.fusedGateUpSwiGLUPreQuantized(pq, gate: gateLin, up: upLin))
+        let preGate = try XCTUnwrap(AffinePrefillInt8NAX.matmulPreQuantized(pq, linear: gateLin))
+
+        let refGate = quantizedMM(
+            x.asType(.float32), wg, scales: sg.asType(.float32), biases: bg.asType(.float32),
+            transpose: true, groupSize: 64, bits: 6, mode: .affine)
+        let refUp = quantizedMM(
+            x.asType(.float32), wu, scales: su.asType(.float32), biases: bu.asType(.float32),
+            transpose: true, groupSize: 64, bits: 6, mode: .affine)
+        let refAct = silu(refGate) * refUp
+        MLX.eval(preGate, fusedAct, refGate, refAct)
+
+        XCTAssertLessThan(relL2(preGate, refGate), 0.015, "PreQuantized outlier matmul relL2")
+        XCTAssertLessThan(relL2(preGate[0, 512], refGate[0, 512]), 0.025, "Tail outlier row 512 relL2")
+        XCTAssertLessThan(relL2(fusedAct, refAct), 0.018, "Fused Gate+Up SwiGLU epilogue relL2")
+        XCTAssertLessThan(relL2(fusedAct[0, 7], refAct[0, 7]), 0.025, "Fused SwiGLU outlier row 7 relL2")
+    }
 }

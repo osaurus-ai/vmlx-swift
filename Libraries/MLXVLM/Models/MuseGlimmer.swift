@@ -101,10 +101,8 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
     /// Dense JANGH2 tensor names served out of `JANGHMappedBanks` (dropped in `sanitize`).
     public var customDenseTensorNames: Set<String> = []
 
-    /// Default upper bound for prefill chunks (bounded by `slidingWindow = 2048`).
-    /// `RotatingKVCache.update` safely routes multi-token overflow through `updateConcat`,
-    /// so 512–1024-token chunks halve the number of weight-read passes on 4K+ prompts.
-    static let maxPrefillChunkSize = 1024
+    /// Default upper bound for prefill chunks (matches `slidingWindow = 2048`).
+    static let maxPrefillChunkSize = 2048
 
     public let config: MuseGlimmerConfiguration
 
@@ -292,13 +290,12 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
         let step = max(
             1,
             min(
-                windowSize ?? 512,
+                windowSize ?? recommendedPrefillStepSize ?? 512,
                 MuseGlimmer.maxPrefillChunkSize,
                 config.textConfiguration.slidingWindow))
         let total = embeddings.dim(1)
         var offset = 0
         var hidden: MLXArray?
-        var chunksRun = 0
 
         while offset < total {
             try Task.checkCancellation()
@@ -311,9 +308,10 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
             // Keep the graph from growing across the whole prompt.
             eval(cache)
             offset = end
-            chunksRun += 1
             PrefillProgressReporter.reportCompletedUnits(offset)
-            if chunksRun % 2 == 0, offset < total {
+            if offset < total,
+                Memory.cacheMemory >= MLXAllocatorPolicy.prefillPoolClearThresholdBytes()
+            {
                 Memory.clearCache()
             }
         }
@@ -364,10 +362,17 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
 
 extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEmbedderModel,
     DFlash2MediaPrefillModel, DFlash2StagedVerifyRollbackModel, DFlash2TreeVerifyModel,
-    DFlash2WidthLadderPolicy, PrefixCacheInvariantModel, MediaItemPrefixCacheModel,
-    ToolCallTurnBoundaryModel
+    DFlash2WidthLadderPolicy, LaneQMMTargetPolicy, PrefixCacheInvariantModel,
+    MediaItemPrefixCacheModel, ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
+    public var dflash2PrefillSeparatesFinalToken: Bool {
+        languageModel.dflash2PrefillSeparatesFinalToken
+    }
+    public var laneQMMTiled: Bool { languageModel.laneQMMTiled }
+    public var laneQMMUntiledMinRows: Int { languageModel.laneQMMUntiledMinRows }
+    public var laneQMMPackedScales: Bool { languageModel.laneQMMPackedScales }
+    public var laneQMMEnabled: Bool { languageModel.laneQMMEnabled }
     public var dflash2SupportsRestoredMediaSuffix: Bool { true }
     public var dflash2PositionDelta: Int { 0 }
     public func dflash2ResetPositionState() {}
@@ -427,6 +432,7 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
     }
 
     public var dflash2WidthLadder: [Int] { languageModel.dflash2WidthLadder }
+    public var dflash2TreeLatticeMaxBlockSize: Int? { languageModel.dflash2TreeLatticeMaxBlockSize }
     public var dflash2BoundsCostsByWiderRungs: Bool { languageModel.dflash2BoundsCostsByWiderRungs }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { languageModel.dflash2ProbesWhileEvidenceIsThin }
 

@@ -413,6 +413,13 @@ extension LaneQMM {
         guard !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) else {
             return nil
         }
+        if let gq = gate as? QuantizedLinear,
+            let pq = AffinePrefillInt8NAX.quantizeInput(x, outlierGuard: true),
+            AffinePrefillInt8NAX.twoStageEligible(m: pq.rows, n: gq.weight.dim(0), k: pq.width),
+            let fused = AffinePrefillInt8NAX.fusedGateUpSwiGLUPreQuantized(pq, gate: gate, up: up)
+        {
+            return fused
+        }
         if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ8
         }

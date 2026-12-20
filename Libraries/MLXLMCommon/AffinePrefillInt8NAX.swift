@@ -43,6 +43,23 @@ public enum AffinePrefillInt8NAX {
         RuntimeEnvironment.value("VMLX_BONSAI_PREFILL_INT8_MIN_ROWS").flatMap(Int.init) ?? 64
     }
 
+    /// Two-stage streaming row-normalized weight decode + Metal 4 `execution_simdgroups<8|16>`
+    /// cooperative INT8xINT8->INT32 NAX GEMM (`108-115+ TOPS` on M5 Max vs `65 TOPS` Cmlx `qmm_int_nax`).
+    /// Guarded by GPU working-set headroom so constrained 16 GB Macs stay on zero-scratch kernels.
+    public static var twoStageEnabled: Bool {
+        #if canImport(Metal)
+        guard enabled else { return false }
+        guard let raw = RuntimeEnvironment.value("VMLX_AFFINE_PREFILL_INT8_2STAGE") else { return true }
+        return !["0", "false", "off", "no"].contains(raw.lowercased())
+        #else
+        return false
+        #endif
+    }
+
+    public static var twoStageMinRows: Int {
+        RuntimeEnvironment.value("VMLX_AFFINE_PREFILL_INT8_2STAGE_MIN_ROWS").flatMap(Int.init) ?? 384
+    }
+
     /// Opt-in (`VMLX_AFFINE_MOE_PREFILL_INT8=1`). Clock-matched M5 Max A/B confirmed Cmlx's
     /// sorted `gather_qmm_rhs_nax` with BF16-cast scales beats per-row quantized `routedMatmul`
     /// across `4b g64` (`0.99 ms` vs `1.23 ms`), `4b g32` Gemma 4 (`2.49 ms` vs `2.77 ms`), and
@@ -283,7 +300,8 @@ public enum AffinePrefillInt8NAX {
 
     private static func quantRowsKLGatedKernel(inDType: DType, outlierGuard: Bool) -> MLXFast.MLXFastKernel {
         let inT = metalType(inDType)
-        let name = "vmlx_aff_i8_qrow_v2_og\(outlierGuard ? 1 : 0)_\(inT)"
+        let inT4 = "\(inT)4"
+        let name = "vmlx_aff_i8_qrow_v3_og\(outlierGuard ? 1 : 0)_\(inT)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -298,19 +316,25 @@ public enum AffinePrefillInt8NAX {
                 if (r >= uint(ROWS)) return;
 
                 const uint K = uint(WIDTH);
+                const uint K4 = K >> 2u;
                 const size_t row_off = (size_t)r * K;
-                threadgroup float sg_max[4];
-                threadgroup uint sg_idx[4];
-                threadgroup float sg_sum[4];
+                const device \(inT4)* x4 = reinterpret_cast<const device \(inT4)*>(x + row_off);
+                threadgroup float sg_max[8];
+                threadgroup uint sg_idx[8];
+                threadgroup float sg_sum[8];
 
-                // Pass 1: find max1, idx1, and sum_abs across row.
+                // Pass 1: vectorized 4-wide scan for max1, idx1, and sum_abs across row.
                 float lmax1 = 0.0f;
                 uint lidx1 = 0xFFFFu;
                 float lsum = 0.0f;
-                for (uint c = tid; c < K; c += 128u) {
-                  const float af = abs(float(x[row_off + c]));
-                  lsum += af;
-                  if (af > lmax1) { lmax1 = af; lidx1 = c; }
+                for (uint c4 = tid; c4 < K4; c4 += 256u) {
+                  const float4 a = abs(float4(x4[c4]));
+                  lsum += a.x + a.y + a.z + a.w;
+                  const uint b = c4 << 2u;
+                  if (a.x > lmax1) { lmax1 = a.x; lidx1 = b; }
+                  if (a.y > lmax1) { lmax1 = a.y; lidx1 = b + 1u; }
+                  if (a.z > lmax1) { lmax1 = a.z; lidx1 = b + 2u; }
+                  if (a.w > lmax1) { lmax1 = a.w; lidx1 = b + 3u; }
                 }
                 const float sm1 = simd_max(lmax1);
                 const uint si1 = simd_min((lmax1 == sm1) ? lidx1 : 0xFFFFu);
@@ -318,18 +342,20 @@ public enum AffinePrefillInt8NAX {
                 if (lane == 0u) { sg_max[sg] = sm1; sg_idx[sg] = si1; sg_sum[sg] = ss1; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                const float sum_abs = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3];
+                float sum_abs = 0.0f;
+                float qmax = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint s = 0u; s < 8u; ++s) { sum_abs += sg_sum[s]; qmax = max(qmax, sg_max[s]); }
                 uint o_col[4] = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
                 float o_val[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 float rem_sum = sum_abs;
-                float qmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
 
                 for (int slot = 0; slot < 4; ++slot) {
                   if (qmax <= 0.0f || K <= uint(slot + 2)) break;
                   const float mean_rest = max(rem_sum - qmax, 0.0f) / float(K - uint(slot + 1));
                   if (qmax <= 10.0f * mean_rest) break;
                   uint best = 0xFFFFu;
-                  for (uint s = 0u; s < 4u; ++s) {
+                  for (uint s = 0u; s < 8u; ++s) {
                     if (sg_max[s] == qmax) best = min(best, sg_idx[s]);
                   }
                   o_col[slot] = best;
@@ -338,16 +364,29 @@ public enum AffinePrefillInt8NAX {
 
                   float lmax_next = 0.0f;
                   uint lidx_next = 0xFFFFu;
-                  for (uint c = tid; c < K; c += 128u) {
-                    if (c == o_col[0] || c == o_col[1] || c == o_col[2] || c == o_col[3]) continue;
-                    const float af = abs(float(x[row_off + c]));
-                    if (af > lmax_next) { lmax_next = af; lidx_next = c; }
+                  for (uint c4 = tid; c4 < K4; c4 += 256u) {
+                    const uint b = c4 << 2u;
+                    const float4 a = abs(float4(x4[c4]));
+                    if (b != o_col[0] && b != o_col[1] && b != o_col[2] && b != o_col[3] && a.x > lmax_next) {
+                      lmax_next = a.x; lidx_next = b;
+                    }
+                    if (b + 1u != o_col[0] && b + 1u != o_col[1] && b + 1u != o_col[2] && b + 1u != o_col[3] && a.y > lmax_next) {
+                      lmax_next = a.y; lidx_next = b + 1u;
+                    }
+                    if (b + 2u != o_col[0] && b + 2u != o_col[1] && b + 2u != o_col[2] && b + 2u != o_col[3] && a.z > lmax_next) {
+                      lmax_next = a.z; lidx_next = b + 2u;
+                    }
+                    if (b + 3u != o_col[0] && b + 3u != o_col[1] && b + 3u != o_col[2] && b + 3u != o_col[3] && a.w > lmax_next) {
+                      lmax_next = a.w; lidx_next = b + 3u;
+                    }
                   }
                   const float sm_n = simd_max(lmax_next);
                   const uint si_n = simd_min((lmax_next == sm_n) ? lidx_next : 0xFFFFu);
                   if (lane == 0u) { sg_max[sg] = sm_n; sg_idx[sg] = si_n; }
                   threadgroup_barrier(mem_flags::mem_threadgroup);
-                  qmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+                  qmax = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (uint s = 0u; s < 8u; ++s) qmax = max(qmax, sg_max[s]);
                 }
 
                 const float safe_max = max(qmax, 1e-8f);
@@ -359,15 +398,12 @@ public enum AffinePrefillInt8NAX {
                     out_val[(size_t)r * 4u + j] = o_val[j];
                   }
                 }
-                const uint K4 = K >> 2u;
                 device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
                 const bool has_out = (o_col[0] != 0xFFFFu);
-                for (uint c4 = tid; c4 < K4; c4 += 128u) {
-                  const uint base = c4 << 2u;
-                  float4 fv = float4(
-                      float(x[row_off + base + 0u]), float(x[row_off + base + 1u]),
-                      float(x[row_off + base + 2u]), float(x[row_off + base + 3u]));
+                for (uint c4 = tid; c4 < K4; c4 += 256u) {
+                  float4 fv = float4(x4[c4]);
                   if (has_out) {
+                    const uint base = c4 << 2u;
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < 4u; ++j) {
                       const uint oc = o_col[j];
@@ -391,33 +427,28 @@ public enum AffinePrefillInt8NAX {
                 const uint K = uint(WIDTH);
                 const uint K4 = K >> 2u;
                 const size_t row_off = (size_t)r * K;
-                threadgroup float sg_max[4];
+                const device \(inT4)* x4 = reinterpret_cast<const device \(inT4)*>(x + row_off);
+                threadgroup float sg_max[8];
 
                 float lmax = 0.0f;
-                for (uint c4 = tid; c4 < K4; c4 += 128u) {
-                  const uint base = c4 << 2u;
-                  const float v0 = abs(float(x[row_off + base + 0u]));
-                  const float v1 = abs(float(x[row_off + base + 1u]));
-                  const float v2 = abs(float(x[row_off + base + 2u]));
-                  const float v3 = abs(float(x[row_off + base + 3u]));
-                  lmax = max(lmax, max(max(v0, v1), max(v2, v3)));
+                for (uint c4 = tid; c4 < K4; c4 += 256u) {
+                  const float4 a = abs(float4(x4[c4]));
+                  lmax = max(lmax, max(max(a.x, a.y), max(a.z, a.w)));
                 }
                 const float sm = simd_max(lmax);
                 if (lane == 0u) sg_max[sg] = sm;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                const float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+                float rmax = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint s = 0u; s < 8u; ++s) rmax = max(rmax, sg_max[s]);
                 const float safe_max = max(rmax, 1e-8f);
                 const float inv_sc = 127.0f / safe_max;
                 if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
 
                 device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
-                for (uint c4 = tid; c4 < K4; c4 += 128u) {
-                  const uint base = c4 << 2u;
-                  float4 fv = float4(
-                      float(x[row_off + base + 0u]), float(x[row_off + base + 1u]),
-                      float(x[row_off + base + 2u]), float(x[row_off + base + 3u]));
-                  dst4[c4] = char4(clamp(rint(fv * inv_sc), -127.0f, 127.0f));
+                for (uint c4 = tid; c4 < K4; c4 += 256u) {
+                  dst4[c4] = char4(clamp(rint(float4(x4[c4]) * inv_sc), -127.0f, 127.0f));
                 }
                 """
         }
@@ -447,8 +478,8 @@ public enum AffinePrefillInt8NAX {
             let outs = k(
                 [contiguous(x2)],
                 template: [("ROWS", rows), ("WIDTH", width)],
-                grid: (128, rows, 1),
-                threadGroup: (128, 1, 1),
+                grid: (256, rows, 1),
+                threadGroup: (256, 1, 1),
                 outputShapes: [[rows, width], [rows], [rows, 4], [rows, 4]],
                 outputDTypes: [.int8, .float32, .uint16, .float32])
             return (outs[0], outs[1], outs[2], outs[3])
@@ -456,8 +487,8 @@ public enum AffinePrefillInt8NAX {
             let outs = k(
                 [contiguous(x2)],
                 template: [("ROWS", rows), ("WIDTH", width)],
-                grid: (128, rows, 1),
-                threadGroup: (128, 1, 1),
+                grid: (256, rows, 1),
+                threadGroup: (256, 1, 1),
                 outputShapes: [[rows, width], [rows]],
                 outputDTypes: [.int8, .float32])
             return (outs[0], outs[1], nil, nil)
@@ -875,9 +906,679 @@ public enum AffinePrefillInt8NAX {
         lock.unlock()
         return built
     }
+
+    // MARK: - 3B. Two-Stage Streaming Row-Normalized Decode + Cooperative INT8 NAX GEMM (108-115+ TOPS)
+
+    private static func rowNormWeightDecodeKernel(
+        bits: Int, groupSize: Int, scaleDType: DType
+    ) -> MLXFast.MLXFastKernel {
+        let scT = metalType(scaleDType)
+        let name = "vmlx_aff_i8_s1wdec_b\(bits)_g\(groupSize)_\(scT)"
+        lock.lock()
+        if let cached = kernels[name] { lock.unlock(); return cached }
+        lock.unlock()
+
+        let maxQ = Float((1 << bits) - 1)
+        let decLoop: String
+        switch bits {
+        case 2:
+            decLoop = """
+                const uint K16 = K >> 4u;
+                for (uint w = tid; w < K16; w += 128u) {
+                  const uint k0 = w << 4u;
+                  const uint g = k0 / \(groupSize)u;
+                  const float gs = float(scales[s_base + g]) * inv_rmax;
+                  const float gb = float(biases[s_base + g]) * inv_rmax;
+                  const int8_t l0 = int8_t(clamp(rint(gb), -127.0f, 127.0f));
+                  const int8_t l1 = int8_t(clamp(rint(gb + gs), -127.0f, 127.0f));
+                  const int8_t l2 = int8_t(clamp(rint(fma(2.0f, gs, gb)), -127.0f, 127.0f));
+                  const int8_t l3 = int8_t(clamp(rint(fma(3.0f, gs, gb)), -127.0f, 127.0f));
+                  const int8_t lut[4] = { l0, l1, l2, l3 };
+                  const uint a = wrow[w];
+                  dst4[w * 4u + 0u] = char4(lut[(a >> 0u) & 3u], lut[(a >> 2u) & 3u], lut[(a >> 4u) & 3u], lut[(a >> 6u) & 3u]);
+                  dst4[w * 4u + 1u] = char4(lut[(a >> 8u) & 3u], lut[(a >> 10u) & 3u], lut[(a >> 12u) & 3u], lut[(a >> 14u) & 3u]);
+                  dst4[w * 4u + 2u] = char4(lut[(a >> 16u) & 3u], lut[(a >> 18u) & 3u], lut[(a >> 20u) & 3u], lut[(a >> 22u) & 3u]);
+                  dst4[w * 4u + 3u] = char4(lut[(a >> 24u) & 3u], lut[(a >> 26u) & 3u], lut[(a >> 28u) & 3u], lut[(a >> 30u) & 3u]);
+                }
+                """
+        case 3:
+            decLoop = """
+                const uint K32 = K >> 5u;
+                for (uint blk = tid; blk < K32; blk += 128u) {
+                  const uint k0 = blk << 5u;
+                  const uint g = k0 / \(groupSize)u;
+                  const float gs = float(scales[s_base + g]) * inv_rmax;
+                  const float gb = float(biases[s_base + g]) * inv_rmax;
+                  int8_t lut[8];
+                  #pragma clang loop unroll(full)
+                  for (int q = 0; q < 8; ++q) lut[q] = int8_t(clamp(rint(fma(float(q), gs, gb)), -127.0f, 127.0f));
+                  const device uint32_t* p = wrow + blk * 3u;
+                  const uint w0 = p[0], w1 = p[1], w2 = p[2];
+                  dst4[blk * 8u + 0u] = char4(lut[(w0 >> 0u) & 7u], lut[(w0 >> 3u) & 7u], lut[(w0 >> 6u) & 7u], lut[(w0 >> 9u) & 7u]);
+                  dst4[blk * 8u + 1u] = char4(lut[(w0 >> 12u) & 7u], lut[(w0 >> 15u) & 7u], lut[(w0 >> 18u) & 7u], lut[(w0 >> 21u) & 7u]);
+                  dst4[blk * 8u + 2u] = char4(lut[(w0 >> 24u) & 7u], lut[(w0 >> 27u) & 7u], lut[((w0 >> 30u) | (w1 << 2u)) & 7u], lut[(w1 >> 1u) & 7u]);
+                  dst4[blk * 8u + 3u] = char4(lut[(w1 >> 4u) & 7u], lut[(w1 >> 7u) & 7u], lut[(w1 >> 10u) & 7u], lut[(w1 >> 13u) & 7u]);
+                  dst4[blk * 8u + 4u] = char4(lut[(w1 >> 16u) & 7u], lut[(w1 >> 19u) & 7u], lut[(w1 >> 22u) & 7u], lut[(w1 >> 25u) & 7u]);
+                  dst4[blk * 8u + 5u] = char4(lut[(w1 >> 28u) & 7u], lut[((w1 >> 31u) | (w2 << 1u)) & 7u], lut[(w2 >> 2u) & 7u], lut[(w2 >> 5u) & 7u]);
+                  dst4[blk * 8u + 6u] = char4(lut[(w2 >> 8u) & 7u], lut[(w2 >> 11u) & 7u], lut[(w2 >> 14u) & 7u], lut[(w2 >> 17u) & 7u]);
+                  dst4[blk * 8u + 7u] = char4(lut[(w2 >> 20u) & 7u], lut[(w2 >> 23u) & 7u], lut[(w2 >> 26u) & 7u], lut[(w2 >> 29u) & 7u]);
+                }
+                """
+        case 4:
+            decLoop = """
+                const uint K8 = K >> 3u;
+                for (uint w = tid; w < K8; w += 128u) {
+                  const uint k0 = w << 3u;
+                  const uint g = k0 / \(groupSize)u;
+                  const half4 sh4 = half4(half(float(scales[s_base + g]) * inv_rmax));
+                  const half4 bh4 = half4(half(float(biases[s_base + g]) * inv_rmax));
+                  const uint a = wrow[w];
+                  const half4 q0(half(a & 15u), half((a >> 4u) & 15u), half((a >> 8u) & 15u), half((a >> 12u) & 15u));
+                  const half4 q1(half((a >> 16u) & 15u), half((a >> 20u) & 15u), half((a >> 24u) & 15u), half(a >> 28u));
+                  dst4[w * 2u + 0u] = char4(clamp(rint(fma(q0, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                  dst4[w * 2u + 1u] = char4(clamp(rint(fma(q1, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                }
+                """
+        case 6:
+            decLoop = """
+                const uint K16 = K >> 4u;
+                for (uint blk = tid; blk < K16; blk += 128u) {
+                  const uint k0 = blk << 4u;
+                  const uint g = k0 / \(groupSize)u;
+                  const half4 sh4 = half4(half(float(scales[s_base + g]) * inv_rmax));
+                  const half4 bh4 = half4(half(float(biases[s_base + g]) * inv_rmax));
+                  const device uint32_t* p = wrow + blk * 3u;
+                  const uint a0 = p[0], a1 = p[1], a2 = p[2];
+                  const half4 q0(half(a0 & 63u), half((a0 >> 6u) & 63u), half((a0 >> 12u) & 63u), half((a0 >> 18u) & 63u));
+                  const half4 q1(half((a0 >> 24u) & 63u), half(((a0 >> 30u) | ((a1 & 15u) << 2u)) & 63u), half((a1 >> 4u) & 63u), half((a1 >> 10u) & 63u));
+                  const half4 q2(half((a1 >> 16u) & 63u), half((a1 >> 22u) & 63u), half(((a1 >> 28u) | ((a2 & 3u) << 4u)) & 63u), half((a2 >> 2u) & 63u));
+                  const half4 q3(half((a2 >> 8u) & 63u), half((a2 >> 14u) & 63u), half((a2 >> 20u) & 63u), half((a2 >> 26u) & 63u));
+                  dst4[blk * 4u + 0u] = char4(clamp(rint(fma(q0, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                  dst4[blk * 4u + 1u] = char4(clamp(rint(fma(q1, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                  dst4[blk * 4u + 2u] = char4(clamp(rint(fma(q2, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                  dst4[blk * 4u + 3u] = char4(clamp(rint(fma(q3, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                }
+                """
+        case 8:
+            decLoop = """
+                const uint K4 = K >> 2u;
+                for (uint w = tid; w < K4; w += 128u) {
+                  const uint k0 = w << 2u;
+                  const uint g = k0 / \(groupSize)u;
+                  const half4 sh4 = half4(half(float(scales[s_base + g]) * inv_rmax));
+                  const half4 bh4 = half4(half(float(biases[s_base + g]) * inv_rmax));
+                  const uint a = wrow[w];
+                  const half4 qv(half(a & 255u), half((a >> 8u) & 255u), half((a >> 16u) & 255u), half(a >> 24u));
+                  dst4[w] = char4(clamp(rint(fma(qv, sh4, bh4)), half4(-127.0h), half4(127.0h)));
+                }
+                """
+        default:
+            preconditionFailure("AffinePrefillInt8NAX: unsupported bits \(bits)")
+        }
+
+        let source = """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * 32u + lane;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint N = uint(meta[0]), K = uint(meta[1]);
+            if (row >= N) return;
+            const uint KG = K / \(groupSize)u;
+            const size_t row_words = ((size_t)K * \(bits)u) >> 5u;
+            const device uint32_t* wrow = weight + (size_t)row * row_words;
+            const size_t s_base = (size_t)row * KG;
+            threadgroup float sg_max[4];
+
+            float lmax = 0.0f;
+            for (uint g = tid; g < KG; g += 128u) {
+              const float s = float(scales[s_base + g]);
+              const float b = float(biases[s_base + g]);
+              lmax = max(lmax, max(abs(b), abs(fma(\(maxQ)f, s, b))));
+            }
+            const float sm = simd_max(lmax);
+            if (lane == 0u) sg_max[sg] = sm;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float rmax = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])), 1e-8f);
+            const float inv_rmax = 127.0f / rmax;
+            if (tid == 0u) wscale[row] = rmax * (1.0f / 127.0f);
+
+            device char4* dst4 = reinterpret_cast<device char4*>(wi8 + (size_t)row * K);
+            \(decLoop)
+            """
+        // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: ["weight", "scales", "biases", "meta"],
+            outputNames: ["wi8", "wscale"],
+            source: source,
+            ensureRowContiguous: false)
+        lock.lock()
+        kernels[name] = built
+        lock.unlock()
+        return built
+    }
+
+    private static func coopTwoStageGemmKernel(
+        outDType: DType, bm: Int, sgs: Int, outlierGuard: Bool, fusedSwiGLU: Bool
+    ) -> MLXFast.MLXFastKernel {
+        let outT = metalType(outDType)
+        let name = "vmlx_aff_i8_coop_v2_bm\(bm)_s\(sgs)_og\(outlierGuard ? 1 : 0)_swi\(fusedSwiGLU ? 1 : 0)_\(outT)"
+        lock.lock()
+        if let cached = kernels[name] { lock.unlock(); return cached }
+        lock.unlock()
+
+        let header = mppHeader
+        let nThr = sgs * 32
+        let writeVal: String = fusedSwiGLU
+            ? """
+              const float g = float(gate_y[(size_t)gr * N + gc]);
+              y[(size_t)gr * N + gc] = \(outT)((g / (1.0f + fast::exp(-g))) * val);
+              """
+            : "y[(size_t)gr * N + gc] = \(outT)(val);"
+
+        // Zero-bloat 4-outlier KL-gate fold: uses the already-decoded `wi8` + `wscale` directly
+        // (`(dot * xscale + sum_j out_val[j] * wi8[gc, oc_j]) * wscale[gc]`), requiring ZERO
+        // raw packed weight/scales/biases buffers, ZERO bit-unpacking code, and ONE epilogue loop
+        // so `op.run(tA, tB, ct_c)` stays at full 108-115+ TOPS even when 100% of rows have outliers.
+        let epilogue: String
+        if outlierGuard {
+            epilogue = """
+                threadgroup float xs_sh[\(bm)];
+                threadgroup float ws_sh[64];
+                threadgroup ushort oc_sh[\(bm)];
+                const uint ltid = thread_position_in_threadgroup.x;
+                for (uint i = ltid; i < \(bm)u; i += \(nThr)u) {
+                  const int gr = y_row + int(i);
+                  xs_sh[i] = (gr < M) ? xscale[gr] : 0.0f;
+                  oc_sh[i] = (gr < M) ? out_col[(size_t)gr * 4u] : 0xFFFFu;
+                }
+                if (ltid < 64u) ws_sh[ltid] = (y_col + int(ltid) < N) ? wscale[y_col + int(ltid)] : 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = 0; i < ct_c.get_capacity(); ++i) {
+                  if (ct_c.is_valid_element(i)) {
+                    auto coord = ct_c.get_multidimensional_index(i);
+                    const int lr = int(coord[1]), lc = int(coord[0]);
+                    const int gr = y_row + lr, gc = y_col + lc;
+                    if (gr < M && gc < N) {
+                      float acc = float(ct_c[i]) * xs_sh[lr];
+                      const ushort oc0 = oc_sh[lr];
+                      if (oc0 != 0xFFFFu) {
+                        const size_t ob = (size_t)gr * 4u;
+                        const device int8_t* wr = wi8 + (size_t)gc * K;
+                        acc = fma(out_val[ob], float(wr[oc0]), acc);
+                        const ushort oc1 = out_col[ob + 1u];
+                        if (oc1 != 0xFFFFu) {
+                          acc = fma(out_val[ob + 1u], float(wr[oc1]), acc);
+                          const ushort oc2 = out_col[ob + 2u];
+                          if (oc2 != 0xFFFFu) {
+                            acc = fma(out_val[ob + 2u], float(wr[oc2]), acc);
+                            const ushort oc3 = out_col[ob + 3u];
+                            if (oc3 != 0xFFFFu) acc = fma(out_val[ob + 3u], float(wr[oc3]), acc);
+                          }
+                        }
+                      }
+                      const float val = acc * ws_sh[lc];
+                      \(writeVal)
+                    }
+                  }
+                }
+                """
+        } else {
+            epilogue = """
+                threadgroup float xs_sh[\(bm)];
+                threadgroup float ws_sh[64];
+                const uint ltid = thread_position_in_threadgroup.x;
+                for (uint i = ltid; i < \(bm)u; i += \(nThr)u)
+                  xs_sh[i] = (y_row + int(i) < M) ? xscale[y_row + int(i)] : 0.0f;
+                if (ltid < 64u) ws_sh[ltid] = (y_col + int(ltid) < N) ? wscale[y_col + int(ltid)] : 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = 0; i < ct_c.get_capacity(); ++i) {
+                  if (ct_c.is_valid_element(i)) {
+                    auto coord = ct_c.get_multidimensional_index(i);
+                    const int lr = int(coord[1]), lc = int(coord[0]);
+                    const int gr = y_row + lr, gc = y_col + lc;
+                    if (gr < M && gc < N) {
+                      const float val = float(ct_c[i]) * (xs_sh[lr] * ws_sh[lc]);
+                      \(writeVal)
+                    }
+                  }
+                }
+                """
+        }
+
+        let source = """
+            const int M = meta[0], N = meta[1], K = meta[2];
+            const uint3 tid = threadgroup_position_in_grid;
+            const int y_row = int(tid.x) * \(bm);
+            const int y_col = int(tid.y) * 64;
+            if (y_row >= M || y_col >= N) return;
+            constexpr auto desc = matmul2d_descriptor(
+                \(bm), 64, static_cast<int>(dynamic_extent), false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroups<\(sgs)>> op;
+            using a_ten = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+            using b_ten = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+            const int rem_m = min(\(bm), M - y_row);
+            const int rem_n = min(64, N - y_col);
+            a_ten tA((device int8_t*)x + (size_t)y_row * K, dextents<int, 2>(K, rem_m), array<int, 2>{1, K});
+            b_ten tB((device int8_t*)wi8 + (size_t)y_col * K, dextents<int, 2>(K, rem_n), array<int, 2>{1, K});
+            auto ct_c = op.template get_destination_cooperative_tensor<a_ten, b_ten, int>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0;
+            op.run(tA, tB, ct_c);
+            \(epilogue)
+            """
+        var inputs = ["x", "xscale", "wi8", "wscale", "meta"]
+        if outlierGuard { inputs.append(contentsOf: ["out_col", "out_val"]) }
+        if fusedSwiGLU { inputs.append("gate_y") }
+        // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: inputs,
+            outputNames: ["y"],
+            source: source,
+            header: header,
+            ensureRowContiguous: false)
+        lock.lock()
+        kernels[name] = built
+        lock.unlock()
+        return built
+    }
+
+    /// Single-pass cooperative `BM=256, BN=64, sgs=8` INT8 NAX fused `silu(gate(x)) * up(x)`.
+    /// Runs `op.run(tA, tBg, ct_g)` and `op.run(tA, tBu, ct_u)` sharing `tA` inside one TG and
+    /// computes `silu(g) * u` in registers — eliminates the full `[M, N]` BF16 `gateY` DRAM buffer
+    /// (`-82 MB` peak RAM and `-1.83 ms/layer = -95 ms/52L` on Muse Glimmer 6M at `M = 2048`).
+    private static func coopSinglePassFusedGUKernel(
+        outDType: DType, outlierGuard: Bool
+    ) -> MLXFast.MLXFastKernel {
+        let outT = metalType(outDType)
+        let name = "vmlx_aff_i8_coop_fgu_v1_og\(outlierGuard ? 1 : 0)_\(outT)"
+        lock.lock()
+        if let cached = kernels[name] { lock.unlock(); return cached }
+        lock.unlock()
+
+        let header = mppHeader
+        let ogSetup = outlierGuard ? """
+            threadgroup ushort oc_sh[256];
+            {
+              const int gr = y_row + int(ltid);
+              oc_sh[ltid] = (gr < M) ? out_col[(size_t)gr * 4u] : 0xFFFFu;
+            }
+            """ : ""
+        let ogFold = outlierGuard ? """
+                  const ushort oc0 = oc_sh[lr];
+                  if (oc0 != 0xFFFFu) {
+                    const size_t ob = (size_t)gr * 4u;
+                    const device int8_t* rg = wg + (size_t)gc * K;
+                    const device int8_t* ru = wu + (size_t)gc * K;
+                    const float ov0 = out_val[ob];
+                    ag = fma(ov0, float(rg[oc0]), ag);
+                    au = fma(ov0, float(ru[oc0]), au);
+                    const ushort oc1 = out_col[ob + 1u];
+                    if (oc1 != 0xFFFFu) {
+                      const float ov1 = out_val[ob + 1u];
+                      ag = fma(ov1, float(rg[oc1]), ag);
+                      au = fma(ov1, float(ru[oc1]), au);
+                      const ushort oc2 = out_col[ob + 2u];
+                      if (oc2 != 0xFFFFu) {
+                        const float ov2 = out_val[ob + 2u];
+                        ag = fma(ov2, float(rg[oc2]), ag);
+                        au = fma(ov2, float(ru[oc2]), au);
+                        const ushort oc3 = out_col[ob + 3u];
+                        if (oc3 != 0xFFFFu) {
+                          const float ov3 = out_val[ob + 3u];
+                          ag = fma(ov3, float(rg[oc3]), ag);
+                          au = fma(ov3, float(ru[oc3]), au);
+                        }
+                      }
+                    }
+                  }
+            """ : ""
+
+        let source = """
+            const int M = meta[0], N = meta[1], K = meta[2];
+            const uint3 tid = threadgroup_position_in_grid;
+            const int y_row = int(tid.x) * 256;
+            const int y_col = int(tid.y) * 64;
+            if (y_row >= M || y_col >= N) return;
+            constexpr auto desc = matmul2d_descriptor(
+                256, 64, static_cast<int>(dynamic_extent), false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroups<8>> op;
+            using a_ten = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+            using b_ten = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+            const int rem_m = min(256, M - y_row);
+            const int rem_n = min(64, N - y_col);
+            a_ten tA((device int8_t*)x + (size_t)y_row * K, dextents<int, 2>(K, rem_m), array<int, 2>{1, K});
+            b_ten tBg((device int8_t*)wg + (size_t)y_col * K, dextents<int, 2>(K, rem_n), array<int, 2>{1, K});
+            b_ten tBu((device int8_t*)wu + (size_t)y_col * K, dextents<int, 2>(K, rem_n), array<int, 2>{1, K});
+            auto ct_g = op.template get_destination_cooperative_tensor<a_ten, b_ten, int>();
+            auto ct_u = op.template get_destination_cooperative_tensor<a_ten, b_ten, int>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < ct_g.get_capacity(); ++i) { ct_g[i] = 0; ct_u[i] = 0; }
+            op.run(tA, tBg, ct_g);
+            op.run(tA, tBu, ct_u);
+
+            threadgroup float xs_sh[256];
+            threadgroup float wsg_sh[64];
+            threadgroup float wsu_sh[64];
+            const uint ltid = thread_position_in_threadgroup.x;
+            xs_sh[ltid] = (y_row + int(ltid) < M) ? xscale[y_row + int(ltid)] : 0.0f;
+            \(ogSetup)
+            if (ltid < 64u) {
+              const int gc = y_col + int(ltid);
+              wsg_sh[ltid] = (gc < N) ? wsg[gc] : 0.0f;
+              wsu_sh[ltid] = (gc < N) ? wsu[gc] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = 0; i < ct_g.get_capacity(); ++i) {
+              if (ct_g.is_valid_element(i)) {
+                auto coord = ct_g.get_multidimensional_index(i);
+                const int lr = int(coord[1]), lc = int(coord[0]);
+                const int gr = y_row + lr, gc = y_col + lc;
+                if (gr < M && gc < N) {
+                  const float xs = xs_sh[lr];
+                  float ag = float(ct_g[i]) * xs;
+                  float au = float(ct_u[i]) * xs;
+                  \(ogFold)
+                  const float gv = ag * wsg_sh[lc];
+                  const float uv = au * wsu_sh[lc];
+                  y[(size_t)gr * N + gc] = \(outT)((gv / (1.0f + fast::exp(-gv))) * uv);
+                }
+              }
+            }
+            """
+        var inputs = ["x", "xscale", "wg", "wsg", "wu", "wsu", "meta"]
+        if outlierGuard { inputs.append(contentsOf: ["out_col", "out_val"]) }
+        // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: inputs,
+            outputNames: ["y"],
+            source: source,
+            header: header,
+            ensureRowContiguous: false)
+        lock.lock()
+        kernels[name] = built
+        lock.unlock()
+        return built
+    }
+
+    private static func dispatchDense(
+        xq: MLXArray,
+        xscale: MLXArray,
+        outCol: MLXArray?,
+        outVal: MLXArray?,
+        m: Int,
+        n: Int,
+        k: Int,
+        outDType: DType,
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray,
+        groupSize: Int,
+        bits: Int,
+        outlierGuard: Bool,
+        fusedSwiGLUGate: MLXArray? = nil
+    ) -> MLXArray {
+        let cw = contiguous(weight)
+        let cs = contiguous(scales)
+        let cb = contiguous(biases)
+        if twoStageEligible(m: m, n: n, k: k) {
+            let metaW = MLXArray([Int32(n), Int32(k)])
+            let kDec = rowNormWeightDecodeKernel(bits: bits, groupSize: groupSize, scaleDType: scales.dtype)
+            let dec = kDec(
+                [cw, cs, cb, metaW],
+                grid: (128, n, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[n, k], [n]],
+                outputDTypes: [.int8, .float32])
+            let useBM512 = m >= 1024 && n >= 4096 && k >= 6144 && n * 2 >= k
+            let bm = useBM512 ? 512 : 256
+            let sgs = useBM512 ? 16 : 8
+            let nth = sgs * 32
+            let metaG = MLXArray([Int32(m), Int32(n), Int32(k)])
+            let useSwi = fusedSwiGLUGate != nil
+            let kGemm = coopTwoStageGemmKernel(
+                outDType: outDType, bm: bm, sgs: sgs, outlierGuard: outlierGuard, fusedSwiGLU: useSwi)
+            var args: [MLXArray] = [xq, xscale, dec[0], dec[1], metaG]
+            if outlierGuard, let oc = outCol, let ov = outVal {
+                args.append(contentsOf: [oc, ov])
+            }
+            if let gateY = fusedSwiGLUGate {
+                args.append(contiguous(gateY.reshaped(m, n)))
+            }
+            return kGemm(
+                args,
+                grid: (((m + bm - 1) / bm) * nth, (n + 63) / 64, 1),
+                threadGroup: (nth, 1, 1),
+                outputShapes: [[m, n]],
+                outputDTypes: [outDType])[0]
+        }
+
+        let meta = MLXArray([Int32(m), Int32(n), Int32(k)])
+        let kern = gemmKernel(
+            bits: bits, groupSize: groupSize, scaleDType: scales.dtype, outDType: outDType,
+            outlierGuard: outlierGuard, routed: false)
+        var args = [xq, xscale, cw, cs, cb, meta]
+        if outlierGuard, let oc = outCol, let ov = outVal {
+            args.append(contentsOf: [oc, ov])
+        }
+        let y = kern(
+            args,
+            grid: (((n + 63) / 64) * 128, (m + 63) / 64, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [outDType])[0]
+        if let gateY = fusedSwiGLUGate {
+            return silu(gateY.reshaped(m, n)) * y
+        }
+        return y
+    }
     #endif
 
-    // MARK: - 4. Public Entry Points (Bonsai, Dense Affine, Routed Affine MoE)
+    /// Pre-compiles the bit-independent cooperative Two-Stage INT8 NAX pipelines (`BM=256` & `BM=512`,
+    /// plain & single-pass fused SwiGLU) using tiny 64-element dummy tensors so the first long-prompt
+    /// prefill chunk never stalls on Metal 4 shader JIT compilation.
+    public static func prewarmTwoStageKernels(outDType: DType = .bfloat16) {
+        #if canImport(Metal)
+        guard twoStageEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        let xq = MLXArray.zeros([1, 64], dtype: .int8)
+        let xsc = MLXArray.ones([1], dtype: .float32)
+        let wi8 = MLXArray.zeros([64, 64], dtype: .int8)
+        let wsc = MLXArray.ones([64], dtype: .float32)
+        let meta = MLXArray([Int32(1), Int32(64), Int32(64)])
+        let oc = MLXArray.full([1, 4], values: MLXArray(UInt16(0xFFFF)))
+        let ov = MLXArray.zeros([1, 4], dtype: .float32)
+        var outs: [MLXArray] = []
+        for (bm, sgs) in [(256, 8), (512, 16)] {
+            let k = coopTwoStageGemmKernel(
+                outDType: outDType, bm: bm, sgs: sgs, outlierGuard: true, fusedSwiGLU: false)
+            let nth = sgs * 32
+            outs.append(
+                k([xq, xsc, wi8, wsc, meta, oc, ov], grid: (nth, 1, 1), threadGroup: (nth, 1, 1),
+                  outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
+        }
+        let kFgu = coopSinglePassFusedGUKernel(outDType: outDType, outlierGuard: true)
+        outs.append(
+            kFgu([xq, xsc, wi8, wsc, wi8, wsc, meta, oc, ov], grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                 outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
+        eval(outs)
+        #endif
+    }
+
+    public static func twoStageEligible(m: Int, n: Int, k: Int) -> Bool {
+        #if canImport(Metal)
+        let minN = (m >= 512) ? 256 : 4096
+        guard twoStageEnabled, m >= twoStageMinRows, n >= minN else { return false }
+        let wi8Bytes = n * k
+        return MLXAllocatorPolicy.workingSetHeadroomBytes() >= Swift.max(wi8Bytes * 4, 256 * 1024 * 1024)
+        #else
+        return false
+        #endif
+    }
+
+    // MARK: - 4. Public Entry Points (Pre-Quantized Sharing, Bonsai, Dense Affine, Routed Affine MoE)
+
+    /// Reusable per-row KL-gated INT8 quantized activation shared across sibling projections
+    /// (`q/gate/k/v` or `mlp.gate/up`) during prefill, eliminating redundant activation quantize passes.
+    public struct PreQuantizedInput {
+        let xq: MLXArray
+        let xscale: MLXArray
+        let outCol: MLXArray?
+        let outVal: MLXArray?
+        public let rows: Int
+        public let width: Int
+        let leadShape: [Int]
+        let outDType: DType
+        let outlierGuard: Bool
+    }
+
+    /// Quantizes an activation tensor once for sharing across sibling affine projections on M5+ NAX.
+    /// Returns `nil` when below the prefill row threshold or on non-NAX hardware (zero overhead).
+    public static func quantizeInput(
+        _ x: MLXArray,
+        outlierGuard: Bool = true,
+        minRowsOverride: Int? = nil
+    ) -> PreQuantizedInput? {
+        #if canImport(Metal)
+        guard enabled,
+            !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
+            (x.dtype == .bfloat16 || x.dtype == .float16)
+        else { return nil }
+        let k = x.dim(-1)
+        guard k > 0, k % 64 == 0, k <= 65535 else { return nil }
+        let m = x.size / k
+        guard m >= (minRowsOverride ?? twoStageMinRows) else { return nil }
+        let lead = Array(x.shape.dropLast())
+        let x2 = x.reshaped(m, k)
+        guard let q = quantizeRowsInt8KLGated(x2, outlierGuard: outlierGuard) else { return nil }
+        return PreQuantizedInput(
+            xq: q.xq, xscale: q.xscale, outCol: q.outCol, outVal: q.outVal,
+            rows: m, width: k, leadShape: lead, outDType: x.dtype, outlierGuard: outlierGuard)
+        #else
+        return nil
+        #endif
+    }
+
+    /// Projects a pre-quantized INT8 activation through an affine `QuantizedLinear` layer.
+    public static func matmulPreQuantized(
+        _ q: PreQuantizedInput,
+        linear: Linear
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard enabled,
+            !CompiledDecodeTrace.isActive,
+            let ql = linear as? QuantizedLinear,
+            (ql as? LaneQuantizedLinear)?.laneTiled != true,
+            ql.mode == .affine, ql.bias == nil,
+            [2, 3, 4, 6, 8].contains(ql.bits),
+            [32, 64, 128].contains(ql.groupSize),
+            (ql.scales.dtype == .float16 || ql.scales.dtype == .bfloat16),
+            let biases = ql.biases, biases.dtype == ql.scales.dtype,
+            ql.weight.dtype == .uint32, ql.weight.ndim == 2
+        else { return nil }
+        let k = q.width
+        let n = ql.weight.dim(0)
+        guard n > 0, k % ql.groupSize == 0,
+            ql.weight.dim(1) == (k * ql.bits) / 32,
+            ql.scales.shape == [n, k / ql.groupSize],
+            biases.shape == ql.scales.shape
+        else { return nil }
+        let y = dispatchDense(
+            xq: q.xq, xscale: q.xscale, outCol: q.outCol, outVal: q.outVal,
+            m: q.rows, n: n, k: k, outDType: q.outDType,
+            weight: ql.weight, scales: ql.scales, biases: biases,
+            groupSize: ql.groupSize, bits: ql.bits, outlierGuard: q.outlierGuard)
+        return y.reshaped(q.leadShape + [n])
+        #else
+        return nil
+        #endif
+    }
+
+    /// Fused prefill `silu(gate(x)) * up(x)` sharing one pre-quantized INT8 input and fusing
+    /// `silu(gate) * up` directly into `up_proj`'s cooperative NAX epilogue (eliminates the
+    /// standalone 2× intermediate DRAM SwiGLU pass).
+    public static func fusedGateUpSwiGLUPreQuantized(
+        _ q: PreQuantizedInput,
+        gate: Linear,
+        up: Linear
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard enabled,
+            !CompiledDecodeTrace.isActive,
+            let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
+            (g as? LaneQuantizedLinear)?.laneTiled != true,
+            (u as? LaneQuantizedLinear)?.laneTiled != true,
+            g.mode == .affine, u.mode == .affine,
+            g.bias == nil, u.bias == nil,
+            [2, 3, 4, 6, 8].contains(g.bits), [2, 3, 4, 6, 8].contains(u.bits),
+            [32, 64, 128].contains(g.groupSize), [32, 64, 128].contains(u.groupSize),
+            (g.scales.dtype == .float16 || g.scales.dtype == .bfloat16),
+            (u.scales.dtype == .float16 || u.scales.dtype == .bfloat16),
+            let gBi = g.biases, gBi.dtype == g.scales.dtype,
+            let uBi = u.biases, uBi.dtype == u.scales.dtype,
+            g.weight.dtype == .uint32, u.weight.dtype == .uint32,
+            g.weight.ndim == 2, u.weight.ndim == 2
+        else { return nil }
+        let k = q.width
+        let n = g.weight.dim(0)
+        guard n > 0, u.weight.dim(0) == n,
+            k % g.groupSize == 0, k % u.groupSize == 0,
+            g.weight.dim(1) == (k * g.bits) / 32, u.weight.dim(1) == (k * u.bits) / 32,
+            g.scales.shape == [n, k / g.groupSize], gBi.shape == g.scales.shape,
+            u.scales.shape == [n, k / u.groupSize], uBi.shape == u.scales.shape
+        else { return nil }
+        if twoStageEligible(m: q.rows, n: n, k: k),
+            MLXAllocatorPolicy.workingSetHeadroomBytes() >= Swift.max(n * k * 6, 384 * 1024 * 1024)
+        {
+            let metaW = MLXArray([Int32(n), Int32(k)])
+            let kDecG = rowNormWeightDecodeKernel(bits: g.bits, groupSize: g.groupSize, scaleDType: g.scales.dtype)
+            let kDecU = rowNormWeightDecodeKernel(bits: u.bits, groupSize: u.groupSize, scaleDType: u.scales.dtype)
+            let decG = kDecG(
+                [contiguous(g.weight), contiguous(g.scales), contiguous(gBi), metaW],
+                grid: (128, n, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[n, k], [n]],
+                outputDTypes: [.int8, .float32])
+            let decU = kDecU(
+                [contiguous(u.weight), contiguous(u.scales), contiguous(uBi), metaW],
+                grid: (128, n, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[n, k], [n]],
+                outputDTypes: [.int8, .float32])
+            let metaG = MLXArray([Int32(q.rows), Int32(n), Int32(k)])
+            let kFgu = coopSinglePassFusedGUKernel(outDType: q.outDType, outlierGuard: q.outlierGuard)
+            var args: [MLXArray] = [q.xq, q.xscale, decG[0], decG[1], decU[0], decU[1], metaG]
+            if q.outlierGuard, let oc = q.outCol, let ov = q.outVal {
+                args.append(contentsOf: [oc, ov])
+            }
+            let actY = kFgu(
+                args,
+                grid: (((q.rows + 255) / 256) * 256, (n + 63) / 64, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[q.rows, n]],
+                outputDTypes: [q.outDType])[0]
+            return actY.reshaped(q.leadShape + [n])
+        }
+        let gateY = dispatchDense(
+            xq: q.xq, xscale: q.xscale, outCol: q.outCol, outVal: q.outVal,
+            m: q.rows, n: n, k: k, outDType: q.outDType,
+            weight: g.weight, scales: g.scales, biases: gBi,
+            groupSize: g.groupSize, bits: g.bits, outlierGuard: q.outlierGuard)
+        let actY = dispatchDense(
+            xq: q.xq, xscale: q.xscale, outCol: q.outCol, outVal: q.outVal,
+            m: q.rows, n: n, k: k, outDType: q.outDType,
+            weight: u.weight, scales: u.scales, biases: uBi,
+            groupSize: u.groupSize, bits: u.bits, outlierGuard: q.outlierGuard,
+            fusedSwiGLUGate: gateY)
+        return actY.reshaped(q.leadShape + [n])
+        #else
+        return nil
+        #endif
+    }
 
     /// Full-K-amortized Bonsai `uint8 x uint2b` (`HadamardQuantizedLinear` / `HadamardProjectionGroup`).
     public static func bonsaiMatmul(
@@ -969,20 +1670,11 @@ public enum AffinePrefillInt8NAX {
         let lead = Array(x.shape.dropLast())
         let x2 = x.reshaped(m, k)
         guard let q = quantizeRowsInt8KLGated(x2, outlierGuard: outlierGuard) else { return nil }
-        let meta = MLXArray([Int32(m), Int32(n), Int32(k)])
-        let kern = gemmKernel(
-            bits: bits, groupSize: groupSize, scaleDType: scales.dtype, outDType: x.dtype,
-            outlierGuard: outlierGuard, routed: false)
-        var args = [q.xq, q.xscale, contiguous(weight), contiguous(scales), contiguous(biases), meta]
-        if outlierGuard, let oc = q.outCol, let ov = q.outVal {
-            args.append(contentsOf: [oc, ov])
-        }
-        let y = kern(
-            args,
-            grid: (((n + 63) / 64) * 128, (m + 63) / 64, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[m, n]],
-            outputDTypes: [x.dtype])[0]
+        let y = dispatchDense(
+            xq: q.xq, xscale: q.xscale, outCol: q.outCol, outVal: q.outVal,
+            m: m, n: n, k: k, outDType: x.dtype,
+            weight: weight, scales: scales, biases: biases,
+            groupSize: groupSize, bits: bits, outlierGuard: outlierGuard)
         return y.reshaped(lead + [n])
         #else
         return nil

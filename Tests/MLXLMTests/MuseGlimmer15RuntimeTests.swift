@@ -525,4 +525,348 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         XCTAssertEqual(refRoot.shape, [K])
         XCTAssertEqual(refEdges.shape, [L - 1, K, K])
     }
+
+    func testMuseGlimmerDraftLogitsOmitTailAndNAXPolicyInvariants() throws {
+        let cfg = try makeTinyMuseTextConfig()
+        let model = MuseGlimmerTextModel(cfg)
+        let h = MLXRandom.normal([1, 2, 64]).asType(.bfloat16)
+
+        // Target verify logits apply outputMultiplier + tanh softcapping; draft logits must stay
+        // unscaled so DFlash2 Markov selector edges match the drafter's training scale.
+        let targetLogits = model.projectToLogits(h)
+        let draftLogits = model.projectToDraftLogits(h)
+        let rawLM = model.lmHead(h)
+        let expectedTarget = MuseGlimmerTextModel.applyLogitTail(rawLM, config: cfg)
+        eval(targetLogits, draftLogits, rawLM, expectedTarget)
+
+        let targetDiff = abs(targetLogits.asType(.float32) - expectedTarget.asType(.float32)).max().item(Float.self)
+        let draftDiff = abs(draftLogits.asType(.float32) - rawLM.asType(.float32)).max().item(Float.self)
+        XCTAssertLessThan(targetDiff, 1e-3)
+        XCTAssertLessThan(draftDiff, 1e-3)
+
+        // Runtime policy invariants across M5+ NAX and M1-M4 Metal 3
+        XCTAssertFalse(model.dflash2PrefillSeparatesFinalToken)
+        XCTAssertFalse(model.laneQMMTiled)
+        XCTAssertEqual(model.laneQMMEnabled, !LaneQMM.available())
+        if LaneQMM.available() {
+            XCTAssertEqual(model.recommendedPrefillStepSize, 2048)
+            XCTAssertEqual(model.dflash2WidthLadder, [8, 16, 32])
+        } else {
+            XCTAssertEqual(model.recommendedPrefillStepSize, 512)
+            XCTAssertEqual(model.dflash2WidthLadder, [4, 8, 12])
+        }
+        XCTAssertEqual(model.dflash2TreeLatticeMaxBlockSize, 16)
+    }
+
+    func testWindowedSDPAAndStagedTreeVerifySDPAParity() throws {
+        MLXRandom.seed(4242)
+        let hQ = 16
+        let hKV = 2
+        let D = 128
+        let W = 128
+        let scale = 1.0 / sqrt(Float(D))
+
+        // 1. WindowedSDPA across Chunk 1 (offset=0), Chunk 2 (offset=128, kL=255), Chunk 3 (offset=256, kL=255).
+        let rotFast = RotatingKVCache(maxSize: W, keep: 0, step: W)
+        let rotRef = RotatingKVCache(maxSize: W, keep: 0, step: W)
+        for chunkIdx in 0 ..< 3 {
+            let q = MLXRandom.normal([1, hQ, W, D]).asType(.bfloat16)
+            let k = MLXRandom.normal([1, hKV, W, D]).asType(.bfloat16)
+            let v = MLXRandom.normal([1, hKV, W, D]).asType(.bfloat16)
+            let refMask = rotRef.makeMask(n: W, windowSize: W, returnArray: false)
+            let (kRef, vRef) = rotRef.update(keys: k, values: v)
+            let ref = MLXFast.scaledDotProductAttention(
+                queries: q, keys: kRef, values: vRef, scale: scale, mask: refMask)
+
+            let (kFast, vFast) = rotFast.update(keys: k, values: v)
+            let fast: MLXArray
+            if kFast.dim(2) <= W {
+                fast = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: kFast, values: vFast, scale: scale, mask: .causal)
+            } else {
+                fast = try XCTUnwrap(
+                    WindowedSDPA.attend(
+                        queries: q, keys: kFast, values: vFast, scale: scale, windowSize: W))
+            }
+            eval(ref, fast)
+            let diff = abs(fast.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            XCTAssertLessThan(diff, 2e-2, "WindowedSDPA chunk \(chunkIdx) parity diff=\(diff)")
+        }
+
+        // 2. stagedTreeVerifyAttentionSDPA vs stagedTreeVerifyAttention across:
+        //    (a) short context (64 < W), (b) exact full (128 == W),
+        //    (c) post-prefill uncompacted (255 > W), (d) wrapped circular ring (idx < offset).
+        let parents = [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        let L = parents.count
+        let plan = DFlash2TreePlan(tokens: Array(1 ..< (1 + L)), parents: parents)
+        let scope = DFlash2TreeScope(plan: plan)
+
+        func checkTreeCase(_ label: String, setup: (RotatingKVCache) -> Void) throws {
+            let rotA = RotatingKVCache(maxSize: W, keep: 0, step: W)
+            let rotB = RotatingKVCache(maxSize: W, keep: 0, step: W)
+            setup(rotA)
+            setup(rotB)
+            let q = MLXRandom.normal([1, hQ, L, D]).asType(.bfloat16)
+            let k = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+            let v = MLXRandom.normal([1, hKV, L, D]).asType(.bfloat16)
+
+            let ref = rotA.stagedTreeVerifyAttention(
+                queries: q, keys: k, values: v, scale: scale, scope: scope, slidingWindow: W)
+
+            let maxPast = W - 1
+            let pastLen = rotB.stagedTreeVerifyPastLength(maxPast: maxPast)
+            var maskArr = scope.attentionMask(prefix: pastLen, dtype: q.dtype)
+            if pastLen > 0, pastLen + (scope.plan.depths.max() ?? 0) >= W {
+                let depths = scope.depthsArray.reshaped(1, 1, L, 1)
+                let colIdx = MLXArray(0 ..< (pastLen + L)).reshaped(1, 1, 1, pastLen + L)
+                let tooOld = (colIdx .< Int32(pastLen)) .&& ((Int32(pastLen) + depths - colIdx) .>= Int32(W))
+                maskArr = MLX.where(tooOld, MLXArray(-Float.infinity).asType(q.dtype), maskArr)
+            }
+            let fast = rotB.stagedTreeVerifyAttentionSDPA(
+                queries: q, keys: k, values: v, scale: scale, mask: maskArr, maxPast: maxPast)
+            eval(ref, fast)
+            let diff = abs(fast.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            XCTAssertLessThan(diff, 2e-2, "stagedTreeVerifyAttentionSDPA (\(label)) diff=\(diff)")
+        }
+
+        let k64 = MLXRandom.normal([1, hKV, 64, D]).asType(.bfloat16)
+        let v64 = MLXRandom.normal([1, hKV, 64, D]).asType(.bfloat16)
+        let k128 = MLXRandom.normal([1, hKV, 128, D]).asType(.bfloat16)
+        let v128 = MLXRandom.normal([1, hKV, 128, D]).asType(.bfloat16)
+        let k128b = MLXRandom.normal([1, hKV, 128, D]).asType(.bfloat16)
+        let v128b = MLXRandom.normal([1, hKV, 128, D]).asType(.bfloat16)
+        eval(k64, v64, k128, v128, k128b, v128b)
+
+        try checkTreeCase("short_64") { _ = $0.update(keys: k64, values: v64) }
+        try checkTreeCase("full_128") { _ = $0.update(keys: k128, values: v128) }
+        try checkTreeCase("post_prefill_255") {
+            _ = $0.update(keys: k128, values: v128)
+            _ = $0.update(keys: k128b, values: v128b)
+        }
+        try checkTreeCase("wrapped_ring") { rot in
+            _ = rot.update(keys: k128, values: v128)
+            for s in 0 ..< 17 {
+                let ks = k64[.ellipsis, s ..< (s + 1), 0...]
+                let vs = v64[.ellipsis, s ..< (s + 1), 0...]
+                _ = rot.update(keys: ks, values: vs)
+            }
+        }
+    }
+
+    func testMuseGlimmerFusedQKNormRoPESandwichNormGateMulAndE2EParity() throws {
+        MLXRandom.seed(7777)
+        let B = 1, L = 16, nH = 32, nKV = 2, D = 128
+        let qkScale: Float = 3.87
+        let eps: Float = 1e-5
+        let theta: Float = 500_000.0
+
+        #if canImport(Metal)
+        if Device.defaultDevice().deviceType == .gpu {
+        // 1. fusedQKNormRoPE parity: RoPE causal (offset=8671), NoPE, and tree positions
+        let rawQ = MLXRandom.normal([B, L, nH * D]).asType(.bfloat16)
+        let rawK = MLXRandom.normal([B, L, nKV * D]).asType(.bfloat16)
+        let rope = initializeRope(
+            dims: D, base: theta, traditional: false, scalingConfig: nil,
+            maxPositionEmbeddings: 131_072)
+
+        func relL2(_ a: MLXArray, _ b: MLXArray) -> Float {
+            let af = a.asType(.float32), bf = b.asType(.float32)
+            let num = sqrt(((af - bf) * (af - bf)).sum()).item(Float.self)
+            let den = max(sqrt((bf * bf).sum()).item(Float.self), 1e-8)
+            return num / den
+        }
+
+        // 1a. Causal RoPE at high offset 8671 (FP32 exactness + BF16 1-ULP parity)
+        let off = 8671
+        let rawQ32 = rawQ.asType(.float32), rawK32 = rawK.asType(.float32)
+        let fusedCausal32 = try XCTUnwrap(
+            MuseGlimmerMath.fusedQKNormRoPE(
+                rawQ: rawQ32, rawK: rawK32, nHeads: nH, nKVHeads: nKV, headDim: D,
+                qkScale: qkScale, eps: eps, ropeTheta: theta,
+                offsetBuf: MLXArray([Int32(off)])))
+        let refQ32 = rope(
+            MuseGlimmerMath.scaledRMSNorm(
+                rawQ32.reshaped(B, L, nH, D).transposed(0, 2, 1, 3), scale: qkScale, eps: eps),
+            offset: off)
+        let refK32 = rope(
+            MuseGlimmerMath.scalelessRMSNorm(
+                rawK32.reshaped(B, L, nKV, D).transposed(0, 2, 1, 3), eps: eps),
+            offset: off)
+        eval(fusedCausal32.q, fusedCausal32.k, refQ32, refK32)
+        XCTAssertLessThan(abs(fusedCausal32.q - refQ32).max().item(Float.self), 1e-3, "fusedQKNormRoPE FP32 causal Q")
+        XCTAssertLessThan(abs(fusedCausal32.k - refK32).max().item(Float.self), 5e-4, "fusedQKNormRoPE FP32 causal K")
+
+        let fusedCausal = try XCTUnwrap(
+            MuseGlimmerMath.fusedQKNormRoPE(
+                rawQ: rawQ, rawK: rawK, nHeads: nH, nKVHeads: nKV, headDim: D,
+                qkScale: qkScale, eps: eps, ropeTheta: theta,
+                offsetBuf: MLXArray([Int32(off)])))
+        let refQ0 = rope(
+            MuseGlimmerMath.scaledRMSNorm(
+                rawQ.reshaped(B, L, nH, D).transposed(0, 2, 1, 3), scale: qkScale, eps: eps),
+            offset: off)
+        let refK0 = rope(
+            MuseGlimmerMath.scalelessRMSNorm(
+                rawK.reshaped(B, L, nKV, D).transposed(0, 2, 1, 3), eps: eps),
+            offset: off)
+        eval(fusedCausal.q, fusedCausal.k, refQ0, refK0)
+        XCTAssertLessThan(relL2(fusedCausal.q, refQ0), 5e-3, "fusedQKNormRoPE BF16 causal Q relL2")
+        XCTAssertLessThan(relL2(fusedCausal.k, refK0), 5e-3, "fusedQKNormRoPE BF16 causal K relL2")
+
+        // 1b. NoPE
+        let fusedNoPE = try XCTUnwrap(
+            MuseGlimmerMath.fusedQKNormRoPE(
+                rawQ: rawQ, rawK: rawK, nHeads: nH, nKVHeads: nKV, headDim: D,
+                qkScale: qkScale, eps: eps, ropeTheta: nil, offsetBuf: nil))
+        let refQNoPE = MuseGlimmerMath.scaledRMSNorm(
+            rawQ.reshaped(B, L, nH, D).transposed(0, 2, 1, 3), scale: qkScale, eps: eps)
+        let refKNoPE = MuseGlimmerMath.scalelessRMSNorm(
+            rawK.reshaped(B, L, nKV, D).transposed(0, 2, 1, 3), eps: eps)
+        eval(fusedNoPE.q, fusedNoPE.k, refQNoPE, refKNoPE)
+        XCTAssertLessThan(relL2(fusedNoPE.q, refQNoPE), 5e-3, "fusedQKNormRoPE BF16 NoPE Q relL2")
+        XCTAssertLessThan(relL2(fusedNoPE.k, refKNoPE), 5e-3, "fusedQKNormRoPE BF16 NoPE K relL2")
+
+        // 1c. Tree positions
+        let posArr = MLXArray([Int32](arrayLiteral: 100, 101, 101, 102, 102, 102, 103, 103,
+                                      104, 104, 105, 106, 107, 108, 109, 110))
+        let fusedTree = try XCTUnwrap(
+            MuseGlimmerMath.fusedQKNormRoPE(
+                rawQ: rawQ, rawK: rawK, nHeads: nH, nKVHeads: nKV, headDim: D,
+                qkScale: qkScale, eps: eps, ropeTheta: theta,
+                offsetBuf: nil, positions: posArr))
+        func refRotate(_ t: MLXArray) -> MLXArray {
+            MLXFast.RoPE(
+                t.transposed(2, 1, 0, 3), dimensions: D, traditional: false,
+                base: theta, scale: 1.0, offset: posArr
+            ).transposed(2, 1, 0, 3)
+        }
+        let refQT = refRotate(refQNoPE)
+        let refKT = refRotate(refKNoPE)
+        eval(fusedTree.q, fusedTree.k, refQT, refKT)
+        XCTAssertLessThan(relL2(fusedTree.q, refQT), 5e-3, "fusedQKNormRoPE BF16 tree Q relL2")
+        XCTAssertLessThan(relL2(fusedTree.k, refKT), 5e-3, "fusedQKNormRoPE BF16 tree K relL2")
+
+        // 2. fusedPostNormAddPreNorm parity at real Muse Glimmer hidden size K=6656 (FP32 + BF16)
+        let K = 6656
+        let x32 = MLXRandom.normal([1, L, K]).asType(.float32)
+        let sub32 = MLXRandom.normal([1, L, K]).asType(.float32)
+        let wPost32 = (MLXRandom.normal([K]) * 0.2 + 1.0).asType(.float32)
+        let wPre32 = (MLXRandom.normal([K]) * 0.2 + 1.0).asType(.float32)
+        let fusedNorm32 = try XCTUnwrap(
+            MuseGlimmerMath.fusedPostNormAddPreNorm(
+                x: x32, sub: sub32, wPost: wPost32, epsPost: 1e-8, wPre: wPre32, epsPre: 1e-5))
+        let refH32 = x32 + MLXFast.rmsNorm(sub32, weight: wPost32, eps: 1e-8)
+        let refPre32 = MLXFast.rmsNorm(refH32, weight: wPre32, eps: 1e-5)
+        eval(fusedNorm32.h, fusedNorm32.preNorm, refH32, refPre32)
+        XCTAssertLessThan(abs(fusedNorm32.h - refH32).max().item(Float.self), 1e-4, "fusedPostNormAddPreNorm FP32 h")
+        XCTAssertLessThan(abs(fusedNorm32.preNorm - refPre32).max().item(Float.self), 1e-4, "fusedPostNormAddPreNorm FP32 preNorm")
+
+        let x = x32.asType(.bfloat16), sub = sub32.asType(.bfloat16)
+        let wPost = wPost32.asType(.bfloat16), wPre = wPre32.asType(.bfloat16)
+        let fusedNorm = try XCTUnwrap(
+            MuseGlimmerMath.fusedPostNormAddPreNorm(
+                x: x, sub: sub, wPost: wPost, epsPost: 1e-8, wPre: wPre, epsPre: 1e-5))
+        let refH = x + MLXFast.rmsNorm(sub, weight: wPost, eps: 1e-8)
+        let refPre = MLXFast.rmsNorm(refH, weight: wPre, eps: 1e-5)
+        eval(fusedNorm.h, fusedNorm.preNorm, refH, refPre)
+        XCTAssertLessThan(relL2(fusedNorm.h, refH), 6e-3, "fusedPostNormAddPreNorm BF16 h relL2")
+        XCTAssertLessThan(relL2(fusedNorm.preNorm, refPre), 6e-3, "fusedPostNormAddPreNorm BF16 preNorm relL2")
+
+        // 3. fusedTransposeGateMul parity (FP32 + BF16)
+        let attnOut32 = MLXRandom.normal([1, nH, L, D]).asType(.float32)
+        let rawGate32 = MLXRandom.normal([1, L, nH * D]).asType(.float32)
+        let fusedGate32 = try XCTUnwrap(
+            MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut32, rawGate: rawGate32))
+        let refGate32 = attnOut32.transposed(0, 2, 1, 3).reshaped(1, L, nH * D) * sigmoid(rawGate32)
+        eval(fusedGate32, refGate32)
+        XCTAssertLessThan(abs(fusedGate32 - refGate32).max().item(Float.self), 1e-4, "fusedTransposeGateMul FP32")
+
+        let attnOut = attnOut32.asType(.bfloat16)
+        let rawGate = rawGate32.asType(.bfloat16)
+        let fusedGate = try XCTUnwrap(
+            MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut, rawGate: rawGate))
+        let refGate = attnOut.transposed(0, 2, 1, 3).reshaped(1, L, nH * D) * sigmoid(rawGate)
+        eval(fusedGate, refGate)
+        XCTAssertLessThan(relL2(fusedGate, refGate), 6e-3, "fusedTransposeGateMul BF16 relL2")
+        }
+        #endif
+
+        // 4. End-to-end MuseGlimmerTextModel parity (headDim=128, slidingWindow=16):
+        //    all v2 fused kernels ON vs all kill-switches OFF across 2-chunk prefill + AR + tree verify.
+        let cfgJSON = """
+            {
+              "model_type": "muse_glimmer_text",
+              "hidden_size": 256,
+              "num_hidden_layers": 4,
+              "intermediate_size": 512,
+              "num_attention_heads": 16,
+              "head_dim": 128,
+              "num_key_value_heads": 2,
+              "vocab_size": 256,
+              "rms_norm_eps": 1e-5,
+              "post_norm_eps": 1e-8,
+              "sliding_window": 16,
+              "max_position_embeddings": 1024,
+              "qk_scale_factor": 3.87,
+              "output_multiplier": 0.19611613513818,
+              "final_logit_softcapping": 20.0,
+              "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+              "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0]
+            }
+            """
+        let cfg = try JSONDecoder().decode(MuseGlimmerTextConfiguration.self, from: Data(cfgJSON.utf8))
+        let model = MuseGlimmerTextModel(cfg)
+        // Shift centered norms to non-zero gains so every norm weight participates.
+        var weights: [String: MLXArray] = [:]
+        for (k, v) in model.parameters().flattened() {
+            weights[k] = (MuseGlimmerTextModel.isCenteredNormWeight(k) ? (v + 1.0) : v).asType(.bfloat16)
+        }
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+        eval(model)
+
+        let chunk1 = MLXArray((0 ..< 16).map { Int32(($0 * 7 + 3) % 256) }).reshaped(1, 16)
+        let chunk2 = MLXArray((0 ..< 16).map { Int32(($0 * 11 + 5) % 256) }).reshaped(1, 16)
+        let decTok = MLXArray([Int32(42)]).reshaped(1, 1)
+        let treeParents = [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+        let treeToks = MLXArray((0 ..< 12).map { Int32(($0 * 13 + 9) % 256) }).reshaped(1, 12)
+        let treeScope = DFlash2TreeScope(
+            plan: DFlash2TreePlan(tokens: (0 ..< 12).map { ($0 * 13 + 9) % 256 }, parents: treeParents))
+
+        func runAll(disableFused: Bool) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
+            let envKeys = [
+                "VMLX_MG_FUSED_QK_ROPE", "VMLX_MG_FUSED_SANDWICH_NORM", "VMLX_MG_FUSED_GATE_MUL",
+                "VMLX_WINDOWED_SDPA", "VMLX_TREE_SDPA_SLIDING", "VMLX_TREE_SDPA_GLOBAL",
+            ]
+            if disableFused {
+                for k in envKeys { setenv(k, "0", 1) }
+            }
+            defer {
+                if disableFused {
+                    for k in envKeys { unsetenv(k) }
+                }
+            }
+            var caches: [KVCache] = model.newCache(parameters: nil)
+            // Exercise QuantizedKVCache on the full-attention layer too.
+            caches[3] = QuantizedKVCache(groupSize: 64, bits: 8)
+            let l1 = model(chunk1, cache: caches)
+            let l2 = model(chunk2, cache: caches)
+            let l3 = model(decTok, cache: caches)
+            let (lt, _) = model.dflash2TreeForward(
+                treeToks, cache: caches, captureLayerIDs: [1, 3], scope: treeScope)
+            eval(l1, l2, l3, lt)
+            return (l1, l2, l3, lt)
+        }
+
+        let fusedRes = runAll(disableFused: false)
+        let refRes = runAll(disableFused: true)
+        for (idx, pair) in [
+            ("chunk1", (fusedRes.0, refRes.0)),
+            ("chunk2_windowed", (fusedRes.1, refRes.1)),
+            ("decode_ar", (fusedRes.2, refRes.2)),
+            ("tree_verify_12", (fusedRes.3, refRes.3)),
+        ].enumerated() {
+            let diff = abs(pair.1.0.asType(.float32) - pair.1.1.asType(.float32)).max().item(Float.self)
+            XCTAssertLessThan(diff, 6e-2, "MuseGlimmer E2E v2 parity (\(idx): \(pair.0)) diff=\(diff)")
+        }
+    }
 }
