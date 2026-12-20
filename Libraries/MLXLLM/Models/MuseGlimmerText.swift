@@ -477,6 +477,7 @@ enum MuseGlimmerMath {
         #if canImport(Metal)
         guard RuntimeEnvironment.value("VMLX_MG_FUSED_QK_ROPE") != "0",
             !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
             headDim == 128, nHeads > 0, nKVHeads > 0,
             rawQ.ndim == 3, rawK.ndim == 3,
             rawQ.dtype == rawK.dtype,
@@ -528,6 +529,7 @@ enum MuseGlimmerMath {
         #if canImport(Metal)
         guard RuntimeEnvironment.value("VMLX_MG_FUSED_SANDWICH_NORM") != "0",
             !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
             x.ndim >= 2, x.shape == sub.shape,
             x.dtype == sub.dtype,
             [.bfloat16, .float16, .float32].contains(x.dtype)
@@ -562,6 +564,7 @@ enum MuseGlimmerMath {
         #if canImport(Metal)
         guard RuntimeEnvironment.value("VMLX_MG_FUSED_GATE_MUL") != "0",
             !CompiledDecodeTrace.isActive,
+            Device.defaultDevice().deviceType == .gpu,
             attnOut.ndim == 4, rawGate.ndim == 3,
             attnOut.dim(3) == 128,
             attnOut.dtype == rawGate.dtype,

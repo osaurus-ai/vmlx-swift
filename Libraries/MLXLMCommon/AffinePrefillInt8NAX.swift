@@ -1305,43 +1305,6 @@ public enum AffinePrefillInt8NAX {
         return built
     }
 
-    /// Pre-compiles the bit-independent cooperative Two-Stage INT8 NAX pipelines (`BM=256` & `BM=512`,
-    /// plain & single-pass fused SwiGLU) using tiny 64-element dummy tensors so the first long-prompt
-    /// prefill chunk never stalls on Metal 4 shader JIT compilation.
-    public static func prewarmTwoStageKernels(outDType: DType = .bfloat16) {
-        #if canImport(Metal)
-        guard twoStageEnabled, Device.defaultDevice().deviceType == .gpu else { return }
-        let xq = MLXArray.zeros([1, 64], dtype: .int8)
-        let xsc = MLXArray.ones([1], dtype: .float32)
-        let wi8 = MLXArray.zeros([64, 64], dtype: .int8)
-        let wsc = MLXArray.ones([64], dtype: .float32)
-        let meta = MLXArray([Int32(1), Int32(64), Int32(64)])
-        let oc = MLXArray.full([1, 4], values: MLXArray(UInt16(0xFFFF)))
-        let ov = MLXArray.zeros([1, 4], dtype: .float32)
-        var outs: [MLXArray] = []
-        for (bm, sgs) in [(256, 8), (512, 16)] {
-            let k = coopTwoStageGemmKernel(
-                outDType: outDType, bm: bm, sgs: sgs, outlierGuard: true, fusedSwiGLU: false)
-            let nth = sgs * 32
-            outs.append(
-                k([xq, xsc, wi8, wsc, meta, oc, ov], grid: (nth, 1, 1), threadGroup: (nth, 1, 1),
-                  outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
-        }
-        let kFgu = coopSinglePassFusedGUKernel(outDType: outDType, outlierGuard: true)
-        outs.append(
-            kFgu([xq, xsc, wi8, wsc, wi8, wsc, meta, oc, ov], grid: (256, 1, 1), threadGroup: (256, 1, 1),
-                 outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
-        eval(outs)
-        #endif
-    }
-
-    public static func twoStageEligible(m: Int, n: Int, k: Int) -> Bool {
-        let minN = (m >= 512) ? 256 : 4096
-        guard twoStageEnabled, m >= twoStageMinRows, n >= minN else { return false }
-        let wi8Bytes = n * k
-        return MLXAllocatorPolicy.workingSetHeadroomBytes() >= Swift.max(wi8Bytes * 4, 256 * 1024 * 1024)
-    }
-
     private static func dispatchDense(
         xq: MLXArray,
         xscale: MLXArray,
@@ -1414,6 +1377,47 @@ public enum AffinePrefillInt8NAX {
         return y
     }
     #endif
+
+    /// Pre-compiles the bit-independent cooperative Two-Stage INT8 NAX pipelines (`BM=256` & `BM=512`,
+    /// plain & single-pass fused SwiGLU) using tiny 64-element dummy tensors so the first long-prompt
+    /// prefill chunk never stalls on Metal 4 shader JIT compilation.
+    public static func prewarmTwoStageKernels(outDType: DType = .bfloat16) {
+        #if canImport(Metal)
+        guard twoStageEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        let xq = MLXArray.zeros([1, 64], dtype: .int8)
+        let xsc = MLXArray.ones([1], dtype: .float32)
+        let wi8 = MLXArray.zeros([64, 64], dtype: .int8)
+        let wsc = MLXArray.ones([64], dtype: .float32)
+        let meta = MLXArray([Int32(1), Int32(64), Int32(64)])
+        let oc = MLXArray.full([1, 4], values: MLXArray(UInt16(0xFFFF)))
+        let ov = MLXArray.zeros([1, 4], dtype: .float32)
+        var outs: [MLXArray] = []
+        for (bm, sgs) in [(256, 8), (512, 16)] {
+            let k = coopTwoStageGemmKernel(
+                outDType: outDType, bm: bm, sgs: sgs, outlierGuard: true, fusedSwiGLU: false)
+            let nth = sgs * 32
+            outs.append(
+                k([xq, xsc, wi8, wsc, meta, oc, ov], grid: (nth, 1, 1), threadGroup: (nth, 1, 1),
+                  outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
+        }
+        let kFgu = coopSinglePassFusedGUKernel(outDType: outDType, outlierGuard: true)
+        outs.append(
+            kFgu([xq, xsc, wi8, wsc, wi8, wsc, meta, oc, ov], grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                 outputShapes: [[1, 64]], outputDTypes: [outDType])[0])
+        eval(outs)
+        #endif
+    }
+
+    public static func twoStageEligible(m: Int, n: Int, k: Int) -> Bool {
+        #if canImport(Metal)
+        let minN = (m >= 512) ? 256 : 4096
+        guard twoStageEnabled, m >= twoStageMinRows, n >= minN else { return false }
+        let wi8Bytes = n * k
+        return MLXAllocatorPolicy.workingSetHeadroomBytes() >= Swift.max(wi8Bytes * 4, 256 * 1024 * 1024)
+        #else
+        return false
+        #endif
+    }
 
     // MARK: - 4. Public Entry Points (Pre-Quantized Sharing, Bonsai, Dense Affine, Routed Affine MoE)
 

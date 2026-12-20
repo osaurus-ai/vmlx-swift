@@ -660,6 +660,8 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let eps: Float = 1e-5
         let theta: Float = 500_000.0
 
+        #if canImport(Metal)
+        if Device.defaultDevice().deviceType == .gpu {
         // 1. fusedQKNormRoPE parity: RoPE causal (offset=8671), NoPE, and tree positions
         let rawQ = MLXRandom.normal([B, L, nH * D]).asType(.bfloat16)
         let rawK = MLXRandom.normal([B, L, nKV * D]).asType(.bfloat16)
@@ -786,6 +788,8 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         let refGate = attnOut.transposed(0, 2, 1, 3).reshaped(1, L, nH * D) * sigmoid(rawGate)
         eval(fusedGate, refGate)
         XCTAssertLessThan(relL2(fusedGate, refGate), 6e-3, "fusedTransposeGateMul BF16 relL2")
+        }
+        #endif
 
         // 4. End-to-end MuseGlimmerTextModel parity (headDim=128, slidingWindow=16):
         //    all v2 fused kernels ON vs all kill-switches OFF across 2-chunk prefill + AR + tree verify.
