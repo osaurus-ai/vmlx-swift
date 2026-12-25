@@ -1,3 +1,5 @@
+// Qwen4ExpMHCSubstageBridge exists only in DEBUG builds (Qwen4Exp.swift), so this file does too.
+#if DEBUG
 import Foundation
 import MLX
 import MLXNN
@@ -97,3 +99,4 @@ final class Qwen4ExpMixerStorageTests: XCTestCase {
         }
     }
 }
+#endif
