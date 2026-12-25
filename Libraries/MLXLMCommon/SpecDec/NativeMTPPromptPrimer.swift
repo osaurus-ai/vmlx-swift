@@ -37,6 +37,11 @@ public final class NativeMTPPromptPrimer: @unchecked Sendable {
 
     private let model: any NativeMTPModel
     private let cache: [KVCache]
+    /// Maximum prompt rows to fold on tight-headroom hosts (`<= 17 GiB` Macs): skips early
+    /// chunks so the draft-only `mtpCache` never consumes `160–320 MiB` at 64K–128K context.
+    /// The head only proposes (target verification is 100% lossless); nil on 24–512 GB Macs.
+    private let constrainedTailBudget: Int?
+    private let expectedPromptTokens: Int
     /// Hidden state of the last folded position, not yet paired with the token that follows it.
     private var pending: MLXArray?
     /// Head-cache rows written so far.
@@ -44,9 +49,15 @@ public final class NativeMTPPromptPrimer: @unchecked Sendable {
     /// Prompt positions handed over by the model.
     public private(set) var receivedPositions = 0
 
-    public init(model: any NativeMTPModel, cache: [KVCache]) {
+    public init(model: any NativeMTPModel, cache: [KVCache], expectedPromptTokens: Int = 0) {
         self.model = model
         self.cache = cache
+        self.expectedPromptTokens = expectedPromptTokens
+        if HostPhysicalMemory.bytes <= (17 << 30), expectedPromptTokens > 8_192 {
+            self.constrainedTailBudget = 8_192
+        } else {
+            self.constrainedTailBudget = nil
+        }
     }
 
     /// `hidden` [1, S, H] is the head input of the chunk's `tokens` [1, S] (in prompt order, chunks contiguous).
@@ -56,6 +67,18 @@ public final class NativeMTPPromptPrimer: @unchecked Sendable {
         guard count > 0, hidden.ndim == 3, hidden.dim(1) == count else { return }
         let ids = tokens.reshaped(1, count)
         receivedPositions += count
+        if let tailBudget = constrainedTailBudget, expectedPromptTokens > tailBudget {
+            let skipUntil = expectedPromptTokens - tailBudget
+            if receivedPositions <= skipUntil {
+                // Outside the retained tail window on a 16 GB host: keep only the boundary hidden
+                // state if the next chunk enters the tail window so priming starts seamlessly.
+                if receivedPositions == skipUntil {
+                    self.pending = hidden[0..., (count - 1)...]
+                    MLX.eval(self.pending!)
+                }
+                return
+            }
+        }
         let rowHidden: MLXArray
         let rowTokens: MLXArray
         if let pending {

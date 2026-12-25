@@ -1030,9 +1030,11 @@ public enum NativeMTPActivation {
         case "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
              "qwen3_6", "qwen3_6_text", "qwen3_6_moe", "qwen3_6_moe_text",
              "qwen35", "qwen35_text", "qwen35_moe", "qwen35_moe_text",
-             "qwen36", "qwen36_text", "qwen36_moe", "qwen36_moe_text":
+             "qwen36", "qwen36_text", "qwen36_moe", "qwen36_moe_text",
+             "prism_hadamard_qwen35":
             return true
-        case "nemotron_h", "nemotronh", "nemotron_h_text", "nemotronh_text":
+        case "nemotron_h", "nemotronh", "nemotron_h_text", "nemotronh_text",
+             "nemotron_h_omni", "nemotron_omni":
             return true
         case "bailing_moe_v3_vl", "bailingmoev3vl":
             return true

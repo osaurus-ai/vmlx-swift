@@ -1740,7 +1740,7 @@ public actor BatchEngine {
         soloFastPathTask = nil
         soloFastPathHadMedia = false
         if shouldPurgeMediaWorkingSet
-            || Memory.cacheMemory > MLXAllocatorPolicy.prefillPoolClearThresholdBytes()
+            || MLXAllocatorPolicy.shouldPurgeTurnEndCache()
         {
             Memory.clearCache()
             stepsSinceMemoryPurge = 0
@@ -2038,6 +2038,10 @@ public actor BatchEngine {
     private func purgeReleasedPayloadsIfIdle(settled: Bool) {
         idlePayloadPurge = nil
         guard settled, activeSlots.isEmpty, waitQueue.isEmpty else { return }
+        if MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore() {
+            cacheCoordinator?.nativeMTPHeadRows.pruneToLatest()
+        }
+        SchedulingMemoryFloor.relaxIfNeeded()
         Memory.clearCache()
         stepsSinceMemoryPurge = 0
         MemoryStageTrace.log("batch-idle-payloads-released", tokens: 0,

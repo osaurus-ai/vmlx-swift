@@ -40,6 +40,7 @@ public enum SchedulingMemoryFloor {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var _raises = 0
     nonisolated(unsafe) private static var _lastRaisedTo = 0
+    nonisolated(unsafe) private static var _baselineLimit: Int?
 
     /// How often ``observe()`` raised the limit in this process, and the last value it set (diagnostics, tests).
     public static var raises: Int { lock.withLock { _raises } }
@@ -48,7 +49,7 @@ public enum SchedulingMemoryFloor {
     /// MLX's own startup ceiling (allocator.cpp: min(1.5 x the recommended working set, 0.95 x RAM)), the most the
     /// floor ever sets.
     public static func nativeCeiling(
-        physicalMemory: Int = Int(clamping: ProcessInfo.processInfo.physicalMemory),
+        physicalMemory: Int = Int(clamping: HostPhysicalMemory.bytes),
         recommendedWorkingSetBytes: Int? = MLX.GPU.maxRecommendedWorkingSetBytes()
     ) -> Int {
         let physical95 = (physicalMemory / 20) * 19 + ((physicalMemory % 20) * 19) / 20
@@ -83,6 +84,7 @@ public enum SchedulingMemoryFloor {
         else { return false }
         MLX.Memory.memoryLimit = target
         let first: Bool = lock.withLock {
+            if _baselineLimit == nil { _baselineLimit = limit }
             _raises += 1
             _lastRaisedTo = target
             return _raises == 1
@@ -93,6 +95,21 @@ public enum SchedulingMemoryFloor {
                     + "active_gib=\(RuntimeReceipts.gib(MLX.Memory.activeMemory))")
         }
         return true
+    }
+
+    /// Relax `MLX.Memory.memoryLimit` back down toward the baseline limit (never below live
+    /// `activeMemory + headroom`) when generation goes idle so a transient long-context spike
+    /// does not permanently pin the scheduling limit near physical RAM on 16–24 GB hosts.
+    public static func relaxIfNeeded() {
+        guard isEnabled else { return }
+        let baseline: Int? = lock.withLock { _baselineLimit }
+        guard let baseline, baseline > 0 else { return }
+        let current = MLX.Memory.memoryLimit
+        let active = MLX.Memory.activeMemory
+        let want = max(baseline, min(cachedDefaultCeiling, active + headroomBytes))
+        if want < current {
+            MLX.Memory.memoryLimit = want
+        }
     }
 }
 

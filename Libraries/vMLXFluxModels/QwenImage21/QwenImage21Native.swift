@@ -1162,11 +1162,18 @@ final class QwenImage21VAE {
 
     /// latents (1, h, w, 64) normalized → image (1, H, W, 4) in [-1, 1].
     func decode(_ latents: MLXArray, synchronizeStages: Bool = true, synchronizeResiduals: Bool = false) -> MLXArray {
-        var h = postQuant(latents * std + mean)
-        h = dMid(dConvIn(h))
-        for u in ups { h = u(h, synchronizeResiduals: synchronizeResiduals); if synchronizeStages { eval(h) } }
-        h = dConvOut(silu(q21ChannelNorm(h, gamma: dNorm)))
-        return clip(h, min: Float(-1), max: Float(1))
+        let scale = 1 << max(0, ups.count - 1)
+        let nchw = latents.transposed(0, 3, 1, 2)
+        let decodedNCHW = TiledVAEDecode.decode2D(
+            nchw, spatialScale: scale, tileLatentSize: max(16, 512 / max(1, scale)), overlapLatent: 4
+        ) { tileNCHW in
+            var h = postQuant(tileNCHW.transposed(0, 2, 3, 1) * std + mean)
+            h = dMid(dConvIn(h))
+            for u in ups { h = u(h, synchronizeResiduals: synchronizeResiduals); if synchronizeStages { eval(h) } }
+            h = dConvOut(silu(q21ChannelNorm(h, gamma: dNorm)))
+            return clip(h, min: Float(-1), max: Float(1)).transposed(0, 3, 1, 2)
+        }
+        return decodedNCHW.transposed(0, 2, 3, 1)
     }
 }
 

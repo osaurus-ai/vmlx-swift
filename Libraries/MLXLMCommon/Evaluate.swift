@@ -2050,6 +2050,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// as prefill passes through the boundary costs one cache copy instead of
     /// a second full prefill. Released once stored.
     var hybridStripSnapshot: [KVCache]?
+    var hybridStripDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
     var hybridStripBoundarySpilled = false
 
     /// Cache state at each processor-declared stable boundary, captured during
@@ -2067,6 +2068,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// Prefill already passes through every one of these boundaries, so the
     /// state is free at that moment; keeping a copy costs one cache copy.
     var stableBoundarySnapshots: [Int: [KVCache]] = [:]
+    var stableBoundaryDeferredCheckpoints: [Int: HybridAppendOnlyBoundaryCheckpoint] = [:]
     /// Pool-cache stable boundaries (store positions) this prefill deliberately did not cut at: too far from the end
     /// of the span for a free cut (``poolCacheNearCutRows(windowSize:)``). Like every stable boundary a pool cache did
     /// not capture in prefill, the store loop leaves them alone instead of replaying the prefix after the answer; a
@@ -2818,6 +2820,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         let reservedPromptRows =
             (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
             + inputForPrepare.text.tokens.size
+            + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
             (layer as? AppendOnlyRowsCache)?.reserveRows(until: reservedPromptRows)
         }
@@ -2949,7 +2952,11 @@ public struct TokenIterator: TokenIteratorProtocol {
                 return "logit processors (penalties / reasoning budget / JSON schema) need per-token sampling"
             }
             if compiledForward != nil { return "compiled decode is active" }
-            if needsCacheQuantization { return "KV quantization is active" }
+            let cacheWillQuantize = needsCacheQuantization && cache.contains { layer in
+                (layer is KVCacheSimple && !(layer is NonQuantizableKVCache) && !(layer is QSAKVCache))
+                    || (layer is RotatingKVCache && !(layer is NonQuantizableKVCache))
+            }
+            if cacheWillQuantize { return "KV quantization is active" }
             if state != nil { return "model forward state" }
             if (input.image != nil || input.video != nil) && !target.dsparkSupportsPostMediaPrefill {
                 return "media inputs"
@@ -3522,6 +3529,7 @@ public struct TokenIterator: TokenIteratorProtocol {
               originalInput.cachePromptIntent != .auxiliary else { return nil }
         if let boundary = hybridStripBoundary,
            hybridStripSnapshot == nil,
+           hybridStripDeferredCheckpoint == nil,
            let split = boundarySplit(of: input, at: boundary)
         {
             return (.hybridStrip, split.head, split.tail)
@@ -3571,19 +3579,29 @@ public struct TokenIterator: TokenIteratorProtocol {
             } else {
                 try withError { MLX.eval(cache) }
             }
-            let snapshot = makePromptBoundaryCacheSnapshot(from: cache)
-            switch capture.kind {
-            case .hybridStrip:
-                hybridStripSnapshot = snapshot
-            case .diskSeed:
-                diskSeedSnapshot = snapshot
-            }
-            // The head we just prefilled ends exactly at a boundary the store
-            // loop will ask for later. Keep it so that loop can use it instead
-            // of replaying the prefix through the model.
             var capturedBoundary = inputStart
             if let head = capture.head {
                 capturedBoundary += head.text.tokenIds?.count ?? head.text.tokens.size
+            }
+            if capture.kind == .hybridStrip,
+               let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                cache: cache, tokenCount: capturedBoundary)
+            {
+                hybridStripDeferredCheckpoint = deferred
+                if capturedBoundary > inputStart {
+                    stableBoundaryDeferredCheckpoints[capturedBoundary] = deferred
+                }
+            } else {
+                let snapshot = makePromptBoundaryCacheSnapshot(from: cache)
+                switch capture.kind {
+                case .hybridStrip:
+                    hybridStripSnapshot = snapshot
+                case .diskSeed:
+                    diskSeedSnapshot = snapshot
+                }
+                // The head we just prefilled ends exactly at a boundary the store
+                // loop will ask for later. Keep it so that loop can use it instead
+                // of replaying the prefix through the model.
                 if capturedBoundary > inputStart {
                     stableBoundarySnapshots[capturedBoundary] = snapshot
                 }
@@ -3819,19 +3837,31 @@ public struct TokenIterator: TokenIteratorProtocol {
                 let head = split.head
             else { continue }
             try prepareBoundaryHead(head, windowSize: windowSize)
-            let snapshot = makePromptBoundaryCacheSnapshot(from: cache)
-            stableBoundarySnapshots[boundary] = snapshot
-            if captureStoreSeedsOnly,
-               ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-                // Logical payload only, not allocator/physical footprint. These
-                // evaluated owned copies live until terminal publication; the
-                // optimization exchanges replay work for retained seed bytes.
-                let bytes = snapshot.reduce(0) { total, layer in
-                    total + layer.state.reduce(0) { $0 + $1.nbytes }
+            if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                cache: cache, tokenCount: boundary)
+            {
+                stableBoundaryDeferredCheckpoints[boundary] = deferred
+                if captureStoreSeedsOnly,
+                   ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+                    RuntimeDiagnostics.write(Data(
+                        ("[vmlx][cache/stable-head-capture] boundary=\(boundary)"
+                            + " inputStart=\(consumed) deferred_hybrid_append_only=true\n").utf8))
                 }
-                RuntimeDiagnostics.write(Data(
-                    ("[vmlx][cache/stable-head-capture] boundary=\(boundary)"
-                        + " inputStart=\(consumed) snapshot_state_bytes=\(bytes)\n").utf8))
+            } else {
+                let snapshot = makePromptBoundaryCacheSnapshot(from: cache)
+                stableBoundarySnapshots[boundary] = snapshot
+                if captureStoreSeedsOnly,
+                   ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+                    // Logical payload only, not allocator/physical footprint. These
+                    // evaluated owned copies live until terminal publication; the
+                    // optimization exchanges replay work for retained seed bytes.
+                    let bytes = snapshot.reduce(0) { total, layer in
+                        total + layer.state.reduce(0) { $0 + $1.nbytes }
+                    }
+                    RuntimeDiagnostics.write(Data(
+                        ("[vmlx][cache/stable-head-capture] boundary=\(boundary)"
+                            + " inputStart=\(consumed) snapshot_state_bytes=\(bytes)\n").utf8))
+                }
             }
             remaining = split.tail
             consumed = boundary
@@ -4293,6 +4323,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             promptCacheSnapshot = prefixViews(of: cache, rows: rows)
         }
         defer {
+            hybridStripDeferredCheckpoint = nil
+            stableBoundaryDeferredCheckpoints.removeAll()
             MemoryStageTrace.log("stores-returned", tokens: promptTokenIds.count + generatedTokenIds.count)
         }
         defer {
@@ -4633,6 +4665,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // `stripAt` routinely coincides with a `cachePrefixTokenCounts`
                     // entry.
                     if let strippedSnapshot = hybridStripSnapshot
+                        ?? hybridStripDeferredCheckpoint?.materialize(from: cache, owned: false)
                         ?? (poolCacheCapturesBoundariesInPrefill
                             ? stableBoundarySnapshots.removeValue(forKey: stripAt)
                             : nil)
@@ -4655,6 +4688,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                         )
                     }
                     hybridStripSnapshot = nil
+                    hybridStripDeferredCheckpoint = nil
+                    stableBoundaryDeferredCheckpoints.removeValue(forKey: stripAt)
                 }
 
                 var storedPreFinalUserBoundary: Int?
@@ -4675,6 +4710,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                     {
                         let snapshot =
                             stableBoundarySnapshots.removeValue(forKey: preFinal)
+                            ?? stableBoundaryDeferredCheckpoints.removeValue(forKey: preFinal)?
+                                .materialize(from: cache, owned: false)
                             ?? (usesCanonicalHybridBoundary
                                 ? nil
                                 : cacheSnapshotForBoundary(
@@ -4776,6 +4813,8 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // and runs after the answer is already visible.
                     let boundarySnapshotOrNil =
                         stableBoundarySnapshots.removeValue(forKey: storeBoundary)
+                        ?? stableBoundaryDeferredCheckpoints.removeValue(forKey: storeBoundary)?
+                            .materialize(from: cache, owned: false)
                         ?? cacheSnapshotForBoundary(
                             tokens: boundaryTokens,
                             storageSnapshot: storageTopologySnapshot,
@@ -5929,7 +5968,10 @@ public func generate(
             inputIds: input.text.tokens,
             context: context,
             maxNewTokens: parameters.maxTokens ?? 256,
-            stopTokenIDs: [],
+            stopTokenIDs: Set(
+                buildStopTokenIds(
+                    modelConfiguration: context.configuration, tokenizer: context.tokenizer
+                ).map(Int32.init)),
             temperature: parameters.temperature,
             toolSchemas: input.toolSchemas)
     {

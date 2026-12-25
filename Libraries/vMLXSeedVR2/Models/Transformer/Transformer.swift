@@ -62,16 +62,20 @@ public final class SeedVR2Transformer: Module {
         _ vidIn0: MLXArray, _ txt0: MLXArray, timestep: MLXArray, checkpoint: () throws -> Void = {}
     ) throws -> MLXArray {
         try checkpoint()
-        var txt = txtIn(txt0)
+        let workDType: DType = (outScale.dtype == .bfloat16 || outScale.dtype == .float16)
+            ? outScale.dtype : .bfloat16
+        var txt = txtIn(txt0.dtype == workDType ? txt0 : txt0.asType(workDType))
         let txtLen = txt.shape[1]
-        var (vid, vidShape) = vidIn(vidIn0)  // [B,L,dim], [[t,h,w]]
-        var emb = embIn(timestep)
+        var (vid, vidShape) = vidIn(vidIn0.dtype == workDType ? vidIn0 : vidIn0.asType(workDType))  // [B,L,dim], [[t,h,w]]
+        var emb = embIn(timestep).asType(workDType)
         emb = emb.reshaped([-1, vidDim, 2, 3])
 
-        for block in blocks {
+        for (idx, block) in blocks.enumerated() {
             (vid, txt) = block(vid, txt, emb: emb, vidShape: [vidShape], txtLen: txtLen)
-            try checkedEval(vid, txt)
-            try checkpoint()
+            if (idx + 1) % 6 == 0 || idx + 1 == blocks.count {
+                try checkedEval(vid, txt)
+                try checkpoint()
+            }
         }
 
         vid = vidOutNorm(vid)

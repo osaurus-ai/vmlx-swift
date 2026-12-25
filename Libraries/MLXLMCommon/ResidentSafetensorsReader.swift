@@ -203,6 +203,12 @@ public enum ResidentSafetensorsReader {
     }
 
     static func load(url: URL, excludingKeys: Set<String>) throws -> ([String: MLXArray], [String: String]) {
+        try loadMatching(url: url) { !excludingKeys.contains($0) }
+    }
+
+    public static func loadMatching(
+        url: URL, includeKey: (String) -> Bool
+    ) throws -> ([String: MLXArray], [String: String]) {
         #if canImport(Darwin)
         try Task.checkCancellation()
         guard url.isFileURL else { throw InvalidFile(detail: "not a file URL") }
@@ -268,7 +274,7 @@ public enum ResidentSafetensorsReader {
         var batchSpecs: [BatchRegionSpec] = []
         batchNames.reserveCapacity(ordered.count)
         batchSpecs.reserveCapacity(ordered.count)
-        for (name, entry) in ordered where !excludingKeys.contains(name) {
+        for (name, entry) in ordered where includeKey(name) {
             let count = entry.data_offsets[1] - entry.data_offsets[0]
             let dtype = dtypes[entry.dtype]!
             if count == 0 {

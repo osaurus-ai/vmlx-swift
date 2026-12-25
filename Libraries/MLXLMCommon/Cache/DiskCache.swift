@@ -955,7 +955,10 @@ public final class DiskCache: @unchecked Sendable {
     private var writesBehind: Bool { writeBehind && Self.writeBehindEnabled }
 
     private final class InflightWrite: @unchecked Sendable {
-        let arrays: [String: MLXArray]
+        /// Retained full payload for zero-wait inflight fetches and resident RAM promotion,
+        /// or `nil` when a constrained SSD-only warm-turn write materialized compact delta-only
+        /// buffers so the full-context Metal KV allocation can be freed immediately.
+        let arrays: [String: MLXArray]?
         // Immutable CPU views travel with their evaluated backing-array owners.
         let tensors: [SafetensorsByteWriter.Tensor]
         let tokenCount: Int
@@ -966,7 +969,7 @@ public final class DiskCache: @unchecked Sendable {
         var invalidated = false
         var chainId: String?
         var rowKind: Int64
-        init(arrays: [String: MLXArray], tensors: [SafetensorsByteWriter.Tensor], tokenCount: Int, bytes: Int, geometry: RecurrentGeometry, chainId: String?, rowKind: Int64,
+        init(arrays: [String: MLXArray]?, tensors: [SafetensorsByteWriter.Tensor], tokenCount: Int, bytes: Int, geometry: RecurrentGeometry, chainId: String?, rowKind: Int64,
              payloadReservation: DiskWriterPayloadBudget.Reservation? = nil) {
             self.arrays = arrays
             self.tensors = tensors
@@ -1186,7 +1189,7 @@ public final class DiskCache: @unchecked Sendable {
             candidateBytes: bytes,
             residentBudget: _residentByteBudget,
             physicalFootprintBytes: CacheStoreBudget.currentProcessPhysicalFootprintBytes(),
-            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            physicalMemoryBytes: HostPhysicalMemory.bytes,
             mlxActiveBytes: max(0, Memory.activeMemory),
             mlxLimitBytes: max(0, Memory.memoryLimit)
         ) else {
@@ -1402,6 +1405,12 @@ public final class DiskCache: @unchecked Sendable {
                 _ = Self.removeRegularFile(at: tmp)
                 throw DiskCacheIntegrityError.incompleteWrite(finalURL.lastPathComponent)
             }
+            var stagedEvictUnlinks: [URL] = []
+            defer {
+                for rmURL in stagedEvictUnlinks {
+                    _ = Self.unlinkFile(at: rmURL)
+                }
+            }
             MLXDiskCacheIOLock.shared.lock()
             defer { MLXDiskCacheIOLock.shared.unlock() }
             lock.lock()
@@ -1451,8 +1460,10 @@ public final class DiskCache: @unchecked Sendable {
                         if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                             validatedFiles[hash] = ValidatedRecord(
                                 file: fingerprint, layout: layout, recurrentGeometry: geometry)
-                            _retainResidentLocked(
-                                hash: hash, arrays: entry.arrays, tokenCount: tokenCount, file: fingerprint)
+                            if let retained = entry.arrays {
+                                _retainResidentLocked(
+                                    hash: hash, arrays: retained, tokenCount: tokenCount, file: fingerprint)
+                            }
                         } else {
                             validatedFiles.removeValue(forKey: hash)
                             _dropResidentLocked(hash)
@@ -1460,7 +1471,7 @@ public final class DiskCache: @unchecked Sendable {
                         if rejectedRestores.removeValue(forKey: hash) != nil {
                             rewrittenAfterRejection.insert(hash)
                         }
-                        if enforceQuota { _evictIfNeededLocked() }
+                        if enforceQuota { stagedEvictUnlinks = _evictIfNeededLocked() }
                     }
                 }
             }
@@ -1944,6 +1955,12 @@ public final class DiskCache: @unchecked Sendable {
         // cache would replay: refuse before touching the disk or the index.
         // Validation also evaluates MLX reductions. It belongs to the same
         // process-wide critical section as materialization and safetensors IO.
+        var stagedEvictUnlinks: [URL] = []
+        defer {
+            for rmURL in stagedEvictUnlinks {
+                _ = Self.unlinkFile(at: rmURL)
+            }
+        }
         MLXDiskCacheIOLock.shared.lock()
         defer { MLXDiskCacheIOLock.shared.unlock() }
         lock.lock()
@@ -2038,7 +2055,7 @@ public final class DiskCache: @unchecked Sendable {
         // non-finite is published or restored either way. The GPU screen here cost 417 ms at a
         // 130k-token Ornith 122B checkpoint (3.36 GB), on every turn's end and before every tool
         // call. Synchronous stores keep it.
-        let blockPlan = DiskCacheBlockStore.planWrite(
+        var effectiveBlockPlan = DiskCacheBlockStore.planWrite(
             tokens: tokens,
             arrays: arrays,
             blocksDir: blocksDir,
@@ -2048,18 +2065,44 @@ public final class DiskCache: @unchecked Sendable {
             blockExists: { [self] bHash, bURL in
                 _blockExistsAndValidLocked(blockHash: bHash, url: bURL)
             })
+        let fullPayloadBytes = arrays.values.reduce(0) { $0 + $1.nbytes }
+        var retainFullArraysInFlight = true
         let behindTensors: [SafetensorsByteWriter.Tensor]?
         if behind {
+            // On constrained (16–24 GB) SSD-only hosts, warm-turn block-dedup writes only emit
+            // a tiny delta (~5–15% of KV). Materializing standalone contiguous copies of ONLY the
+            // missing blocks + tail drops the multi-GB full-context Metal KV reference immediately
+            // instead of pinning 1.6–2.9 GiB per queued boundary until NVMe I/O completes.
+            if let bp = effectiveBlockPlan,
+               _residentByteBudget == 0,
+               MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore(),
+               bp.reusedBlockCount > 0,
+               bp.totalNewBytes * 2 < fullPayloadBytes,
+               let deltaPlan = DiskCacheBlockStore.materializeDeltaOnly(bp)
+            {
+                effectiveBlockPlan = deltaPlan
+                retainFullArraysInFlight = false
+            }
             let candidateTensors: [SafetensorsByteWriter.Tensor]?
-            if let blockPlan {
-                candidateTensors = blockPlan.missingBlocks.flatMap(\.tensors) + blockPlan.tailTensors
+            if let bp = effectiveBlockPlan {
+                candidateTensors = bp.missingBlocks.flatMap(\.tensors) + bp.tailTensors
             } else {
                 candidateTensors = SafetensorsByteWriter.tensors(from: arrays)
             }
             if let candidateTensors {
-                // Charge only the actual new delta bytes written to SSD when 4K blocks are
-                // deduplicated, avoiding false synchronous fallbacks on 16 GB Macs.
-                let reserveBytes = blockPlan?.totalNewBytes ?? candidateTensors.reduce(0) { $0 + $1.byteCount }
+                // Charge true retained Metal buffer bytes: delta-only writes retain only
+                // `totalNewBytes`, whereas strided views into full `arrays` keep the full
+                // payload alive on constrained hosts until the write finishes.
+                let reserveBytes: Int
+                if let bp = effectiveBlockPlan {
+                    if !retainFullArraysInFlight || !MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore() {
+                        reserveBytes = bp.totalNewBytes
+                    } else {
+                        reserveBytes = max(bp.totalNewBytes, fullPayloadBytes)
+                    }
+                } else {
+                    reserveBytes = candidateTensors.reduce(0) { $0 + $1.byteCount }
+                }
                 payloadReservation = DiskWriterPayloadBudget.shared.reserve(
                     bytes: reserveBytes, limit: Self.inflightByteBudget)
                 if payloadReservation != nil {
@@ -2075,6 +2118,7 @@ public final class DiskCache: @unchecked Sendable {
         } else {
             behindTensors = nil
         }
+        let blockPlan = effectiveBlockPlan
         if behindTensors == nil {
             let nonFinite = Self.nonFiniteTensorNames(in: arrays)
             trace.mark("validation")
@@ -2096,7 +2140,14 @@ public final class DiskCache: @unchecked Sendable {
             if let blockPlan {
                 _pinInFlightBlocksLocked(blockPlan.allBlockHashes)
             }
-            let bytes = blockPlan?.totalNewBytes ?? tensors.reduce(0) { $0 + $1.byteCount }
+            let bytes: Int
+            if let blockPlan {
+                bytes = (!retainFullArraysInFlight || !MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore())
+                    ? blockPlan.totalNewBytes
+                    : max(blockPlan.totalNewBytes, fullPayloadBytes)
+            } else {
+                bytes = tensors.reduce(0) { $0 + $1.byteCount }
+            }
             if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
                 // Payload shape of the handoff: strided = non-contiguous views written in place.
                 var strided = 0
@@ -2110,11 +2161,13 @@ public final class DiskCache: @unchecked Sendable {
                 RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/disk-write-behind] enqueue count=\(tokenCount) tensors=\(tensors.count) "
                         + "strided=\(strided) stridedBytes=\(stridedBytes) bytes=\(bytes) "
+                        + "deltaOnly=\(!retainFullArraysInFlight) "
                         + "blocks_reused=\(blockPlan?.reusedBlockCount ?? 0) blocks_new=\(blockPlan?.missingBlocks.count ?? 0)\n").utf8))
             }
             let geometry = Self.recurrentGeometry(arrays)
             let entry = InflightWrite(
-                arrays: arrays, tensors: tensors, tokenCount: tokenCount, bytes: bytes, geometry: geometry,
+                arrays: retainFullArraysInFlight ? arrays : nil,
+                tensors: tensors, tokenCount: tokenCount, bytes: bytes, geometry: geometry,
                 chainId: chainId, rowKind: rowKind, payloadReservation: payloadReservation)
             entry.startScreen()
             inflight[hash] = entry
@@ -2295,7 +2348,7 @@ public final class DiskCache: @unchecked Sendable {
             }
             trace.mark("validated-metadata")
             if enforceQuota {
-                _evictIfNeededLocked()
+                stagedEvictUnlinks = _evictIfNeededLocked()
             }
         } catch {
             // Best-effort: swallow so a write failure doesn't fail
@@ -2509,18 +2562,26 @@ public final class DiskCache: @unchecked Sendable {
     ) -> [String: MLXArray]? {
         lastFetchSource = .file
         // Still being written: serve the payload the store validated and materialized. Same
-        // content-addressed bytes the file will hold; no wait, no disk read.
-        if let entry = inflight[hash], !entry.invalidated, entry.tokenCount == tokens.count,
-            entry.awaitScreen().isEmpty
-        {
-            lastFetchSource = .inflight
-            inflightFetches += 1
-            if countHit { hits += 1 }
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-                RuntimeDiagnostics.write(Data(
-                    "[vmlx][cache/disk-fetch] inflight count=\(tokens.count) hash=\(hash.prefix(12))\n".utf8))
+        // content-addressed bytes the file will hold; no wait, no disk read. If a delta-only
+        // constrained write dropped its full `arrays` to release GPU RAM early, briefly wait for
+        // that delta file to publish and then read the freshly committed block-backed entry.
+        if let entry = inflight[hash], !entry.invalidated, entry.tokenCount == tokens.count {
+            if let retainedArrays = entry.arrays {
+                if entry.awaitScreen().isEmpty {
+                    lastFetchSource = .inflight
+                    inflightFetches += 1
+                    if countHit { hits += 1 }
+                    if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+                        RuntimeDiagnostics.write(Data(
+                            "[vmlx][cache/disk-fetch] inflight count=\(tokens.count) hash=\(hash.prefix(12))\n".utf8))
+                    }
+                    return retainedArrays
+                }
+            } else {
+                lock.unlock()
+                _ = pendingWrites.wait(timeout: .now() + 10)
+                lock.lock()
             }
-            return entry.arrays
         }
         // Resident: the payload this process stored or read, still the file on disk.
         if let arrays = _residentPayloadLocked(hash: hash, url: url, tokenCount: tokens.count) {
@@ -5937,8 +5998,8 @@ public final class DiskCache: @unchecked Sendable {
     /// do fit to make room for one that never will would empty the cache and
     /// still end with that row's eviction. What is left is then counted, not
     /// subtracted from a total that may have saturated.
-    private func _evictIfNeededLocked() {
-        guard let db else { return }
+    private func _evictIfNeededLocked() -> [URL] {
+        guard let db else { return [] }
         let capBytes = Int64(maxSizeBytes)
 
         let indexedBytes = _countingAgainIfClampingBecameNecessary { () -> Int64 in
@@ -5948,7 +6009,7 @@ public final class DiskCache: @unchecked Sendable {
             }
             return bytes
         }
-        guard indexedBytes > capBytes else { return }
+        guard indexedBytes > capBytes else { return [] }
 
         let rowsAreOpaque = indexIsFromANewerBuild
         var oldestFirst: [(hash: String, url: URL, fileSize: Int64)] = []
@@ -6047,8 +6108,6 @@ public final class DiskCache: @unchecked Sendable {
             let orphanStage = _stageOrphanBlocksForOffLockUnlinkLocked()
             stagedToUnlink.append(contentsOf: orphanStage.stagedURLs)
         }
-        for rmURL in stagedToUnlink {
-            _ = Self.unlinkFile(at: rmURL)
-        }
+        return stagedToUnlink
     }
 }
