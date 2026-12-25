@@ -912,7 +912,26 @@ public func canonicalChatCacheBoundaries(
         let previous = messages.count > 1
             ? exactPrefixBoundary(prefixCount: messages.count - 1) : nil
         let floor = Swift.max(previous ?? 0, stable.last ?? 0, 1)
-        return boundary > floor ? boundary : nil
+        return boundary > floor ? survivingDroppedReply(boundary) : nil
+    }
+
+    /// Both continuation probes assume that the reply comes back. One that is all reasoning, cut off before any
+    /// visible text, does not have to: an OpenAI-style client returns it as an empty assistant message, and a host may
+    /// drop that, so the next user turn follows this one directly. A boundary inside the generation rail
+    /// (`<|im_start|>assistant\n<think>`) then misses, and a hybrid cache, which cannot be cut back to an earlier
+    /// position, re-prefills the whole history. End the boundary where that shorter history diverges, a few tokens
+    /// earlier, provided that this still holds every message rendered so far. A template that rejects or rewrites two
+    /// user turns in a row fails that condition and keeps `boundary`.
+    func survivingDroppedReply(_ boundary: Int) -> Int {
+        guard let historyEnd = exactPrefixBoundary(prefixCount: messages.count), historyEnd < boundary,
+              let probe = try? controllable.applyChatTemplate(
+                  messages: messages + [["role": "user", "content": "x"]],
+                  tools: tools,
+                  additionalContext: additionalContext,
+                  addGenerationPrompt: false)
+        else { return boundary }
+        let shared = zip(probe, promptTokens.prefix(boundary)).prefix { $0 == $1 }.count
+        return shared >= historyEnd ? shared : boundary
     }
 
     let historyTop = provenContinuationBoundary()
