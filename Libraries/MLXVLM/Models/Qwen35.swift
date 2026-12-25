@@ -1942,6 +1942,18 @@ private func gatedDeltaUpdate(
     #if canImport(Metal)
     if mask == nil, !roundStateEachStep, !CompiledDecodeTrace.isActive,
         Device.defaultDevice().deviceType == .gpu,
+        Dk == 128, Dv == 128,
+        (q.dtype == .bfloat16 || q.dtype == .float16),
+        k.dtype == q.dtype, v.dtype == q.dtype,
+        let wy = GatedDeltaWY32NAX.run(
+            q: q, k: k, v: v,
+            gOrA: precomputedG ?? a, b: b, aLog: aLog, dtBias: dtBias,
+            state: state, fusedG: precomputedG == nil)
+    {
+        return wy
+    }
+    if mask == nil, !roundStateEachStep, !CompiledDecodeTrace.isActive,
+        Device.defaultDevice().deviceType == .gpu,
         T >= 32, Dk == 128, Dv % 8 == 0,
         (q.dtype == .bfloat16 || q.dtype == .float16),
         k.dtype == q.dtype, v.dtype == q.dtype,

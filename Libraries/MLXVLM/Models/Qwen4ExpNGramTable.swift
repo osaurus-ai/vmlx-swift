@@ -337,7 +337,7 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 bundleBytes += (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
             }
         }
-        let physical = ProcessInfo.processInfo.physicalMemory
+        let physical = HostPhysicalMemory.bytes
         let fits = Double(bundleBytes) <= 0.60 * Double(physical)
         log(
             String(

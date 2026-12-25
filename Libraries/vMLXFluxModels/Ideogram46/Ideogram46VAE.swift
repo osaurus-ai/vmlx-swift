@@ -243,17 +243,19 @@ final class Ideogram46VAE {
             shift128: latentShift128,
             scale128: latentScale128
         )
-        var x = unpacked.transposed(0, 2, 3, 1)
-        x = decoderMid(decoderIn(postQuant(x)))
-        for (index, blocks) in upBlocks.enumerated() {
-            try FluxInterruptScope.check()
-            for block in blocks { x = block(x) }
-            if index < up.count {
-                x = up[index](repeated(repeated(x, count: 2, axis: 1), count: 2, axis: 2))
+        let raw = try TiledVAEDecode.decode2D(unpacked, spatialScale: 8) { tileLatent in
+            var x = tileLatent.transposed(0, 2, 3, 1)
+            x = decoderMid(decoderIn(postQuant(x)))
+            for (index, blocks) in upBlocks.enumerated() {
+                try FluxInterruptScope.check()
+                for block in blocks { x = block(x) }
+                if index < up.count {
+                    x = up[index](repeated(repeated(x, count: 2, axis: 1), count: 2, axis: 2))
+                }
+                if materializeStages { eval(x) }
             }
-            if materializeStages { eval(x) }
+            return decoderOut(silu(decoderNorm(x))).transposed(0, 3, 1, 2)
         }
-        let raw = decoderOut(silu(decoderNorm(x))).transposed(0, 3, 1, 2)
         return clip((raw + 1.0) * 0.5, min: Float(0), max: Float(1)).asType(.float32)
     }
 }

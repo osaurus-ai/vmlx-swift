@@ -1171,6 +1171,16 @@ public final class CacheCoordinator: @unchecked Sendable {
         // by `DiskCache.fetch(tokens:)`, so same-length entries from other
         // models/media/prompts remain false-positive safe.
         if let diskCache {
+            // On constrained working-set hosts (16–24 GB Macs or < 1.5 GiB headroom),
+            // drain any in-flight write-behind snapshot BEFORE restoring or growing the next
+            // turn's cache so back-to-back turns never hold both the write-behind KV view and
+            // the newly restored/grown KV cache simultaneously in wired GPU RAM.
+            if diskCache.pendingWriteCount > 0,
+               MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore()
+            {
+                _ = diskCache.waitForPendingPayloadRelease()
+                MLX.Memory.clearCache()
+            }
             func diskHit(
                 boundary: Int,
                 precomputedHashes: [String?: [Int: String]]? = nil

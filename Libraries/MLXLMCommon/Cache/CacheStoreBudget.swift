@@ -128,7 +128,7 @@ public enum CacheStoreBudget {
             physicalFootprintBytes: physicalFootprint,
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
         )
-        let budgetBytes = Int(exactly: ProcessInfo.processInfo.physicalMemory)
+        let budgetBytes = Int(exactly: HostPhysicalMemory.bytes)
         let pressureLevel = Self.currentHostVMPressureLevel()
         let allowed = canStore(
             cacheBytes: liveBytes,
@@ -179,14 +179,50 @@ public enum CacheStoreBudget {
     /// (`SafetensorsByteWriter` strided payloads) or served from memory while queued. Pricing it as a full copy refused
     /// every long-context MiniMax-M3 store on a 128 GB Mac (4.5-4.6 GiB at 35k tokens) although it needs no new memory.
     public static func canStore(_ cache: [KVCache], ownsSnapshot: Bool) -> Bool {
-        if ownsSnapshot, cacheIsPrefixViews(cache) {
-            guard cacheBytes(cache) > 0 else { return true }
-            if let pressure = Self.currentHostVMPressureLevel(),
-                pressure >= hostVMPressureWarningThreshold
-            {
-                return false
+        if ownsSnapshot {
+            if cacheIsPrefixViews(cache) {
+                guard cacheBytes(cache) > 0 else { return true }
+                if let pressure = Self.currentHostVMPressureLevel(),
+                    pressure >= hostVMPressureWarningThreshold
+                {
+                    return false
+                }
+                return true
             }
-            return true
+            // Hybrid checkpoint combining zero-copy append-only prefix views with
+            // fixed-size recurrent layers (`MambaCache`): only non-view layers can
+            // materialize additional bytes (`SafetensorsByteWriter` streams strided
+            // views directly without copying).
+            if cache.contains(where: { ($0 as? AppendOnlyRowsCache)?.isPrefixView == true }) {
+                let nonViewBytes = cache.reduce(0) { total, layer in
+                    if (layer as? AppendOnlyRowsCache)?.isPrefixView == true { return total }
+                    if let retained = layer as? CacheRetainedByteCountProviding {
+                        return total + retained.retainedCacheByteCount
+                    }
+                    return total + layer.state.reduce(0) { $0 + $1.nbytes }
+                }
+                guard nonViewBytes > 0 else {
+                    if let pressure = Self.currentHostVMPressureLevel(),
+                        pressure >= hostVMPressureWarningThreshold
+                    {
+                        return false
+                    }
+                    return true
+                }
+                let physicalFootprint = Self.currentProcessPhysicalFootprintBytes()
+                let activeBytes = activeBytesForStoreBudget(
+                    physicalFootprintBytes: physicalFootprint,
+                    mlxActiveBytes: max(0, MLX.Memory.activeMemory)
+                )
+                let budgetBytes = Int(exactly: HostPhysicalMemory.bytes)
+                let pressureLevel = Self.currentHostVMPressureLevel()
+                return canStore(
+                    cacheBytes: nonViewBytes,
+                    activeBytes: activeBytes,
+                    budgetBytes: budgetBytes,
+                    hostVMPressureLevel: pressureLevel
+                )
+            }
         }
         return canStore(cache)
     }
@@ -210,7 +246,7 @@ public enum CacheStoreBudget {
             physicalFootprintBytes: Self.currentProcessPhysicalFootprintBytes(),
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
         ),
-        budgetBytes: Int? = Int(exactly: ProcessInfo.processInfo.physicalMemory),
+        budgetBytes: Int? = Int(exactly: HostPhysicalMemory.bytes),
         policy: CacheStorePolicy = CacheStoreBudget.policy,
         hostVMPressureLevel: Int32? = Self.currentHostVMPressureLevel()
     ) -> Bool {

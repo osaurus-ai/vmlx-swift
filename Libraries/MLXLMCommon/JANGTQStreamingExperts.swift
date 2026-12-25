@@ -1260,7 +1260,7 @@ private func mlXPressStreamingNoCacheThresholdBytes() -> UInt64 {
     {
         return UInt64(max(0, gb) * 1024 * 1024 * 1024)
     }
-    return UInt64(Double(ProcessInfo.processInfo.physicalMemory) * 0.70)
+    return UInt64(Double(HostPhysicalMemory.bytes) * 0.70)
 }
 
 private func mlXPressStreamingUseFNoCache(for index: JANGTQStreamingExpertIndex?) -> Bool {

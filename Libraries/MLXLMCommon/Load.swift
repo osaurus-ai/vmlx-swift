@@ -1619,6 +1619,10 @@ public func loadWeights(
     eval(model)
     MLX.Memory.clearCache()
 
+    if let offloadable = model as? ConstrainedHostVisionOffloadable {
+        offloadable.offloadVisionTowerIfConstrained(modelDirectory: modelDirectory)
+    }
+
     // One-shot proposal-head stamp check + install (draft-only low-bit
     // lm_head; `ProposalHeadStamp` contract). Runs after the weights are
     // final so the ACTUAL head layout is what gets checked. Adoption of the

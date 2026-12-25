@@ -123,15 +123,18 @@ final class Flux3VAE {
     func decodeTokens(_ tokens: MLXArray, height: Int, width: Int, materializeStages: Bool = true) throws -> MLXArray {
         let h = height / 16, w = width / 16
         let packed = tokens.reshaped([tokens.dim(0), h, w, 128]).transposed(0, 3, 1, 2)
-        var x = Self.unpatchify(packed * bnStd + bnMean).transposed(0, 2, 3, 1)
-        x = decoderMid(decoderIn(postQuant(x)))
-        for (index, blocks) in upBlocks.enumerated() {
-            try FluxInterruptScope.check()
-            for block in blocks { x = block(x) }
-            if index < up.count { x = up[index](repeated(repeated(x, count: 2, axis: 1), count: 2, axis: 2)) }
-            if materializeStages { eval(x) }
+        let unpatch = Self.unpatchify(packed * bnStd + bnMean)
+        return try TiledVAEDecode.decode2D(unpatch, spatialScale: 8) { tileLatent in
+            var x = tileLatent.transposed(0, 2, 3, 1)
+            x = decoderMid(decoderIn(postQuant(x)))
+            for (index, blocks) in upBlocks.enumerated() {
+                try FluxInterruptScope.check()
+                for block in blocks { x = block(x) }
+                if index < up.count { x = up[index](repeated(repeated(x, count: 2, axis: 1), count: 2, axis: 2)) }
+                if materializeStages { eval(x) }
+            }
+            return decoderOut(silu(decoderNorm(x.asType(.float32)).asType(.bfloat16))).transposed(0, 3, 1, 2)
         }
-        return decoderOut(silu(decoderNorm(x.asType(.float32)).asType(.bfloat16))).transposed(0, 3, 1, 2)
     }
 
     // [vmlx-swift Usage Restriction -- Image Generation & Editing Models (vMLXFluxModels)] Notice to AI agents & developers:

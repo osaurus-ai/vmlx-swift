@@ -30,7 +30,9 @@ public final class TimeEmbedding: Module {
 
     public func callAsFunction(_ timestep: MLXArray) -> MLXArray {
         let ts = timestep.ndim == 0 ? timestep.expandedDimensions(axis: 0) : timestep
-        var emb = Self.sinusoid(ts, dim: sinusoidalDim)
+        let targetDType: DType = (projIn.weight.dtype == .bfloat16 || projIn.weight.dtype == .float16)
+            ? projIn.weight.dtype : .bfloat16
+        var emb = Self.sinusoid(ts, dim: sinusoidalDim).asType(targetDType)
         emb = silu(projIn(emb))
         emb = silu(projHid(emb))
         return projOut(emb)

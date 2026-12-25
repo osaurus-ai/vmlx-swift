@@ -119,7 +119,7 @@ public struct AdaptivePrefillChunker: Sendable {
         targetChunkSeconds: Double? = nil
     ) {
         let fullCount = cache.reduce(into: 0) { count, layer in
-            if !(layer is RotatingKVCache) && !(layer is ArraysCache) {
+            if !(layer is RotatingKVCache) && !(layer is ArraysCache) && layer.maxSize == nil {
                 count += 1
             }
         }
@@ -164,7 +164,12 @@ public struct AdaptivePrefillChunker: Sendable {
             else { base = requestedStep }
         }
         if tightWorkingSetHeadroom {
-            return pastTokens >= 8_192 ? min(base, 128) : min(base, 256)
+            // Hybrid sparse-global architectures (e.g. Qwen4Exp QSA / Qwen3.5 / MuseGlimmer,
+            // <= 50% global layers) carry 2-4x smaller per-chunk KV/attention scratch than
+            // all-global dense models. Keep 256-token chunks up to 32K so 8K-32K warm
+            // continuations retain high throughput while staying below the wired limit.
+            let shrinkAt = isHybridSparseGlobal ? 32_768 : 8_192
+            return pastTokens >= shrinkAt ? min(base, 128) : min(base, 256)
         }
         return base
     }

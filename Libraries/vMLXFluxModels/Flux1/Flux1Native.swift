@@ -57,7 +57,7 @@ enum FluxRoPE {
         let f0 = freqs[.ellipsis, 0]  // (1,1,S,64,2)
         let f1 = freqs[.ellipsis, 1]
         let out = f0 * x_[.ellipsis, 0] + f1 * x_[.ellipsis, 1]  // (1,H,S,64,2)
-        return out.reshaped(s).asType(.float32)
+        return out.reshaped(s).asType(x.dtype)
     }
 }
 
@@ -356,6 +356,8 @@ final class FluxTransformer {
     private let singleBlocks: [FluxSingleBlock]
     private let normOut: FluxAdaNormContinuous
     private let projOut: MFluxLinear
+    private var cachedRopeKey: (txtLen: Int, height: Int, width: Int)?
+    private var cachedRopeFreqs: MLXArray?
 
     init(store: MFluxStore, component: String = "transformer", joint: Int = 19, single: Int = 38) throws {
         self.component = component
@@ -375,14 +377,26 @@ final class FluxTransformer {
         var hidden = xEmbedder(latents)
         var encoder = contextEmbedder(promptEmbeds)
         let text = timeText(timestep: timestep, pooled: pooled)
-        let freqs = FluxTransformer.ropeFreqs(txtLen: promptEmbeds.dim(1), height: height, width: width)
-        for block in jointBlocks {
+        let ropeKey = (txtLen: promptEmbeds.dim(1), height: height, width: width)
+        let freqs: MLXArray
+        if let ck = cachedRopeKey, ck == ropeKey, let cf = cachedRopeFreqs {
+            freqs = cf
+        } else {
+            let computed = FluxTransformer.ropeFreqs(txtLen: ropeKey.txtLen, height: height, width: width)
+            eval(computed)
+            cachedRopeKey = ropeKey
+            cachedRopeFreqs = computed
+            freqs = computed
+        }
+        for (i, block) in jointBlocks.enumerated() {
             (encoder, hidden) = block(hidden, encoder: encoder, text: text, freqs: freqs)
+            if (i + 1) % 8 == 0 { eval(encoder, hidden) }
         }
         let txtLen = encoder.dim(1)
         var joined = concatenated([encoder, hidden], axis: 1)
-        for block in singleBlocks {
+        for (i, block) in singleBlocks.enumerated() {
             joined = block(joined, text: text, freqs: freqs)
+            if (i + 1) % 10 == 0 { eval(joined) }
         }
         var out = joined[0..., txtLen..., 0...]
         out = normOut(out, text: text)
