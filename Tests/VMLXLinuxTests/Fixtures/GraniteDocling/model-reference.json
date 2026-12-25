@@ -1,0 +1,40 @@
+{
+ "generator": "generate_model_fixture.py",
+ "generator_sha256": "7467cd18c7040bb80dd4aef71169d7952a839185390b28b049fa912bb2d6536d",
+ "reference": "mlx-vlm 0.8.2, mlx 0.32.5, CPU float32",
+ "vision_activation": "gelu tanh approximation in float32 (checkpoint hidden_act gelu_pytorch_tanh)",
+ "pages": [
+  [
+   1,
+   2
+  ],
+  [
+   1,
+   1
+  ]
+ ],
+ "tiles_per_page": [
+  3,
+  1
+ ],
+ "router_probabilities": [
+  0.7136764526367188,
+  0.6356439590454102
+ ],
+ "page_fine": [
+  true,
+  false
+ ],
+ "coarse_tokens_per_tile": 4,
+ "fine_tokens_per_tile": 16,
+ "forced_decode_tokens": [
+  11,
+  23,
+  47,
+  95,
+  191,
+  131,
+  7,
+  63
+ ]
+}
