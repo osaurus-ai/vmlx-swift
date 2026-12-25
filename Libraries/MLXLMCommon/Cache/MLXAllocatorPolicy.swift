@@ -94,7 +94,7 @@ public enum MLXAllocatorPolicy {
     ) -> Int {
         let headroom = workingSetHeadroomBytes(activeBytes: activeBytes, workingSetBytes: workingSetBytes)
         if headroom < gib {
-            return Swift.max(64 * mib, headroom / 3)
+            return Swift.max(256 * mib, headroom / 2)
         }
         if isConstrained24GBOrLess() {
             if headroom >= 2 * gib {

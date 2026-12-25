@@ -6396,13 +6396,13 @@ private final class Qwen4ExpTextModel: Module {
                 // from opt-in, per-layer autoregressive submission above.
                 if let normalizedNext { asyncEval(hidden, normalizedNext) }
                 else { asyncEval(hidden) }
-            } else if inputIds.dim(1) >= 256,
-                MLXAllocatorPolicy.workingSetHeadroomBytes() < 2 * 1024 * 1024 * 1024,
-                index % 10 == 9, index + 1 < layers.count
+            } else if inputIds.dim(1) >= 512,
+                MLXAllocatorPolicy.workingSetHeadroomBytes() < 1536 * 1024 * 1024,
+                index % 20 == 19, index + 1 < layers.count
             {
-                // Flush every 10 layers during long prefills on tight-headroom (< 2 GiB, e.g.
-                // 16 GB Macs) so QSA attention scratch tensors and MoE graphs do not stack in
-                // a single unevaluated graph. 24 GB+ Macs keep the full chunk fused for speed.
+                // Flush mid-forward once at layer 19 on tight 16 GB hosts (< 1.5 GiB headroom)
+                // so QSA attention scratch and MoE graphs stay bounded without adding excess
+                // sync barriers. 24 GB+ Macs keep the full chunk fused for peak throughput.
                 if let normalizedNext { asyncEval(hidden, normalizedNext) }
                 else { asyncEval(hidden) }
             }
@@ -6858,7 +6858,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let ram = HostPhysicalMemory.bytes
         if ram <= 17_179_869_184 { return 512 }
-        if ram <= 34_359_738_368 { return 1024 }
+        if ram <= 26_843_545_600 { return 1024 }
         return 2048
     }
 
@@ -8542,13 +8542,23 @@ extension Qwen4Exp: DFlash2LongContextPrewarmModel {
         let idxDim = textModel.config.extras.indexerHeadDim
 
         // Pre-compile sparse QSA verify (`ctx > indexerBudget`) on one layer with a tiny temporary
-        // single-layer cache (~4 MiB) so crossing 2K mid-conversation never triggers a JIT stall.
-        let cache = QSAKVCache()
+        // single-layer cache (~4 MiB) matching the active KV storage codec (`useQ8KV`) so crossing
+        // 2K or running turn-1 prefill/decode never triggers a cold Metal PSO compilation stall.
+        let useQ8 = QSAQ8KV.defaultEnabled(headDim: headDim)
+            && !CompiledDecodeTrace.isActive
+            && !Qwen4ExpRowExactCapture.enabled
+        let cache = QSAKVCache(requiringMediaPositionOffset: false, useQ8KV: useQ8)
         let zeroK = MLXArray.zeros([1, kvHeads, seedLen, headDim], dtype: dtype)
         let zeroV = MLXArray.zeros([1, kvHeads, seedLen, headDim], dtype: dtype)
         _ = cache.updateIndexerKeys(MLXArray.zeros([1, seedLen, idxDim], dtype: dtype))
         _ = cache.update(keys: zeroK, values: zeroV)
         MLX.eval(cache)
+
+        // Pre-compile S=1 sparse QSA decode (including Q8 Split-K + fused sigmoid gate when enabled).
+        let xSingle = MLXArray.zeros([1, 1, hidden], dtype: dtype)
+        let singleCache = cache.copy()
+        let outSingle = attention(xSingle, cache: singleCache)
+        MLX.eval(outSingle)
 
         for w in widths where w >= 2 {
             var parents = [-1]
@@ -8579,7 +8589,7 @@ extension Qwen4Exp: DFlash2LongContextPrewarmModel {
         // single layer when enabled so the first 4K+ turn does not stall on shader compilation.
         if Qwen4ExpQSA.sparsePrefillEnabled {
             let prefillSeed = max(seedLen, Qwen4ExpQSA.sparsePrefillMinCtx)
-            let pCache = QSAKVCache()
+            let pCache = QSAKVCache(requiringMediaPositionOffset: false, useQ8KV: useQ8)
             _ = pCache.updateIndexerKeys(MLXArray.zeros([1, prefillSeed, idxDim], dtype: dtype))
             _ = pCache.update(
                 keys: MLXArray.zeros([1, kvHeads, prefillSeed, headDim], dtype: dtype),
