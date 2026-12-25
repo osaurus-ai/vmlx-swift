@@ -1222,13 +1222,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
         self.promptPrefillTime = NativeMTPClock.now() - start
         MemoryStageTrace.log("prefill-complete", tokens: promptTokenIds.count, detail: "native-mtp")
-        if retainsPromptSnapshotForStores {
-            self.promptCacheSnapshot = makePromptBoundaryCacheSnapshot(from: self.cache)
-        }
         spillHybridStripBoundaryAfterPrefill()
-        MemoryStageTrace.log(
-            "prompt-snapshot", tokens: promptTokenIds.count,
-            detail: promptCacheSnapshot == nil ? "native-mtp none" : "native-mtp retained")
 
         let firstToken: MLXArray
         prefillProgressHandler?(
@@ -1284,6 +1278,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             MLX.eval(firstToken)
             self.materializeSyncTime += NativeMTPClock.now() - syncStart
         }
+
+        // `prepare` may hand the last piece of the prompt back, and only the switch above forwards it. The cache holds
+        // exactly the prompt from here until the bridge forward below, so the copy for the stores is taken here.
+        if retainsPromptSnapshotForStores {
+            self.promptCacheSnapshot = makePromptBoundaryCacheSnapshot(from: self.cache)
+        }
+        MemoryStageTrace.log(
+            "prompt-snapshot", tokens: promptTokenIds.count,
+            detail: promptCacheSnapshot == nil ? "native-mtp none" : "native-mtp retained")
 
         // The final prompt row is lazy until the first token is evaluated.
         // Report completion here, not when prepare merely returns its graph.
@@ -2396,7 +2399,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
         guard let boundaryInput = originalInput.inputForCacheBoundary(
             tokens: tokens, fullPromptTokenIds: promptTokenIds) else { return nil }
+        // A boundary before the image drops the image from its input, but its rows are still this cache's rows when
+        // the model declares them media-independent, as in `TokenIterator`.
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
+            || cacheSaltPlan?.prefixRowsAreMediaIndependent(boundary: tokens.count) == true
         let trimCount = promptTokenIds.count - tokens.count
         if keepsMedia, canTrimPromptCache(promptSnapshot) {
             let trimmed = promptSnapshot.map { $0.copy() }
