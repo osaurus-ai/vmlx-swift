@@ -349,9 +349,9 @@ final class QwenTimeEmbed {
         l1 = try store.linear(component, "time_text_embed.timestep_embedder.linear_1", inputDimensions: 256, outputDimensions: 3072, bias: true)
         l2 = try store.linear(component, "time_text_embed.timestep_embedder.linear_2", inputDimensions: 3072, outputDimensions: 3072, bias: true)
     }
-    func callAsFunction(_ timestep: Float) -> MLXArray {
-        let proj = QwenTimeEmbed.timeProj(timestep)
-        return l2(silu(l1(proj)))
+    func callAsFunction(_ timestep: Float, dtype: DType = .bfloat16) -> MLXArray {
+        let proj = QwenTimeEmbed.timeProj(timestep).asType(dtype)
+        return l2(silu(l1(proj))).asType(dtype)
     }
     static func timeProj(_ t: Float) -> MLXArray {
         let half = 128
@@ -510,6 +510,9 @@ final class QwenTransformer {
             imageShapes: [(frame: 1, height: latentH, width: latentW)])
     }
 
+    private var cachedRopeKey: String?
+    private var cachedRopeFreqs: ((MLXArray, MLXArray), (MLXArray, MLXArray))?
+
     /// Edit path variant: `latents` can include target image latents followed by
     /// static conditioning-image latents. `imageShapes` must describe those
     /// image-token grids in the same order, matching mflux `cond_image_grid`.
@@ -519,16 +522,32 @@ final class QwenTransformer {
         timestep: Float,
         imageShapes: [(frame: Int, height: Int, width: Int)]
     ) -> MLXArray {
-        var img = imgIn(latents)
-        var txt = txtIn(txtNorm(promptEmbeds))
-        let text = timeEmbed(timestep)
+        let workDType: DType = (latents.dtype == .bfloat16 || latents.dtype == .float16)
+            ? latents.dtype : .bfloat16
+        var img = imgIn(latents.asType(workDType))
+        var txt = txtIn(txtNorm(promptEmbeds.asType(workDType)))
+        if img.dtype != workDType { img = img.asType(workDType) }
+        if txt.dtype != workDType { txt = txt.asType(workDType) }
+        let text = timeEmbed(timestep, dtype: workDType)
         let txtSeq = txt.dim(1)
-        let ((imgCos, imgSin), (txtCos, txtSin)) =
-            QwenRoPE.freqs(imageShapes: imageShapes, txtLen: txtSeq, dtype: img.dtype)
-        for block in blocks {
-            (img, txt) = block(img, txt, text: text, imgCos: imgCos, imgSin: imgSin, txtCos: txtCos, txtSin: txtSin)
+        let ropeKey = imageShapes.map { "\($0.frame)x\($0.height)x\($0.width)" }.joined(separator: ",")
+            + "|t=\(txtSeq)|d=\(workDType)"
+        let ((imgCos, imgSin), (txtCos, txtSin)): ((MLXArray, MLXArray), (MLXArray, MLXArray))
+        if cachedRopeKey == ropeKey, let cf = cachedRopeFreqs {
+            ((imgCos, imgSin), (txtCos, txtSin)) = cf
+        } else {
+            let computed = QwenRoPE.freqs(imageShapes: imageShapes, txtLen: txtSeq, dtype: workDType)
+            eval(computed.0.0, computed.0.1, computed.1.0, computed.1.1)
+            cachedRopeKey = ropeKey
+            cachedRopeFreqs = computed
+            ((imgCos, imgSin), (txtCos, txtSin)) = computed
         }
-        return projOut(normOut(img, text: text))
+        for (i, block) in blocks.enumerated() {
+            (img, txt) = block(img, txt, text: text, imgCos: imgCos, imgSin: imgSin, txtCos: txtCos, txtSin: txtSin)
+            if (i + 1) % 10 == 0 { eval(img, txt) }
+        }
+        let out = projOut(normOut(img, text: text))
+        return out.dtype == latents.dtype ? out : out.asType(latents.dtype)
     }
 }
 

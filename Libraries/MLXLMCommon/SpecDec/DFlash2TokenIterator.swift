@@ -221,8 +221,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     /// it passes the boundary — one cache copy instead of a second full
     /// prefill after the answer. Released once stored.
     private var hybridStripSnapshot: [KVCache]?
+    private var hybridStripDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
     private var hybridStripConditioningContext: DFlash2PrefixContext?
     private var additionalBoundarySnapshots: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+    private var additionalDeferredCheckpoints: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
     private var promptConditioningContext: DFlash2PrefixContext?
 
     /// Target hidden states for the positions the drafter has not yet
@@ -992,6 +994,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             var retained = conditioning?.hidden
             var completedMediaRows = 0
             var boundarySnapshot: [KVCache]?
+            var boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
             var boundaryContext: DFlash2PrefixContext?
             let ordered = self.orderedLayerIDs
             let restored = self.promptTokenIds.count - tokensToPrefill.count
@@ -1004,7 +1007,15 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 restoredPrefix: restored,
                 boundary: captureAt.map { $0 + restored },
                 onBoundary: {
-                    boundarySnapshot = cacheRef.map { $0.copy() }
+                    let absBoundary = captureAt.map { $0 + restored } ?? (cacheRef.first?.offset ?? 0)
+                    if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                        cache: cacheRef, tokenCount: absBoundary)
+                    {
+                        boundaryDeferred = deferred
+                        boundarySnapshot = nil
+                    } else {
+                        boundarySnapshot = cacheRef.map { $0.copy() }
+                    }
                     boundaryContext = conditioning
                 }
             ) { captured in
@@ -1028,7 +1039,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             MLX.eval(lastLogits, retained)
             prefill = PrefillResult(
                 lastLogits: lastLogits, hidden: retained, boundarySnapshot: boundarySnapshot,
-                boundaryContext: boundaryContext, capturedBoundaries: [:])
+                boundaryDeferred: boundaryDeferred,
+                boundaryContext: boundaryContext, capturedBoundaries: [:],
+                capturedDeferred: [:])
         } else {
             let compact = self.compactConditioning
             let ctxDType = self.contextDType
@@ -1056,21 +1069,31 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let line = "[DFlash2Init] lastLogits=\(logitsShape) hidden=\(hiddenShape)\n"
             RuntimeDiagnostics.write(Data(line.utf8))
         }
-        if let captureAt, let captured = prefill.capturedBoundaries[captureAt] {
+        if let captureAt, let captured = prefill.capturedDeferred[captureAt] {
+            self.hybridStripDeferredCheckpoint = captured.0
+            self.hybridStripSnapshot = nil
+            self.hybridStripConditioningContext = captured.1
+        } else if let captureAt, let captured = prefill.capturedBoundaries[captureAt] {
             self.hybridStripSnapshot = captured.0
+            self.hybridStripDeferredCheckpoint = nil
             self.hybridStripConditioningContext = captured.1
         } else {
+            self.hybridStripDeferredCheckpoint = prefill.boundaryDeferred
             self.hybridStripSnapshot = prefill.boundarySnapshot
             self.hybridStripConditioningContext = prefill.boundaryContext
         }
         var extraSnaps: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+        var extraDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
         for absBoundary in extraHybridCaptureAbsolutes {
             let rel = absBoundary - restoredCount
-            if let captured = prefill.capturedBoundaries[rel] {
+            if let captured = prefill.capturedDeferred[rel] {
+                extraDeferred[absBoundary] = captured
+            } else if let captured = prefill.capturedBoundaries[rel] {
                 extraSnaps[absBoundary] = captured
             }
         }
         self.additionalBoundarySnapshots = extraSnaps
+        self.additionalDeferredCheckpoints = extraDeferred
         self.promptConditioningContext =
             (cacheCoordinator?.canPersistBoundaries == true && input.cachePromptIntent != .auxiliary)
             ? DFlash2PrefixContext(
@@ -1288,9 +1311,11 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         /// Cache state exactly at the primary capture boundary (media path), or `nil`
         /// when no capture was requested or the boundary was never crossed.
         let boundarySnapshot: [KVCache]?
+        let boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
         let boundaryContext: DFlash2PrefixContext?
         /// All relative capture offsets captured during text prefill, keyed by relative offset.
         let capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)]
+        let capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)]
     }
 
     /// Chunked prefill that also collects the target hidden states the
@@ -1325,8 +1350,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             var conditioning = initialContext
             var retained = conditioning?.hidden
             var capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+            var capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
             let initialOffset = cache.first?.offset ?? 0
-            let totalReservedRows = initialOffset + tokens.count
+            let totalReservedRows =
+                initialOffset + tokens.count + MLXAllocatorPolicy.decodeReserveSlackRows()
             for layer in cache {
                 (layer as? AppendOnlyRowsCache)?.reserveRows(until: totalReservedRows)
             }
@@ -1423,7 +1450,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                         MLX.eval(cache)
                     }
                     try error.check()
-                    capturedBoundaries[end] = (cache.map { $0.copy() }, conditioning)
+                    let absBoundary = initialOffset + end
+                    if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                        cache: cache, tokenCount: absBoundary)
+                    {
+                        capturedDeferred[end] = (deferred, conditioning)
+                    } else {
+                        capturedBoundaries[end] = (cache.map { $0.copy() }, conditioning)
+                    }
                 }
                 if end < tokens.count {
                     try Task.checkCancellation()
@@ -1460,11 +1494,14 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             try error.check()
             progressHandler?(tokens.count)
             let primary = sortedBoundaries.last.flatMap { capturedBoundaries[$0] }
+            let primaryDeferred = sortedBoundaries.last.flatMap { capturedDeferred[$0] }
             return PrefillResult(
                 lastLogits: lastLogits, hidden: retained,
                 boundarySnapshot: primary?.0,
-                boundaryContext: primary?.1,
-                capturedBoundaries: capturedBoundaries)
+                boundaryDeferred: primaryDeferred?.0,
+                boundaryContext: primaryDeferred?.1 ?? primary?.1,
+                capturedBoundaries: capturedBoundaries,
+                capturedDeferred: capturedDeferred)
         }
     }
 
@@ -2889,9 +2926,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     /// Iterator-owned checkpoints only; a queued SSD writer may still own its
     /// admitted checkpoint until it settles. This is not a durability counter.
     var retainedCheckpointTokenCounts: [Int] {
-        var counts = [promptCacheSnapshot?.first?.offset, hybridStripSnapshot?.first?.offset]
-            .compactMap { $0 }
+        var counts = [
+            promptCacheSnapshot?.first?.offset,
+            hybridStripSnapshot?.first?.offset,
+            hybridStripDeferredCheckpoint?.tokenCount,
+        ].compactMap { $0 }
         counts.append(contentsOf: additionalBoundarySnapshots.keys.sorted())
+        counts.append(contentsOf: additionalDeferredCheckpoints.keys.sorted())
         return counts
     }
 
@@ -2901,6 +2942,30 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
               let coordinator = cacheCoordinator
         else { return }
         let stableSet = Set(originalInput.cacheStablePrefixTokenCounts)
+        for boundary in additionalDeferredCheckpoints.keys.sorted() {
+            guard let (checkpoint, ctx) = additionalDeferredCheckpoints[boundary],
+                  let snapshot = checkpoint.materialize(from: cache, owned: false)
+            else { continue }
+            if storeCapturedHybridBoundary(
+                snapshot, tokens: Array(promptTokenIds.prefix(boundary)),
+                coordinator: coordinator, mediaSalt: cacheSaltPlan.salt(forBoundary: boundary),
+                chainId: cacheInitParameters.cacheChainId,
+                kvBits: cacheInitParameters.kvBits,
+                kvMode: selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot, requested: cacheInitParameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
+                kvGroupSize: cacheInitParameters.kvGroupSize,
+                quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                isStableRoot: stableSet.contains(boundary),
+                dflash2Context: ctx)
+            {
+                additionalDeferredCheckpoints.removeValue(forKey: boundary)
+                MemoryStageTrace.log("prefix-boundary-spilled", tokens: boundary, detail: "dflash2 deferred accepted")
+            } else {
+                additionalDeferredCheckpoints.removeValue(forKey: boundary)
+                MemoryStageTrace.log("prefix-boundary-dropped", tokens: boundary, detail: "dflash2 deferred budget")
+            }
+        }
         for boundary in additionalBoundarySnapshots.keys.sorted() {
             guard let (snapshot, ctx) = additionalBoundarySnapshots[boundary] else { continue }
             if storeCapturedHybridBoundary(
@@ -2918,7 +2983,31 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             {
                 additionalBoundarySnapshots.removeValue(forKey: boundary)
                 MemoryStageTrace.log("prefix-boundary-spilled", tokens: boundary, detail: "dflash2 accepted")
+            } else {
+                // Do not keep a rejected full-KV deep copy pinned through decode.
+                additionalBoundarySnapshots.removeValue(forKey: boundary)
+                MemoryStageTrace.log("prefix-boundary-dropped", tokens: boundary, detail: "dflash2 budget")
             }
+        }
+        if let stripAt = hybridStripBoundary,
+           let deferred = hybridStripDeferredCheckpoint,
+           let snapshot = deferred.materialize(from: cache, owned: false),
+           storeCapturedHybridBoundary(
+            snapshot, tokens: Array(promptTokenIds.prefix(stripAt)),
+            coordinator: coordinator, mediaSalt: cacheSaltPlan.salt(forBoundary: stripAt),
+            chainId: cacheInitParameters.cacheChainId,
+            kvBits: cacheInitParameters.kvBits,
+            kvMode: selectivePromptBoundaryDiskKVMode(
+                cache: snapshot, requested: cacheInitParameters.kvMode,
+                compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier),
+            kvGroupSize: cacheInitParameters.kvGroupSize,
+            quantizedKVStart: cacheInitParameters.quantizedKVStart,
+            dflash2Context: hybridStripConditioningContext)
+        {
+            hybridStripDeferredCheckpoint = nil
+            hybridStripConditioningContext = nil
+            MemoryStageTrace.log("strip-spilled", tokens: stripAt, detail: "dflash2 deferred accepted")
+            return
         }
         guard let stripAt = hybridStripBoundary,
               let snapshot = hybridStripSnapshot,
@@ -2962,7 +3051,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         defer {
             promptCacheSnapshot = nil
             hybridStripSnapshot = nil
+            hybridStripDeferredCheckpoint = nil
             additionalBoundarySnapshots.removeAll()
+            additionalDeferredCheckpoints.removeAll()
             promptConditioningContext = nil
             hybridStripConditioningContext = nil
         }
@@ -2975,8 +3066,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // boundary) are persisted alongside it when not already spilled early.
         if let stripAt = hybridStripBoundary {
             let stableSet = Set(originalInput.cacheStablePrefixTokenCounts)
-            for boundary in additionalBoundarySnapshots.keys.sorted() {
-                guard let (snapshot, ctx) = additionalBoundarySnapshots[boundary],
+            for boundary in additionalDeferredCheckpoints.keys.sorted() {
+                guard let (checkpoint, ctx) = additionalDeferredCheckpoints[boundary],
+                    let snapshot = checkpoint.materialize(from: cache, owned: false),
                     snapshot.allSatisfy({ $0.offset == boundary })
                 else { continue }
                 let needsPaged = coordinator.usesPagedTier
@@ -3001,7 +3093,45 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     isResumeBoundary: !isStable,
                     dflash2Context: ctx)
             }
-            if let snapshot = hybridStripSnapshot,
+            for boundary in additionalBoundarySnapshots.keys.sorted() {
+                guard let (snapshot, ctx) = additionalBoundarySnapshots[boundary],
+                    snapshot.allSatisfy({ $0.offset == boundary }),
+                    CacheStoreBudget.canStore(snapshot, ownsSnapshot: true)
+                else { continue }
+                let needsPaged = coordinator.usesPagedTier
+                let diskKVMode = selectivePromptBoundaryDiskKVMode(
+                    cache: snapshot, requested: cacheInitParameters.kvMode,
+                    compressForResidentRAM: coordinator.usesExactBoundaryResidentRAMTier)
+                let diskCache = makeDiskStoreCache(
+                    fromPromptBoundary: snapshot,
+                    kvBits: cacheInitParameters.kvBits,
+                    kvGroupSize: cacheInitParameters.kvGroupSize,
+                    quantizedKVStart: cacheInitParameters.quantizedKVStart,
+                    kvMode: diskKVMode)
+                let isStable = stableSet.contains(boundary)
+                coordinator.storeAfterGeneration(
+                    promptTokens: Array(promptTokenIds.prefix(boundary)),
+                    perLayerData: needsPaged ? extractLayerData(from: snapshot) : [],
+                    ssmStates: coordinator.isHybrid ? extractSSMStates(from: snapshot) : nil,
+                    cache: diskCache,
+                    mediaSalt: cacheSaltPlan.salt(forBoundary: boundary),
+                    chainId: cacheInitParameters.cacheChainId,
+                    isStableRoot: isStable,
+                    isResumeBoundary: !isStable,
+                    dflash2Context: ctx)
+            }
+            let resolvedStripSnapshot: [KVCache]? = {
+                if let deferred = hybridStripDeferredCheckpoint {
+                    return deferred.materialize(from: cache, owned: false)
+                }
+                if let snapshot = hybridStripSnapshot,
+                   CacheStoreBudget.canStore(snapshot, ownsSnapshot: true)
+                {
+                    return snapshot
+                }
+                return nil
+            }()
+            if let snapshot = resolvedStripSnapshot,
                 snapshot.allSatisfy({ $0.offset == stripAt })
             {
                 let needsPaged = coordinator.usesPagedTier

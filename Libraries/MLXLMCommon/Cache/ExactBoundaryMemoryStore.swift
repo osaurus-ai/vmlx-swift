@@ -93,7 +93,7 @@ final class ExactBoundaryMemoryStore: @unchecked Sendable {
             candidateBytes: bytes,
             residentBudget: _byteBudget,
             physicalFootprintBytes: CacheStoreBudget.currentProcessPhysicalFootprintBytes(),
-            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            physicalMemoryBytes: HostPhysicalMemory.bytes,
             mlxActiveBytes: max(0, Memory.activeMemory),
             mlxLimitBytes: max(0, Memory.memoryLimit)
         ) else {

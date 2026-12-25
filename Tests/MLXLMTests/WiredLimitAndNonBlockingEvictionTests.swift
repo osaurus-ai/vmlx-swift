@@ -3,6 +3,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @testable import MLXLMCommon
@@ -146,5 +147,216 @@ struct WiredLimitAndNonBlockingEvictionTests {
         DiskCache.sweepUnpublishedAndIncompleteFiles(in: root)
         #expect(!FileManager.default.fileExists(atPath: staleRootFile.path))
         #expect(!FileManager.default.fileExists(atPath: staleBlockFile.path))
+    }
+
+    @Test("MLXAllocatorPolicy gates optional proposalHead and tightens MTP head-row budget on 16 GB")
+    func proposalHeadAndMTPHeadRowBudgetsScaleByHeadroom() {
+        let ws128 = 96 * Self.gib
+        let active128 = 10 * Self.gib
+        #expect(MLXAllocatorPolicy.allowsOptionalProposalHead(activeBytes: active128, workingSetBytes: ws128))
+        #expect(MLXAllocatorPolicy.nativeMTPHeadRowByteBudget(activeBytes: active128, workingSetBytes: ws128) == 512 * Self.mib)
+
+        // 16 GB Mac with ~9.75 GiB Raptor model (~0.92 GiB working-set headroom):
+        // skip duplicate 273 MiB proposalHead (keep Native MTP on target lm_head),
+        // offload standalone vision_tower back to SSD until media arrives,
+        // and bound NativeMTPHeadRowStore to 64 MiB.
+        let ws16 = Int(10.67 * Double(Self.gib))
+        let active16Large = Int(9.75 * Double(Self.gib))
+        #expect(!MLXAllocatorPolicy.allowsOptionalProposalHead(activeBytes: active16Large, workingSetBytes: ws16))
+        #expect(MLXAllocatorPolicy.allowsLazyVisionTowerOffload(activeBytes: active16Large, workingSetBytes: ws16))
+        #expect(!MLXAllocatorPolicy.allowsLazyVisionTowerOffload(activeBytes: active128, workingSetBytes: ws128))
+        let mtpCap16 = MLXAllocatorPolicy.nativeMTPHeadRowByteBudget(activeBytes: active16Large, workingSetBytes: ws16)
+        #expect(mtpCap16 >= 32 * Self.mib && mtpCap16 <= 64 * Self.mib)
+        // Below 1 GiB headroom during a long prefill (e.g. 200 MiB left): pool clear floor drops to 64 MiB.
+        let tightLongPrefillPool = MLXAllocatorPolicy.prefillPoolClearThresholdBytes(
+            activeBytes: ws16 - 200 * Self.mib, workingSetBytes: ws16)
+        #expect(tightLongPrefillPool >= 64 * Self.mib && tightLongPrefillPool <= 70 * Self.mib)
+
+        // 16 GB Mac with smaller 4 GiB model (~6.67 GiB headroom): keeps full proposalHead & budget.
+        let active16Small = 4 * Self.gib
+        #expect(MLXAllocatorPolicy.allowsOptionalProposalHead(activeBytes: active16Small, workingSetBytes: ws16))
+        #expect(MLXAllocatorPolicy.nativeMTPHeadRowByteBudget(activeBytes: active16Small, workingSetBytes: ws16) == 512 * Self.mib)
+    }
+
+    @Test("QSAKVCache prefixView and HybridAppendOnlyBoundaryCheckpoint round-trip without duplicating KV")
+    func qsaPrefixViewAndHybridCheckpointRoundTrip() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        try Device.withDefaultDevice(.cpu) {
+            let qsa = QSAKVCache(requiringMediaPositionOffset: true)
+            qsa.mediaPositionOffset = 7
+            let mamba = MambaCache()
+            let k1 = MLXArray((0 ..< (2 * 8 * 4)).map(Float.init)).reshaped(1, 2, 8, 4).asType(.bfloat16)
+            let v1 = k1 + 1
+            let idx1 = MLXArray((0 ..< (8 * 6)).map(Float.init)).reshaped(1, 8, 6).asType(.bfloat16)
+            _ = qsa.updateIndexerKeys(idx1)
+            _ = qsa.update(keys: k1, values: v1)
+            mamba.offset = 8
+            mamba.state = [MLXArray([Float(42), Float(8)]).reshaped(1, 1, 2)]
+            let cache: [KVCache] = [mamba, qsa]
+            MLX.eval(cache)
+
+            #expect(qsa.supportsPrefixViews)
+            let expectedAt8 = cache.map { $0.state.map { $0.asType(.float32).asArray(Float.self) } }
+            let checkpoint = try #require(HybridAppendOnlyBoundaryCheckpoint.capture(cache: cache, tokenCount: 8))
+
+            // Mutate live cache past boundary 8 (simulating tail prefill + decode + media offset advance).
+            qsa.mediaPositionOffset = 19
+            let k2 = MLXArray.full([1, 2, 4, 4], values: MLXArray(Float(99))).asType(.bfloat16)
+            let idx2 = MLXArray.full([1, 4, 6], values: MLXArray(Float(99))).asType(.bfloat16)
+            _ = qsa.updateIndexerKeys(idx2)
+            _ = qsa.update(keys: k2, values: k2)
+            mamba.offset = 12
+            mamba.state = [MLXArray([Float(999), Float(12)]).reshaped(1, 1, 2)]
+            MLX.eval(cache)
+
+            let materialized = try #require(checkpoint.materialize(from: cache, owned: false))
+            let qsaView = try #require(materialized[1] as? QSAKVCache)
+            #expect(qsaView.isPrefixView)
+            #expect(qsaView.offset == 8)
+            #expect(qsaView.mediaPositionOffset == 7)
+            #expect(qsaView.indexerKeys?.dim(1) == 8)
+            #expect(materialized.map { $0.state.map { $0.asType(.float32).asArray(Float.self) } } == expectedAt8)
+
+            // Verify strided DiskCache write-behind round-trip with zero-copy QSA prefixView.
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vmlx-qsa-hybrid-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let disk = DiskCache(cacheDir: dir, maxSizeBytes: 50 * Self.mib, modelKey: "qsa-hybrid")
+            disk.writeBehind = true
+            let serialized = TQDiskSerializer.serialize(
+                cache: materialized, ssmStates: nil, preserveStandardKVStorageDType: true)
+            disk.store(tokens: Array(1 ... 8), arrays: serialized)
+            #expect(disk.waitForPendingWrites(timeout: 10))
+
+            let reopened = DiskCache(cacheDir: dir, maxSizeBytes: 50 * Self.mib, modelKey: "qsa-hybrid")
+            let restoredArrays = try #require(reopened.fetch(tokens: Array(1 ... 8)))
+            var restored: [KVCache] = [MambaCache(), QSAKVCache(requiringMediaPositionOffset: true)]
+            #expect(restoreFromDiskArrays(restoredArrays, into: &restored) == 8)
+            #expect((restored[1] as? QSAKVCache)?.mediaPositionOffset == 7)
+            #expect(restored.map { $0.state.map { $0.asType(.float32).asArray(Float.self) } } == expectedAt8)
+        }
+    }
+
+    @Test("AdaptivePrefillChunker preserves 256-token chunks up to 32K for hybrid sparse-global models on 16 GB")
+    func adaptiveChunkerHybridSparseGlobalOn16GB() {
+        let active16 = Int(9.75 * Double(Self.gib))
+        let ws16 = Int(10.67 * Double(Self.gib))
+        // Emulate 16 GB tight headroom via working-set delta using a hybrid 40-layer (10 global) topology.
+        var hybridCache: [any KVCache] = (0 ..< 30).map { _ in MambaCache() }
+        hybridCache.append(contentsOf: (0 ..< 10).map { _ in QSAKVCache() })
+        let savedActive = active16
+        // Construct chunker directly with tightWorkingSetHeadroom active when headroom < 2 GiB
+        // (test both dense and hybrid by passing activeBytes near the real working set).
+        let nearWS = max(0, MLXAllocatorPolicy.recommendedWorkingSetBytes - 800 * Self.mib)
+        let hybrid16 = AdaptivePrefillChunker(
+            requestedStep: 2048, cache: hybridCache, isMetal3: false, activeBytes: nearWS, enabled: true)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 0) == 256)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 16_384) == 256)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 32_768) == 128)
+
+        let dense16 = AdaptivePrefillChunker(
+            requestedStep: 2048, layerCount: 40, fullAttentionLayerCount: 40,
+            isMetal3: false, activeBytes: nearWS, enabled: true)
+        #expect(dense16.contextBoundedStep(pastTokens: 4_096) == 256)
+        #expect(dense16.contextBoundedStep(pastTokens: 8_192) == 128)
+
+        // Spacious host (plenty of headroom): full 2048 untouched below 32K.
+        let hybridSpacious = AdaptivePrefillChunker(
+            requestedStep: 2048, cache: hybridCache, isMetal3: false, activeBytes: 0, enabled: true)
+        if MLXAllocatorPolicy.recommendedWorkingSetBytes >= 2 * Self.gib {
+            #expect(hybridSpacious.contextBoundedStep(pastTokens: 16_384) == 2048)
+        }
+        _ = (savedActive, ws16)
+    }
+
+    @Test("Tight-quota multi-turn SSD cache eviction preserves active conversation tip and cleans staged files off-lock")
+    func tightQuotaEvictionPreservesActiveChainTip() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        try Device.withDefaultDevice(.cpu) {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vmlx-tight-quota-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            // Measure one 128-token hybrid QSA+Mamba checkpoint size, then set the
+            // combined SSD cap to ~2.5x one entry so every turn past turn 2 triggers
+            // real quota eviction while the active chain grows across tool calls.
+            func makeHybridCache(tokens: Int, seed: Float) -> [KVCache] {
+                let mamba = MambaCache()
+                mamba.offset = tokens
+                mamba.state = [MLXArray.full([1, 4, 64], values: MLXArray(seed)).asType(.float32)]
+                let qsa = QSAKVCache(requiringMediaPositionOffset: true)
+                qsa.mediaPositionOffset = 0
+                let k = MLXArray.full([1, 2, tokens, 64], values: MLXArray(seed)).asType(.bfloat16)
+                let v = k + 1
+                let idx = MLXArray.full([1, tokens, 32], values: MLXArray(seed)).asType(.bfloat16)
+                _ = qsa.updateIndexerKeys(idx)
+                _ = qsa.update(keys: k, values: v)
+                MLX.eval(mamba, qsa)
+                return [mamba, qsa]
+            }
+
+            let probe = TQDiskSerializer.serialize(
+                cache: makeHybridCache(tokens: 128, seed: 1), ssmStates: nil,
+                preserveStandardKVStorageDType: true)
+            let oneEntryBytes = probe.values.reduce(0) { $0 + $1.nbytes }
+            let tightCap = max(128 * 1024, oneEntryBytes * 3)
+
+            var cfg = CacheCoordinatorConfig(
+                usePagedCache: false,
+                enableDiskCache: true,
+                diskCacheMaxGB: Float(tightCap) / Float(1_073_741_824),
+                diskCacheDir: root,
+                modelKey: "raptor-tight-quota")
+            cfg.diskWriteBehind = true
+            let coord = CacheCoordinator(config: cfg)
+            coord.setHybrid(true, requiresRecurrentSSMCompanion: true, requiresSeparateRecurrentPayload: false)
+
+            // Store an older idle chat first, then grow an active 5-turn agentic chain.
+            let oldChatTokens = Array(1_000 ..< 1_128)
+            coord.storeAfterGeneration(
+                promptTokens: oldChatTokens, perLayerData: [], ssmStates: nil,
+                cache: makeHybridCache(tokens: 128, seed: 0.5),
+                chainId: "old-chat", isResumeBoundary: true)
+            #expect(coord.waitForPendingDiskWrites(timeout: 10))
+
+            var latestTokens: [Int] = []
+            for turn in 1 ... 5 {
+                let len = 64 * turn
+                let tokens = Array(1 ... len)
+                latestTokens = tokens
+                coord.storeAfterGeneration(
+                    promptTokens: tokens, perLayerData: [], ssmStates: nil,
+                    cache: makeHybridCache(tokens: len, seed: Float(turn)),
+                    chainId: "active-tool-loop", isResumeBoundary: true)
+                #expect(coord.waitForPendingDiskWrites(timeout: 10))
+                // Active chain tip MUST remain immediately restorable on every turn despite eviction!
+                let restored = coord.diskCache?.fetch(tokens: tokens)
+                #expect(restored != nil, "active tip at turn \(turn) (\(len) tokens) must survive tight quota eviction")
+            }
+
+            let stats = try #require(coord.snapshotStats().diskStats)
+            #expect(stats.evictions > 0, "tight quota must have exercised eviction")
+            #expect(coord.diskCache?.fetch(tokens: latestTokens) != nil)
+            // No leftover `.evict.rm` files after off-lock unlinks complete.
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+            #expect(!files.contains { $0.hasSuffix(".evict.rm") })
+        }
+    }
+
+    @Test("Module.update(modules:) clears optional @ModuleInfo vision tower without fatalError")
+    func moduleUpdateClearsOptionalVisionTower() throws {
+        final class HostModel: Module {
+            @ModuleInfo(key: "visual") var visionModel: Linear?
+            override init() {
+                self._visionModel.wrappedValue = Linear(4, 4, bias: false)
+                super.init()
+            }
+        }
+        let model = HostModel()
+        #expect(model.visionModel != nil)
+        try model.update(modules: ModuleChildren(values: ["visual": .none]))
+        #expect(model.visionModel == nil)
     }
 }

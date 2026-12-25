@@ -502,6 +502,13 @@ private final class Ideogram4Transformer {
         finalLayer = try Ideogram4FinalLayer(store: store, component: component)
     }
 
+    private var cachedCondKey: (ObjectIdentifier, ObjectIdentifier, ObjectIdentifier, Int)?
+    private var cachedStaticH: MLXArray?
+    private var cachedImageMask: MLXArray?
+    private var cachedCos: MLXArray?
+    private var cachedSin: MLXArray?
+    private var cachedAttnMask: MLXArray?
+
     func callAsFunction(
         llmFeatures: MLXArray,
         x: MLXArray,
@@ -510,19 +517,70 @@ private final class Ideogram4Transformer {
         segmentIDs: MLXArray,
         indicator: MLXArray
     ) -> MLXArray {
-        let llmMask = (indicator .== MLXArray(Int32(3))).asType(x.dtype).expandedDimensions(axis: -1)
-        let imageMask = (indicator .== MLXArray(Int32(2))).asType(x.dtype).expandedDimensions(axis: -1)
-        var h = inputProj(x * imageMask) * imageMask
-        let llm = llmCondProj(llmCondNorm(llmFeatures * llmMask)) * llmMask
-        h = h + llm
-        let indicatorIDs = (indicator .== MLXArray(Int32(2))).asType(.int32)
-        h = h + imageIndicatorEmbedding(indicatorIDs)
+        // Keep DiT activations in BF16 so quantized linears hit M5 INT8 NAX / M1–M4 Metal 3
+        // and BF16 SDPA instead of running all 34x2 blocks in FP32; finalLayer outputs FP32.
+        let workDType: DType = .bfloat16
+        let xWork = x.dtype == workDType ? x : x.asType(workDType)
+        let condKey = (
+            ObjectIdentifier(llmFeatures),
+            ObjectIdentifier(positionIDs),
+            ObjectIdentifier(segmentIDs),
+            x.dim(1)
+        )
+        let staticH: MLXArray
+        let imageMask: MLXArray
+        let cos: MLXArray
+        let sin: MLXArray
+        let attnMask: MLXArray?
+        if let ck = cachedCondKey, ck == condKey,
+           let sh = cachedStaticH, let im = cachedImageMask,
+           let c = cachedCos, let s = cachedSin
+        {
+            staticH = sh
+            imageMask = im
+            cos = c
+            sin = s
+            attnMask = cachedAttnMask
+        } else {
+            let llmMask = (indicator .== MLXArray(Int32(3))).asType(workDType).expandedDimensions(axis: -1)
+            let im = (indicator .== MLXArray(Int32(2))).asType(workDType).expandedDimensions(axis: -1)
+            let llm = llmCondProj(llmCondNorm(llmFeatures.asType(workDType) * llmMask)) * llmMask
+            let indicatorIDs = (indicator .== MLXArray(Int32(2))).asType(.int32)
+            let sh = (llm + imageIndicatorEmbedding(indicatorIDs).asType(workDType)).asType(workDType)
+            let (c, s) = Ideogram4MRoPE.cosSin(positionIDs: positionIDs, dtype: workDType)
+            let seg = segmentIDs
+            let seq = x.dim(1)
+            let sameSegment = seg.expandedDimensions(axis: 2) .== seg.expandedDimensions(axis: 1)
+            let allSame = all(sameSegment).item(Bool.self)
+            let mask: MLXArray?
+            if allSame {
+                mask = nil
+            } else {
+                mask = MLX.where(
+                    sameSegment.expandedDimensions(axis: 1),
+                    MLXArray.zeros([1, 1, seq, seq], dtype: workDType),
+                    MLXArray.full([1, 1, seq, seq], values: MLXArray(Float(-1e9), dtype: workDType), dtype: workDType))
+            }
+            if let mask { eval(sh, im, c, s, mask) } else { eval(sh, im, c, s) }
+            cachedCondKey = condKey
+            cachedStaticH = sh
+            cachedImageMask = im
+            cachedCos = c
+            cachedSin = s
+            cachedAttnMask = mask
+            staticH = sh
+            imageMask = im
+            cos = c
+            sin = s
+            attnMask = mask
+        }
 
-        var adalnInput = timeEmbedding(timestep)
-        adalnInput = silu(adalnProj(adalnInput.expandedDimensions(axis: 1)))
-        let (cos, sin) = Ideogram4MRoPE.cosSin(positionIDs: positionIDs, dtype: h.dtype)
-        for layer in layers {
-            h = layer(h, segmentIDs: segmentIDs, cos: cos, sin: sin, adalnInput: adalnInput)
+        var h = (inputProj(xWork * imageMask) * imageMask + staticH).asType(workDType)
+        var adalnInput = timeEmbedding(timestep).asType(workDType)
+        adalnInput = silu(adalnProj(adalnInput.expandedDimensions(axis: 1))).asType(workDType)
+        for (i, layer) in layers.enumerated() {
+            h = layer(h, mask: attnMask, cos: cos, sin: sin, adalnInput: adalnInput)
+            if (i + 1) % 8 == 0 { eval(h) }
         }
         return finalLayer(h, c: adalnInput).asType(.float32)
     }
@@ -584,17 +642,18 @@ private final class Ideogram4TransformerBlock {
 
     func callAsFunction(
         _ x0: MLXArray,
-        segmentIDs: MLXArray,
+        mask: MLXArray?,
         cos: MLXArray,
         sin: MLXArray,
         adalnInput: MLXArray
     ) -> MLXArray {
-        let mod = adalnModulation(adalnInput)
-        let scaleMSA = MLXArray(Float(1)) + mod[0..., 0..., 0 ..< 4608]
+        let one = MLXArray(Float(1), dtype: x0.dtype)
+        let mod = adalnModulation(adalnInput).asType(x0.dtype)
+        let scaleMSA = one + mod[0..., 0..., 0 ..< 4608]
         let gateMSA = tanh(mod[0..., 0..., 4608 ..< 9216])
-        let scaleMLP = MLXArray(Float(1)) + mod[0..., 0..., 9216 ..< 13824]
+        let scaleMLP = one + mod[0..., 0..., 9216 ..< 13824]
         let gateMLP = tanh(mod[0..., 0..., 13824 ..< 18432])
-        let attnOut = attention(attentionNorm1(x0) * scaleMSA, segmentIDs: segmentIDs, cos: cos, sin: sin)
+        let attnOut = attention(attentionNorm1(x0) * scaleMSA, mask: mask, cos: cos, sin: sin)
         var x = x0 + gateMSA * attentionNorm2(attnOut)
         let ffnOut = feedForward(ffnNorm1(x) * scaleMLP)
         x = x + gateMLP * ffnNorm2(ffnOut)
@@ -617,7 +676,7 @@ private final class Ideogram4Attention {
         out = try store.linear(component, "\(prefix).o", inputDimensions: 4608, outputDimensions: 4608)
     }
 
-    func callAsFunction(_ x: MLXArray, segmentIDs: MLXArray, cos: MLXArray, sin: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cos: MLXArray, sin: MLXArray) -> MLXArray {
         let seq = x.dim(1)
         let projected = qkv(x).reshaped([1, seq, 3, heads, headDim])
         var q = normQ(projected[0..., 0..., 0, 0..., 0...]).transposed(0, 2, 1, 3)
@@ -625,14 +684,6 @@ private final class Ideogram4Attention {
         let v = projected[0..., 0..., 2, 0..., 0...].transposed(0, 2, 1, 3)
         (q, k) = Ideogram4MRoPE.apply(q, k, cos: cos, sin: sin)
         let attnDType: DType = (x.dtype == .bfloat16 || x.dtype == .float16) ? x.dtype : .float32
-        let sameSegment = segmentIDs.expandedDimensions(axis: 2) .== segmentIDs.expandedDimensions(axis: 1)
-        let mask = MLX.where(
-            sameSegment.expandedDimensions(axis: 1),
-            MLXArray.zeros([1, 1, seq, seq], dtype: attnDType),
-            MLXArray.full(
-                [1, 1, seq, seq],
-                values: MLXArray(attnDType == .float16 ? Float(-65000) : -1e9, dtype: attnDType),
-                dtype: attnDType))
         let attended = MLX.scaledDotProductAttention(
             queries: q.dtype == attnDType ? q : q.asType(attnDType),
             keys: k.dtype == attnDType ? k : k.asType(attnDType),

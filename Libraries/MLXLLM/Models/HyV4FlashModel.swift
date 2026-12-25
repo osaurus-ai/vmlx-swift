@@ -316,6 +316,10 @@ final class HyV4MLAAttention {
     var qALayerNorm: RMSNorm
     var qBProj: any UnaryLayer
     var kvAProjWithMQA: Linear
+    /// Zero-extra-RAM concatenated `[qAProj; kvAProjWithMQA]` (or `[qAProj; kvAProjWithMQA; linearGate]`
+    /// when `linearGate` is BF16 Linear) to read input `x` ONCE per layer across all 42 layers.
+    var fusedQKVAProj: Linear?
+    var fusedIncludesGate: Bool = false
     var kvALayerNorm: RMSNorm
     var embedQ: MLXArray        // [H, 512, 192] BF16
     var embedQT: MLXArray       // [H, 192, 512] BF16 (cached transpose)
@@ -374,19 +378,55 @@ final class HyV4MLAAttention {
         self.sinksBF16 = contiguous(s.asType(.bfloat16))
     }
 
+    func fuseQKVA() {
+        let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+        if let gateLin = linearGate as? Linear, !(gateLin is QuantizedLinear), gateLin.bias == nil,
+            gateLin.weight.dtype == qAProj.weight.dtype
+        {
+            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight, gateLin.weight], axis: 0))
+            eval(combined)
+            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+            self.fusedIncludesGate = true
+            self.qAProj = placeholder
+            self.kvAProjWithMQA = placeholder
+            self.linearGate = placeholder
+        } else {
+            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight], axis: 0))
+            eval(combined)
+            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+            self.fusedIncludesGate = false
+            self.qAProj = placeholder
+            self.kvAProjWithMQA = placeholder
+        }
+    }
+
     func callAsFunction(
         _ x: MLXArray, cache: HyV4FlashLayerCache?, capture: HyV4VerifyCapture? = nil
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
         let offset = cache?.offset ?? 0
 
-        let qC = qALayerNorm(qAProj(x))
+        let qAOut: MLXArray
+        let kva: MLXArray
+        var precomputedGate: MLXArray? = nil
+        if let fusedQKVAProj {
+            let qkva = fusedQKVAProj(x)
+            let kvEnd = qLoraRank + kvLoraRank + qkRope
+            qAOut = qkva[.ellipsis, ..<qLoraRank]
+            kva = qkva[.ellipsis, qLoraRank ..< kvEnd]
+            if fusedIncludesGate {
+                precomputedGate = qkva[.ellipsis, kvEnd...]
+            }
+        } else {
+            qAOut = qAProj(x)
+            kva = kvAProjWithMQA(x)
+        }
+        let qC = qALayerNorm(qAOut)
         let q = HyV4LinearHelper.apply(qBProj, qC)
             .reshaped(B, L, nHeads, qkHeadDim).transposed(0, 2, 1, 3)
         let qNope = q[.ellipsis, ..<qkNope]
         let qPE = HyV4RoPE.applyInterleaved(q[.ellipsis, qkNope...], dims: qkRope, base: ropeTheta, offset: offset)
 
-        let kva = kvAProjWithMQA(x)
         let currentCKV = kvALayerNorm(kva[.ellipsis, ..<kvLoraRank]).expandedDimensions(axis: 1)
         let currentKPE = HyV4RoPE.applyInterleaved(
             kva[.ellipsis, kvLoraRank...].expandedDimensions(axis: 1),
@@ -420,7 +460,13 @@ final class HyV4MLAAttention {
         if let indices = sparseIndices, B == 1 {
             let qAbs = matmul(qNope, embedQT)
             let idx4 = indices.expandedDimensions(axis: 1)  // [1, 1, L, <=2048]
-            if let fused = Ernie55Kernels.sparseMLAPrefill(
+            if L <= 16,
+                let splitOut = HyV4FlashKernels.sparseMLASplitK(
+                    qAbs: qAbs, qPos: qPE, ctxKV: cKV, ctxPE: kPE,
+                    indices: idx4, sinks: sinks, scale: scale)
+            {
+                out = matmul(splitOut, unembedOutT)
+            } else if let fused = Ernie55Kernels.sparseMLAPrefill(
                 qAbs: qAbs, qPos: qPE, kv: cKV, kPos: kPE,
                 indices: idx4, sinks: sinks, scale: scale)
             {
@@ -487,7 +533,7 @@ final class HyV4MLAAttention {
         }
 
         let flat = out.transposed(0, 2, 1, 3).reshaped(B, L, nHeads * vHeadDim)
-        let gate = sigmoid(HyV4LinearHelper.apply(linearGate, x))
+        let gate = sigmoid(precomputedGate ?? HyV4LinearHelper.apply(linearGate, x))
         return postProjNorm(HyV4LinearHelper.apply(oProj, flat * gate))
     }
 }
@@ -513,7 +559,10 @@ final class HyV4DenseMLP {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        postFc2Norm(downProj(silu(gateProj(x)) * upProj(x)))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) {
+            return postFc2Norm(downProj(fused))
+        }
+        return postFc2Norm(downProj(silu(gateProj(x)) * upProj(x)))
     }
 }
 
@@ -521,14 +570,42 @@ final class HyV4SharedMLP {
     var gateProj: any UnaryLayer
     var upProj: any UnaryLayer
     var downProj: any UnaryLayer
+    var fusedGateUpProj: Linear?
+    let intermediateSize: Int
 
     init(_ config: HyV4FlashConfiguration) {
+        self.intermediateSize = config.moeIntermediateSize
         self.gateProj = Linear(config.hiddenSize, config.moeIntermediateSize, bias: false)
         self.upProj = Linear(config.hiddenSize, config.moeIntermediateSize, bias: false)
         self.downProj = Linear(config.moeIntermediateSize, config.hiddenSize, bias: false)
     }
 
+    func fuseGateUpIfBF16() {
+        if let gLin = gateProj as? Linear, let uLin = upProj as? Linear,
+            !(gLin is QuantizedLinear), !(uLin is QuantizedLinear),
+            gLin.bias == nil, uLin.bias == nil
+        {
+            let combined = contiguous(concatenated([gLin.weight, uLin.weight], axis: 0))
+            eval(combined)
+            self.fusedGateUpProj = Linear(weight: combined, bias: nil)
+            let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+            self.gateProj = placeholder
+            self.upProj = placeholder
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fusedGateUpProj {
+            let gu = fusedGateUpProj(x)
+            let g = gu[.ellipsis, ..<intermediateSize]
+            let u = gu[.ellipsis, intermediateSize...]
+            return HyV4LinearHelper.apply(downProj, silu(g) * u)
+        }
+        if let gLin = gateProj as? Linear, let uLin = upProj as? Linear,
+            let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gLin, up: uLin)
+        {
+            return HyV4LinearHelper.apply(downProj, fused)
+        }
         let g = HyV4LinearHelper.apply(gateProj, x)
         let u = HyV4LinearHelper.apply(upProj, x)
         return HyV4LinearHelper.apply(downProj, silu(g) * u)
@@ -547,11 +624,16 @@ final class HyV4LatentMoE {
     var switchMLP: any HyV4RoutedExperts
     var sharedExperts: HyV4SharedMLP
     var combineOutputNorm: RMSNorm
+    /// Zero-extra-RAM concatenated `[routedExpertDownProj; sharedExperts.gate; sharedExperts.up]`
+    /// when shared experts are BF16 Linear, reading `x` once per layer instead of 3 times.
+    var fusedDownSharedGU: Linear?
+    let routedHiddenSize: Int
 
     init(_ config: HyV4FlashConfiguration, routed: any HyV4RoutedExperts) {
         self.topK = config.numExpertsPerTok
         self.routedScalingFactor = config.routedScalingFactor
         self.normTopkProb = config.normTopkProb
+        self.routedHiddenSize = config.routedExpertHiddenSize
         self.gateWeight = MLXArray.zeros([config.nRoutedExperts, config.hiddenSize], dtype: .bfloat16)
         self.eScoreCorrectionBias = MLXArray.zeros([config.nRoutedExperts], dtype: .float32)
         self.routedExpertDownProj = Linear(config.hiddenSize, config.routedExpertHiddenSize, bias: false)
@@ -561,13 +643,40 @@ final class HyV4LatentMoE {
         self.combineOutputNorm = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
+    func fuseInputProjectionsIfBF16() {
+        sharedExperts.fuseGateUpIfBF16()
+        if let shGU = sharedExperts.fusedGateUpProj,
+            !(routedExpertDownProj is QuantizedLinear),
+            routedExpertDownProj.bias == nil,
+            routedExpertDownProj.weight.dtype == shGU.weight.dtype
+        {
+            let combined = contiguous(concatenated([routedExpertDownProj.weight, shGU.weight], axis: 0))
+            eval(combined)
+            self.fusedDownSharedGU = Linear(weight: combined, bias: nil)
+            let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+            self.routedExpertDownProj = placeholder
+            self.sharedExperts.fusedGateUpProj = nil
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (ids, weights) = HyV4FlashKernels.routerTopK(
             x, gateWeight: gateWeight, bias: eScoreCorrectionBias,
             topK: topK, routedScalingFactor: routedScalingFactor, normTopkProb: normTopkProb)
-        let z = routedExpertDownProj(x)
+        let z: MLXArray
+        let shared: MLXArray
+        if let fusedDownSharedGU {
+            let all = fusedDownSharedGU(x)
+            z = all[.ellipsis, ..<routedHiddenSize]
+            let inter = sharedExperts.intermediateSize
+            let g = all[.ellipsis, routedHiddenSize ..< (routedHiddenSize + inter)]
+            let u = all[.ellipsis, (routedHiddenSize + inter)...]
+            shared = HyV4LinearHelper.apply(sharedExperts.downProj, silu(g) * u)
+        } else {
+            z = routedExpertDownProj(x)
+            shared = sharedExperts(x)
+        }
         let routed = routedExpertUpProj(switchMLP.callRouted(z, indices: ids, weights: weights))
-        let shared = sharedExperts(x)
         return combineOutputNorm(routed + shared)
     }
 }
@@ -729,7 +838,7 @@ final class HyV4FlashBackbone: Module {
         let D = embeds.dim(2)
         var hiddenHC = broadcast(embeds.expandedDimensions(axis: 2), to: [B, L, config.hcMult, D])
 
-        let asyncStride = (B == 1 && L <= 16) ? 6 : 0
+        let asyncStride = (B == 1 && L <= 16) ? 6 : (L >= 512 ? 14 : 0)
         for (i, layer) in layers.enumerated() {
             var engEmb: MLXArray? = nil
             if let (tbl, handle) = plan?.handles[i] {
@@ -807,18 +916,21 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
         super.init()
     }
 
-    func projectLogits(_ hidden: MLXArray) -> MLXArray {
-        let dummyRanges = MLXArray.zeros([4], dtype: .float32)
-        let dummySlopes = MLXArray.zeros([4], dtype: .float32)
-        if args.enableLmHeadFp32,
+    private nonisolated(unsafe) static let dummyLMHeadRanges = MLXArray.zeros([4], dtype: .float32)
+    private nonisolated(unsafe) static let dummyLMHeadSlopes = MLXArray.zeros([4], dtype: .float32)
+
+    func projectLogits(_ hidden: MLXArray, fp32: Bool? = nil) -> MLXArray {
+        let wantFP32 = fp32 ?? args.enableLmHeadFp32
+        if wantFP32,
             let fast = Ernie55Kernels.lmHeadMultiMax(
-                hidden, weight: lmHeadWeight, ranges: dummyRanges, slopes: dummySlopes,
+                hidden, weight: lmHeadWeight,
+                ranges: Self.dummyLMHeadRanges, slopes: Self.dummyLMHeadSlopes,
                 applyMultiMax: false)
         {
             return fast
         }
         let logits = matmul(hidden.asType(lmHeadWeight.dtype), lmHeadWeight.transposed())
-        return args.enableLmHeadFp32 ? logits.asType(.float32) : logits
+        return wantFP32 ? logits.asType(.float32) : logits
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -830,7 +942,15 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
         try withError { error -> PrepareResult in
             let defaultChunk = Int(ProcessInfo.processInfo.environment["VMLX_HY4_PREFILL_STEP"] ?? "") ?? 2048
             let requestedStep = (windowSize == nil || windowSize == 512 || windowSize == 1024) ? defaultChunk : max(windowSize!, 1)
-            var chunker = AdaptivePrefillChunker(requestedStep: requestedStep, cache: cache)
+            let dsaLayerCount = args.layerTypes.filter { $0 == "deepseek_sparse_attention" }.count
+            // Hy4.1 uses O(512) SWA + O(2048) sparse DSA with mid-forward `asyncEval` every 14 layers,
+            // so per-chunk GPU time stays below macOS's watchdog without shrinking 32K–64K chunks on M5+.
+            var chunker = AdaptivePrefillChunker(
+                requestedStep: requestedStep,
+                layerCount: args.numHiddenLayers,
+                fullAttentionLayerCount: dsaLayerCount,
+                enabled: !LaneQMM.available(),
+                targetChunkSeconds: LaneQMM.available() ? 3.5 : 1.5)
             let flatTokens = input.text.tokens.reshaped([-1])
             let totalTokens = flatTokens.size
             guard totalTokens > 0 else { return .tokens(input.text) }

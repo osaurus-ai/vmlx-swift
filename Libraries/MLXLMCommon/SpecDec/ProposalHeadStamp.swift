@@ -357,6 +357,13 @@ public enum ProposalHeadBootstrap {
 
         switch verdict {
         case .eligible(let proposalBits):
+            guard MLXAllocatorPolicy.allowsOptionalProposalHead() else {
+                let headroomMiB = MLXAllocatorPolicy.workingSetHeadroomBytes() / (1024 * 1024)
+                stampLog.info(
+                    "proposal head skipped for \(modelDirectory.lastPathComponent, privacy: .public): tight GPU working-set headroom (\(headroomMiB) MiB) — keeping Native MTP on target lm_head"
+                )
+                return
+            }
             let started = Date()
             // The calibrated sidecar is only ever declared by an HONORED
             // stamp — a runtime re-derivation cannot attest calibration.

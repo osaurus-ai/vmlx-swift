@@ -21,8 +21,9 @@ import Foundation
 public enum HostPhysicalMemory {
     public static let bytes: UInt64 = {
         let actual = ProcessInfo.processInfo.physicalMemory
-        guard let emulated = emulatedBytes(
-            RuntimeEnvironment.value("VMLX_EMULATE_PHYSICAL_MEMORY_GIB"))
+        let raw = RuntimeEnvironment.value("VMLX_EMULATE_PHYSICAL_MEMORY_GIB")
+            ?? RuntimeEnvironment.value("VMLX_EMULATE_PHYSICAL_MEMORY_GB")
+        guard let emulated = emulatedBytes(raw)
         else { return actual }
         RuntimeDiagnostics.write(Data(
             "[Memory] emulated_physical_memory=\(emulated) actual=\(actual) (VMLX_EMULATE_PHYSICAL_MEMORY_GIB, diagnostics only)\n"

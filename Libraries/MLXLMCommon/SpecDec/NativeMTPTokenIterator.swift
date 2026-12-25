@@ -368,8 +368,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     let originalInput: LMInput
     let cacheInitParameters: GenerateParameters
     var promptCacheSnapshot: [KVCache]?
+    private var promptDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
     // Owned exact checkpoints captured during text prefill, not reconstructed after decode.
     var prefillBoundarySnapshots: [Int: [KVCache]] = [:]
+    // Hybrid checkpoints sealing only fixed-size MambaCache state; append-only KV views
+    // materialize at decode-end once live cache mutation has finished.
+    var prefillDeferredCheckpoints: [Int: HybridAppendOnlyBoundaryCheckpoint] = [:]
     var spilledHybridStripBoundary: Int?
     let mediaSalt: String?
     var cacheSaltPlan: CacheBoundarySaltPlan? = nil
@@ -1184,7 +1188,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let usesBlockDrafts = (model as? any NativeMTPBlockDraftModel)?.nativeMTPUsesBlockDrafts ?? false
         let primer = NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
             && !usesBlockDrafts && !inputForPrepare.hasMediaContent
-            ? NativeMTPPromptPrimer(model: model, cache: mtpCache) : nil
+            ? NativeMTPPromptPrimer(
+                model: model, cache: mtpCache,
+                expectedPromptTokens: inputForPrepare.text.tokens.size) : nil
         // A restored suffix of a media chat continues at the FULL prompt's M-RoPE positions (as
         // TokenIterator does); without this the suffix was positioned from the suffix alone.
         if let positioned = model as? any RestoredPrefixPositionModel {
@@ -1196,6 +1202,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let reservedPromptRows =
             (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
             + inputForPrepare.text.tokens.size
+            + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
             (layer as? AppendOnlyRowsCache)?.reserveRows(until: reservedPromptRows)
         }
@@ -1282,11 +1289,18 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // `prepare` may hand the last piece of the prompt back, and only the switch above forwards it. The cache holds
         // exactly the prompt from here until the bridge forward below, so the copy for the stores is taken here.
         if retainsPromptSnapshotForStores {
-            self.promptCacheSnapshot = makePromptBoundaryCacheSnapshot(from: self.cache)
+            if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                cache: self.cache, tokenCount: promptTokenIds.count)
+            {
+                self.promptDeferredCheckpoint = deferred
+            } else {
+                self.promptCacheSnapshot = makePromptBoundaryCacheSnapshot(from: self.cache)
+            }
         }
         MemoryStageTrace.log(
             "prompt-snapshot", tokens: promptTokenIds.count,
-            detail: promptCacheSnapshot == nil ? "native-mtp none" : "native-mtp retained")
+            detail: promptCacheSnapshot != nil ? "native-mtp retained"
+                : (promptDeferredCheckpoint != nil ? "native-mtp deferred" : "native-mtp none"))
 
         // The final prompt row is lazy until the first token is evaluated.
         // Report completion here, not when prepare merely returns its graph.
@@ -1568,7 +1582,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // in the attention lanes; roll it back before any boundary snapshot
         // can capture them.
         abandonPendingVerify()
-        defer { prefillBoundarySnapshots.removeAll() }
+        defer {
+            prefillBoundarySnapshots.removeAll()
+            prefillDeferredCheckpoints.removeAll()
+            promptDeferredCheckpoint = nil
+        }
         // Compiled traces capture the cache array; they must not outlive
         // the generation they were built for.
         releaseCompiledVerify()
@@ -1578,6 +1596,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
            // boundary — see `CachePromptIntent.auxiliary`.
            originalInput.cachePromptIntent != .auxiliary,
            let promptCacheSnapshot = promptCacheSnapshot
+                ?? promptDeferredCheckpoint?.materialize(from: cache, owned: false)
                 ?? (retainsPromptSnapshotForStores ? nil : cache)
         {
             // Shared with the solo and batched engines — see the note there.
@@ -1628,7 +1647,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 // it must never be able to take the host down. Re-checked per call
                 // because this helper runs once per boundary. (MTP was the fourth
                 // store path; the first three were guarded and this one was missed.)
-                guard CacheStoreBudget.canStore(snapshot) else { return }
+                guard CacheStoreBudget.canStore(snapshot, ownsSnapshot: true) else { return }
                 // Every caller supplies an owned prefill/boundary snapshot or
                 // a post-answer copy. Copying it again doubles terminal KV RAM.
                 let cacheSnapshot = snapshot
@@ -1786,6 +1805,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                    // from replaying the image prefix after the answer, as TokenIterator stores only its
                    // captured strip snapshot.
                    !originalInput.hasMediaContent || prefillBoundarySnapshots[stripAt] != nil
+                       || prefillDeferredCheckpoints[stripAt] != nil
                        || canTrimPromptCache(promptCacheSnapshot)
                 {
                     // NOTE: intentionally NOT gated on
@@ -2309,9 +2329,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             // A cache that can be trimmed back needs no copy: the store trims
             // the prompt snapshot to the boundary (`cacheSnapshotForBoundary`).
             if storage != nil, usesHybridMambaCache, cache.allSatisfy({ $0.offset == boundary }) {
-                // Materialize OWNED copies before subsequent prefill/decode
-                // mutates recurrent state or needs unique buffer ownership.
-                prefillBoundarySnapshots[boundary] = makePromptBoundaryCacheSnapshot(from: cache)
+                if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
+                    cache: cache, tokenCount: boundary)
+                {
+                    prefillDeferredCheckpoints[boundary] = deferred
+                } else {
+                    // Materialize OWNED copies before subsequent prefill/decode
+                    // mutates recurrent state or needs unique buffer ownership.
+                    prefillBoundarySnapshots[boundary] = makePromptBoundaryCacheSnapshot(from: cache)
+                }
             }
         }
         try Task.checkCancellation()
@@ -2390,6 +2416,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     ) -> [KVCache]? {
         guard !tokens.isEmpty, tokens.count < promptTokenIds.count else {
             return nil
+        }
+        if let deferred = prefillDeferredCheckpoints[tokens.count],
+            let materialized = deferred.materialize(from: cache, owned: false)
+        {
+            return materialized
         }
         if let captured = prefillBoundarySnapshots[tokens.count],
             !captured.isEmpty,

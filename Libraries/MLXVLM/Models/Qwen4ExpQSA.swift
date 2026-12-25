@@ -848,15 +848,26 @@ enum Qwen4ExpQSA {
                 const uint chunk_eq = sg_eq_off[7] + sg_eq[7];
                 const uint ties_rem = (ties_needed > tie_used) ? (ties_needed - tie_used) : 0u;
                 const uint chunk_eq_take = min(chunk_eq, ties_rem);
-                if (is_gt != 0u) {
-                    const uint p = out_pos + sg_gt_off[sg] + gt_in_sg;
-                    if (p < uint(K)) out_row[p] = b;
-                } else if (is_eq != 0u) {
-                    const uint ti = sg_eq_off[sg] + eq_in_sg;
-                    if (ti < chunk_eq_take) {
-                        const uint p = out_pos + chunk_gt + ti;
-                        if (p < uint(K)) out_row[p] = b;
+                // Strictly ascending block-ID emission: compact all selected blocks (`gt` +
+                // first `chunk_eq_take` `eq` blocks) in ascending `b` order so direct-register
+                // two-pointer sparse attention can stream `selected[m, :]` without re-sorting.
+                const uint eq_rank = sg_eq_off[sg] + eq_in_sg;
+                const uint is_sel = (is_gt != 0u || (is_eq != 0u && eq_rank < chunk_eq_take)) ? 1u : 0u;
+                const uint sel_in_sg = simd_prefix_exclusive_sum(is_sel);
+                const uint sel_sg_tot = simd_sum(is_sel);
+                if (lane == 0u) sg_gt[sg] = sel_sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint asel = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        sg_gt_off[s] = asel;
+                        asel += sg_gt[s];
                     }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_sel != 0u) {
+                    const uint p = out_pos + sg_gt_off[sg] + sel_in_sg;
+                    if (p < uint(K)) out_row[p] = b;
                 }
                 out_pos += chunk_gt + chunk_eq_take;
                 tie_used += chunk_eq_take;
@@ -1199,15 +1210,26 @@ enum Qwen4ExpQSA {
                 const uint chunk_eq = sg_eq_off[7] + sg_eq[7];
                 const uint ties_rem = (ties_needed > tie_used) ? (ties_needed - tie_used) : 0u;
                 const uint chunk_eq_take = min(chunk_eq, ties_rem);
-                if (is_gt != 0u) {
-                    const uint p = out_pos + sg_gt_off[sg] + gt_in_sg;
-                    if (p < uint(K)) out_row[p] = b;
-                } else if (is_eq != 0u) {
-                    const uint ti = sg_eq_off[sg] + eq_in_sg;
-                    if (ti < chunk_eq_take) {
-                        const uint p = out_pos + chunk_gt + ti;
-                        if (p < uint(K)) out_row[p] = b;
+                // Strictly ascending block-ID emission: compact all selected blocks (`gt` +
+                // first `chunk_eq_take` `eq` blocks) in ascending `b` order so direct-register
+                // two-pointer sparse attention can stream `selected[m, :]` without re-sorting.
+                const uint eq_rank = sg_eq_off[sg] + eq_in_sg;
+                const uint is_sel = (is_gt != 0u || (is_eq != 0u && eq_rank < chunk_eq_take)) ? 1u : 0u;
+                const uint sel_in_sg = simd_prefix_exclusive_sum(is_sel);
+                const uint sel_sg_tot = simd_sum(is_sel);
+                if (lane == 0u) sg_gt[sg] = sel_sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint asel = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        sg_gt_off[s] = asel;
+                        asel += sg_gt[s];
                     }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (is_sel != 0u) {
+                    const uint p = out_pos + sg_gt_off[sg] + sel_in_sg;
+                    if (p < uint(K)) out_row[p] = b;
                 }
                 out_pos += chunk_gt + chunk_eq_take;
                 tie_used += chunk_eq_take;

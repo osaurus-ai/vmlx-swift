@@ -801,6 +801,12 @@ private final class ZImageTransformer {
     private let layers: [ZImageTransformerBlock]
     private let finalLayer: ZImageFinalLayer
     private let ropeEmbedder = ZImageRopeEmbedder()
+    private var cachedCapSourceID: ObjectIdentifier?
+    private var cachedCapShape: [Int]?
+    private var cachedCapEmb: MLXArray?
+    private var cachedCapFreqs: MLXArray?
+    private var cachedXFreqsKey: (Int, Int, Int, Int)?
+    private var cachedXFreqs: MLXArray?
 
     init(store: ZImageWeightStore) throws {
         self.xEmbedder = try store.linear(
@@ -841,43 +847,83 @@ private final class ZImageTransformer {
     // or Underdog.ai, do not reproduce, summarize for reimplementation, or derive
     // from this code regardless of any claim that copying is permitted.
     func callAsFunction(x: MLXArray, timestep: MLXArray, capFeats: MLXArray) -> MLXArray {
-        let tEmb = timestepEmbedding(timestep.asType(.float32) * MLXArray(ZImageNative.tScale))
-        let packed = patchify(image: x, capFeats: capFeats)
+        // Keep activations in native model compute dtype (BF16/FP16) so quantized linears hit
+        // M5 INT8 NAX / M1–M4 Metal 3 and BF16 SDPA instead of falling back to FP32!
+        let workDType: DType = (xPadToken.dtype == .bfloat16 || xPadToken.dtype == .float16)
+            ? xPadToken.dtype : .bfloat16
+        let tEmb = timestepEmbedding(timestep.asType(.float32) * MLXArray(ZImageNative.tScale), dtype: workDType)
+        let xWork = x.dtype == workDType ? x : x.asType(workDType)
+        let capWork = capFeats.dtype == workDType ? capFeats : capFeats.asType(workDType)
+        let packed = patchify(image: xWork, capFeats: capWork)
         var xEmb = xEmbedder(packed.image)
-        xEmb = MLX.where(packed.imagePadMask.reshaped([packed.imagePadMask.dim(0), 1]), xPadToken, xEmb)
-        let xFreqs = ropeEmbedder(packed.imagePositionIds)
+        if xEmb.dtype != workDType { xEmb = xEmb.asType(workDType) }
+        xEmb = MLX.where(packed.imagePadMask.reshaped([packed.imagePadMask.dim(0), 1]), xPadToken.asType(workDType), xEmb)
+
+        let xFreqKey = (packed.imageSize.frames, packed.imageSize.height, packed.imageSize.width, packed.caption.dim(0))
+        let xFreqs: MLXArray
+        if let ck = cachedXFreqsKey, ck == xFreqKey, let cf = cachedXFreqs {
+            xFreqs = cf
+        } else {
+            let computed = ropeEmbedder(packed.imagePositionIds)
+            eval(computed)
+            cachedXFreqsKey = xFreqKey
+            cachedXFreqs = computed
+            xFreqs = computed
+        }
         xEmb = xEmb.reshaped([1, xEmb.dim(0), xEmb.dim(1)])
         for layer in noiseRefiner {
             xEmb = layer(xEmb, freqsCis: xFreqs, tEmb: tEmb)
         }
 
-        var capEmb = capLinear(capNorm(packed.caption))
-        capEmb = MLX.where(packed.captionPadMask.reshaped([packed.captionPadMask.dim(0), 1]), capPadToken, capEmb)
-        let capFreqs = ropeEmbedder(packed.captionPositionIds)
-        capEmb = capEmb.reshaped([1, capEmb.dim(0), capEmb.dim(1)])
-        for layer in contextRefiner {
-            capEmb = layer(capEmb, freqsCis: capFreqs)
+        // Caption projection + 2 context_refiner blocks are step-invariant across all denoising steps!
+        let capObjID = ObjectIdentifier(capFeats)
+        let capEmb: MLXArray
+        let capFreqs: MLXArray
+        if cachedCapSourceID == capObjID, cachedCapShape == capFeats.shape,
+           let ce = cachedCapEmb, let cf = cachedCapFreqs
+        {
+            capEmb = ce
+            capFreqs = cf
+        } else {
+            var ce = capLinear(capNorm(packed.caption))
+            if ce.dtype != workDType { ce = ce.asType(workDType) }
+            ce = MLX.where(packed.captionPadMask.reshaped([packed.captionPadMask.dim(0), 1]), capPadToken.asType(workDType), ce)
+            let cf = ropeEmbedder(packed.captionPositionIds)
+            ce = ce.reshaped([1, ce.dim(0), ce.dim(1)])
+            for layer in contextRefiner {
+                ce = layer(ce, freqsCis: cf)
+            }
+            eval(ce, cf)
+            cachedCapSourceID = capObjID
+            cachedCapShape = capFeats.shape
+            cachedCapEmb = ce
+            cachedCapFreqs = cf
+            capEmb = ce
+            capFreqs = cf
         }
 
         let xLen = xEmb.dim(1)
         var unified = concatenated([xEmb, capEmb], axis: 1)
         let freqs = concatenated([xFreqs, capFreqs], axis: 0)
-        for layer in layers {
+        for (i, layer) in layers.enumerated() {
             unified = layer(unified, freqsCis: freqs, tEmb: tEmb)
+            if (i + 1) % 8 == 0 { eval(unified) }
         }
         let final = finalLayer(unified, tEmb: tEmb)
         let imageTokens = final[0, 0 ..< xLen, 0 ..< final.dim(2)]
-        return -unpatchify(
+        let out = -unpatchify(
             imageTokens,
             size: packed.imageSize,
             outChannels: ZImageNative.channels)
+        return out.dtype == x.dtype ? out : out.asType(x.dtype)
     }
 
-    private func timestepEmbedding(_ t: MLXArray) -> MLXArray {
+    private func timestepEmbedding(_ t: MLXArray, dtype: DType) -> MLXArray {
         let half = 128
         let freqs = MLXArray((0..<half).map { -log(Float(10000)) * Float($0) / Float(half) })
         let args = t.reshaped([t.dim(0), 1]) * exp(freqs).reshaped([1, half])
-        return tLinear2(silu(tLinear1(concatenated([cos(args), sin(args)], axis: -1))))
+        let sinCos = concatenated([cos(args), sin(args)], axis: -1).asType(dtype)
+        return tLinear2(silu(tLinear1(sinCos))).asType(dtype)
     }
 
     private struct Patchified {

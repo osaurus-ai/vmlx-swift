@@ -166,7 +166,8 @@ public enum DFlash2Loader {
             && ((dflash["selector_rank"] as? Int) ?? 0) > 0
         let hasConv = ((dflash["conv_kernel_size"] as? Int) ?? 0) > 0
             && ((dflash["conv_group_size"] as? Int) ?? 0) > 0
-        return hasSelector && hasConv
+        let hasDSparkMarkov = ((dflash["markov_rank"] as? Int) ?? 0) > 0
+        return (hasSelector && hasConv) || hasDSparkMarkov
     }
 
     /// Human-readable reason a directory cannot be used, for the picker

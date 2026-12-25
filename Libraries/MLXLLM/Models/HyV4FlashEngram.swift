@@ -830,6 +830,7 @@ final class HyV4EngramLayer: Module {
 
     var table: (any HyV4EngramTableProtocol)?
     private var headNormStack: MLXArray?
+    private var fusedKeyProj: Linear?
 
     init(_ config: HyV4FlashConfiguration, layerIdx: Int) {
         let hc = config.hcMult
@@ -859,6 +860,14 @@ final class HyV4EngramLayer: Module {
         let w = contiguous(stacked(lookupPerHeadNormWeights, axis: 0))
         eval(w)
         headNormStack = w
+        let kw = contiguous(concatenated(keyProjs.map(\.weight), axis: 0))
+        let kb = keyProjs.allSatisfy({ $0.bias != nil })
+            ? contiguous(concatenated(keyProjs.compactMap(\.bias), axis: 0))
+            : nil
+        if let kb { eval(kw, kb) } else { eval(kw) }
+        fusedKeyProj = Linear(weight: kw, bias: kb)
+        let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+        keyProjs = (0 ..< hcMult).map { _ in placeholder }
     }
 
     func callAsFunction(_ hiddenHC: MLXArray, rawEmbeds: MLXArray, validMask: MLXArray?) -> MLXArray {
@@ -871,12 +880,14 @@ final class HyV4EngramLayer: Module {
         let val = valueProj(e)
         let main = MLXFast.rmsNorm(val, weight: unifiedPreGamma, eps: Self.normEps)
 
+        let allKeys: MLXArray? = fusedKeyProj.map { $0(e).reshaped(B, L, C, hiddenSize) }
         let maskF: MLXArray? = validMask.map { $0.reshaped(B, L, 1).asType(hiddenHC.dtype) }
         var streams: [MLXArray] = []
         streams.reserveCapacity(C)
         for c in 0 ..< C {
             let hC = hiddenHC[0..., 0..., c, 0...]
-            let kC = MLXFast.rmsNorm(keyProjs[c](e), weight: normKeyWeights[c], eps: Self.normEps)
+            let kRaw = allKeys?[0..., 0..., c, 0...] ?? keyProjs[c](e)
+            let kC = MLXFast.rmsNorm(kRaw, weight: normKeyWeights[c], eps: Self.normEps)
             let qC = MLXFast.rmsNorm(hC, weight: normQueryWeights[c], eps: Self.normEps)
             let dot = (kC.asType(.float32) * qC.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtD
             let signedSqrt = sign(dot) * sqrt(maximum(abs(dot), MLXArray(Float(1e-6))))

@@ -760,7 +760,14 @@ public struct LoadBundleFacts: Sendable, Equatable {
     /// One property for both caps deliberately: they are the same decision about the same bundle,
     /// and a family added to one list and not the other is exactly how this reached production.
     public var requiresUncappedResidentPools: Bool {
-        isPlainDeepseekV4AffineJANG || isGlm5NextAffineJANG || isDeepseekV41AffineJANG || isMiniMaxM3Routed
+        isPlainDeepseekV4AffineJANG || isGlm5NextAffineJANG || isDeepseekV41AffineJANG
+            || isMiniMaxM3Routed || isHyV4Flash
+    }
+
+    /// Hy4 / Hy4.1-Flash (84–88 GiB resident weights + 120+ GiB SSD Engram on 128 GB Macs).
+    public var isHyV4Flash: Bool {
+        let type = modelType?.lowercased() ?? ""
+        return type == "hy_v4_flash"
     }
 
     /// MiniMax-M3 / M3.1 (any routed format: JANGHT banks, affine, the MXFP8 source). Same mechanism as the families
