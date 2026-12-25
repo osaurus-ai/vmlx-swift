@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 @testable import MLXLLM
 @testable import MLXLMCommon
 import Testing
@@ -372,16 +373,35 @@ two
         let batchQuantize = try String(
             contentsOfFile: "Libraries/MLXLMCommon/BatchEngine/BatchQuantize.swift",
             encoding: .utf8)
-        #expect(batchQuantize.contains("Preserves `RotatingKVCache`, `DeepseekV4Cache`, `MambaCache`,"))
-        #expect(batchQuantize.contains("ordinary `KVCacheSimple` layers compress"))
         #expect(batchQuantize.contains("maybeQuantizeKVCache("))
 
-        let topology = ModelCacheTopologySnapshot(cache: [
-            TurboQuantKVCache(),
-            RotatingKVCache(maxSize: 512),
-            TurboQuantKVCache(),
-            RotatingKVCache(maxSize: 512),
-        ])
+        // Step's TurboQuant cache, every layer past the threshold (the sliding ones wrapped): the batch hook
+        // compresses the two full-attention layers and leaves the two sliding ones.
+        let cfg = try JSONDecoder.json5().decode(
+            Step3p5Configuration.self,
+            from: Data(Self.tinyStepWrapperConfigJSON.utf8))
+        var tqParams = GenerateParameters(kvMode: .turboQuant(keyBits: 3, valueBits: 3))
+        tqParams.maxKVSize = 2048
+        let cache = MLXMetalTestLock.withLock { () -> [KVCache] in
+            var cache = Step3p5Model.makeCache(
+                layerTypes: cfg.layerTypes,
+                slidingWindow: cfg.slidingWindow,
+                maxPositionEmbeddings: cfg.maxPositionEmbeddings,
+                parameters: tqParams)
+            for layer in cache {
+                _ = layer.update(
+                    keys: MLXArray.ones([1, 4, 96, 64]),
+                    values: MLXArray.ones([1, 4, 96, 64]))
+            }
+            BatchQuantize.maybeCompress(cache: &cache, parameters: tqParams)
+            return cache
+        }
+        #expect(cache[0] is TurboQuantKVCache)
+        #expect(cache[1] is RotatingKVCache, "a sliding layer must stay rotating")
+        #expect(cache[2] is TurboQuantKVCache)
+        #expect(cache[3] is RotatingKVCache, "a sliding layer must stay rotating")
+
+        let topology = ModelCacheTopologySnapshot(cache: cache)
         #expect(topology.kvLayerCount == 0)
         #expect(topology.turboQuantKVLayerCount == 2)
         #expect(topology.rotatingKVLayerCount == 2)
