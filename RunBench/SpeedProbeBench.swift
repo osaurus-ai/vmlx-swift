@@ -6,6 +6,8 @@
 // chunk timestamps are diagnostic only because streaming chunks may be coalesced.
 //
 // Production path: BatchEngine.generate (the host chat window's route -> solo fast path for MTP/DFlash2).
+// BENCH_SPEED_MAX_BATCH=<n> (default 1) sizes the engine like the app's continuous batching: above 1 a plain
+// request leaves the solo fast path for the batch scheduler, while native MTP stays an exclusive solo path.
 // Arms (BENCH_SPEED_ARM):
 //   default   bundle-aware production selection (the default when no arm is supplied)
 //   ar        explicit plain decode
@@ -145,7 +147,8 @@ func runSpeedProbe(modelPath: String) async throws {
             try? FileManager.default.removeItem(at: dir)
         }
     }
-    let engine = BatchEngine(context: ctx, maxBatchSize: 1, cacheCoordinator: coordinator)
+    let maxBatchSize = max(1, Int(env["BENCH_SPEED_MAX_BATCH"] ?? "1") ?? 1)
+    let engine = BatchEngine(context: ctx, maxBatchSize: maxBatchSize, cacheCoordinator: coordinator)
     let bundleDefaults = ctx.configuration.generationDefaults
     let samplingMode: String
     if env["BENCH_SPEED_GREEDY"] == "1" {
@@ -168,6 +171,7 @@ func runSpeedProbe(modelPath: String) async throws {
     print(
         "[BENCH_SPEED_PARITY] mode=\(samplingMode) thinking=\(thinkingControlLabel)"
             + " disk_cache=\(coordinator != nil) hybrid=\(coordinator?.isHybrid ?? false)"
+            + " max_batch=\(maxBatchSize)"
             + " bundle_presence_penalty=\(bundleDefaults?.presencePenalty.map { String($0) } ?? "none")"
             + " bundle_temp=\(bundleDefaults?.temperature.map { String($0) } ?? "none")")
 

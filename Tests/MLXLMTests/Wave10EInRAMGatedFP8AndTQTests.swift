@@ -11,13 +11,13 @@ import Testing
 @Suite("Wave 10E In-RAM-Cache-Gated FP8 & TurboQuant KV + Zero Preallocation", .serialized)
 struct Wave10EInRAMGatedFP8AndTQTests {
 
-    @Test("Default settings keep In-RAM cache OFF and native FP16 KV; FP8 & TurboQuant require In-RAM cache ON")
+    @Test("Default settings keep In-RAM cache OFF and default to INT8 KV; FP8 & TurboQuant require In-RAM cache ON")
     func testInRAMCacheGatingAndValidation() {
         let defaults = VMLXServerRuntimeSettings()
         #expect(!defaults.cache.pagedKV.enabled)
         #expect(defaults.cache.liveKVCodec == .engineSelected)
         #expect(!defaults.cache.allowsCompressedLiveKV)
-        #expect(defaults.cache.defaultKVMode == .none)
+        #expect(defaults.cache.defaultKVMode == .affine(bits: 8, groupSize: 64))
         #expect(defaults.validationIssues().isEmpty)
 
         // FP8 with In-RAM cache OFF MUST fail validation and fall back to .none!

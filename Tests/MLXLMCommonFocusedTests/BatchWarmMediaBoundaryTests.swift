@@ -183,28 +183,39 @@ final class BatchWarmMediaBoundaryTests: XCTestCase {
         }
     }
 
+    /// A prompt whose image is still to prefill is prepared from its first token, cut where
+    /// `TokenIterator` cuts it: at the strip boundary (11, from `cachePrefixTokenCounts` or
+    /// from the template suffix), with the payload on the piece that holds its placeholder.
+    private func assertPreparedWholeAndCutAsTheSoloPath(
+        _ model: BoundaryHybridModel, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(
+            model.prepareSegments, [Array(ids.prefix(11)), Array(ids.dropFirst(11))],
+            "the whole prompt, from its first token, cut at the strip boundary",
+            file: file, line: line)
+        XCTAssertEqual(
+            model.prepareMediaFlags, [true, false],
+            "the payload rides on the piece that holds its placeholder", file: file, line: line)
+    }
+
     func testColdMediaKeepsPayloadDuringPreparation() async throws {
         let result = try await exercise(prime: false)
-        XCTAssertEqual(result.model.prepareSegments.first, ids)
-        XCTAssertEqual(result.model.prepareMediaFlags.first, true)
+        assertPreparedWholeAndCutAsTheSoloPath(result.model)
     }
 
     func testColdMediaWithoutCanonicalCountsKeepsPayload() async throws {
         let result = try await exercise(prime: false, canonicalBoundaries: false)
-        XCTAssertEqual(result.model.prepareSegments.first, ids)
-        XCTAssertEqual(result.model.prepareMediaFlags.first, true)
+        assertPreparedWholeAndCutAsTheSoloPath(result.model)
     }
 
     func testChangedImageWithoutCanonicalCountsCannotReuseTheOldImage() async throws {
         let result = try await exercise(
             prime: true, changedImage: true, canonicalBoundaries: false)
-        XCTAssertEqual(result.model.prepareSegments.first, ids)
-        XCTAssertEqual(result.model.prepareMediaFlags.first, true)
+        assertPreparedWholeAndCutAsTheSoloPath(result.model)
     }
 
     func testChangedImageCannotReuseTheOtherImagesPrefix() async throws {
         let result = try await exercise(prime: true, changedImage: true)
-        XCTAssertEqual(result.model.prepareSegments.first, ids)
-        XCTAssertEqual(result.model.prepareMediaFlags.first, true)
+        assertPreparedWholeAndCutAsTheSoloPath(result.model)
     }
 }

@@ -484,6 +484,227 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         }
     }
 
+    /// Continuous batching must not change where a hybrid prompt's prefill is cut. Recurrent
+    /// state is path-dependent, so another cut is another computation: the batch scheduler
+    /// paused one token short of the strip boundary ([0, s-1) | s-1 | [s, L)) where the solo
+    /// iterator and native MTP cut once ([0, s) | [s, L)), and on Qwen3.8 Flash-Next greedy
+    /// plain decoding then differed from the solo path in 6 of 10 speed-probe prompts, so native
+    /// MTP (always solo) and plain decoding parted under the app's defaults.
+    func testContinuousBatchingCutsAHybridPromptWhereTheSoloPathDoes() async throws {
+        let prompt = userTurn + genPromptSuffix
+        // A window wider than the prompt (the app's case) and one that chunks the head.
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step)
+                .schedule
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step)
+                .schedule
+            XCTAssertEqual(batched, solo,
+                "window \(step): the batch scheduler must cut the prompt where the solo path does")
+        }
+    }
+
+    /// The same with a stable system prefix, the app's usual prompt: the solo path also cuts at
+    /// the seed its store keeps for that prefix, so continuous batching must cut there too.
+    func testContinuousBatchingCutsAtTheStableSeedWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + userTurn + genPromptSuffix
+        let history = system.count + userTurn.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count])
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count])
+            XCTAssertEqual(batched.schedule, solo.schedule,
+                "window \(step): the batch scheduler must cut at the seed where the solo path does")
+            // The state at each cut is captured as prefill crosses it, so storing the seed and the
+            // stripped prefix replays nothing (the prompt's tokens differ from the decoded one).
+            XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count,
+                "window \(step): each prompt token is forwarded once; the store must not replay")
+        }
+    }
+
+    /// Without any cache the solo path still cuts at each stable boundary and the token before
+    /// it (the final-suffix partition native MTP mirrors), so continuous batching alone must not
+    /// drop those cuts.
+    func testContinuousBatchingWithoutACacheCutsAStablePrefixWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + userTurn + genPromptSuffix
+        let history = system.count + userTurn.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], cached: false)
+                .schedule
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], cached: false)
+                .schedule
+            XCTAssertEqual(batched, solo,
+                "window \(step): with no cache the scheduler must cut where the solo path does")
+        }
+    }
+
+    /// An image after the system prompt: the solo path cuts at the stable seed and at the strip boundary, with the
+    /// image's payload on the piece that holds its placeholders. The batch scheduler prefilled a media prompt in one
+    /// piece and rebuilt both boundaries after the answer by replaying the prompt (3.4-5.6 s per image request on
+    /// Qwen3.8 Flash-Next in Osaurus), and native MTP, which cuts like the solo path, then differed from it.
+    func testContinuousBatchingCutsAMediaPromptWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + [99, 99] + userTurn + genPromptSuffix
+        let history = prompt.count - genPromptSuffix.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+            XCTAssertEqual(solo.cuts, [system.count - 1, history], "window \(step): the solo path's cuts")
+            XCTAssertEqual(solo.mediaFlags, [false, true, false], "window \(step): the solo path's payload")
+            XCTAssertEqual(batched.schedule, solo.schedule,
+                "window \(step): the batch scheduler must cut a media prompt where the solo path does")
+            XCTAssertEqual(batched.mediaFlags, solo.mediaFlags,
+                "window \(step): the payload rides on the same piece")
+            // The strip boundary is rebuilt from the state captured at its cut, so it is not replayed. The seed
+            // before the image still is: a trim of the post-image prompt snapshot would carry the image's media
+            // positions (Qwen4Exp), so the store replays that prefix instead (`keepsMedia`, b4511a3c).
+            XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count + system.count - 1,
+                "window \(step): the prompt once plus the pre-image seed; the strip boundary must not be replayed")
+        }
+    }
+
+    /// Placeholders on both sides of the stable boundary: the payload cannot be split, so neither path cuts there.
+    func testContinuousBatchingSkipsACutThroughMediaAsTheSoloPathDoes() async throws {
+        let system = [1, 99, 3, 4, 5]
+        let prompt = system + [11, 99, 13, 14, 15, 16, 17] + genPromptSuffix
+        let history = prompt.count - genPromptSuffix.count
+        let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: 512,
+            prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+        let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: 512,
+            prefixCounts: [system.count, history], stableCounts: [system.count], media: [99])
+        XCTAssertEqual(solo.cuts, [history], "the solo path cuts only at the strip boundary")
+        XCTAssertEqual(solo.mediaFlags, [true, false])
+        XCTAssertEqual(batched.cuts, solo.cuts)
+        XCTAssertEqual(batched.mediaFlags, solo.mediaFlags)
+    }
+
+    /// With another slot decoding, the scheduler prefills a long prompt one window per step so that
+    /// slot keeps streaming. A cut inside the first window (a short system prompt's seed) must not
+    /// turn that off: the step ends its chunk on the cut instead.
+    func testInterleavedPrefillStillYieldsWhenACutLiesInsideTheFirstWindow() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hybrid-batch-interleave-\(UUID().uuidString)")
+        tempDirs.append(directory)
+        let suffix = genPromptSuffix
+        let system = [1, 2, 3, 4, 5]
+        let prompt = system + userTurn + genPromptSuffix
+        let history = system.count + userTurn.count
+        let (chunkedEvents, forwarded) = try await MLXMetalTestLock.withLock {
+            () async -> (Int, [Int]) in
+            let model = RecordingHybridModel()
+            let coordinator = CacheCoordinator(config: CacheCoordinatorConfig(
+                usePagedCache: false, enableDiskCache: true, diskCacheDir: directory,
+                modelKey: "hybrid-batch-interleave"))
+            coordinator.setHybrid(true)
+            coordinator.setGenPromptSuffixTokens(suffix)
+            let processor = TestInputProcessor()
+            let context = ModelContext(configuration: processor.configuration, model: model,
+                processor: processor, tokenizer: processor.tokenizer)
+            let engine = BatchEngine(
+                context: context, maxBatchSize: 2, cacheCoordinator: coordinator)
+            let (_, decoding) = await engine.submit(
+                input: LMInput(tokens: MLXArray([Int32(21), 22, 23])),
+                parameters: GenerateParameters(maxTokens: 24, temperature: 0))
+            var prefilling: Task<Int, Never>?
+            for await event in decoding {
+                guard case .token = event, prefilling == nil else { continue }
+                let input = LMInput(
+                    tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
+                    cachePrefixTokenCounts: [system.count, history],
+                    cacheStablePrefixTokenCounts: [system.count])
+                let (_, stream) = await engine.submit(
+                    input: input,
+                    parameters: GenerateParameters(
+                        maxTokens: 1, temperature: 0, prefillStepSize: 4))
+                prefilling = Task {
+                    var chunked = 0
+                    for await event in stream {
+                        if case .prefillProgress(let progress) = event,
+                            progress.detail == "chunked"
+                        {
+                            chunked += 1
+                        }
+                    }
+                    return chunked
+                }
+            }
+            let chunked = await prefilling?.value ?? 0
+            await engine.shutdown()
+            return (chunked, model.forwarded)
+        }
+        XCTAssertGreaterThanOrEqual(chunkedEvents, 2,
+            "the second prompt (seed 4, window 4) must still advance a chunk per scheduler step")
+        // The prompt's tokens are distinct from the other slot's and from the decoded token, so a
+        // replay of any prefix shows up as a repeat: the chunk that ends on a cut must capture it.
+        XCTAssertEqual(forwarded.filter(prompt.contains).count, prompt.count,
+            "each prompt token is forwarded once; the store must not replay a prefix")
+    }
+
+    /// The chunk sizes `BatchEngine.generate` forwards to cover `prompt` on a fresh hybrid disk
+    /// coordinator (or none): the solo fast path at `maxBatchSize` 1, the batch scheduler above
+    /// it (the app's continuous batching).
+    /// `media`: placeholder token ids; the prompt then carries an image. `cuts` are the prompt offsets at which
+    /// one `prepare` call ends and the next begins, and `mediaFlags` says which call carried the payload.
+    private func prefillSchedule(
+        prompt: [Int], maxBatchSize: Int, step: Int,
+        prefixCounts: [Int] = [], stableCounts: [Int] = [], cached: Bool = true, media: [Int]? = nil
+    ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool]) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
+        tempDirs.append(directory)
+        let suffix = genPromptSuffix
+        return try await MLXMetalTestLock.withLock {
+            let model = RecordingHybridModel()
+            let coordinator: CacheCoordinator? =
+                cached
+                ? CacheCoordinator(config: CacheCoordinatorConfig(
+                    usePagedCache: false, enableDiskCache: true, diskCacheDir: directory,
+                    modelKey: "hybrid-batch-cut"))
+                : nil
+            coordinator?.setHybrid(true)
+            coordinator?.setGenPromptSuffixTokens(suffix)
+            let processor = TestInputProcessor()
+            let context = ModelContext(configuration: processor.configuration, model: model,
+                processor: processor, tokenizer: processor.tokenizer)
+            let engine = BatchEngine(
+                context: context, maxBatchSize: maxBatchSize, cacheCoordinator: coordinator)
+            let input = media.map { placeholders in
+                LMInput(
+                    text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
+                        tokenIds: prompt),
+                    image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
+                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+            } ?? LMInput(
+                tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
+                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+            let stream = await engine.generate(
+                input: input,
+                parameters: GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step))
+            for await _ in stream {}
+            await engine.shutdown()
+            // The chunks that cover the prompt; decode steps and store-time work follow them.
+            var total = 0
+            let schedule = Array(model.forwardChunkSizes.prefix { size in
+                defer { total += size }
+                return total < prompt.count
+            })
+            // The prepare calls that cover the prompt (a store-time replay would add more).
+            var covered = 0
+            let segments = Array(model.prepareTokenSegments.prefix { segment in
+                defer { covered += segment.count }
+                return covered < prompt.count
+            })
+            let cuts = Array(segments.dropLast().reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.count) })
+            return (schedule, model.forwarded, cuts, Array(model.prepareMediaFlags.prefix(segments.count)))
+        }
+    }
+
     func testHybridStableBoundaryPublishesWarmupSafeSeed() throws {
         let lock = lockSerializedMLXTest()
         defer { lock.unlock() }

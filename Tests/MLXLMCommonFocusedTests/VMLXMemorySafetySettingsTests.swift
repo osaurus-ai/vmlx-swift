@@ -287,6 +287,6 @@ struct VMLXMemorySafetySettingsTests {
         #expect(coordinator.enableDiskCache)
         #expect(coordinator.enableSSMReDerive)
         #expect(coordinator.ssmMaxEntries == 96)
-        #expect(coordinator.defaultKVMode == .none)
+        #expect(coordinator.defaultKVMode == .affine(bits: 8, groupSize: 64))
     }
 }

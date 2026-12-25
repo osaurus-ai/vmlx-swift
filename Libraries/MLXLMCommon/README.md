@@ -172,6 +172,26 @@ load models, if needed.
     - `BatchEngine` actor for concurrent request batching
     - `engine.generate()` returns the same `AsyncStream<Generation>` as single-sequence
 
+### Streaming tokenizer capabilities
+
+Pass the loaded tokenizer to `NaiveStreamingDetokenizer` for each stream.
+The detokenizer selects the first supported strategy at initialization.
+
+1. `incrementalByteLevelDecoder` supplies lossless byte pieces for plain ByteLevel.
+2. `isDecodingBoundary` lets the stream discard token IDs after a safe cut.
+   The Hugging Face bridge forwards this capability for a literal `▁` to space
+   replacement followed by ByteFallback and Fuse. A cut must close pending
+   bytes and prevent whitespace cleanup from crossing the boundary. The
+   stream keeps the usual 24-character holdback and replays the unresolved
+   suffix. A long run without safe cuts can still require quadratic work.
+3. Other tokenizers replay the segment through their original decoder.
+
+No model identifier is required. Tokenizers that change decoding behavior
+must validate the boundary guarantee independently before advertising it.
+For local parity checks run `DecodingBoundaryTests` with
+`GEMMA_HISTORY_MODEL_DIR` pointing to the Gemma tokenizer directory.
+Set `TOKENIZER_REPLAY_BENCH=1` to time CPU replay without inference.
+
 ### Continuous Batching (Multi-Request)
 
 For serving multiple concurrent requests with higher throughput:
