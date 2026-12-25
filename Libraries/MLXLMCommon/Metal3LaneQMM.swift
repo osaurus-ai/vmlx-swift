@@ -673,9 +673,6 @@ public enum Metal3LaneQMM {
         if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ8
         }
-        if let fastQ6 = PrefillQMMNAX.q6MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
-            return fastQ6
-        }
         guard isEnabled, x.dtype == .bfloat16,
             let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
             supports(g), supports(u),
@@ -728,9 +725,6 @@ public enum Metal3LaneQMM {
     public static func fusedDual(_ x: MLXArray, first: Linear, second: Linear) -> (MLXArray, MLXArray)? {
         if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
             return fastQ8
-        }
-        if let fastQ6 = PrefillQMMNAX.q6MultiRowDual(x, first: first, second: second) {
-            return fastQ6
         }
         guard isEnabled, x.dtype == .bfloat16,
             let a = first as? QuantizedLinear, let b = second as? QuantizedLinear,
@@ -822,11 +816,6 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
                 x, weight: weight, scales: scales, biases: b, groupSize: groupSize)
         {
             y = fastQ8
-        } else if !LaneQuantizedLinear.propagatePromotedOutput, bits == 6, let b = biases,
-            let fastQ6 = PrefillQMMNAX.q6MultiRowMatmul(
-                x, weight: weight, scales: scales, biases: b, groupSize: groupSize)
-        {
-            y = fastQ6
         } else if !LaneQuantizedLinear.propagatePromotedOutput,
             rows >= 4, scales.dtype == .float16, let b = biases,
             let fast = PrefillQMMNAX.matmul(
@@ -884,11 +873,6 @@ public final class Metal3QuantizedLinear: QuantizedLinear {
                 x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
         {
             y = fastQ8
-        } else if !LaneQuantizedLinear.propagatePromotedOutput, bits == 6,
-            let fastQ6 = PrefillQMMNAX.q6MultiRowMatmul(
-                x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
-        {
-            y = fastQ6
         } else if !LaneQuantizedLinear.propagatePromotedOutput,
             rows >= 4, scales.dtype == .float16,
             let fast = PrefillQMMNAX.matmul(

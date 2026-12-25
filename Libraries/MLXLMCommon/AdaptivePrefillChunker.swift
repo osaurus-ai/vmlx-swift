@@ -164,10 +164,13 @@ public struct AdaptivePrefillChunker: Sendable {
             else { base = requestedStep }
         }
         if tightWorkingSetHeadroom {
-            // Hybrid sparse-global architectures (e.g. Qwen4Exp QSA / Qwen3.5 / MuseGlimmer,
-            // <= 50% global layers) carry 2-4x smaller per-chunk KV/attention scratch than
-            // all-global dense models. Keep 256-token chunks up to 32K so 8K-32K warm
-            // continuations retain high throughput while staying below the wired limit.
+            // Hybrid sparse-global architectures on Metal 4 NAX (e.g. Qwen4Exp QSA / Qwen3.5,
+            // <= 50% global layers) carry constant O(budget) or 2-4x smaller per-chunk KV/attention
+            // scratch than all-global dense models. Keep 512-token chunks up to 64K (256 above) so
+            // 16 GB cold prefills sustain full throughput without crossing the wired working set.
+            if !isMetal3 && isHybridSparseGlobal {
+                return pastTokens >= 65_536 ? min(base, 256) : min(base, 512)
+            }
             let shrinkAt = isHybridSparseGlobal ? 32_768 : 8_192
             return pastTokens >= shrinkAt ? min(base, 128) : min(base, 256)
         }

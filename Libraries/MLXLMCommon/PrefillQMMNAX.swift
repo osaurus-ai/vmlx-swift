@@ -2867,9 +2867,9 @@ public enum PrefillQMMNAX {
         let minM = q6FusedSingleRowEnabled ? 1 : 2
         let maxM = 16
         guard m >= minM, m <= maxM else { return nil }
-        // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats `q6MultiRowGateUpSwiGLU`
-        // by 1.5–4.0x on wide dense MLPs (`N >= 4096`, `M >= 5`; e.g. 0.61 ms vs 2.41 ms at M=16).
-        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
+        // On wide dense MLPs (`N >= 4096`, `M >= 5`), tiled Cmlx `qmm_t` / `qmm_t_nax`
+        // beats `q6MultiRowGateUpSwiGLU` by 1.5–4.0x across both M5 NAX and M1–M4 Metal 3.
+        if n >= 4096, m >= 5 { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128

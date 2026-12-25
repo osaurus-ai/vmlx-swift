@@ -238,7 +238,7 @@ struct WiredLimitAndNonBlockingEvictionTests {
         }
     }
 
-    @Test("AdaptivePrefillChunker preserves 256-token chunks up to 32K for hybrid sparse-global models on 16 GB")
+    @Test("AdaptivePrefillChunker preserves 512-token chunks up to 64K for hybrid sparse-global models on 16 GB")
     func adaptiveChunkerHybridSparseGlobalOn16GB() {
         let active16 = Int(9.75 * Double(Self.gib))
         let ws16 = Int(10.67 * Double(Self.gib))
@@ -251,9 +251,10 @@ struct WiredLimitAndNonBlockingEvictionTests {
         let nearWS = max(0, MLXAllocatorPolicy.recommendedWorkingSetBytes - 800 * Self.mib)
         let hybrid16 = AdaptivePrefillChunker(
             requestedStep: 2048, cache: hybridCache, isMetal3: false, activeBytes: nearWS, enabled: true)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 0) == 256)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 16_384) == 256)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 32_768) == 128)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 0) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 16_384) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 32_768) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 65_536) == 256)
 
         let dense16 = AdaptivePrefillChunker(
             requestedStep: 2048, layerCount: 40, fullAttentionLayerCount: 40,
