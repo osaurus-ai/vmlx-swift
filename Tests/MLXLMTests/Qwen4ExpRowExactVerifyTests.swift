@@ -22,9 +22,20 @@ struct Qwen4ExpRowExactVerifyTests {
     /// Flash-Next-shaped in miniature: one GDN layer with 128-wide heads (the exact-row verifier's shape), one full
     /// attention layer, routed + shared experts, mHC; quantized as the JANG_2L bundle (group 64, float16 scales and
     /// biases) with bfloat16 everything else.
-    private func model() throws -> Qwen4Exp {
-        let config = try JSONDecoder().decode(
-            Qwen4ExpConfiguration.self, from: Data(Self.config.utf8))
+    private func model(headDim: Int = 64, heads: Int = 4, attentionLayers: Int = 1) throws -> Qwen4Exp {
+        // The indexer rotates as many dimensions as the attention does, so its heads grow along (released models: 256, 128).
+        let layers = ["\"linear_attention\""] + Array(repeating: "\"full_attention\"", count: attentionLayers)
+        let json = Self.config
+            .replacingOccurrences(of: "\"head_dim\":64", with: "\"head_dim\":\(headDim)")
+            .replacingOccurrences(of: "\"indexer_head_dim\":32", with: "\"indexer_head_dim\":\(headDim / 2)")
+            .replacingOccurrences(of: "\"num_attention_heads\":4", with: "\"num_attention_heads\":\(heads)")
+            .replacingOccurrences(of: "\"num_hidden_layers\":2", with: "\"num_hidden_layers\":\(layers.count)")
+            .replacingOccurrences(
+                of: "[\"linear_attention\",\"full_attention\"]", with: "[\(layers.joined(separator: ","))]")
+        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(json.utf8))
+        try #require(config.base.textConfiguration.headDim == headDim)
+        try #require(config.base.textConfiguration.attentionHeads == heads)
+        try #require(config.base.textConfiguration.hiddenLayers == layers.count)
         MLXRandom.seed(394)
         let model = Qwen4Exp(config)
         // The bundle's layout: GDN projections 6-bit, routed experts 2-bit, MTP 4-bit, everything else quantized
@@ -55,18 +66,54 @@ struct Qwen4ExpRowExactVerifyTests {
         return model
     }
 
+    /// The model's caches, with the attention layer's keys and values packed to 8 bits (the default on Metal) or not.
+    private func caches(_ model: Qwen4Exp, packed: Bool) -> [KVCache] {
+        model.newCache(parameters: GenerateParameters()).map { cache in
+            guard let qsa = cache as? QSAKVCache else { return cache }
+            return QSAKVCache(
+                requiringMediaPositionOffset: qsa.requiresMediaPositionOffset, useQ8KV: packed)
+        }
+    }
+
     /// (verify width, prompt tokens): depths 1, 3 and 7; 40 tokens puts the full-attention layer past the
-    /// indexer budget (sparse selection), 20 keeps it dense.
-    @Test("verify rows equal AR steps bitwise", arguments: [(2, 20), (4, 20), (8, 20), (4, 40)])
-    func verifyMatchesAutoregressive(width: Int, promptTokens: Int) throws {
-        let model = try model()
+    /// indexer budget (sparse selection), 20 keeps it dense, and 28 crosses the budget inside the window. The kernel
+    /// that takes a whole sparse window (`attendSparseQSA`) needs heads of 128 or 256, as the released models have.
+    @Test(
+        "verify rows equal AR steps bitwise",
+        arguments: [(2, 20), (4, 20), (8, 20), (8, 28), (2, 40), (4, 40), (8, 40)],
+        [(true, 64), (true, 256), (false, 64), (false, 256)])
+    func verifyMatchesAutoregressive(
+        window: (width: Int, promptTokens: Int), kv: (packed: Bool, headDim: Int)
+    ) throws {
+        let (width, promptTokens) = window
+        let (packed, headDim) = kv
+        try expectRowsMatch(
+            try model(headDim: headDim), width: width, promptTokens: promptTokens, packed: packed, "heads \(headDim)")
+    }
+
+    /// Two kernels that do the same arithmetic in another order differ in the last bit of a few values only, which the
+    /// small model can miss: it passed after #887 gave the decode step, but not verify, a fused norm and RoPE kernel,
+    /// while no row matched on Flash-Next. This one has 24,576 query values per row, a third of Flash-Next's.
+    @Test(
+        "verify rows equal AR steps bitwise in a wide model",
+        arguments: [(2, 20), (8, 20), (2, 40), (8, 40)], [true, false])
+    func verifyMatchesAutoregressiveWide(window: (width: Int, promptTokens: Int), packed: Bool) throws {
+        try expectRowsMatch(
+            try model(headDim: 256, heads: 16, attentionLayers: 6), width: window.width,
+            promptTokens: window.promptTokens, packed: packed, "wide")
+    }
+
+    private func expectRowsMatch(
+        _ model: Qwen4Exp, width: Int, promptTokens: Int, packed: Bool, _ label: String
+    ) throws {
         let prompt = MLXArray((0 ..< promptTokens).map { Int32(($0 * 37 + 11) % 250) }).reshaped(
             1, -1)
         let tokens = (0 ..< width).map { Int32(($0 * 53 + 3) % 250) }
 
-        let base = model.newCache(parameters: GenerateParameters())
+        let base = caches(model, packed: packed)
         MLX.eval(model.nativeBackboneForward(prompt, cache: base).logits)
         MLX.eval(base)
+        #expect(base.contains { ($0 as? QSAKVCache)?.isQ8KV == packed })
 
         let arCache = base.map { $0.copy() }
         var arRows: [MLXArray] = []
@@ -90,7 +137,7 @@ struct Qwen4ExpRowExactVerifyTests {
             let diff = abs(rows[row] - reference).max().item(Float.self)
             #expect(
                 diff == 0,
-                "width \(width) prompt \(promptTokens) row \(row): max |verify - AR| = \(diff)")
+                "width \(width) prompt \(promptTokens) packed \(packed) \(label) row \(row): max |verify - AR| = \(diff)")
         }
     }
 
