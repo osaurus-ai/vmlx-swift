@@ -34,16 +34,20 @@ import Testing
 /// so a restore that left rejected rows behind changes the output.
 final class DSparkToyTarget {
     let vocab = 23
-    let dim = 8
+    let dim: Int
     let embed: MLXArray
     let out: MLXArray
     var forwards = 0
+    /// The rows of each forward: a request that restored a prefix starts with a short one.
+    var rows: [Int] = []
     /// Verify capture (the Swift analogue of `capture_verify`): each layer's kv rows of the next
     /// forward, replayed by `commitPrefix`.
     var capturing = false
     var captured: [MLXArray] = []
 
-    init(seed: UInt64 = 5) {
+    /// `dim` 64 lets the simple cache be converted to 8 bits (a quantization group holds 64 values).
+    init(seed: UInt64 = 5, dim: Int = 8) {
+        self.dim = dim
         var rng = SplitMix64(seed: seed)
         func values(_ n: Int) -> [Float] {
             (0 ..< n).map { _ in Float(Double(rng.next() % 20_001) / 10_000.0 - 1.0) }
@@ -58,15 +62,16 @@ final class DSparkToyTarget {
     func forward(_ ids: [Int], cache: [KVCache]) -> MLXArray {
         forwards += 1
         let L = ids.count
+        rows.append(L)
         var x = take(embed, MLXArray(ids.map { Int32($0) }), axis: 0).reshaped(1, L, dim)
         if capturing { captured = [] }
         for layer in cache {
             let mask = layer.makeMask(n: L, windowSize: nil, returnArray: false)
             let kv = x.reshaped(1, 1, L, dim)
             if capturing { captured.append(kv) }
-            let (k, v) = layer.update(keys: kv, values: kv)
-            let a = MLXFast.scaledDotProductAttention(
-                queries: kv * 1.7, keys: k, values: v, scale: 1 / Float(dim).squareRoot(), mask: mask)
+            let a = attentionWithCacheUpdate(
+                queries: kv * 1.7, keys: kv, values: kv, cache: layer,
+                scale: 1 / Float(dim).squareRoot(), mask: mask)
             x = x + a.reshaped(1, L, dim)
         }
         return matmul(x, out)
@@ -250,12 +255,17 @@ func dsparkCachesMatch(_ a: [KVCache], _ b: [KVCache]) -> Bool {
 
 /// The synthetic target as a `LanguageModel` with a dSpark head, to drive `TokenIterator`.
 final class DSparkToyLanguageModel: Module, LanguageModel, DSparkSpeculativeModel {
-    let target = DSparkToyTarget()
+    let target: DSparkToyTarget
     var reference: [Int: Int] = [:]
     var attached = false
+    /// The latest request's draft session: its `calls` tell whether that request drafted.
+    private(set) var lastSession: DSparkScriptedDraft?
     let good: (Int) -> Int
 
-    init(good: @escaping (Int) -> Int) { self.good = good }
+    init(dim: Int = 8, good: @escaping (Int) -> Int) {
+        target = DSparkToyTarget(dim: dim)
+        self.good = good
+    }
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] { target.newCache() }
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
@@ -271,7 +281,8 @@ final class DSparkToyLanguageModel: Module, LanguageModel, DSparkSpeculativeMode
         return true
     }
     func makeDSparkDraftSession() -> (any DSparkDraftSession)? {
-        attached ? DSparkScriptedDraft(reference: reference, vocab: target.vocab, good: good) : nil
+        lastSession = attached ? DSparkScriptedDraft(reference: reference, vocab: target.vocab, good: good) : nil
+        return lastSession
     }
     func dsparkCacheUnsupportedReason(_ cache: [KVCache]) -> String? {
         SpeculativeCacheListCheckpoint.supports(cache) ? nil : "unsupported"
@@ -871,6 +882,189 @@ struct DSparkSpeculationFocusedTests {
             for p in 32 ..< 132 { tail.record(rows: rows(p, 1), startPosition: p) }
             #expect(tail.count >= 8 && tail.chunks.count <= HybridPoolHiddenTail.maxChunks)
             #expect(firsts(tail.rows(from: 124, to: 132)) == (124 ..< 132).map(Float.init))
+        }
+    }
+}
+
+// MARK: - The server's default KV mode
+
+private struct DSparkToyTokenizer: Tokenizer {
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [1] }
+    /// One letter per token, so a stream's text gives its tokens.
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        String(decoding: tokenIds.map { UInt8(97 + $0) }, as: UTF8.self)
+    }
+    static func tokens(_ text: String) -> [Int] { text.utf8.map { Int($0) - 97 } }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [1] }
+}
+
+private struct DSparkToyProcessor: UserInputProcessor {
+    func prepare(input: UserInput) async throws -> LMInput { LMInput(tokens: MLXArray([Int32(1)])) }
+}
+
+/// The server settings default to an 8-bit KV cache for every request that sets no mode. dSpark needs the native
+/// cache, so that default must not silently turn it off.
+@Suite("dSpark and the default KV mode", .serialized)
+struct DSparkDefaultKVModeFocusedTests {
+    static let prompt = [3, 1, 4, 1, 5, 9, 2]
+    static let count = 40
+    static let int8 = KVQuantizationMode.affine(bits: 8, groupSize: 64)
+
+    /// A toy whose drafts are partly right, and its greedy continuation of `prompt` on native caches.
+    static func toy(dim: Int = 64) -> (model: DSparkToyLanguageModel, greedy: [Int]) {
+        let model = DSparkToyLanguageModel(dim: dim, good: { [0, 2, 5, 1, 5, 3][$0 % 6] })
+        let greedy = model.target.greedy(prompt: prompt, count: count + 8).tokens
+        for (i, t) in greedy.enumerated() { model.reference[prompt.count + i] = t }
+        return (model, Array(greedy.prefix(count)))
+    }
+
+    static func parameters(_ mode: KVQuantizationMode = .none) -> GenerateParameters {
+        var parameters = GenerateParameters(maxTokens: count, kvMode: mode, temperature: 0)
+        parameters.draftStrategy = .dspark(drafterPath: URL(fileURLWithPath: "/nonexistent/dspark"))
+        return parameters
+    }
+
+    static func coordinator(_ mode: KVQuantizationMode, disk: URL? = nil) -> CacheCoordinator {
+        CacheCoordinator(config: CacheCoordinatorConfig(
+            usePagedCache: false, enableDiskCache: disk != nil, diskCacheMaxGB: 0.01, diskCacheDir: disk,
+            modelKey: "dspark-toy", defaultKVMode: mode))
+    }
+
+    static func engine(_ model: DSparkToyLanguageModel, _ coordinator: CacheCoordinator) -> BatchEngine {
+        BatchEngine(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: "dspark-toy"), model: model,
+                processor: DSparkToyProcessor(), tokenizer: DSparkToyTokenizer()),
+            cacheCoordinator: coordinator)
+    }
+
+    /// One request through the engine: its tokens, and whether it drafted.
+    static func serve(
+        _ prompt: [Int], _ parameters: GenerateParameters, engine: BatchEngine, model: DSparkToyLanguageModel
+    ) async -> (tokens: [Int], drafted: Bool) {
+        let before = model.lastSession
+        var text = ""
+        for await event in await engine.generate(input: input(prompt), parameters: parameters) {
+            if case .chunk(let chunk) = event { text += chunk }
+        }
+        let session = model.lastSession
+        return (DSparkToyTokenizer.tokens(text), session !== before && (session?.calls ?? 0) > 0)
+    }
+
+    static func input(_ tokens: [Int]) -> LMInput { LMInput(tokens: MLXArray(tokens.map { Int32($0) })) }
+
+    @Test("TokenIterator: under an 8-bit default a dSpark request keeps its native cache and drafts")
+    func iteratorDraftsUnderInt8Default() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let (model, greedy) = Self.toy()
+            var it = try TokenIterator(
+                input: Self.input(Self.prompt), model: model, parameters: Self.parameters(),
+                cacheCoordinator: Self.coordinator(Self.int8))
+            var out: [Int] = []
+            while let t = it.next() { out.append(t) }
+            let stats = try #require(it.dsparkGenerationStats, "dSpark is off")
+            #expect(stats.specSteps > 0)
+            #expect(out == greedy)
+            #expect(!it.cache.contains { $0 is QuantizedKVCache })
+        }
+    }
+
+    @Test("BatchEngine: under an 8-bit default a dSpark request drafts")
+    func engineDraftsUnderInt8Default() async {
+        await Device.withDefaultDevice(.cpu) {
+            let (model, greedy) = Self.toy()
+            let engine = Self.engine(model, Self.coordinator(Self.int8))
+            let turn = await Self.serve(Self.prompt, Self.parameters(), engine: engine, model: model)
+            #expect(turn.drafted)
+            #expect(turn.tokens == greedy)
+        }
+    }
+
+    @Test("BatchEngine: an 8-bit turn in a dSpark chat leaves the native prefixes, and the drafting, alone")
+    func int8TurnInADSparkChat() async {
+        await Device.withDefaultDevice(.cpu) {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("dspark-default-kv-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (model, _) = Self.toy()
+            let coordinator = Self.coordinator(Self.int8, disk: directory)
+            let engine = Self.engine(model, coordinator)
+            var plain = Self.parameters()
+            plain.draftStrategy = nil
+
+            // Each turn's prompt is the chat so far plus three new tokens.
+            var chat: [Int] = []
+            func turn(_ new: [Int], _ parameters: GenerateParameters) async -> (
+                tokens: [Int], drafted: Bool, restored: Bool, greedy: [Int]
+            ) {
+                chat += new
+                let greedy = model.target.greedy(prompt: chat, count: Self.count + 8).tokens
+                model.reference = [:]
+                for (i, t) in greedy.enumerated() { model.reference[chat.count + i] = t }
+                model.target.rows = []
+                let result = await Self.serve(chat, parameters, engine: engine, model: model)
+                _ = coordinator.waitForPendingDiskWrites()
+                // Without a restore the first forward takes the prompt, or all but its last token.
+                let restored = (model.target.rows.first ?? .max) < chat.count - 1
+                chat += result.tokens
+                return (result.tokens, result.drafted, restored, Array(greedy.prefix(Self.count)))
+            }
+
+            let first = await turn(Self.prompt, Self.parameters())
+            #expect(first.drafted && !first.restored)
+            #expect(first.tokens == first.greedy)
+            // A stored native prefix: drafts again.
+            let second = await turn([2, 7, 1], Self.parameters())
+            #expect(second.drafted && second.restored)
+            #expect(second.tokens == second.greedy)
+            // An ordinary request takes the 8-bit default. Stored prefixes are keyed by the mode, so it starts over.
+            let third = await turn([8, 2, 8], plain)
+            #expect(!third.drafted && !third.restored)
+            #expect(third.tokens.count == Self.count)
+            // The next dSpark turn restores the last native prefix, not the 8-bit one.
+            let fourth = await turn([1, 8, 2], Self.parameters())
+            #expect(fourth.drafted && fourth.restored)
+            #expect(fourth.tokens == fourth.greedy)
+        }
+    }
+
+    @Test("a request without dSpark still gets the 8-bit default")
+    func plainRequestKeepsInt8Default() throws {
+        try Device.withDefaultDevice(.cpu) {
+            var parameters = Self.parameters()
+            parameters.draftStrategy = nil
+            var it = try TokenIterator(
+                input: Self.input(Self.prompt), model: Self.toy().model, parameters: parameters,
+                cacheCoordinator: Self.coordinator(Self.int8))
+            while it.next() != nil {}
+            #expect(it.cache.contains { $0 is QuantizedKVCache })
+        }
+    }
+
+    @Test(
+        "a mode the user chose still wins over dSpark",
+        arguments: [
+            (int8, KVQuantizationMode.none), (.none, .turboQuant(keyBits: 4, valueBits: 4)), (.none, .fp8),
+        ])
+    func chosenModeTurnsDSparkOff(request: KVQuantizationMode, server: KVQuantizationMode) throws {
+        try Device.withDefaultDevice(.cpu) {
+            // dim 8: no layer is converted, only the mode counts.
+            let (model, greedy) = Self.toy(dim: 8)
+            var it = try TokenIterator(
+                input: Self.input(Self.prompt), model: model, parameters: Self.parameters(request),
+                cacheCoordinator: Self.coordinator(server))
+            var out: [Int] = []
+            while let t = it.next() { out.append(t) }
+            #expect(it.dsparkGenerationStats == nil)
+            #expect(out == greedy)
         }
     }
 }
