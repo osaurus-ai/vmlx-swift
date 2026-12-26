@@ -835,6 +835,17 @@ public struct DSparkDecoder {
     public mutating func finish() {
         closeLastStep(now: clock())
         last = nil
+        if ProcessInfo.processInfo.environment["VMLX_DSPARK_STATS"] == "1" {
+            let acceptRate = stats.drafted > 0 ? Double(stats.accepted) / Double(stats.drafted) : 0
+            let meanEmit = stats.specSteps > 0 ? Double(stats.specSteps + stats.accepted) / Double(stats.specSteps) : 0
+            let specMs = stats.specSecondsPerToken.map { $0 * 1000.0 } ?? 0
+            let arMs = stats.arSecondsPerToken.map { $0 * 1000.0 } ?? 0
+            let cpr = pricedWidth?.costPerRow ?? 0
+            NSLog(
+                "[DSpark/DFly2 STATS] steps=%d specSteps=%d arSteps=%d drafted=%d accepted=%d acceptRate=%.3f meanEmit=%.2f width=%d specMsPerTok=%.2f arMsPerTok=%.2f costPerRow=%.3f specSec=%.3f arSec=%.3f",
+                stats.steps, stats.specSteps, stats.arSteps, stats.drafted, stats.accepted,
+                acceptRate, meanEmit, width, specMs, arMs, cpr, stats.specSeconds, stats.arSeconds)
+        }
         if let crossTurnKey, stats.steps >= 8 {
             DSparkCrossTurnMemory.shared.record(
                 crossTurnKey,

@@ -83,10 +83,11 @@ public struct BailingMoeV3VLConfiguration: Codable, Sendable {
 // MARK: - Vision Projector & Composite Inner Model
 
 /// Matches `self.linear_proj = nn.Sequential(Linear(4608, 2560), GELU(), Linear(2560, 2560))`.
-/// Checkpoint keys `linear_proj.0.*` and `linear_proj.2.*` are mapped to `fc1` and `fc2` in `sanitize`.
+/// Uses `"0"` and `"2"` module keys directly so both safetensors weights (`linear_proj.0.*`)
+/// and per-layer `config.json["quantization"]["linear_proj.0"]` entries match verbatim.
 public final class BailingV3LinearProj: Module, UnaryLayer {
-    @ModuleInfo(key: "fc1") var fc1: Linear
-    @ModuleInfo(key: "fc2") var fc2: Linear
+    @ModuleInfo(key: "0") var fc1: Linear
+    @ModuleInfo(key: "2") var fc2: Linear
 
     public init(visionOutDim: Int, textHiddenSize: Int) {
         _fc1.wrappedValue = Linear(visionOutDim, textHiddenSize, bias: true)
@@ -135,7 +136,10 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
     private let excludedKeys: Set<String>
 
     @ModuleInfo(key: "model") public var model: BailingMoeV3VLInnerModel
-    @ModuleInfo(key: "linear_proj") public var linearProj: BailingV3LinearProj?
+    /// Matches `self.linear_proj = nn.Sequential(Linear(inDim, hidden), GELU(), Linear(hidden, hidden))`.
+    /// Stored as `[UnaryLayer]` so MLX `NestedDictionary.unflattened` maps numeric keys
+    /// `"linear_proj.0"` / `"linear_proj.2"` cleanly during both per-layer quantization and weight loading.
+    @ModuleInfo(key: "linear_proj") public var linearProj: [UnaryLayer]
     @ModuleInfo(key: "lm_head") public var lmHead: Linear?
     @ModuleInfo(key: "mtp") public var mtp: BailingV3MTPLayer?
 
@@ -145,6 +149,15 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
     private var ropeDeltas: [ObjectIdentifier: Int] = [:]
     private var armedRestoredPositions: MLXArray?
     private var armedRestoredDelta: Int?
+
+    /// Bundle directory for lazy `dspark/` sidecar loading and config lookup.
+    public var bundleDirectory: URL?
+    /// Shared DSpark drafter (`dspark/dspark.safetensors`), attached lazily or at load time.
+    public var dsparkDrafter: LingV3DSparkDrafter?
+    /// Target decoder layer indices tapped during prefill/decode/verify for DSpark context.
+    public var dsparkTapLayerIds: [Int]
+    public var dsparkTailCapacity: Int
+    private var runtimePrepared: Bool = false
 
     public convenience init(
         _ config: BailingMoeV3VLConfiguration,
@@ -156,7 +169,8 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
             routedExperts: [:],
             mtpRoutedExperts: nil,
             includeMTP: config.textConfiguration.numNextnPredictLayers > 0,
-            excludedTensorNames: [])
+            excludedTensorNames: [],
+            bundleDirectory: nil)
     }
 
     public init(
@@ -165,7 +179,8 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         routedExperts: [Int: any BailingV3RoutedExperts] = [:],
         mtpRoutedExperts: (any BailingV3RoutedExperts)? = nil,
         includeMTP: Bool = false,
-        excludedTensorNames: Set<String> = []
+        excludedTensorNames: Set<String> = [],
+        bundleDirectory: URL? = nil
     ) throws {
         let constructible: Set<ModelRuntimeRequestModality> =
             config.visionConfiguration != nil ? [.text, .vision] : [.text]
@@ -176,10 +191,29 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
 
         self.config = config
         self.modalities = resolvedModalities
+        self.bundleDirectory = bundleDirectory
         self.kvHeads = (0 ..< config.textConfiguration.numHiddenLayers).map {
             config.textConfiguration.isFullAttentionLayer($0)
                 ? config.textConfiguration.numAttentionHeads : 0
         }
+        // Pre-seed DSpark target tap layers from root `config.json["dspark_config"]` (if present)
+        // so prompt #1 prefill captures the hidden tail even if the drafter attaches right after.
+        var taps: [Int] = []
+        var tailCap = 2048
+        if let dir = bundleDirectory,
+            let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let dcfg = root["dspark_config"] as? [String: Any]
+        {
+            if let arr = dcfg["target_layer_ids"] as? [Any] {
+                taps = arr.compactMap { ($0 as? Int) ?? ($0 as? NSNumber)?.intValue }
+            }
+            if let swa = (dcfg["swa_window_size"] as? Int) ?? (dcfg["swa_window_size"] as? NSNumber)?.intValue, swa > 0 {
+                tailCap = max(swa, 2048)
+            }
+        }
+        self.dsparkTapLayerIds = taps
+        self.dsparkTailCapacity = tailCap
 
         var excluded = excludedTensorNames
         if !includeVision {
@@ -196,8 +230,14 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
                 visionCfg.disableMergerProj
                 ? visionCfg.hiddenSize * (visionCfg.spatialMergeSize * visionCfg.spatialMergeSize)
                 : visionCfg.outHiddenSize
-            _linearProj.wrappedValue = BailingV3LinearProj(
-                visionOutDim: visionOutDim, textHiddenSize: config.textConfiguration.hiddenSize)
+            let hidden = config.textConfiguration.hiddenSize
+            _linearProj.wrappedValue = [
+                Linear(visionOutDim, hidden, bias: true),
+                GELU(),
+                Linear(hidden, hidden, bias: true),
+            ]
+        } else {
+            _linearProj.wrappedValue = []
         }
 
         if !config.tieWordEmbeddings {
@@ -214,6 +254,13 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         }
 
         super.init()
+    }
+
+    public var recommendedPrefillStepSize: Int? {
+        config.textConfiguration.hasCSAIndexer
+            ? HardwareInfo.hardwareBoundedPrefillStepSize(
+                idealMax: NAXPrefillAttention.isAvailable ? 2048 : 1024)
+            : nil
     }
 
     public func excludeFromGenericSafetensorsLoad(key: String) -> Bool {
@@ -257,11 +304,66 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         ropeDeltas[ObjectIdentifier(anchor as AnyObject)] = delta
     }
 
+    // MARK: - Runtime Preparation & Kernel Prewarm
+
+    /// Fuses shared-input quantized projections (`[q,k,v,f,g]` across all KDA layers, MLA groups,
+    /// and shared `[gate,up]` MLPs with zero extra RAM) and pre-compiles NAX/Metal 3 PSOs so
+    /// prompt #1 pays zero Metal shader JIT stall.
+    public func prepareRuntimeAndPrewarm() {
+        guard !runtimePrepared else { return }
+        runtimePrepared = true
+        model.prepareRuntime()
+
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let text = config.textConfiguration
+        guard text.hiddenSize >= 1024 else { return }
+
+        AffinePrefillInt8NAX.prewarmTwoStageKernels(
+            outDType: .bfloat16, bits: [8, 6], groupSizes: [64])
+        Q8MultirowGEMV.prewarm(outDType: .bfloat16)
+        if text.hasCSAIndexer {
+            NAXPrefillAttention.prewarm(
+                bd: text.qkHeadDim, bdv: text.vHeadDim, bdPe: text.qkRopeHeadDim,
+                windows: [0], hasSinks: false, dtype: .bfloat16)
+            HyV4SparseMLANAX.prewarm(dtype: .bfloat16, includeBF16: false)
+            KDAChunkedPrefill.prewarm(heads: text.numAttentionHeads)
+        }
+        // Prewarm JANGT INT8 NAX prefill PSOs for exact widths / kbits / outlier counts present.
+        var guSet: [(k: Double, words: Int, gateOutliers: Int, activation: JANGTActivation)] = []
+        var dnSet: [(k: Double, words: Int, downOutliers: Int)] = []
+        var hasDualSigns = false
+        for layer in model.layers {
+            if let moe = layer.mlp as? BailingV3SparseMoE,
+                let adapter = moe.routedExpertsAdapter,
+                let t = adapter.trellisTensors
+            {
+                if !t.gateUpSharedX { hasDualSigns = true }
+                guSet.append((t.gate.k, t.gate.words, t.gate.outlierColumns, t.activation))
+                dnSet.append((t.down.k, t.down.words, t.down.outlierColumns))
+            }
+        }
+        if !guSet.isEmpty {
+            JANGTPrefillInt8Kernel.prewarm(
+                widths: [(text.hiddenSize, text.moeIntermediateSize)],
+                gateUpConfigs: guSet, downConfigs: dnSet, outDType: .bfloat16,
+                dualX: hasDualSigns, bmValues: hasDualSigns ? [32, 64] : [64])
+        }
+        MLX.Memory.clearCache()
+    }
+
+    private func recordDSparkTaps(_ taps: MLXArray?, startPosition: Int, in cache: [KVCache]?) {
+        guard let taps, let holder = positionCache(in: cache) as? Ling33SparseMLACache else { return }
+        if holder.dsparkTail == nil {
+            holder.dsparkTail = HybridPoolHiddenTail(capacity: dsparkTailCapacity)
+        }
+        holder.dsparkTail?.record(rows: taps[0], startPosition: startPosition)
+    }
+
     // MARK: - Forward / Cache / Token Embedding
 
     public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
-            return lmHead(hidden)
+            return Q8MultirowGEMV.linear(lmHead, hidden)
         }
         return model.wordEmbeddings.asLinear(hidden)
     }
@@ -271,12 +373,18 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        prepareRuntimeAndPrewarm()
         let delta = ropeDelta(for: cache)
-        let hidden = model.forward(
+        let startPos = positionCache(in: cache)?.offset ?? 0
+        let wantTaps = (!dsparkTapLayerIds.isEmpty && positionCache(in: cache) is Ling33SparseMLACache)
+            ? dsparkTapLayerIds : nil
+        let (hidden, taps) = model.forwardWithTaps(
             inputsEmbeds: model.wordEmbeddings(inputs),
             cache: cache,
             positionIds: nil,
-            positionOffset: delta)
+            positionOffset: delta,
+            tapLayerIds: wantTaps)
+        recordDSparkTaps(taps, startPosition: startPos, in: cache)
         return projectToLogits(hidden)
     }
 
@@ -284,6 +392,11 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         let text = config.textConfiguration
         return (0 ..< text.numHiddenLayers).map { i in
             if text.isFullAttentionLayer(i) {
+                if text.hasCSAIndexer {
+                    return Ling33SparseMLACache(
+                        compressRatio: text.indexCompressRatio,
+                        weightedPooling: text.indexWeightedPooling)
+                }
                 if let maxKVSize = parameters?.maxKVSize {
                     return RotatingKVCache(maxSize: maxKVSize, keep: 4)
                 }
@@ -320,7 +433,7 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
             return try prepareText(input, cache: cache, windowSize: windowSize)
         }
 
-        guard let vision = model.visual, let projector = linearProj else {
+        guard let vision = model.visual, linearProj.count == 3 else {
             throw VLMError.processing(
                 "image or video input requires the vision tower, and this instance carries none "
                     + "(modalities: \(modalities.modalityDescription)).")
@@ -346,9 +459,15 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
                 "bailing_moe_v3_vl media input carried no pixels/frames")
         }
 
+        prepareRuntimeAndPrewarm()
         let textEmbeds = model.wordEmbeddings(inputIds)
         let (visionHidden, _) = vision(concatenated(pixelParts), gridTHW: frames)
-        let projected = projector(visionHidden.asType(projector.fc1.weight.dtype))
+        // Use scales.dtype when linear_proj.0 is QuantizedLinear (weight.dtype is uint32!).
+        let projInDType =
+            (linearProj[0] as? QuantizedLinear)?.scales.dtype
+            ?? (linearProj[0] as? Linear)?.weight.dtype
+            ?? textEmbeds.dtype
+        let projected = linearProj[2](gelu(linearProj[0](visionHidden.asType(projInDType))))
             .asType(textEmbeds.dtype)
 
         let mergeSize = config.visionConfiguration?.spatialMergeSize ?? 2
@@ -390,34 +509,72 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         // Chunked prefill for long multimodal prompts so peak RAM stays bounded
         // and real prefill progress is reported.
         let seqLen = mergedEmbeddings.dim(1)
-        let chunkSize = max(1, windowSize ?? 512)
+        let isCSA = config.textConfiguration.hasCSAIndexer
+        let defaultStep = isCSA
+            ? (Int(ProcessInfo.processInfo.environment["VMLX_LING3_PREFILL_STEP"] ?? "")
+                ?? (NAXPrefillAttention.isAvailable ? 2048 : 1024))
+            : 512
+        let chunkSize = (isCSA && (windowSize == nil || windowSize == 512 || windowSize == 1024))
+            ? defaultStep : max(1, windowSize ?? defaultStep)
         let primer = NativeMTPPromptPrimer.current
+        let captureTaps = !dsparkTapLayerIds.isEmpty && positionCache(in: cache) is Ling33SparseMLACache
+        let tapStartFloor = max(0, seqLen - dsparkTailCapacity)
         var offset = 0
-        while offset + chunkSize < seqLen {
+        var prevChunkTargets: [MLXArray]? = nil
+        let tailCoalesceLimit = isCSA ? 512 : 0
+        while offset + chunkSize + tailCoalesceLimit < seqLen {
             try Task.checkCancellation()
             let end = offset + chunkSize
             let embChunk = mergedEmbeddings[0..., offset ..< end, 0...]
             let posChunk = continuedPositions[0..., 0..., offset ..< end]
-            let hidden = model.forward(
-                inputsEmbeds: embChunk, cache: cache, positionIds: posChunk)
+            let startPos = positionCache(in: cache)?.offset ?? 0
+            let wantTaps = (captureTaps && end > tapStartFloor) ? dsparkTapLayerIds : nil
+            let (hidden, taps) = model.forwardWithTaps(
+                inputsEmbeds: embChunk, cache: cache, positionIds: posChunk,
+                tapLayerIds: wantTaps)
+            recordDSparkTaps(taps, startPosition: startPos, in: cache)
             if let primer {
                 primer.fold(hidden: hidden, tokens: inputIds[0..., offset ..< end])
             }
-            MLX.eval(cache)
+            if isCSA {
+                var targets = cache.flatMap { $0.innerState() }
+                if let chunks = (positionCache(in: cache) as? Ling33SparseMLACache)?.dsparkTail?.chunks {
+                    targets.append(contentsOf: chunks.map(\.rows))
+                }
+                asyncEval(targets)
+                if let prev = prevChunkTargets { MLX.eval(prev) }
+                prevChunkTargets = targets
+            } else {
+                MLX.eval(cache)
+                MLX.Memory.clearCache()
+            }
             offset = end
             PrefillProgressReporter.reportCompletedUnits(offset)
-            MLX.Memory.clearCache()
         }
         try Task.checkCancellation()
         let embTail = mergedEmbeddings[0..., offset..., 0...]
         let posTail = continuedPositions[0..., 0..., offset...]
-        let tailHidden = model.forward(
-            inputsEmbeds: embTail, cache: cache, positionIds: posTail)
+        let tailStartPos = positionCache(in: cache)?.offset ?? 0
+        let (tailHidden, tailTaps) = model.forwardWithTaps(
+            inputsEmbeds: embTail, cache: cache, positionIds: posTail,
+            tapLayerIds: captureTaps ? dsparkTapLayerIds : nil)
+        recordDSparkTaps(tailTaps, startPosition: tailStartPos, in: cache)
         if let primer {
             primer.fold(hidden: tailHidden, tokens: inputIds[0..., offset...])
         }
         PrefillProgressReporter.reportCompletedUnits(seqLen)
-        return .logits(LMOutput(logits: projectToLogits(tailHidden)))
+        let logitsIn = (isCSA || tailHidden.dim(1) > 64)
+            ? tailHidden[0..., (tailHidden.dim(1) - 1)..., 0...] : tailHidden
+        let outLogits = projectToLogits(logitsIn)
+        if isCSA {
+            var finalTargets: [MLXArray] = [outLogits]
+            if let chunks = (positionCache(in: cache) as? Ling33SparseMLACache)?.dsparkTail?.chunks {
+                finalTargets.append(contentsOf: chunks.map(\.rows))
+            }
+            MLX.eval(finalTargets)
+            prevChunkTargets = nil
+        }
+        return .logits(LMOutput(logits: outLogits))
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -430,44 +587,83 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
         cache: [KVCache],
         windowSize: Int?
     ) throws -> PrepareResult {
+        prepareRuntimeAndPrewarm()
         let tokens = input.text.tokens
         let seqLen = tokens.dim(1)
         guard seqLen > 0 else {
             return .tokens(input.text)
         }
-        let chunkSize = max(1, windowSize ?? 512)
+        let isCSA = config.textConfiguration.hasCSAIndexer
+        let defaultStep = isCSA
+            ? (Int(ProcessInfo.processInfo.environment["VMLX_LING3_PREFILL_STEP"] ?? "")
+                ?? (NAXPrefillAttention.isAvailable ? 2048 : 1024))
+            : 512
+        let chunkSize = (isCSA && (windowSize == nil || windowSize == 512 || windowSize == 1024))
+            ? defaultStep : max(1, windowSize ?? defaultStep)
         let delta = ropeDelta(for: cache)
         let primer = NativeMTPPromptPrimer.current
+        let captureTaps = !dsparkTapLayerIds.isEmpty && positionCache(in: cache) is Ling33SparseMLACache
+        let tapStartFloor = max(0, seqLen - dsparkTailCapacity)
         var offset = 0
-        while offset + chunkSize < seqLen {
+        var prevChunkTargets: [MLXArray]? = nil
+        let tailCoalesceLimit = isCSA ? 512 : 0
+        while offset + chunkSize + tailCoalesceLimit < seqLen {
             try Task.checkCancellation()
             let end = offset + chunkSize
             let slice = tokens[0..., offset ..< end]
-            let hidden = model.forward(
+            let startPos = positionCache(in: cache)?.offset ?? 0
+            let wantTaps = (captureTaps && end > tapStartFloor) ? dsparkTapLayerIds : nil
+            let (hidden, taps) = model.forwardWithTaps(
                 inputsEmbeds: model.wordEmbeddings(slice),
                 cache: cache,
                 positionIds: nil,
-                positionOffset: delta)
+                positionOffset: delta,
+                tapLayerIds: wantTaps)
+            recordDSparkTaps(taps, startPosition: startPos, in: cache)
             if let primer {
                 primer.fold(hidden: hidden, tokens: slice)
             }
-            MLX.eval(cache)
+            if isCSA {
+                var targets = cache.flatMap { $0.innerState() }
+                if let chunks = (positionCache(in: cache) as? Ling33SparseMLACache)?.dsparkTail?.chunks {
+                    targets.append(contentsOf: chunks.map(\.rows))
+                }
+                asyncEval(targets)
+                if let prev = prevChunkTargets { MLX.eval(prev) }
+                prevChunkTargets = targets
+            } else {
+                MLX.eval(cache)
+                MLX.Memory.clearCache()
+            }
             offset = end
             PrefillProgressReporter.reportCompletedUnits(offset)
-            MLX.Memory.clearCache()
         }
         try Task.checkCancellation()
         let tail = tokens[0..., offset...]
-        let tailHidden = model.forward(
+        let tailStartPos = positionCache(in: cache)?.offset ?? 0
+        let (tailHidden, tailTaps) = model.forwardWithTaps(
             inputsEmbeds: model.wordEmbeddings(tail),
             cache: cache,
             positionIds: nil,
-            positionOffset: delta)
+            positionOffset: delta,
+            tapLayerIds: captureTaps ? dsparkTapLayerIds : nil)
+        recordDSparkTaps(tailTaps, startPosition: tailStartPos, in: cache)
         if let primer {
             primer.fold(hidden: tailHidden, tokens: tail)
         }
         PrefillProgressReporter.reportCompletedUnits(seqLen)
-        return .logits(LMOutput(logits: projectToLogits(tailHidden)))
+        let logitsIn = (isCSA || tailHidden.dim(1) > 64)
+            ? tailHidden[0..., (tailHidden.dim(1) - 1)..., 0...] : tailHidden
+        let outLogits = projectToLogits(logitsIn)
+        if isCSA {
+            var finalTargets: [MLXArray] = [outLogits]
+            if let chunks = (positionCache(in: cache) as? Ling33SparseMLACache)?.dsparkTail?.chunks {
+                finalTargets.append(contentsOf: chunks.map(\.rows))
+            }
+            MLX.eval(finalTargets)
+            prevChunkTargets = nil
+        }
+        return .logits(LMOutput(logits: outLogits))
     }
 
     /// Exact body-diagonal 3D M-RoPE position ID computation matching
@@ -738,12 +934,12 @@ public final class BailingMoeV3VL: Module, VLMModel, KVCacheDimensionProvider,
                 out[mapped] = value
                 continue
             }
-            if key.hasPrefix("linear_proj.0.") {
-                out["linear_proj.fc1." + String(key.dropFirst("linear_proj.0.".count))] = value
+            if key.hasPrefix("linear_proj.fc1.") {
+                out["linear_proj.0." + String(key.dropFirst("linear_proj.fc1.".count))] = value
                 continue
             }
-            if key.hasPrefix("linear_proj.2.") {
-                out["linear_proj.fc2." + String(key.dropFirst("linear_proj.2.".count))] = value
+            if key.hasPrefix("linear_proj.fc2.") {
+                out["linear_proj.2." + String(key.dropFirst("linear_proj.fc2.".count))] = value
                 continue
             }
             out[key] = value

@@ -56,7 +56,7 @@ enum JANGTPrefillKernel {
         for j in 0 ..< 8 {
             let ex = JANGTKernelSource.stepExtract(so[j], l: JANGTCode.stateBits)
             steps.append(
-                "{ uint s = (\(ex)) & \(mask)u; half2 v = fma(as_type<half2>(((s * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u), hsc, hbs);"
+                "{ uint s = (\(ex)) & \(mask)u; float2 v = ((float2(as_type<half2>(((s * \(mult)u) & \(JANGTCode.mask2)u) | \(JANGTCode.orb2)u)) - float2(\(mu0), \(mu1))) * float2(\(isd0), \(isd1))) * s_row;"
                     + " d[\(2 * j)] = T(v.x); d[\(2 * j + 1)] = T(v.y); }")
         }
         return """
@@ -67,21 +67,17 @@ enum JANGTPrefillKernel {
               static constant constexpr short RPT = (BROWS * 2) / tgp_size;
               const short thread_idx; const short bi0; const short hf;
               threadgroup T* dst; const device uint32_t* src;
-              half2 hsc[RPT]; half2 hbs[RPT]; uint bitpos;
+              float row_scale[RPT]; uint bitpos;
               JTBlockLoader(const device uint32_t* src_, const device float* scales_, const int src_ld_,
                             threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id, short valid_rows)
                   : thread_idx(simd_group_id * 32 + simd_lane_id), bi0((thread_idx / 2) * RPT), hf(thread_idx % 2),
                     dst(dst_ + bi0 * dst_ld + hf * 32), src(src_ + size_t(bi0) * \(words)), bitpos(uint(hf) * \(2 * pl16)u) {
                 for (short ri = 0; ri < RPT; ++ri) {
                   const short bi = bi0 + ri;
-                  float s_row = (bi < valid_rows) ? scales_[bi] : 0.0f;
-                  float sc0 = \(isd0) * s_row, bs0 = -(\(mu0)) * sc0;
-                  float sc1 = \(isd1) * s_row, bs1 = -(\(mu1)) * sc1;
-                  hsc[ri] = half2(half(sc0), half(sc1));
-                  hbs[ri] = half2(half(bs0), half(bs1));
+                  row_scale[ri] = (bi < valid_rows) ? scales_[bi] : 0.0f;
                 }
               }
-              METAL_FUNC void sub_(const device uint32_t* r, uint b, threadgroup T* d, half2 hsc, half2 hbs) const {
+              METAL_FUNC void sub_(const device uint32_t* r, uint b, threadgroup T* d, float s_row) const {
                 uint wi = b >> 5; uint sh = b & 31u; (void)sh;
                 \(load)
                 \(steps.joined(separator: " "))
@@ -91,8 +87,8 @@ enum JANGTPrefillKernel {
                   if (bi0 + ri >= BROWS) return;
                   const device uint32_t* r = src + size_t(ri) * \(words);
                   threadgroup T* d = dst + ri * dst_ld;
-                  sub_(r, bitpos, d, hsc[ri], hbs[ri]);
-                  sub_(r, bitpos + \(pl16)u, d + 16, hsc[ri], hbs[ri]);
+                  sub_(r, bitpos, d, row_scale[ri]);
+                  sub_(r, bitpos + \(pl16)u, d + 16, row_scale[ri]);
                 }
               }
               void load_safe(short2 src_tile_dim) const {
@@ -102,8 +98,8 @@ enum JANGTPrefillKernel {
                   threadgroup T* d = dst + ri * dst_ld;
                   if (bi >= src_tile_dim.y) { for (short i = 0; i < 32; i++) d[i] = T(0); continue; }
                   const device uint32_t* r = src + size_t(ri) * \(words);
-                  sub_(r, bitpos, d, hsc[ri], hbs[ri]);
-                  sub_(r, bitpos + \(pl16)u, d + 16, hsc[ri], hbs[ri]);
+                  sub_(r, bitpos, d, row_scale[ri]);
+                  sub_(r, bitpos + \(pl16)u, d + 16, row_scale[ri]);
                 }
               }
               void next() { bitpos += \(4 * pl16)u; }

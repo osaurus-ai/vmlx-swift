@@ -1462,4 +1462,45 @@ enum JANGHPrefillInt8Kernel {
             outputShapes: [[m, n]],
             outputDTypes: [outputDType])[0]
     }
+
+    /// Pre-compile routed INT8 NAX JANGH kernels (`fusedH32Quant`, `projectRoutedGateUp`, `projectDown`)
+    /// on tiny dummy buffers at load time so the first long-prompt prefill chunk avoids ~700 ms Metal JIT.
+    public static func prewarmRouted(
+        bits: Int = 2, width: Int = 1536, activation: JANGTActivation = .silu,
+        rotateOutputH32: Bool = true, outDType: DType = .bfloat16
+    ) {
+        guard enabled, [2, 3, 4].contains(bits), width % 64 == 0,
+            Device.defaultDevice().deviceType == .gpu,
+            let book = try? JANGHFormatContract.canonicalOddCubicCodebook(bits: bits)
+        else { return }
+        let x = MLXArray.zeros([1, width], dtype: outDType)
+        let packed = MLXArray.zeros([1, 64, (width / 32) * bits], dtype: .uint32)
+        let scales = MLXArray.ones([1, 64], dtype: .float16)
+        let ids = MLXArray([UInt32(0)], [1])
+        let srcRows = MLXArray([UInt32(0)], [1])
+        let plan = JANGTPrefillKernel.expertTilePlan(sortedIndices: ids, experts: 1, tileRows: 64)
+        var outs: [MLXArray] = []
+        if let gu = projectRoutedGateUp(
+            x, sourceRows: srcRows,
+            gatePacked: packed, gateScales: scales,
+            upPacked: packed, upScales: scales,
+            bits: bits, alpha: Float(book.alpha), beta: Float(book.beta),
+            sortedIDs: ids, plan: plan,
+            rotateInputH32: true, rotateOutputH32: rotateOutputH32,
+            limit: 0, activation: activation, outputDType: outDType)
+        {
+            outs.append(gu)
+        }
+        let hIn = MLXArray.zeros([1, width], dtype: outDType)
+        let dnPacked = MLXArray.zeros([1, 256, (width / 32) * bits], dtype: .uint32)
+        let dnScales = MLXArray.ones([1, 256], dtype: .float16)
+        if let dn = projectDown(
+            hIn, packed: dnPacked, scales: dnScales,
+            bits: bits, alpha: Float(book.alpha), beta: Float(book.beta),
+            sortedIDs: ids, plan: plan, outputDType: outDType)
+        {
+            outs.append(dn)
+        }
+        if !outs.isEmpty { eval(outs) }
+    }
 }

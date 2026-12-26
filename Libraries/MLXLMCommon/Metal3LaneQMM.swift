@@ -801,7 +801,7 @@ public enum Metal3LaneQMM {
 /// Zero-copy `QuantizedLinear` subclass routing `R = 2...16` BF16 calls to `Metal3LaneQMM`
 /// on M1-M4 GPUs (0 MiB extra RAM, direct BF16 output without FP32 promotion casts).
 public final class Metal3QuantizedLinear: QuantizedLinear {
-    init(weight: MLXArray, bias: MLXArray?, scales: MLXArray, biases: MLXArray, groupSize: Int, bits: Int) {
+    public init(weight: MLXArray, bias: MLXArray?, scales: MLXArray, biases: MLXArray, groupSize: Int, bits: Int) {
         super.init(
             weight: weight, bias: bias, scales: scales, biases: biases,
             groupSize: groupSize, bits: bits, mode: .affine)

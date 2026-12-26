@@ -50,11 +50,36 @@ final class JANGHFusedGateUpKernel {
             + "\(upBook.alpha.bitPattern)|\(upBook.beta.bitPattern)" + activation.nameTag
         identity = SHA256.hash(data: Data(description.utf8)).map { String(format: "%02x", $0) }
             .joined()
+        let useQ2LUT = JANGHDecodeQDot.q2ByteLUTEnabled
+        var headerParts: [String] = []
+        let gateLUT: String? = (gate.bits == 2 && useQ2LUT) ? "JANGH_Q2_LUT_G" : nil
+        let upLUT: String?
+        if up.bits == 2 && useQ2LUT {
+            if gateLUT != nil && gateBook.alpha.bitPattern == upBook.alpha.bitPattern
+                && gateBook.beta.bitPattern == upBook.beta.bitPattern
+            {
+                upLUT = gateLUT
+            } else {
+                upLUT = "JANGH_Q2_LUT_U"
+            }
+        } else {
+            upLUT = nil
+        }
+        if let gateLUT {
+            headerParts.append(JANGHDecodeQDot.q2ByteLUTHeader(
+                name: gateLUT, alpha: Float(gateBook.alpha), beta: Float(gateBook.beta)))
+        }
+        if let upLUT, upLUT != gateLUT {
+            headerParts.append(JANGHDecodeQDot.q2ByteLUTHeader(
+                name: upLUT, alpha: Float(upBook.alpha), beta: Float(upBook.beta)))
+        }
+        let header = headerParts.joined(separator: "\n")
         func projection(_ name: String, bits: Int, book: JANGHFormatContract.Codebook, accumName: String) -> String {
             let dot = JANGHDecodeQDot.source(
                 bits: bits, packed: "packed_\(name)", rowBase: "base_\(name)",
                 columnBase: "block + lane * 16u", values: "values",
-                accumulator: "partial_\(name)", alpha: Float(book.alpha), beta: Float(book.beta))
+                accumulator: "partial_\(name)", alpha: Float(book.alpha), beta: Float(book.beta),
+                q2LUTName: name == "g" ? gateLUT : upLUT)
             return """
                 size_t base_\(name) = (size_t(expert) * N + row0 + r) * WORDS_\(name);
                 float partial_\(name) = 0.0f;
@@ -103,7 +128,7 @@ final class JANGHFusedGateUpKernel {
                 // Expert is uniform across every thread in this threadgroup: no partial barrier exit.
                 if (expert >= EXPERTS) {
                     if (lane == 0) for (uint r = 0; r < 4; ++r)
-                        if (row0 + r < N) out[size_t(dispatch) * N + row0 + r] = as_type<float>(0x7fc00000u);
+                        if (row0 + r < N) out[size_t(dispatch) * N + row0 + r] = OUT_T(as_type<float>(0x7fc00000u));
                     return;
                 }
                 float accum_g[4] = {0, 0, 0, 0};
@@ -137,7 +162,7 @@ final class JANGHFusedGateUpKernel {
                         value = (lane & stage) ? other - value : value + other;
                     }
                     out[size_t(dispatch) * N + threadgroup_position_in_grid.y * 32u + lane]
-                        = value * 0.17677669529663687f;
+                        = OUT_T(value * 0.17677669529663687f);
                 }
                 """
         } else {
@@ -199,24 +224,24 @@ final class JANGHFusedGateUpKernel {
                         if (row0 + r < N) {
                             float g = g_sh[r], u = val[r];
                             if (limit > 0.0f) { g = metal::min(g, limit); u = metal::clamp(u, -limit, limit); }
-                            out[size_t(dispatch) * N + row0 + r] = \(activation.metalValue());
+                            out[size_t(dispatch) * N + row0 + r] = OUT_T(\(activation.metalValue()));
                         }
                     }
                 }
                 """
         }
         fused = MLXFast.metalKernel(
-            name: "jangh_fused_gu_" + identity,
+            name: "jangh_fused_gu_v5_" + identity,
             inputNames: [
                 "x", "packed_g", "scales_g", "packed_u", "scales_u", "indices", "limit_value",
             ],
-            outputNames: ["out"], source: source, ensureRowContiguous: false)
+            outputNames: ["out"], source: source, header: header, ensureRowContiguous: false)
         fusedYZ = MLXFast.metalKernel(
-            name: "jangh_fused_gu_yz_" + identity,
+            name: "jangh_fused_gu_yz_v5_" + identity,
             inputNames: [
                 "x", "packed_g", "scales_g", "packed_u", "scales_u", "indices", "limit_value",
             ],
-            outputNames: ["out"], source: JANGTKernelSource.swapGridYZ(source), ensureRowContiguous: false)
+            outputNames: ["out"], source: JANGTKernelSource.swapGridYZ(source), header: header, ensureRowContiguous: false)
         h32 = MLXFast.metalKernel(
             name: "jangh_decode_h32_f32_v1", inputNames: ["x"], outputNames: ["out"],
             source: """
@@ -260,7 +285,7 @@ final class JANGHFusedGateUpKernel {
     func activatePreparedInput(
         _ input: MLXArray, gatePacked: MLXArray, gateScales: MLXArray,
         upPacked: MLXArray, upScales: MLXArray, indices: MLXArray, limit: Float?,
-        slotFastest: Bool = false
+        slotFastest: Bool = false, outputDType: DType = .float32
     ) throws -> MLXArray {
         try validateInput(input)
         if let limit, !limit.isFinite || limit <= 0 {
@@ -305,11 +330,12 @@ final class JANGHFusedGateUpKernel {
                 MLXArray([limit ?? 0]),
             ],
             template: [
+                ("OUT_T", outputDType),
                 ("K", k), ("N", n), ("EXPERTS", experts), ("ROWS", rows),
                 ("WORDS_g", gWidth.partialValue / 32), ("WORDS_u", uWidth.partialValue / 32),
                 ("XDIV", indices.size / input.dim(0)),
             ],
             grid: grid, threadGroup: (threads, 1, 1),
-            outputShapes: [[indices.size, n]], outputDTypes: [.float32])[0]
+            outputShapes: [[indices.size, n]], outputDTypes: [outputDType])[0]
     }
 }

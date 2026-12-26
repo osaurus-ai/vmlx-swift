@@ -8833,8 +8833,11 @@ private func runPerfBenchBody(
 
         // A template error must fail the benchmark, not silently drop a
         // requested override and measure a different generation contract.
+        let perfAdditionalContext = Hy3ReasoningTemplateContext.apply(
+            additionalContext: thinkingContext,
+            modelType: modelTypeForTemplateSmoke(modelPath: modelPath))
         let promptTokens = try context.tokenizer.applyChatTemplate(
-            messages: messages, tools: nil, additionalContext: thinkingContext)
+            messages: messages, tools: nil, additionalContext: perfAdditionalContext)
         print("PERF_TEMPLATE enable_thinking=\(thinkingLabel)")
         let promptIds = MLXArray(promptTokens.map { Int32($0) })
             .reshaped(1, promptTokens.count)

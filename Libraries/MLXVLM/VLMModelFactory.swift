@@ -1058,6 +1058,9 @@ public final class VLMModelFactory: ModelFactory {
             jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil
                 && museGlimmerJANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
+        if let bailingVL = model as? BailingMoeV3VL {
+            bailingVL.prepareRuntimeAndPrewarm()
+        }
         loadTiming.mark("weights")
 
         let tokenizer = try await tokenizerTask

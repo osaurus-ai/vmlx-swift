@@ -43,6 +43,10 @@ public final class BailingV3JANGHRoutedExpertAdapter: BailingV3RoutedExperts, Su
         }
     }
 
+    public var trellisTensors: JANGTRoutedExpertLayer.TrellisTensors? {
+        (routed as? JANGTRoutedExpertLayer)?.trellisTensors
+    }
+
     public func callRouted(_ x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray {
         routed.callRouted(x, indices: indices, scores: weights)
     }
@@ -711,5 +715,417 @@ public final class BailingV3YarnMRoPE: @unchecked Sendable {
             let out2 = x2 * cosHalf + x1 * sinHalf
             return concatenated([out1, out2], axis: -1).asType(origDtype)
         }
+    }
+
+    /// Precompute 1D `(cosHalf, sinHalf)` each `[1, 1, L, dim/2]` float32 for positions `offset ..< offset + length`.
+    public func compute1DCosSin(offset: Int, length: Int) -> (cosHalf: MLXArray, sinHalf: MLXArray) {
+        let halfDim = dimensions / 2
+        let pos = MLXArray(Int32(offset) ..< Int32(offset + length)).asType(.float32).reshaped(1, 1, length, 1)
+        let freqs = pos * invFreq.reshaped(1, 1, 1, halfDim)
+        var c = cos(freqs)
+        var s = sin(freqs)
+        if attentionScaling != 1.0 {
+            let sc = MLXArray(attentionScaling)
+            c = c * sc
+            s = s * sc
+        }
+        return (c, s)
+    }
+}
+
+// MARK: - Single-Dispatch Group-Limited Sigmoid Top-K Router & DSpark Markov Chain
+
+public enum BailingV3RouterAndDSparkKernels {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var routerKernels: [String: MLXFast.MLXFastKernel] = [:]
+
+    public static var fusedRouterEnabled: Bool {
+        guard let raw = getenv("VMLX_LING3_FUSED_ROUTER") else { return true }
+        return !["0", "false", "off", "no", ""].contains(String(cString: raw).lowercased())
+    }
+
+    private static func routerKernel(
+        numExperts: Int, nGroup: Int, topkGroup: Int, topK: Int,
+        normTopkProb: Bool, routedScalingFactor: Float
+    ) -> (MLXFast.MLXFastKernel, Int) {
+        let scaleTag = String(routedScalingFactor.bitPattern, radix: 16)
+        let key = "vmlx_bailing_router_e\(numExperts)_g\(nGroup)_tg\(topkGroup)_k\(topK)_n\(normTopkProb ? 1 : 0)_s\(scaleTag)"
+        let threads = nGroup * 32
+        lock.lock()
+        if let cached = routerKernels[key] { lock.unlock(); return (cached, threads) }
+        lock.unlock()
+
+        let perGroup = numExperts / nGroup
+        let valsPerLane = max(1, (perGroup + 31) / 32)
+        let scaleLit = String(format: "%.9e", routedScalingFactor)
+        let normCode = (normTopkProb && topK > 1)
+            ? "float denom = wsum + 1e-20f; w_val = (w_val / denom) * \(scaleLit)f;"
+            : "w_val = w_val * \(scaleLit)f;"
+        let src = """
+            const uint row = threadgroup_position_in_grid.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tid = thread_index_in_threadgroup;
+
+            const device float* row_logits = logits + (size_t)row * \(numExperts)u;
+            float s_prob[\(valsPerLane)];
+            float s_rout[\(valsPerLane)];
+            uint  e_idx[\(valsPerLane)];
+
+            float local_m1 = -INFINITY;
+            float local_m2 = -INFINITY;
+            for (uint j = 0; j < \(valsPerLane)u; ++j) {
+                uint in_grp = j * 32u + lane;
+                if (in_grp < \(perGroup)u) {
+                    uint eid = sg * \(perGroup)u + in_grp;
+                    float lg = row_logits[eid];
+                    float p = 1.0f / (1.0f + metal::exp(-lg));
+                    float r = p + bias[eid];
+                    s_prob[j] = p;
+                    s_rout[j] = r;
+                    e_idx[j] = eid;
+                    if (r > local_m1) {
+                        local_m2 = local_m1;
+                        local_m1 = r;
+                    } else if (r > local_m2) {
+                        local_m2 = r;
+                    }
+                } else {
+                    s_prob[j] = 0.0f;
+                    s_rout[j] = -INFINITY;
+                    e_idx[j] = 0xFFFFFFFFu;
+                }
+            }
+
+            float g_max1 = simd_max(local_m1);
+            uint win_lane1 = simd_min(local_m1 == g_max1 ? lane : 32u);
+            float cand2 = (lane == win_lane1) ? local_m2 : local_m1;
+            float g_max2 = simd_max(cand2);
+
+            threadgroup float group_scores[\(nGroup)];
+            threadgroup uchar group_active[\(nGroup)];
+            if (lane == 0u) {
+                group_scores[sg] = g_max1 + g_max2;
+                group_active[sg] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float tmp[\(nGroup)];
+                for (uint g = 0; g < \(nGroup)u; ++g) tmp[g] = group_scores[g];
+                for (uint k = 0; k < \(topkGroup)u; ++k) {
+                    float best = -INFINITY;
+                    uint best_g = 0u;
+                    for (uint g = 0; g < \(nGroup)u; ++g) {
+                        if (tmp[g] > best) {
+                            best = tmp[g];
+                            best_g = g;
+                        }
+                    }
+                    group_active[best_g] = 1u;
+                    tmp[best_g] = -INFINITY;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (group_active[sg] == 0u) {
+                for (uint j = 0; j < \(valsPerLane)u; ++j) s_rout[j] = -INFINITY;
+            }
+
+            threadgroup float sg_best_val[\(nGroup)];
+            threadgroup uint  sg_best_eid[\(nGroup)];
+            threadgroup float sg_best_prob[\(nGroup)];
+            threadgroup uint  chosen_sg;
+            threadgroup uint  chosen_eid;
+            threadgroup float chosen_probs[\(topK)];
+
+            for (uint k = 0; k < \(topK)u; ++k) {
+                float my_best = -INFINITY;
+                uint  my_eid = 0xFFFFFFFFu;
+                float my_prob = 0.0f;
+                for (uint j = 0; j < \(valsPerLane)u; ++j) {
+                    if (s_rout[j] > my_best) {
+                        my_best = s_rout[j];
+                        my_eid = e_idx[j];
+                        my_prob = s_prob[j];
+                    }
+                }
+                float sg_max = simd_max(my_best);
+                uint best_lane = simd_min((my_best == sg_max && my_eid != 0xFFFFFFFFu) ? lane : 32u);
+                if (lane == best_lane) {
+                    sg_best_val[sg] = my_best;
+                    sg_best_eid[sg] = my_eid;
+                    sg_best_prob[sg] = my_prob;
+                } else if (best_lane == 32u && lane == 0u) {
+                    sg_best_val[sg] = -INFINITY;
+                    sg_best_eid[sg] = 0u;
+                    sg_best_prob[sg] = 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    float best = -INFINITY;
+                    uint win_g = 0u;
+                    for (uint g = 0; g < \(nGroup)u; ++g) {
+                        if (sg_best_val[g] > best) {
+                            best = sg_best_val[g];
+                            win_g = g;
+                        }
+                    }
+                    chosen_sg = win_g;
+                    chosen_eid = sg_best_eid[win_g];
+                    out_idx[(size_t)row * \(topK)u + k] = chosen_eid;
+                    chosen_probs[k] = sg_best_prob[win_g];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (sg == chosen_sg) {
+                    for (uint j = 0; j < \(valsPerLane)u; ++j) {
+                        if (e_idx[j] == chosen_eid) s_rout[j] = -INFINITY;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid == 0u) {
+                float wsum = 0.0f;
+                for (uint k = 0; k < \(topK)u; ++k) wsum += chosen_probs[k];
+                for (uint k = 0; k < \(topK)u; ++k) {
+                    float w_val = chosen_probs[k];
+                    \(normCode)
+                    out_weights[(size_t)row * \(topK)u + k] = w_val;
+                }
+            }
+            """
+        let built = MLXFast.metalKernel(
+            name: key,
+            inputNames: ["logits", "bias"],
+            outputNames: ["out_idx", "out_weights"],
+            source: src,
+            ensureRowContiguous: true)
+        lock.lock()
+        routerKernels[key] = built
+        lock.unlock()
+        return (built, threads)
+    }
+
+    /// Single-dispatch Metal 3 + NAX group-limited sigmoid top-k router (`noaux_tc`).
+    /// Returns `(indices [N, topK] uint32, weights [N, topK] float32)` or nil if unsupported.
+    public static func groupTopKRouter(
+        logits: MLXArray,
+        expertBias: MLXArray,
+        numExperts: Int,
+        nGroup: Int,
+        topkGroup: Int,
+        topK: Int,
+        normTopkProb: Bool,
+        routedScalingFactor: Float
+    ) -> (indices: MLXArray, weights: MLXArray)? {
+        #if canImport(Metal)
+        guard fusedRouterEnabled, Device.defaultDevice().deviceType == .gpu,
+            logits.ndim == 2, logits.dim(1) == numExperts, logits.dim(0) > 0,
+            nGroup >= 1, nGroup <= 16, topkGroup >= 1, topkGroup <= nGroup,
+            topK >= 1, topK <= 32,
+            numExperts % nGroup == 0, (numExperts / nGroup) >= 2, (numExperts / nGroup) <= 128
+        else { return nil }
+        let nRows = logits.dim(0)
+        let (k, threads) = routerKernel(
+            numExperts: numExperts, nGroup: nGroup, topkGroup: topkGroup, topK: topK,
+            normTopkProb: normTopkProb, routedScalingFactor: routedScalingFactor)
+        let outs = k(
+            [contiguous(logits.asType(.float32)), contiguous(expertBias.asType(.float32))],
+            grid: (nRows * threads, 1, 1),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [[nRows, topK], [nRows, topK]],
+            outputDTypes: [.uint32, .float32])
+        return (outs[0], outs[1])
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(Metal)
+    private static let markovChainKernel = MLXFast.metalKernel(
+        name: "vmlx_ling3_dspark_markov_chain_v1",
+        inputNames: ["base_vals", "cand_ids", "anchor", "w1", "w2", "block_hidden", "conf_w", "conf_b", "params"],
+        outputNames: ["tokens_out", "confs_out"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = tid >> 5;
+            const uint lane = tid & 31u;
+
+            const uint count = params[0];
+            const uint K = params[1];
+            const uint R = params[2];
+            const uint H = params[3];
+            const uint V1 = params[4];
+            const uint V2 = params[5];
+
+            threadgroup float lat_sh[512];
+            threadgroup float scores_sh[64];
+            threadgroup float sg_sum[4];
+            threadgroup int prev_sh[1];
+
+            if (tid == 0u) prev_sh[0] = anchor[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint step = 0u; step < count; ++step) {
+                const uint prev_tok = uint(prev_sh[0]);
+                if (prev_tok < V1) {
+                    const device TW* w1_row = w1 + (size_t)prev_tok * (size_t)R;
+                    for (uint r = tid; r < R; r += 128u) lat_sh[r] = float(w1_row[r]);
+                } else {
+                    for (uint r = tid; r < R; r += 128u) lat_sh[r] = 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const device TH* h_row = block_hidden + (size_t)step * (size_t)H;
+                float c_acc = 0.0f;
+                for (uint h = tid; h < H; h += 128u) c_acc = fma(float(h_row[h]), conf_w[h], c_acc);
+                for (uint r = tid; r < R; r += 128u) c_acc = fma(lat_sh[r], conf_w[H + r], c_acc);
+                float c_sg = simd_sum(c_acc);
+                if (lane == 0u) sg_sum[sg] = c_sg;
+
+                const device float* base_row = base_vals + (size_t)step * (size_t)K;
+                const device int* cand_row = cand_ids + (size_t)step * (size_t)K;
+                for (uint k = sg; k < K; k += 4u) {
+                    const uint cid = uint(cand_row[k]);
+                    float d = 0.0f;
+                    if (cid < V2) {
+                        const device TW* w2_row = w2 + (size_t)cid * (size_t)R;
+                        for (uint r = lane; r < R; r += 32u) d = fma(float(w2_row[r]), lat_sh[r], d);
+                    }
+                    d = simd_sum(d);
+                    if (lane == 0u) scores_sh[k] = base_row[k] + d;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    const float c_logit = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3] + conf_b[0];
+                    confs_out[step] = 1.0f / (1.0f + metal::exp(-c_logit));
+                }
+                if (sg == 0u) {
+                    float best_v = -INFINITY;
+                    uint best_k = 0u;
+                    if (lane < K) { best_v = scores_sh[lane]; best_k = lane; }
+                    const uint k2 = lane + 32u;
+                    if (k2 < K && scores_sh[k2] > best_v) { best_v = scores_sh[k2]; best_k = k2; }
+                    for (ushort off = 16u; off >= 1u; off >>= 1u) {
+                        const float ov = simd_shuffle_xor(best_v, off);
+                        const uint ok = simd_shuffle_xor(best_k, off);
+                        if (ov > best_v || (ov == best_v && ok < best_k)) { best_v = ov; best_k = ok; }
+                    }
+                    if (lane == 0u) {
+                        const int winner = cand_row[best_k];
+                        tokens_out[step] = winner;
+                        prev_sh[0] = winner;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        ensureRowContiguous: true)
+    #endif
+
+    /// Single-TG Metal 3 + NAX fused sequential top-K Markov rescoring + confidence chain (`K <= 64, R <= 512`).
+    public static func markovChainFused(
+        baseVals: MLXArray,    // [count, K] float32
+        candIds: MLXArray,     // [count, K] int32
+        anchor: Int32,
+        w1Weight: MLXArray,    // [V1, R] bf16/f16/f32
+        w2Weight: MLXArray,    // [V2, R] bf16/f16/f32
+        blockHidden: MLXArray, // [1, count, H] or [count, H]
+        confWeight: MLXArray,  // [H + R] float32
+        confBias: MLXArray     // [1] float32
+    ) -> (tokens: MLXArray, confs: MLXArray)? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            baseVals.ndim == 2, candIds.shape == baseVals.shape
+        else { return nil }
+        let count = baseVals.dim(0), K = baseVals.dim(1)
+        let V1 = w1Weight.dim(0), R = w1Weight.dim(1), V2 = w2Weight.dim(0)
+        let h2d = blockHidden.ndim == 3 ? blockHidden[0] : blockHidden
+        let H = h2d.dim(1)
+        guard count > 0, K >= 1, K <= 64, R >= 1, R <= 512,
+            w2Weight.dim(1) == R, w1Weight.dtype == w2Weight.dtype,
+            [.bfloat16, .float16, .float32].contains(w1Weight.dtype),
+            [.bfloat16, .float16, .float32].contains(h2d.dtype),
+            confWeight.size == H + R
+        else { return nil }
+        let params = MLXArray([UInt32(count), UInt32(K), UInt32(R), UInt32(H), UInt32(V1), UInt32(V2)])
+        let outs = markovChainKernel(
+            [
+                contiguous(baseVals.asType(.float32)),
+                contiguous(candIds.asType(.int32)),
+                MLXArray([anchor]),
+                contiguous(w1Weight),
+                contiguous(w2Weight),
+                contiguous(h2d[..<count, 0...]),
+                contiguous(confWeight.asType(.float32).reshaped(H + R)),
+                contiguous(confBias.asType(.float32).reshaped(1)),
+                params,
+            ],
+            template: [("TW", w1Weight.dtype), ("TH", h2d.dtype)],
+            grid: (128, 1, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[count], [count]],
+            outputDTypes: [.int32, .float32])
+        return (outs[0], outs[1])
+        #else
+        return nil
+        #endif
+    }
+
+    /// Expose HyV4 MLA / Q8 / RadixTopK helpers cleanly to `MLXVLM` (`BailingMoeV3VLDSpark`) without duplicating kernels.
+    public static func fusedMLADecode(
+        qAbs: MLXArray, qPos: MLXArray, cKV: MLXArray, kPE: MLXArray,
+        sinks: MLXArray, window: Int, scale: Float, nonCausal: Bool = false
+    ) -> MLXArray? {
+        HyV4FlashKernels.fusedMLADecode(
+            qAbs: qAbs, qPos: qPos, cKV: cKV, kPE: kPE, sinks: sinks,
+            window: window, scale: scale, nonCausal: nonCausal)
+    }
+
+    public static func sparseMLASplitKQ8(
+        qAbs: MLXArray, qPos: MLXArray,
+        ctxKVQ: MLXArray, ctxKVS: MLXArray, ctxPE: MLXArray,
+        indices: MLXArray, sinks: MLXArray, scale: Float
+    ) -> MLXArray? {
+        HyV4FlashKernels.sparseMLASplitKQ8(
+            qAbs: qAbs, qPos: qPos, ctxKVQ: ctxKVQ, ctxKVS: ctxKVS, ctxPE: ctxPE,
+            indices: indices, sinks: sinks, scale: scale)
+    }
+
+    public static func quantizeCKVToQ8(_ cKV: MLXArray) -> (q: MLXArray, scales: MLXArray) {
+        HyV4FlashKernels.quantizeCKVToQ8(cKV)
+    }
+
+    public static func dequantizeCKVFromQ8(q: MLXArray, scales: MLXArray) -> MLXArray {
+        HyV4FlashKernels.dequantizeCKVFromQ8(q: q, scales: scales)
+    }
+
+    public static func radixTopKGroups(scores: MLXArray, validEnd: MLXArray, topK: Int) -> MLXArray? {
+        HyV4FlashKernels.radixTopKGroups(scores: scores, validEnd: validEnd, topK: topK)
+    }
+
+    public static func poolIndexScores(
+        q: MLXArray, poolKeys: MLXArray, headW: MLXArray, scale: Float = 1.0
+    ) -> MLXArray? {
+        DeepseekV41MPPIndexScores.poolIndexScores(q: q, poolKeys: poolKeys, headW: headW, scale: scale)
+    }
+
+    public static func decodeIndexScores(
+        q: MLXArray, poolKeys: MLXArray, headW: MLXArray, scale: Float = 1.0
+    ) -> MLXArray? {
+        DeepseekV41MPPIndexScores.decodeIndexScores(q: q, poolKeys: poolKeys, headW: headW, scale: scale)
+    }
+
+    public static func metal3IndexScores(
+        q: MLXArray, poolKeys: MLXArray, headW: MLXArray
+    ) -> MLXArray? {
+        Ernie55Kernels.mlaIndexScores(
+            q: q.transposed(0, 2, 1, 3),
+            k: poolKeys.expandedDimensions(axis: 1),
+            weights: headW)
     }
 }

@@ -41,25 +41,21 @@ final class HyV4MTPFusion {
     }
 
     func fuseBlock(_ eBlock: MLXArray, targetHidden: MLXArray) -> MLXArray {
-        let e0 = eBlock[0..., ..<1, 0...]
         let hNormed = hnorm(targetHidden)
-        let cat0 = concatenated([enorm(e0), hNormed], axis: -1)
-        let f0 = ehProj(cat0)
-        let slot0 = e0 + gate * f0
         let blockLen = eBlock.dim(1)
-        guard blockLen > 1 else { return slot0 }
         if let g1 = gate1, let g2 = gate2, blockLen >= 3 {
-            let e1 = eBlock[0..., 1 ..< 2, 0...]
-            let e2 = eBlock[0..., 2 ..< 3, 0...]
-            let f1 = ehProj(concatenated([enorm(e1), hNormed], axis: -1))
-            let f2 = ehProj(concatenated([enorm(e2), hNormed], axis: -1))
-            let slot1 = e1 + g1 * f1
-            let slot2 = e2 + g2 * f2
-            if blockLen == 3 {
-                return concatenated([slot0, slot1, slot2], axis: 1)
-            }
-            return concatenated([slot0, slot1, slot2, eBlock[0..., 3..., 0...]], axis: 1)
+            let e012 = eBlock[0..., ..<3, 0...]
+            let h3 = broadcast(hNormed, to: [eBlock.dim(0), 3, hNormed.dim(2)])
+            let f012 = ehProj(concatenated([enorm(e012), h3], axis: -1))
+            let g012 = stacked([gate, g1, g2], axis: 0).reshaped(1, 3, -1)
+            let s012 = e012 + g012 * f012
+            if blockLen == 3 { return s012 }
+            return concatenated([s012, eBlock[0..., 3..., 0...]], axis: 1)
         }
+        let e0 = eBlock[0..., ..<1, 0...]
+        let f0 = ehProj(concatenated([enorm(e0), hNormed], axis: -1))
+        let slot0 = e0 + gate * f0
+        guard blockLen > 1 else { return slot0 }
         return concatenated([slot0, eBlock[0..., 1..., 0...]], axis: 1)
     }
 }
@@ -72,12 +68,22 @@ final class HyV4LogitCorrection {
     var embedNorm: RMSNorm
     var gateProj: Linear
     var upProj: Linear
+    /// Pre-split zero-extra-RAM halves of `[gateProj; upProj]`:
+    /// - `fusedHiddenGU`: `[2*I, D]` applied ONCE in parallel to `hNormAll [1, k, D]`
+    /// - `fusedEmbedGU`: `[2*I, D]` applied per-slot to `embedNorm(prevEmbed) [1, 1, D]`
+    /// Halves per-step DRAM reads (`37.7 MB` vs `75.4 MB`) across all `k` draft slots.
+    var fusedHiddenGU: Linear?
+    var fusedEmbedGU: Linear?
     var downProj: Linear
     var outProj: Linear
     var slotScale: MLXArray   // [numSlots] BF16/F32
+    let hiddenSize: Int
+    let intermediateSize: Int
     let numSlots: Int
 
     init(hiddenSize: Int, intermediateSize: Int, rank: Int, numSlots: Int, vocabSize: Int, rmsEps: Float) {
+        self.hiddenSize = hiddenSize
+        self.intermediateSize = intermediateSize
         self.hiddenNorm = RMSNorm(dimensions: hiddenSize, eps: rmsEps)
         self.embedNorm = RMSNorm(dimensions: hiddenSize, eps: rmsEps)
         self.gateProj = Linear(2 * hiddenSize, intermediateSize, bias: false)
@@ -88,6 +94,39 @@ final class HyV4LogitCorrection {
         self.numSlots = max(1, numSlots)
     }
 
+    func prepareSplitWeights() {
+        guard !(gateProj is QuantizedLinear), !(upProj is QuantizedLinear),
+            gateProj.bias == nil, upProj.bias == nil,
+            gateProj.weight.dim(1) == 2 * hiddenSize,
+            upProj.weight.dim(1) == 2 * hiddenSize
+        else { return }
+        let gL = gateProj.weight[0..., ..<hiddenSize]
+        let gR = gateProj.weight[0..., hiddenSize...]
+        let uL = upProj.weight[0..., ..<hiddenSize]
+        let uR = upProj.weight[0..., hiddenSize...]
+        let hGU = contiguous(concatenated([gL, uL], axis: 0))
+        let eGU = contiguous(concatenated([gR, uR], axis: 0))
+        eval(hGU, eGU)
+        self.fusedHiddenGU = Linear(weight: hGU, bias: nil)
+        self.fusedEmbedGU = Linear(weight: eGU, bias: nil)
+        let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+        self.gateProj = placeholder
+        self.upProj = placeholder
+    }
+
+    func precomputeHiddenGU(_ hNormAll: MLXArray) -> MLXArray? {
+        guard let fusedHiddenGU else { return nil }
+        return fusedHiddenGU(hNormAll)  // [1, k, 2 * intermediateSize]
+    }
+
+    func lowRankStatePrecomputed(hiddenGUStep: MLXArray, prevEmbed: MLXArray) -> MLXArray {
+        let embGU = fusedEmbedGU!(embedNorm(prevEmbed))
+        let gu = hiddenGUStep + embGU
+        let g = gu[.ellipsis, ..<intermediateSize]
+        let u = gu[.ellipsis, intermediateSize...]
+        return downProj(silu(g) * u)
+    }
+
     func lowRankState(normedHidden: MLXArray, prevEmbed: MLXArray) -> MLXArray {
         let cat = concatenated([normedHidden, embedNorm(prevEmbed)], axis: -1)
         if let fused = LaneQMM.fusedGateUpSwiGLU(cat, gate: gateProj, up: upProj) {
@@ -96,10 +135,13 @@ final class HyV4LogitCorrection {
         return downProj(silu(gateProj(cat)) * upProj(cat))
     }
 
-    func deltaLogits(lowRank z: MLXArray, slotIndex: Int) -> MLXArray {
+    func scaledLowRank(_ z: MLXArray, slotIndex: Int) -> MLXArray {
         let sIdx = min(slotIndex, numSlots - 1)
-        let scaled = z * slotScale[sIdx]
-        return outProj(scaled)
+        return z * slotScale[sIdx]
+    }
+
+    func deltaLogits(lowRank z: MLXArray, slotIndex: Int) -> MLXArray {
+        return outProj(scaledLowRank(z, slotIndex: slotIndex))
     }
 }
 
@@ -178,8 +220,8 @@ final class HyV4DFly2Attention {
         self.qBProj = Linear(qLoraRank, nHeads * qkHeadDim, bias: false)
         self.kvAProjWithMQA = Linear(config.hiddenSize, kvLoraRank + qkRope, bias: false)
         self.kvALayerNorm = RMSNorm(dimensions: kvLoraRank, eps: config.dflyRmsNormEps)
-        self.embedQT = MLXArray.zeros([nHeads, qkNope, kvLoraRank], dtype: .bfloat16)
-        self.unembedOutT = MLXArray.zeros([nHeads, kvLoraRank, vHeadDim], dtype: .bfloat16)
+        self.embedQT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
+        self.unembedOutT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
         self.linearGate = Linear(config.hiddenSize, nHeads * vHeadDim, bias: false)
         self.oProj = Linear(nHeads * vHeadDim, config.hiddenSize, bias: false)
         self.learnableSinkParam = MLXArray.zeros([nHeads], dtype: .float32)
@@ -187,10 +229,36 @@ final class HyV4DFly2Attention {
         self.postProjNorm = RMSNorm(dimensions: config.hiddenSize, eps: config.dflyRmsNormEps)
     }
 
+    var q8KW: MLXArray? = nil
+    var q8KS: MLXArray? = nil
+    var q8KB: MLXArray? = nil
+    var q8VW: MLXArray? = nil
+    var q8VS: MLXArray? = nil
+    var q8VB: MLXArray? = nil
+
     func setKVBWeight(_ kvBWeight: MLXArray) {
+        self.q8KW = nil; self.q8KS = nil; self.q8KB = nil
+        self.q8VW = nil; self.q8VS = nil; self.q8VB = nil
         let w = kvBWeight.asType(.bfloat16).reshaped(nHeads, qkNope + vHeadDim, kvLoraRank)
         self.embedQT = contiguous(w[0..., ..<qkNope, 0...])
         self.unembedOutT = contiguous(w[0..., qkNope..., 0...].swappedAxes(-1, -2))
+    }
+
+    func setKVBQuantizedQ8(weight: MLXArray, scales: MLXArray, biases: MLXArray) {
+        let w = weight.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 4)
+        let s = scales.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 64)
+        let b = biases.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 64)
+        let kw = contiguous(w[0..., ..<qkNope, 0...])
+        let ks = contiguous(s[0..., ..<qkNope, 0...])
+        let kb = contiguous(b[0..., ..<qkNope, 0...])
+        let vw = contiguous(w[0..., qkNope..., 0...])
+        let vs = contiguous(s[0..., qkNope..., 0...])
+        let vb = contiguous(b[0..., qkNope..., 0...])
+        eval(kw, ks, kb, vw, vs, vb)
+        self.q8KW = kw; self.q8KS = ks; self.q8KB = kb
+        self.q8VW = vw; self.q8VS = vs; self.q8VB = vb
+        self.embedQT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
+        self.unembedOutT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
     }
 
     func setSinks(_ s: MLXArray) {
@@ -200,20 +268,16 @@ final class HyV4DFly2Attention {
 
     func fuseQKVA() {
         let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
-        if let gateLin = linearGate as? Linear, !(gateLin is QuantizedLinear), gateLin.bias == nil,
-            gateLin.weight.dtype == qAProj.weight.dtype
+        if let gateLin = linearGate as? Linear,
+            let fused3 = HyV4LinearHelper.fuseQuantizedLinears([qAProj, kvAProjWithMQA, gateLin])
         {
-            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight, gateLin.weight], axis: 0))
-            eval(combined)
-            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+            self.fusedQKVAProj = fused3
             self.fusedIncludesGate = true
             self.qAProj = placeholder
             self.kvAProjWithMQA = placeholder
             self.linearGate = placeholder
-        } else {
-            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight], axis: 0))
-            eval(combined)
-            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+        } else if let fused2 = HyV4LinearHelper.fuseQuantizedLinears([qAProj, kvAProjWithMQA]) {
+            self.fusedQKVAProj = fused2
             self.fusedIncludesGate = false
             self.qAProj = placeholder
             self.kvAProjWithMQA = placeholder
@@ -248,13 +312,21 @@ final class HyV4DFly2Attention {
             kva[.ellipsis, kvLoraRank...].expandedDimensions(axis: 1),
             dims: qkRope, base: ropeTheta, offset: anchorPos)
 
-        let qAbs = matmul(qNope, embedQT)
+        let qAbs: MLXArray
+        if let kw = q8KW, let ks = q8KS, let kb = q8KB,
+            let fastAbs = HyV4FlashKernels.mlaQ8Absorb(qNope: qNope, wK: kw, sK: ks, bK: kb)
+        {
+            qAbs = fastAbs
+        } else {
+            qAbs = matmul(qNope, embedQT)
+        }
         let sinks = qNope.dtype == .bfloat16 ? sinksBF16 : learnableSinkParam.asType(qNope.dtype)
-        let ctxPair = targetCache.fetchKV()
+        let ctxQ8 = targetCache.fetchQ8KV()
+        let ctxPair: (cKV: MLXArray, kPE: MLXArray)? = ctxQ8 == nil ? targetCache.fetchKV() : nil
 
         let outLat: MLXArray
-        if let ctxPair, let topKIdx = targetCache.lastTopKIndices, B == 1 {
-            let sCtx = ctxPair.cKV.dim(2)
+        if (ctxQ8 != nil || ctxPair != nil), let topKIdx = targetCache.lastTopKIndices, B == 1 {
+            let sCtx = ctxQ8?.kPE.dim(2) ?? ctxPair!.cKV.dim(2)
             let lastRowIdx = topKIdx.dim(1) - 1
             let ctxRow = topKIdx[0, lastRowIdx, 0...]  // [K_ctx] Int32 (-1 sentinel)
 
@@ -269,18 +341,28 @@ final class HyV4DFly2Attention {
             let ctxRep = broadcast(ctxRow.reshaped(1, ctxRow.dim(0)), to: [W, ctxRow.dim(0)])
             let fullIndices = concatenated([ctxRep, blkMaskIds], axis: -1).reshaped(1, 1, W, ctxRow.dim(0) + W)
 
-            // Zero-copy two-source Split-K Sparse MLA: attends over `(ctxPair, blkKV)` directly
-            // without concatenating the full growing DSA KV cache (saves ~576 MB/step @ 100K!).
-            if let splitOut = HyV4FlashKernels.sparseMLASplitK(
-                qAbs: qAbs, qPos: qPE,
-                ctxKV: ctxPair.cKV, ctxPE: ctxPair.kPE,
-                blkKV: blkKV, blkPE: blkPE,
-                indices: fullIndices, sinks: sinks, scale: scale)
+            // Zero-copy two-source Split-K Sparse MLA: attends over packed INT8 `(ctxKVQ, ctxKVS)`
+            // or BF16 `ctxKV` directly alongside BF16 `blkKV` without copying the growing DSA KV cache!
+            if let ctxQ8,
+                let splitOut = HyV4FlashKernels.sparseMLASplitKQ8(
+                    qAbs: qAbs, qPos: qPE,
+                    ctxKVQ: ctxQ8.cKVQ, ctxKVS: ctxQ8.cKVS, ctxPE: ctxQ8.kPE,
+                    blkKV: blkKV, blkPE: blkPE,
+                    indices: fullIndices, sinks: sinks, scale: scale)
+            {
+                outLat = splitOut
+            } else if let matCtx = ctxPair ?? targetCache.fetchKV(),
+                let splitOut = HyV4FlashKernels.sparseMLASplitK(
+                    qAbs: qAbs, qPos: qPE,
+                    ctxKV: matCtx.cKV, ctxPE: matCtx.kPE,
+                    blkKV: blkKV, blkPE: blkPE,
+                    indices: fullIndices, sinks: sinks, scale: scale)
             {
                 outLat = splitOut
             } else {
-                let allKV = concatenated([ctxPair.cKV, blkKV], axis: 2)
-                let allPE = concatenated([ctxPair.kPE, blkPE], axis: 2)
+                let matCtx = ctxPair ?? targetCache.fetchKV()!
+                let allKV = concatenated([matCtx.cKV, blkKV], axis: 2)
+                let allPE = concatenated([matCtx.kPE, blkPE], axis: 2)
                 if let fused = Ernie55Kernels.sparseMLAPrefill(
                     qAbs: qAbs, qPos: qPE, kv: allKV, kPos: allPE,
                     indices: fullIndices, sinks: sinks, scale: scale)
@@ -299,30 +381,47 @@ final class HyV4DFly2Attention {
                 }
             }
         } else {
+            let matCtx = ctxPair ?? targetCache.fetchKV()
             let allKV: MLXArray
             let allPE: MLXArray
             let sCtx: Int
-            if let ctxPair {
-                allKV = concatenated([ctxPair.cKV, blkKV], axis: 2)
-                allPE = concatenated([ctxPair.kPE, blkPE], axis: 2)
-                sCtx = ctxPair.cKV.dim(2)
+            if let matCtx {
+                allKV = concatenated([matCtx.cKV, blkKV], axis: 2)
+                allPE = concatenated([matCtx.kPE, blkPE], axis: 2)
+                sCtx = matCtx.cKV.dim(2)
             } else {
                 allKV = blkKV
                 allPE = blkPE
                 sCtx = 0
             }
             let sTot = sCtx + W
-            var peScores = matmul(qPE * scale, allPE.swappedAxes(-1, -2))
-            let qPos = MLXArray(Int32(sCtx) ..< Int32(sTot)).reshaped(W, 1)
-            let kPos = MLXArray(Int32(0) ..< Int32(sTot)).reshaped(1, sTot)
-            peScores = `where`((kPos .<= qPos).reshaped(1, 1, W, sTot), peScores, MLXArray(-Float.infinity).asType(peScores.dtype))
-            outLat = MLXFast.scaledDotProductAttention(
-                queries: qAbs, keys: allKV, values: allKV, scale: scale, mask: peScores, sinks: sinks)
+            if B == 1, attnCausal, W <= 16,
+                let fusedDec = HyV4FlashKernels.fusedMLADecode(
+                    qAbs: qAbs, qPos: qPE, cKV: allKV, kPE: allPE,
+                    sinks: sinks, window: 0, scale: scale)
+            {
+                outLat = fusedDec
+            } else {
+                var peScores = matmul(qPE * scale, allPE.swappedAxes(-1, -2))
+                let qPos = MLXArray(Int32(sCtx) ..< Int32(sTot)).reshaped(W, 1)
+                let kPos = MLXArray(Int32(0) ..< Int32(sTot)).reshaped(1, sTot)
+                peScores = `where`((kPos .<= qPos).reshaped(1, 1, W, sTot), peScores, MLXArray(-Float.infinity).asType(peScores.dtype))
+                outLat = MLXFast.scaledDotProductAttention(
+                    queries: qAbs, keys: allKV, values: allKV, scale: scale, mask: peScores, sinks: sinks)
+            }
         }
 
-        let out = matmul(outLat, unembedOutT).transposed(0, 2, 1, 3).reshaped(B, W, nHeads * vHeadDim)
-        let gate = sigmoid(precomputedGate ?? HyV4LinearHelper.apply(linearGate, x))
-        return postProjNorm(HyV4LinearHelper.apply(oProj, out * gate))
+        let unembedded: MLXArray
+        if let vw = q8VW, let vs = q8VS, let vb = q8VB,
+            let fastUn = HyV4FlashKernels.mlaQ8Unembed(att: outLat, wV: vw, sV: vs, bV: vb)
+        {
+            unembedded = fastUn
+        } else {
+            unembedded = matmul(outLat, unembedOutT)
+        }
+        let out = unembedded.transposed(0, 2, 1, 3).reshaped(B, W, nHeads * vHeadDim)
+        let rawGate = precomputedGate ?? HyV4LinearHelper.apply(linearGate, x)
+        return postProjNorm(HyV4LinearHelper.apply(oProj, HyV4FlashKernels.sigmoidMul(out, gate: rawGate)))
     }
 }
 
@@ -366,10 +465,16 @@ final class HyV4DFly2MLP {
             let u = gu[.ellipsis, intermediateSize...]
             return HyV4LinearHelper.apply(downProj, silu(g) * u)
         }
-        if let gLin = gateProj as? Linear, let uLin = upProj as? Linear,
-            let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gLin, up: uLin)
-        {
-            return HyV4LinearHelper.apply(downProj, fused)
+        if let gLin = gateProj as? Linear, let uLin = upProj as? Linear {
+            if let qg = gLin as? QuantizedLinear, let qu = uLin as? QuantizedLinear,
+                qg.mode == .affine, qu.mode == .affine, qg.bits == 8, qu.bits == 8,
+                let fusedQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: qg, up: qu)
+            {
+                return HyV4LinearHelper.apply(downProj, fusedQ8)
+            }
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gLin, up: uLin) {
+                return HyV4LinearHelper.apply(downProj, fused)
+            }
         }
         let g = HyV4LinearHelper.apply(gateProj, x)
         let u = HyV4LinearHelper.apply(upProj, x)
@@ -434,7 +539,9 @@ final class HyV4DFly2Drafter {
         targetLastHidden: MLXArray,
         count: Int,
         noise: MLXArray?,
-        inverseTemperature: Float
+        inverseTemperature: Float,
+        philoxSeed: UInt64? = nil,
+        firstPosition: UInt64 = 0
     ) -> [Int] {
         let k = max(1, count)
         let anchorPos = targetCaches[targetKvLayers[0]].offset
@@ -467,6 +574,8 @@ final class HyV4DFly2Drafter {
         blockTokens[0] = Int32(seed)
         let blockIds = MLXArray(blockTokens, [1, blockLen])
 
+        let profileDF = ProcessInfo.processInfo.environment["VMLX_HY4_PROFILE"] == "1"
+        let tD0 = profileDF ? Date().timeIntervalSinceReferenceDate : 0
         let eBlock = target.model.embedTokens(blockIds)
         var h = mtpFusion.fuseBlock(eBlock, targetHidden: targetLastHidden.reshaped(1, 1, -1))
 
@@ -474,6 +583,8 @@ final class HyV4DFly2Drafter {
             h = layer(h, targetCache: targetCaches[tIdx], anchorPos: anchorPos)
         }
         h = finalNorm(h)
+        if profileDF { eval(h) }
+        let tD1 = profileDF ? Date().timeIntervalSinceReferenceDate : 0
 
         let draftHidden = sampleFromAnchor ? h[0..., ..<k, 0...] : h[0..., 1 ... k, 0...]  // [1, k, D]
 
@@ -481,10 +592,16 @@ final class HyV4DFly2Drafter {
         // + lightweight rank-128 autoregressive `logit_correction` (`31 MB` outProj).
         if hiddenCorrection == nil {
             let baseLogits = target.projectLogits(draftHidden, fp32: config.dflyEnableLmHeadFp32) // [1, k, V]
+            if profileDF { eval(baseLogits) }
+            let tD2 = profileDF ? Date().timeIntervalSinceReferenceDate : 0
             if let lc = logitCorrection,
                ProcessInfo.processInfo.environment["VMLX_DFLY2_LC"] != "0"
             {
                 let hNormAll = lc.hiddenNorm(draftHidden) // [1, k, D]
+                let preHiddenGU = lc.precomputeHiddenGU(hNormAll) // [1, k, 2*I] computed ONCE!
+                let canUseFusedLCArgMax = (noise == nil) && !(lc.outProj is QuantizedLinear)
+                    && lc.outProj.bias == nil && lc.outProj.weight.dtype == .bfloat16
+                    && lc.outProj.weight.dim(1) == 128
                 var draftTokens: [MLXArray] = []
                 draftTokens.reserveCapacity(k)
                 var prevTok = MLXArray([Int32(seed)], [1, 1])
@@ -494,6 +611,12 @@ final class HyV4DFly2Drafter {
                     let tok0: MLXArray
                     if let noise {
                         tok0 = argMax(logits0 * inverseTemperature + noise[0], axis: -1).asType(.int32)
+                    } else if let philoxSeed,
+                        let sampler = DSparkSampling(
+                            temperature: 1.0 / max(inverseTemperature, 1e-6), seed: philoxSeed)
+                    {
+                        let g0 = sampler.noise(first: Int(firstPosition), count: 1, vocab: logits0.dim(-1))
+                        tok0 = argMax(logits0 * inverseTemperature + g0[0], axis: -1).asType(.int32)
                     } else {
                         tok0 = argMax(logits0, axis: -1).asType(.int32)
                     }
@@ -503,22 +626,48 @@ final class HyV4DFly2Drafter {
                 }
                 for step in startStep ..< k {
                     let lcSlot = (anchorMode == "raw0") ? (step - 1) : step
-                    let hStep = hNormAll[0..., step ..< (step + 1), 0...]
                     let prevEmb = target.model.embedTokens(prevTok)
-                    let z = lc.lowRankState(normedHidden: hStep, prevEmbed: prevEmb)
-                    let delta = lc.deltaLogits(lowRank: z, slotIndex: lcSlot).reshaped(-1)
-                    let logits = baseLogits[0, step, 0...].asType(.float32) + delta.asType(.float32)
-                    let nxt: MLXArray
-                    if let noise {
-                        nxt = argMax(logits * inverseTemperature + noise[step], axis: -1).asType(.int32)
+                    let z: MLXArray
+                    if let preHiddenGU {
+                        z = lc.lowRankStatePrecomputed(
+                            hiddenGUStep: preHiddenGU[0..., step ..< (step + 1), 0...],
+                            prevEmbed: prevEmb)
                     } else {
-                        nxt = argMax(logits, axis: -1).asType(.int32)
+                        let hStep = hNormAll[0..., step ..< (step + 1), 0...]
+                        z = lc.lowRankState(normedHidden: hStep, prevEmbed: prevEmb)
+                    }
+                    let nxt: MLXArray
+                    if canUseFusedLCArgMax,
+                        let fastTok = HyV4FlashKernels.dfly2LCArgMax(
+                            baseRow: baseLogits[0, step, 0...],
+                            zScaled: lc.scaledLowRank(z, slotIndex: lcSlot),
+                            outProjWeight: lc.outProj.weight,
+                            philoxSeed: philoxSeed,
+                            position: firstPosition + UInt64(step),
+                            inverseTemperature: inverseTemperature)
+                    {
+                        nxt = fastTok
+                    } else {
+                        let delta = lc.deltaLogits(lowRank: z, slotIndex: lcSlot).reshaped(-1)
+                        let logits = baseLogits[0, step, 0...].asType(.float32) + delta.asType(.float32)
+                        if let noise {
+                            nxt = argMax(logits * inverseTemperature + noise[step], axis: -1).asType(.int32)
+                        } else {
+                            nxt = argMax(logits, axis: -1).asType(.int32)
+                        }
                     }
                     draftTokens.append(nxt.reshaped(1))
                     prevTok = nxt.reshaped(1, 1)
                 }
                 let stackedIds = concatenated(draftTokens, axis: 0)
                 eval(stackedIds)
+                if profileDF {
+                    let tD3 = Date().timeIntervalSinceReferenceDate
+                    NSLog(
+                        "[Hy4 DFLY2 PROFILE] k=%d anchorPos=%d layers5=%.2fms lmHead=%.2fms lc=%.2fms total=%.2fms",
+                        k, anchorPos, (tD1 - tD0) * 1000.0, (tD2 - tD1) * 1000.0,
+                        (tD3 - tD2) * 1000.0, (tD3 - tD0) * 1000.0)
+                }
                 return stackedIds.asArray(Int32.self).map(Int.init)
             }
             // Pure parallel batched argmax when neither hidden nor logit correction is active
@@ -620,35 +769,29 @@ final class HyV4DFly2Drafter {
 
             let sp = pfx + "self_attn."
             let sa = dlayer.selfAttn
-            sa.qAProj = Linear(weight: bf16(try req(sp + "q_a_proj.weight")), bias: nil)
+            sa.qAProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: sp + "q_a_proj", inputDimensions: config.hiddenSize)
             sa.qALayerNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(sp + "q_a_layernorm.weight")), eps: config.dflyRmsNormEps)
-            sa.kvAProjWithMQA = Linear(weight: bf16(try req(sp + "kv_a_proj_with_mqa.weight")), bias: nil)
+            sa.kvAProjWithMQA = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: sp + "kv_a_proj_with_mqa", inputDimensions: config.hiddenSize)
             sa.kvALayerNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(sp + "kv_a_layernorm.weight")), eps: config.dflyRmsNormEps)
-            sa.setKVBWeight(try req(sp + "kv_b_proj.weight"))
+            if let q8 = HyV4LinearHelper.extractQ8G64Affine(
+                raw: raw, prefix: sp + "kv_b_proj", inputDimensions: config.kvLoraRank)
+            {
+                sa.setKVBQuantizedQ8(weight: q8.weight, scales: q8.scales, biases: q8.biases)
+            } else {
+                sa.setKVBWeight(try HyV4LinearHelper.dequantizeIfAffine(raw: raw, prefix: sp + "kv_b_proj", inputDimensions: config.kvLoraRank))
+            }
             sa.setSinks(try req(sp + "learnable_sink_param"))
             sa.postProjNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(sp + "post_proj_norm.weight")), eps: config.dflyRmsNormEps)
 
-            sa.qBProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(sp + "q_b_proj.weight"),
-                scale: raw[sp + "q_b_proj.weight_scale_inv"] ?? raw[sp + "q_b_proj.weight_scale"])
-            sa.linearGate = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(sp + "linear_gate.weight"),
-                scale: raw[sp + "linear_gate.weight_scale_inv"] ?? raw[sp + "linear_gate.weight_scale"])
-            sa.oProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(sp + "o_proj.weight"),
-                scale: raw[sp + "o_proj.weight_scale_inv"] ?? raw[sp + "o_proj.weight_scale"])
+            sa.qBProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "q_b_proj", inputDimensions: config.qLoraRank)
+            sa.linearGate = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "linear_gate", inputDimensions: config.hiddenSize)
+            sa.oProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "o_proj", inputDimensions: sa.nHeads * sa.vHeadDim)
             sa.fuseQKVA()
 
             let mp = pfx + "mlp."
-            dlayer.mlp.gateProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(mp + "gate_proj.weight"),
-                scale: raw[mp + "gate_proj.weight_scale_inv"] ?? raw[mp + "gate_proj.weight_scale"])
-            dlayer.mlp.upProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(mp + "up_proj.weight"),
-                scale: raw[mp + "up_proj.weight_scale_inv"] ?? raw[mp + "up_proj.weight_scale"])
-            dlayer.mlp.downProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(mp + "down_proj.weight"),
-                scale: raw[mp + "down_proj.weight_scale_inv"] ?? raw[mp + "down_proj.weight_scale"])
+            dlayer.mlp.gateProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: mp + "gate_proj", inputDimensions: config.hiddenSize)
+            dlayer.mlp.upProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: mp + "up_proj", inputDimensions: config.hiddenSize)
+            dlayer.mlp.downProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: mp + "down_proj", inputDimensions: interDim)
             dlayer.mlp.fuseGateUpIfBF16()
         }
 
@@ -713,6 +856,7 @@ final class HyV4DFly2Drafter {
             if let ss = pickSuffix("logit_correction.slot_scale") {
                 lc.slotScale = contiguous(bf16(ss))
             }
+            lc.prepareSplitWeights()
             drafter.logitCorrection = lc
         }
 
@@ -729,6 +873,28 @@ final class HyV4DFly2Drafter {
             drafter.finalNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(fn), eps: config.dflyRmsNormEps)
         }
 
+        // Prewarm Cmlx BF16 M=2..4 GEMV & fused LC argmax pipelines so DFly2 never stalls on first step.
+        if Device.defaultDevice().deviceType == .gpu {
+            let dummyW = MLXArray.zeros([64, config.hiddenSize], dtype: .bfloat16)
+            var warmOuts: [MLXArray] = []
+            for m in [2, 3, 4] {
+                let x = MLXArray.zeros([1, m, config.hiddenSize], dtype: .bfloat16)
+                warmOuts.append(matmul(x, dummyW.transposed()))
+            }
+            if let lc = drafter.logitCorrection, lc.outProj.weight.dim(1) == 128 {
+                let dummyBase = MLXArray.zeros([256], dtype: .float32)
+                let dummyZ = MLXArray.zeros([128], dtype: .bfloat16)
+                let dummyOut = MLXArray.zeros([256, 128], dtype: .bfloat16)
+                if let tok = HyV4FlashKernels.dfly2LCArgMax(
+                    baseRow: dummyBase, zScaled: dummyZ, outProjWeight: dummyOut,
+                    philoxSeed: nil, position: 0, inverseTemperature: 1.0)
+                {
+                    warmOuts.append(tok)
+                }
+            }
+            eval(warmOuts)
+        }
+
         Memory.clearCache()
         return drafter
     }
@@ -742,11 +908,16 @@ final class HyV4DFly2Drafter {
         key.hasPrefix("model.dfly_layers.")
             || key.hasPrefix("dfly_layers.")
             || key.hasPrefix("model.mtp_fusion.")
+            || key.hasPrefix("mtp_fusion.")
             || key.hasPrefix("model.hidden_correction.")
+            || key.hasPrefix("hidden_correction.")
             || key.hasPrefix("model.logit_correction.")
+            || key.hasPrefix("logit_correction.")
             || key.hasPrefix("model.dfly_final_norm.")
+            || key.hasPrefix("dfly_final_norm.")
             || key.hasPrefix("model.dfly_confidence_head.")
             || key.hasPrefix("model.confidence_head.")
+            || key.hasPrefix("confidence_head.")
     }
 }
 
@@ -788,7 +959,8 @@ final class HyV4DFly2Session: DSparkDraftSession {
     var commitsAnyPrefix: Bool { true }
 
     private func proposal(
-        seed: Int, cache: [KVCache], count: Int, noise: MLXArray?, inverseTemperature: Float
+        seed: Int, cache: [KVCache], count: Int, noise: MLXArray?, inverseTemperature: Float,
+        philoxSeed: UInt64? = nil, firstPosition: UInt64 = 0
     ) -> [Int] {
         guard let model,
             let layers = cache as? [HyV4FlashLayerCache],
@@ -799,7 +971,8 @@ final class HyV4DFly2Session: DSparkDraftSession {
         }
         return drafter.propose(
             target: model, targetCaches: layers, seed: seed, targetLastHidden: lastHidden,
-            count: max(1, count), noise: noise, inverseTemperature: inverseTemperature)
+            count: max(1, count), noise: noise, inverseTemperature: inverseTemperature,
+            philoxSeed: philoxSeed, firstPosition: firstPosition)
     }
 
     func draft(seed: Int, cache: [KVCache]) -> [Int] {
@@ -820,6 +993,19 @@ final class HyV4DFly2Session: DSparkDraftSession {
     ) -> [Int] {
         let n = max(1, count)
         return proposal(seed: seed, cache: cache, count: n, noise: noise[..<n], inverseTemperature: inverseTemperature)
+    }
+
+    func draft(
+        seed: Int, cache: [KVCache], count: Int,
+        philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
+    ) -> [Int]? {
+        guard drafter.hiddenCorrection == nil, drafter.logitCorrection != nil,
+            ProcessInfo.processInfo.environment["VMLX_DFLY2_LC"] != "0"
+        else { return nil }
+        return proposal(
+            seed: seed, cache: cache, count: max(1, count), noise: nil,
+            inverseTemperature: inverseTemperature,
+            philoxSeed: philoxSeed, firstPosition: firstPosition)
     }
 
     func beginVerifyCapture(cache: [KVCache]) -> Bool {
@@ -874,7 +1060,20 @@ extension HyV4FlashModel: DSparkSpeculativeModel {
         defer { dflyAttachLock.unlock() }
         if dflyDrafter != nil { return true }
         let start = Date()
-        guard let drafter = try HyV4DFly2Drafter.loadInline(directory: directory, config: args) else {
+        let loadDir: URL
+        if FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("model.safetensors.index.json").path)
+        {
+            loadDir = directory
+        } else if let bundleDirectory,
+            FileManager.default.fileExists(
+                atPath: bundleDirectory.appendingPathComponent("model.safetensors.index.json").path)
+        {
+            loadDir = bundleDirectory
+        } else {
+            return false
+        }
+        guard let drafter = try HyV4DFly2Drafter.loadInline(directory: loadDir, config: args) else {
             return false
         }
         dflyDrafter = drafter

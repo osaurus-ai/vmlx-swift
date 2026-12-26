@@ -54,6 +54,21 @@ final class HyV4IHCPre {
             rmsEps: rmsEps, hcEps: hcEps, hcMagnitude: hcMagnitude)
     }
 
+    func preNorm(_ x: MLXArray, norm: RMSNorm) -> (u: MLXArray, gPost: MLXArray) {
+        HyV4FlashKernels.ihcPreNorm(
+            x, hcFn: hcFn, hcBase: hcBase, hcScale: hcScale,
+            rmsEps: rmsEps, hcEps: hcEps, hcMagnitude: hcMagnitude, norm: norm)
+    }
+
+    func postAndPre(
+        _ x: MLXArray, prevY: MLXArray, prevGP: MLXArray, postNorm: RMSNorm, nextNorm: RMSNorm
+    ) -> (xOut: MLXArray, u: MLXArray, gPost: MLXArray) {
+        HyV4FlashKernels.ihcPostAndPre(
+            x, prevY: prevY, prevGP: prevGP, postNorm: postNorm,
+            hcFn: hcFn, hcBase: hcBase, hcScale: hcScale,
+            rmsEps: rmsEps, hcEps: hcEps, hcMagnitude: hcMagnitude, nextNorm: nextNorm)
+    }
+
     static func post(_ x: MLXArray, _ y: MLXArray, gPost: MLXArray) -> MLXArray {
         HyV4FlashKernels.ihcPost(x, y, gPost: gPost)
     }
@@ -240,7 +255,17 @@ final class HyV4CompressedIndexer {
 
         let G = allGroups.dim(1)
         let scores3D: MLXArray
-        if B == 1, G >= 32,
+        if B == 1, L >= 16, G >= 32,
+            let mppFast = DeepseekV41MPPIndexScores.poolIndexScores(
+                q: qRot, poolKeys: allGroups, headW: weights, scale: 1.0)
+        {
+            scores3D = mppFast
+        } else if B == 1, L <= 8, G >= 128,
+            let mppDec = DeepseekV41MPPIndexScores.decodeIndexScores(
+                q: qRot, poolKeys: allGroups, headW: weights, scale: 1.0)
+        {
+            scores3D = mppDec
+        } else if B == 1, G >= 32,
             let fast = Ernie55Kernels.mlaIndexScores(
                 q: qRot.transposed(0, 2, 1, 3),
                 k: allGroups.expandedDimensions(axis: 1),
@@ -321,10 +346,18 @@ final class HyV4MLAAttention {
     var fusedQKVAProj: Linear?
     var fusedIncludesGate: Bool = false
     var kvALayerNorm: RMSNorm
-    var embedQ: MLXArray        // [H, 512, 192] BF16
-    var embedQT: MLXArray       // [H, 192, 512] BF16 (cached transpose)
-    var unembedOut: MLXArray    // [H, 256, 512] BF16
-    var unembedOutT: MLXArray   // [H, 512, 256] BF16 (cached transpose)
+    // Native 8-bit gs=64 `kv_b_proj` storage when checkpoint is Q8 affine (saves ~1.58 GiB GPU RAM
+    // vs BF16 + duplicate views and runs fused `mlaQ8Absorb` / `mlaQ8Unembed` 5-7x faster on T=1..16!).
+    var q8KW: MLXArray? = nil   // [H, 192, 128] uint32
+    var q8KS: MLXArray? = nil   // [H, 192, 8] bf16/f16
+    var q8KB: MLXArray? = nil   // [H, 192, 8] bf16/f16
+    var q8VW: MLXArray? = nil   // [H, 256, 128] uint32
+    var q8VS: MLXArray? = nil   // [H, 256, 8] bf16/f16
+    var q8VB: MLXArray? = nil   // [H, 256, 8] bf16/f16
+    var q8KLinear: QuantizedLinear? = nil
+    var q8VLinear: QuantizedLinear? = nil
+    var embedQT: MLXArray       // [H, 192, 512] BF16 (or empty placeholder when Q8)
+    var unembedOutT: MLXArray   // [H, 512, 256] BF16 (or empty placeholder when Q8)
     var linearGate: any UnaryLayer
     var oProj: any UnaryLayer
     var learnableSinkParam: MLXArray
@@ -351,10 +384,8 @@ final class HyV4MLAAttention {
         self.qBProj = Linear(qLoraRank, nHeads * qkHeadDim, bias: false)
         self.kvAProjWithMQA = Linear(config.hiddenSize, kvLoraRank + qkRope, bias: false)
         self.kvALayerNorm = RMSNorm(dimensions: kvLoraRank, eps: config.rmsNormEps)
-        self.embedQ = MLXArray.zeros([nHeads, kvLoraRank, qkNope], dtype: .bfloat16)
-        self.embedQT = MLXArray.zeros([nHeads, qkNope, kvLoraRank], dtype: .bfloat16)
-        self.unembedOut = MLXArray.zeros([nHeads, vHeadDim, kvLoraRank], dtype: .bfloat16)
-        self.unembedOutT = MLXArray.zeros([nHeads, kvLoraRank, vHeadDim], dtype: .bfloat16)
+        self.embedQT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
+        self.unembedOutT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
         self.linearGate = Linear(config.hiddenSize, nHeads * vHeadDim, bias: false)
         self.oProj = Linear(nHeads * vHeadDim, config.hiddenSize, bias: false)
         self.learnableSinkParam = MLXArray.zeros([nHeads], dtype: .float32)
@@ -364,13 +395,111 @@ final class HyV4MLAAttention {
     }
 
     func setKVBWeight(_ kvBWeight: MLXArray) {
+        self.q8KW = nil; self.q8KS = nil; self.q8KB = nil
+        self.q8VW = nil; self.q8VS = nil; self.q8VB = nil
+        self.q8KLinear = nil; self.q8VLinear = nil
         let w = kvBWeight.asType(.bfloat16).reshaped(nHeads, qkNope + vHeadDim, kvLoraRank)
         let kPart = w[0..., ..<qkNope, 0...]         // [H, 192, 512]
         let vPart = w[0..., qkNope..., 0...]         // [H, 256, 512]
         self.embedQT = contiguous(kPart)
-        self.embedQ = contiguous(kPart.swappedAxes(-1, -2))
-        self.unembedOut = contiguous(vPart)
         self.unembedOutT = contiguous(vPart.swappedAxes(-1, -2))
+    }
+
+    func setKVBQuantizedQ8(weight: MLXArray, scales: MLXArray, biases: MLXArray) {
+        let w = weight.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 4)
+        let s = scales.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 64)
+        let b = biases.reshaped(nHeads, qkNope + vHeadDim, kvLoraRank / 64)
+        let kw = contiguous(w[0..., ..<qkNope, 0...])
+        let ks = contiguous(s[0..., ..<qkNope, 0...])
+        let kb = contiguous(b[0..., ..<qkNope, 0...])
+        let vw = contiguous(w[0..., qkNope..., 0...])
+        let vs = contiguous(s[0..., qkNope..., 0...])
+        let vb = contiguous(b[0..., qkNope..., 0...])
+        eval(kw, ks, kb, vw, vs, vb)
+        self.q8KW = kw; self.q8KS = ks; self.q8KB = kb
+        self.q8VW = vw; self.q8VS = vs; self.q8VB = vb
+        // Zero-extra-RAM 2D views enabling single-pass 115 TOPS INT8 NAX KV expansion during prefill
+        self.q8KLinear = QuantizedLinear(
+            weight: kw.reshaped(nHeads * qkNope, kvLoraRank / 4), bias: nil,
+            scales: ks.reshaped(nHeads * qkNope, kvLoraRank / 64),
+            biases: kb.reshaped(nHeads * qkNope, kvLoraRank / 64),
+            groupSize: 64, bits: 8, mode: .affine)
+        self.q8VLinear = QuantizedLinear(
+            weight: vw.reshaped(nHeads * vHeadDim, kvLoraRank / 4), bias: nil,
+            scales: vs.reshaped(nHeads * vHeadDim, kvLoraRank / 64),
+            biases: vb.reshaped(nHeads * vHeadDim, kvLoraRank / 64),
+            groupSize: 64, bits: 8, mode: .affine)
+        self.embedQT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
+        self.unembedOutT = MLXArray.zeros([1, 1, 1], dtype: .bfloat16)
+    }
+
+    private func expandKVForPrefill(_ kvMat: MLXArray) -> (kFull: MLXArray, vFull: MLXArray) {
+        let B = kvMat.dim(0), S = kvMat.dim(2)
+        let cKV2D = kvMat.reshaped(B * S, kvLoraRank)
+        if let kLin = q8KLinear, let vLin = q8VLinear {
+            let k2D: MLXArray
+            let v2D: MLXArray
+            if let pq = AffinePrefillInt8NAX.quantizeInput(cKV2D, outlierGuard: true),
+                AffinePrefillInt8NAX.twoStageEligible(m: pq.rows, n: nHeads * qkNope, k: pq.width),
+                let fk = AffinePrefillInt8NAX.matmulPreQuantized(pq, linear: kLin),
+                let fv = AffinePrefillInt8NAX.matmulPreQuantized(pq, linear: vLin)
+            {
+                k2D = fk
+                v2D = fv
+            } else {
+                k2D = kLin(cKV2D)
+                v2D = vLin(cKV2D)
+            }
+            return (
+                k2D.reshaped(B, S, nHeads, qkNope).transposed(0, 2, 1, 3),
+                v2D.reshaped(B, S, nHeads, vHeadDim).transposed(0, 2, 1, 3)
+            )
+        }
+        let kW2D = embedQT.reshaped(nHeads * qkNope, kvLoraRank)
+        let vW2D = unembedOutT.swappedAxes(-1, -2).reshaped(nHeads * vHeadDim, kvLoraRank)
+        let k2D = matmul(cKV2D, kW2D.transposed())
+        let v2D = matmul(cKV2D, vW2D.transposed())
+        return (
+            k2D.reshaped(B, S, nHeads, qkNope).transposed(0, 2, 1, 3),
+            v2D.reshaped(B, S, nHeads, vHeadDim).transposed(0, 2, 1, 3)
+        )
+    }
+
+    private func absorbQueries(_ qNope: MLXArray, seqLen L: Int) -> MLXArray {
+        if L <= 16, let kw = q8KW, let ks = q8KS, let kb = q8KB,
+            let fast = HyV4FlashKernels.mlaQ8Absorb(qNope: qNope, wK: kw, sK: ks, bK: kb)
+        {
+            return fast
+        }
+        if let kw = q8KW, let ks = q8KS, let kb = q8KB {
+            let deqK = MLX.dequantized(kw, scales: ks, biases: kb, groupSize: 64, bits: 8, mode: .affine).asType(qNope.dtype)
+            return matmul(qNope, deqK)
+        }
+        return matmul(qNope, embedQT)
+    }
+
+    private func unembedValues(_ attLat: MLXArray, seqLen L: Int) -> MLXArray {
+        if L <= 16, let vw = q8VW, let vs = q8VS, let vb = q8VB,
+            let fast = HyV4FlashKernels.mlaQ8Unembed(att: attLat, wV: vw, sV: vs, bV: vb)
+        {
+            return fast
+        }
+        if let vw = q8VW, let vs = q8VS, let vb = q8VB {
+            let deqV = MLX.dequantized(vw, scales: vs, biases: vb, groupSize: 64, bits: 8, mode: .affine).asType(attLat.dtype)
+            return matmul(attLat, deqV.swappedAxes(-1, -2))
+        }
+        return matmul(attLat, unembedOutT)
+    }
+
+    private func materializedKAndVForBandedPrefill(dtype: DType) -> (kT: MLXArray, vT: MLXArray) {
+        if let kw = q8KW, let ks = q8KS, let kb = q8KB,
+            let vw = q8VW, let vs = q8VS, let vb = q8VB
+        {
+            let kBF = MLX.dequantized(kw, scales: ks, biases: kb, groupSize: 64, bits: 8, mode: .affine).asType(dtype)
+            let vBF = MLX.dequantized(vw, scales: vs, biases: vb, groupSize: 64, bits: 8, mode: .affine).asType(dtype)
+            return (kBF.swappedAxes(-1, -2), vBF.swappedAxes(-1, -2))
+        }
+        return (embedQT.swappedAxes(-1, -2), unembedOutT)
     }
 
     func setSinks(_ s: MLXArray) {
@@ -380,20 +509,16 @@ final class HyV4MLAAttention {
 
     func fuseQKVA() {
         let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
-        if let gateLin = linearGate as? Linear, !(gateLin is QuantizedLinear), gateLin.bias == nil,
-            gateLin.weight.dtype == qAProj.weight.dtype
+        if let gateLin = linearGate as? Linear,
+            let fused3 = HyV4LinearHelper.fuseQuantizedLinears([qAProj, kvAProjWithMQA, gateLin])
         {
-            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight, gateLin.weight], axis: 0))
-            eval(combined)
-            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+            self.fusedQKVAProj = fused3
             self.fusedIncludesGate = true
             self.qAProj = placeholder
             self.kvAProjWithMQA = placeholder
             self.linearGate = placeholder
-        } else {
-            let combined = contiguous(concatenated([qAProj.weight, kvAProjWithMQA.weight], axis: 0))
-            eval(combined)
-            self.fusedQKVAProj = Linear(weight: combined, bias: nil)
+        } else if let fused2 = HyV4LinearHelper.fuseQuantizedLinears([qAProj, kvAProjWithMQA]) {
+            self.fusedQKVAProj = fused2
             self.fusedIncludesGate = false
             self.qAProj = placeholder
             self.kvAProjWithMQA = placeholder
@@ -401,7 +526,8 @@ final class HyV4MLAAttention {
     }
 
     func callAsFunction(
-        _ x: MLXArray, cache: HyV4FlashLayerCache?, capture: HyV4VerifyCapture? = nil
+        _ x: MLXArray, cache: HyV4FlashLayerCache?, capture: HyV4VerifyCapture? = nil,
+        sharedSWAMask: MLXArray? = nil, skipPostNorm: Bool = false
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
         let offset = cache?.offset ?? 0
@@ -432,12 +558,28 @@ final class HyV4MLAAttention {
             kva[.ellipsis, kvLoraRank...].expandedDimensions(axis: 1),
             dims: qkRope, base: ropeTheta, offset: offset)
 
-        var cKV = currentCKV
+        var cKV: MLXArray? = nil
+        var cKVQ: MLXArray? = nil
+        var cKVS: MLXArray? = nil
         var kPE = currentKPE
+        let S: Int
         if let cache {
-            (cKV, kPE) = cache.update(keys: currentCKV, values: currentKPE)
+            if cache.useQ8KV {
+                let q = cache.updateGrowingQ8(cKV: currentCKV, kPE: currentKPE)
+                cKVQ = q.cKVQ
+                cKVS = q.cKVS
+                kPE = q.kPE
+                S = q.kPE.dim(2)
+            } else {
+                let updated = cache.update(keys: currentCKV, values: currentKPE)
+                cKV = updated.0
+                kPE = updated.1
+                S = updated.0.dim(2)
+            }
+        } else {
+            cKV = currentCKV
+            S = currentCKV.dim(2)
         }
-        let S = cKV.dim(2)
         let sinks = qNope.dtype == .bfloat16 ? sinksBF16 : learnableSinkParam.asType(qNope.dtype)
 
         var sparseIndices: MLXArray? = nil
@@ -456,22 +598,48 @@ final class HyV4MLAAttention {
             }
         }
 
-        let out: MLXArray
+        func materializedCKV() -> MLXArray {
+            if let cKV { return cKV }
+            let deq = HyV4FlashKernels.dequantizeCKVFromQ8(q: cKVQ!, scales: cKVS!)
+            cKV = deq
+            return deq
+        }
+
+        var out: MLXArray? = nil
+        var outBLHD: MLXArray? = nil
         if let indices = sparseIndices, B == 1 {
-            let qAbs = matmul(qNope, embedQT)
+            let qAbs = absorbQueries(qNope, seqLen: L)
             let idx4 = indices.expandedDimensions(axis: 1)  // [1, 1, L, <=2048]
-            if L <= 16,
-                let splitOut = HyV4FlashKernels.sparseMLASplitK(
-                    qAbs: qAbs, qPos: qPE, ctxKV: cKV, ctxPE: kPE,
+            if L <= 16, let q8 = cKVQ, let s8 = cKVS,
+                let splitOut = HyV4FlashKernels.sparseMLASplitKQ8(
+                    qAbs: qAbs, qPos: qPE, ctxKVQ: q8, ctxKVS: s8, ctxPE: kPE,
                     indices: idx4, sinks: sinks, scale: scale)
             {
-                out = matmul(splitOut, unembedOutT)
-            } else if let fused = Ernie55Kernels.sparseMLAPrefill(
-                qAbs: qAbs, qPos: qPE, kv: cKV, kPos: kPE,
+                out = unembedValues(splitOut, seqLen: L)
+            } else if L <= 16,
+                let splitOut = HyV4FlashKernels.sparseMLASplitK(
+                    qAbs: qAbs, qPos: qPE, ctxKV: materializedCKV(), ctxPE: kPE,
+                    indices: idx4, sinks: sinks, scale: scale)
+            {
+                out = unembedValues(splitOut, seqLen: L)
+            } else if let q8 = cKVQ, let s8 = cKVS,
+                let fusedQ8 = HyV4FlashKernels.sparseMLAPrefillQ8(
+                    qAbs: qAbs, qPos: qPE, ctxKVQ: q8, ctxKVS: s8, ctxPE: kPE,
+                    indices: idx4, sinks: sinks, scale: scale)
+            {
+                out = unembedValues(fusedQ8, seqLen: L)
+            } else if let bk32BF = HyV4SparseMLANAX.prefillBF16(
+                qAbs: qAbs, qPos: qPE, ctxKV: materializedCKV(), ctxPE: kPE,
                 indices: idx4, sinks: sinks, scale: scale)
             {
-                out = matmul(fused, unembedOutT)
+                out = unembedValues(bk32BF, seqLen: L)
+            } else if let fused = Ernie55Kernels.sparseMLAPrefill(
+                qAbs: qAbs, qPos: qPE, kv: materializedCKV(), kPos: kPE,
+                indices: idx4, sinks: sinks, scale: scale)
+            {
+                out = unembedValues(fused, seqLen: L)
             } else {
+                let kvMat = materializedCKV()
                 // CPU / fallback
                 let validIdx = maximum(idx4, Int32(0))
                 let marked = putAlong(
@@ -480,61 +648,91 @@ final class HyV4MLAAttention {
                 let peScores = matmul(qPE * scale, kPE.swappedAxes(-1, -2))
                 let bias = `where`(marked, peScores, MLXArray(-Float.infinity).asType(peScores.dtype))
                 let att = MLXFast.scaledDotProductAttention(
-                    queries: qAbs, keys: cKV, values: cKV, scale: scale, mask: bias, sinks: sinks)
-                out = matmul(att, unembedOutT)
+                    queries: qAbs, keys: kvMat, values: kvMat, scale: scale, mask: bias, sinks: sinks)
+                out = unembedValues(att, seqLen: L)
             }
         } else {
+            let kvMat = materializedCKV()
             let useAbsorbed = (L <= 16) || (S <= 512)
             if useAbsorbed {
-                let qAbs = matmul(qNope, embedQT)
-                var peScores = matmul(qPE * scale, kPE.swappedAxes(-1, -2))
-                if L > 1 {
-                    let qPos = MLXArray(Int32(S - L) ..< Int32(S)).reshaped(L, 1)
-                    let kPos = MLXArray(Int32(0) ..< Int32(S)).reshaped(1, S)
-                    let vis: MLXArray = slidingWindow > 0
-                        ? ((kPos .<= qPos) & (kPos .> (qPos - Int32(slidingWindow))))
-                        : (kPos .<= qPos)
-                    peScores = `where`(vis.reshaped(1, 1, L, S), peScores, MLXArray(-Float.infinity).asType(peScores.dtype))
+                let qAbs = absorbQueries(qNope, seqLen: L)
+                let att: MLXArray
+                if B == 1, L <= 16,
+                    let fusedDec = HyV4FlashKernels.fusedMLADecode(
+                        qAbs: qAbs, qPos: qPE, cKV: kvMat, kPE: kPE,
+                        sinks: sinks, window: slidingWindow, scale: scale)
+                {
+                    att = fusedDec
+                } else {
+                    var peScores = matmul(qPE * scale, kPE.swappedAxes(-1, -2))
+                    if L > 1 {
+                        let qPos = MLXArray(Int32(S - L) ..< Int32(S)).reshaped(L, 1)
+                        let kPos = MLXArray(Int32(0) ..< Int32(S)).reshaped(1, S)
+                        let vis: MLXArray = slidingWindow > 0
+                            ? ((kPos .<= qPos) & (kPos .> (qPos - Int32(slidingWindow))))
+                            : (kPos .<= qPos)
+                        peScores = `where`(vis.reshaped(1, 1, L, S), peScores, MLXArray(-Float.infinity).asType(peScores.dtype))
+                    }
+                    att = MLXFast.scaledDotProductAttention(
+                        queries: qAbs, keys: kvMat, values: kvMat, scale: scale, mask: peScores, sinks: sinks)
                 }
-                let att = MLXFast.scaledDotProductAttention(
-                    queries: qAbs, keys: cKV, values: cKV, scale: scale, mask: peScores, sinks: sinks)
-                out = matmul(att, unembedOutT)
-            } else {
-                // Banded 256-token strips for long prefill on SWA / short DSA
-                let kFull = matmul(cKV, embedQ)
-                let vFull = matmul(cKV, unembedOutT)
-                let strip = 256
-                let prefix = S - L
-                var chunks: [MLXArray] = []
-                chunks.reserveCapacity((L + strip - 1) / strip)
-                var s0 = 0
-                while s0 < L {
-                    let s1 = min(L, s0 + strip)
-                    let kStart = slidingWindow > 0 ? max(0, prefix + s0 - slidingWindow + 1) : 0
-                    let kEnd = prefix + s1
-                    let qnS = qNope[0..., 0..., s0 ..< s1, 0...]
-                    let qpS = qPE[0..., 0..., s0 ..< s1, 0...]
-                    let ks = kFull[0..., 0..., kStart ..< kEnd, 0...]
-                    let vs = vFull[0..., 0..., kStart ..< kEnd, 0...]
-                    let kpeS = kPE[0..., 0..., kStart ..< kEnd, 0...]
-                    var peS = matmul(qpS * scale, kpeS.swappedAxes(-1, -2))
-                    let qPos = MLXArray(Int32(prefix + s0) ..< Int32(prefix + s1)).reshaped(s1 - s0, 1)
-                    let kPos = MLXArray(Int32(kStart) ..< Int32(kEnd)).reshaped(1, kEnd - kStart)
-                    let vis: MLXArray = slidingWindow > 0
-                        ? ((kPos .<= qPos) & (kPos .> (qPos - Int32(slidingWindow))))
-                        : (kPos .<= qPos)
-                    peS = `where`(vis.reshaped(1, 1, s1 - s0, kEnd - kStart), peS, MLXArray(-Float.infinity).asType(peS.dtype))
-                    chunks.append(MLXFast.scaledDotProductAttention(
-                        queries: qnS, keys: ks, values: vs, scale: scale, mask: peS, sinks: sinks))
-                    s0 = s1
+                out = unembedValues(att, seqLen: L)
+            } else if NAXPrefillAttention.isEnabled {
+                // M5+ NAX zero-copy split (q_nope + q_pe, k_full + k_pe, v_full) WN=2 prefill attention:
+                // expands cKV via 115 TOPS INT8 NAX 2D GEMM and writes [B, L, H, 256] directly!
+                let (kFull, vFull) = expandKVForPrefill(kvMat)
+                if let naxOut = NAXPrefillAttention.call(
+                    queries: qNope, keys: kFull, values: vFull,
+                    scale: scale, causal: true, window: slidingWindow, sinks: sinks,
+                    qPE: qPE, kPE: kPE, outputLayoutBLHD: true)
+                {
+                    outBLHD = naxOut
                 }
-                out = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
+            }
+            if out == nil && outBLHD == nil {
+                if slidingWindow > 0,
+                    let fastSWA = HyV4FlashKernels.swaMLAPrefill(
+                        qAbs: absorbQueries(qNope, seqLen: L), qPos: qPE,
+                        cKV: kvMat, kPE: kPE,
+                        sinks: sinks, window: slidingWindow, scale: scale)
+                {
+                    out = unembedValues(fastSWA, seqLen: L)
+                } else {
+                    // M1-M4 Metal 3 & fallback: fast 2D KV expand + head_dim=256 Flash SDPA
+                    let (kFull, vFull) = expandKVForPrefill(kvMat)
+                    let qFull = concatenated([qNope, qPE], axis: -1)
+                    let kPEBcast = broadcast(kPE, to: [B, nHeads, S, qkRope])
+                    let kFull256 = concatenated([kFull, kPEBcast], axis: -1)
+                    if slidingWindow == 0 && S == L {
+                        out = MLXFast.scaledDotProductAttention(
+                            queries: qFull, keys: kFull256, values: vFull,
+                            scale: scale, mask: .causal, sinks: sinks)
+                    } else if slidingWindow > 0, let sharedSWAMask,
+                        sharedSWAMask.dim(2) == L, sharedSWAMask.dim(3) == S
+                    {
+                        out = MLXFast.scaledDotProductAttention(
+                            queries: qFull, keys: kFull256, values: vFull,
+                            scale: scale, mask: sharedSWAMask, sinks: sinks)
+                    } else {
+                        let prefix = S - L
+                        let qPos = MLXArray(Int32(prefix) ..< Int32(S)).reshaped(L, 1)
+                        let kPos = MLXArray(Int32(0) ..< Int32(S)).reshaped(1, S)
+                        let vis: MLXArray = slidingWindow > 0
+                            ? ((kPos .<= qPos) & (kPos .> (qPos - Int32(slidingWindow))))
+                            : (kPos .<= qPos)
+                        out = MLXFast.scaledDotProductAttention(
+                            queries: qFull, keys: kFull256, values: vFull,
+                            scale: scale, mask: vis.reshaped(1, 1, L, S), sinks: sinks)
+                    }
+                }
             }
         }
 
-        let flat = out.transposed(0, 2, 1, 3).reshaped(B, L, nHeads * vHeadDim)
-        let gate = sigmoid(precomputedGate ?? HyV4LinearHelper.apply(linearGate, x))
-        return postProjNorm(HyV4LinearHelper.apply(oProj, flat * gate))
+        let flat = (outBLHD ?? out!.transposed(0, 2, 1, 3)).reshaped(B, L, nHeads * vHeadDim)
+        let rawGate = precomputedGate ?? HyV4LinearHelper.apply(linearGate, x)
+        let gated = HyV4FlashKernels.sigmoidMul(flat, gate: rawGate)
+        let oOut = HyV4LinearHelper.apply(oProj, gated)
+        return skipPostNorm ? oOut : postProjNorm(oOut)
     }
 }
 
@@ -558,11 +756,14 @@ final class HyV4DenseMLP {
         self.postFc2Norm = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, skipOutputNorm: Bool = false) -> MLXArray {
+        let out: MLXArray
         if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) {
-            return postFc2Norm(downProj(fused))
+            out = downProj(fused)
+        } else {
+            out = downProj(silu(gateProj(x)) * upProj(x))
         }
-        return postFc2Norm(downProj(silu(gateProj(x)) * upProj(x)))
+        return skipOutputNorm ? out : postFc2Norm(out)
     }
 }
 
@@ -582,12 +783,9 @@ final class HyV4SharedMLP {
 
     func fuseGateUpIfBF16() {
         if let gLin = gateProj as? Linear, let uLin = upProj as? Linear,
-            !(gLin is QuantizedLinear), !(uLin is QuantizedLinear),
-            gLin.bias == nil, uLin.bias == nil
+            let fused = HyV4LinearHelper.fuseQuantizedLinears([gLin, uLin])
         {
-            let combined = contiguous(concatenated([gLin.weight, uLin.weight], axis: 0))
-            eval(combined)
-            self.fusedGateUpProj = Linear(weight: combined, bias: nil)
+            self.fusedGateUpProj = fused
             let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
             self.gateProj = placeholder
             self.upProj = placeholder
@@ -644,22 +842,22 @@ final class HyV4LatentMoE {
     }
 
     func fuseInputProjectionsIfBF16() {
-        sharedExperts.fuseGateUpIfBF16()
-        if let shGU = sharedExperts.fusedGateUpProj,
-            !(routedExpertDownProj is QuantizedLinear),
-            routedExpertDownProj.bias == nil,
-            routedExpertDownProj.weight.dtype == shGU.weight.dtype
+        if let gLin = sharedExperts.gateProj as? Linear,
+            let uLin = sharedExperts.upProj as? Linear,
+            let fused3 = HyV4LinearHelper.fuseQuantizedLinears([routedExpertDownProj, gLin, uLin])
         {
-            let combined = contiguous(concatenated([routedExpertDownProj.weight, shGU.weight], axis: 0))
-            eval(combined)
-            self.fusedDownSharedGU = Linear(weight: combined, bias: nil)
+            self.fusedDownSharedGU = fused3
             let placeholder = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
             self.routedExpertDownProj = placeholder
+            self.sharedExperts.gateProj = placeholder
+            self.sharedExperts.upProj = placeholder
             self.sharedExperts.fusedGateUpProj = nil
+            return
         }
+        sharedExperts.fuseGateUpIfBF16()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, skipOutputNorm: Bool = false) -> MLXArray {
         let (ids, weights) = HyV4FlashKernels.routerTopK(
             x, gateWeight: gateWeight, bias: eScoreCorrectionBias,
             topK: topK, routedScalingFactor: routedScalingFactor, normTopkProb: normTopkProb)
@@ -677,7 +875,8 @@ final class HyV4LatentMoE {
             shared = sharedExperts(x)
         }
         let routed = routedExpertUpProj(switchMLP.callRouted(z, indices: ids, weights: weights))
-        return combineOutputNorm(routed + shared)
+        let combined = routed + shared
+        return skipOutputNorm ? combined : combineOutputNorm(combined)
     }
 }
 
@@ -721,20 +920,21 @@ final class HyV4DecoderLayer: Module {
     func callAsFunction(
         _ hiddenHC: MLXArray, cache: HyV4FlashLayerCache?,
         engramEmbeds: MLXArray?, engramMask: MLXArray?,
-        capture: HyV4VerifyCapture? = nil
+        capture: HyV4VerifyCapture? = nil,
+        sharedSWAMask: MLXArray? = nil
     ) -> MLXArray {
         var h = hiddenHC
         if let eng = engramLayer, let engramEmbeds {
             h = eng(h, rawEmbeds: engramEmbeds, validMask: engramMask)
         }
-        let (uA, gpA) = hcAttnLayer.pre(h)
-        let yA = selfAttn(inputLayerNorm(uA), cache: cache, capture: capture)
-        h = HyV4IHCPre.post(h, yA, gPost: gpA)
-
-        let (uM, gpM) = hcMlpLayer.pre(h)
-        let normedM = postAttentionLayerNorm(uM)
-        let yM = moeMLP?(normedM) ?? denseMLP!(normedM)
-        return HyV4IHCPre.post(h, yM, gPost: gpM)
+        let (uA, gpA) = hcAttnLayer.preNorm(h, norm: inputLayerNorm)
+        let yA = selfAttn(
+            uA, cache: cache, capture: capture, sharedSWAMask: sharedSWAMask, skipPostNorm: true)
+        let (hMid, uM, gpM) = hcMlpLayer.postAndPre(
+            h, prevY: yA, prevGP: gpA,
+            postNorm: selfAttn.postProjNorm, nextNorm: postAttentionLayerNorm)
+        let yM = moeMLP?(uM) ?? denseMLP!(uM)
+        return HyV4IHCPre.post(hMid, yM, gPost: gpM)
     }
 }
 
@@ -785,11 +985,10 @@ final class HyV4FlashBackbone: Module {
             inputIds: tokenIds, prevCompressed: prevTail)
         let validMask = MLXArray(validBools).reshaped(1, L)
         let envMode = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_PREFETCH_MODE"]?.lowercased()
-        // On short decode / DFly2 verify (`L <= 16`, <= 256 rows total across all 4 files), launch all
-        // 4 Engram shards in parallel so their cold SSD faults overlap layers 0..2 instead of stalling
-        // sequentially 4 times! On long prefill chunks (`L > 16`), chain L1 -> L11 -> L21 -> L31 so
-        // each shard runs at peak uncontended 32-lane NVMe throughput ahead of the GPU layers.
-        let parallelAll = envMode == "parallel" || (envMode != "chained" && L <= 16)
+        // Launch all 4 independent Engram shards in parallel on decode/verify (L <= 16) AND on the
+        // first prefill chunk (`initialDependency == nil`) so NVMe queue depth stays saturated instead
+        // of stalling serially across 4 shards; chain follow-on chunks behind the prior chunk's I/O.
+        let parallelAll = envMode == "parallel" || (envMode != "chained" && (L <= 16 || initialDependency == nil))
 
         var handles: [Int: (any HyV4EngramTableProtocol, HyV4EngramPrefetchHandle)] = [:]
         handles.reserveCapacity(engramOrder.count)
@@ -838,23 +1037,132 @@ final class HyV4FlashBackbone: Module {
         let D = embeds.dim(2)
         var hiddenHC = broadcast(embeds.expandedDimensions(axis: 2), to: [B, L, config.hcMult, D])
 
+        // Precompute ONE shared `[1, 1, L, S_swa]` boolean SWA mask only when direct-L2 `swaMLAPrefill` is disabled.
+        var sharedSWAMask: MLXArray? = nil
+        if L > 16, config.slidingWindow > 0,
+            ProcessInfo.processInfo.environment["VMLX_HY4_SWA_MAT"] == "0"
+        {
+            let prevOff = holder?.offset ?? 0
+            let swaPrev = min(prevOff, config.slidingWindow)
+            let sSWA = swaPrev + L
+            if sSWA > 512 {
+                let qPos = MLXArray(Int32(swaPrev) ..< Int32(sSWA)).reshaped(L, 1)
+                let kPos = MLXArray(Int32(0) ..< Int32(sSWA)).reshaped(1, sSWA)
+                let vis = (kPos .<= qPos) & (kPos .> (qPos - Int32(config.slidingWindow)))
+                sharedSWAMask = vis.reshaped(1, 1, L, sSWA)
+            }
+        }
+
+        let profile = ProcessInfo.processInfo.environment["VMLX_HY4_PROFILE"] == "1"
+        let tForward0 = profile ? Date().timeIntervalSinceReferenceDate : 0
+        var engWaitTotal = 0.0
+        var swaTotal = 0.0
+        var dsaTotal = 0.0
+        var moeTotal = 0.0
         let asyncStride = (B == 1 && L <= 16) ? 6 : (L >= 512 ? 14 : 0)
+        var carriedUA: MLXArray? = nil
+        var carriedGPA: MLXArray? = nil
         for (i, layer) in layers.enumerated() {
             var engEmb: MLXArray? = nil
             if let (tbl, handle) = plan?.handles[i] {
                 // Flush preceding GPU layers IMMEDIATELY before awaiting SSD I/O so the GPU executes
                 // 10 full transformer layers concurrently with the Engram NVMe read!
                 if i > 0 { asyncEval(hiddenHC) }
+                let tE0 = profile ? Date().timeIntervalSinceReferenceDate : 0
                 engEmb = tbl.finish(handle.wait())
+                if profile { engWaitTotal += Date().timeIntervalSinceReferenceDate - tE0 }
             }
             let lc = cache?[i] as? HyV4FlashLayerCache
-            hiddenHC = layer(
-                hiddenHC, cache: lc,
-                engramEmbeds: engEmb, engramMask: plan?.validMask,
-                capture: capture)
-            if asyncStride > 0 && (i + 1) % asyncStride == 0 && i + 1 < layers.count {
-                asyncEval(hiddenHC)
+            let nextHasEngram = (i + 1 < layers.count) && (plan?.handles[i + 1] != nil)
+            let canCross = (i + 1 < layers.count) && !nextHasEngram && (layers[i + 1].engramLayer == nil)
+            if profile && (L >= 512 || (L == 1 && (lc?.offset ?? 0) % 64 == 0)) {
+                eval(hiddenHC)
+                let tL0 = Date().timeIntervalSinceReferenceDate
+                var h = hiddenHC
+                if let eng = layer.engramLayer, let engEmb {
+                    h = eng(h, rawEmbeds: engEmb, validMask: plan?.validMask)
+                    carriedUA = nil; carriedGPA = nil
+                }
+                let uA: MLXArray
+                let gpA: MLXArray
+                if let cua = carriedUA, let cgpa = carriedGPA {
+                    uA = cua; gpA = cgpa
+                } else {
+                    (uA, gpA) = layer.hcAttnLayer.preNorm(h, norm: layer.inputLayerNorm)
+                }
+                let yA = layer.selfAttn(
+                    uA, cache: lc, capture: capture,
+                    sharedSWAMask: layer.isDSA ? nil : sharedSWAMask, skipPostNorm: true)
+                let (hMid, uM, gpM) = layer.hcMlpLayer.postAndPre(
+                    h, prevY: yA, prevGP: gpA,
+                    postNorm: layer.selfAttn.postProjNorm, nextNorm: layer.postAttentionLayerNorm)
+                eval(hMid, uM, gpM)
+                let tL1 = Date().timeIntervalSinceReferenceDate
+                if layer.isDSA { dsaTotal += tL1 - tL0 } else { swaTotal += tL1 - tL0 }
+                let yM = layer.moeMLP?(uM, skipOutputNorm: canCross) ?? layer.denseMLP!(uM, skipOutputNorm: canCross)
+                if canCross {
+                    let nxt = layers[i + 1]
+                    let mlpPostNorm = layer.moeMLP?.combineOutputNorm ?? layer.denseMLP!.postFc2Norm
+                    let (hNext, nextUA, nextGPA) = nxt.hcAttnLayer.postAndPre(
+                        hMid, prevY: yM, prevGP: gpM,
+                        postNorm: mlpPostNorm, nextNorm: nxt.inputLayerNorm)
+                    hiddenHC = hNext
+                    carriedUA = nextUA
+                    carriedGPA = nextGPA
+                    eval(hiddenHC, nextUA, nextGPA)
+                } else {
+                    hiddenHC = HyV4IHCPre.post(hMid, yM, gPost: gpM)
+                    carriedUA = nil; carriedGPA = nil
+                    eval(hiddenHC)
+                }
+                moeTotal += Date().timeIntervalSinceReferenceDate - tL1
+            } else {
+                var h = hiddenHC
+                if let eng = layer.engramLayer, let engEmb {
+                    h = eng(h, rawEmbeds: engEmb, validMask: plan?.validMask)
+                    carriedUA = nil; carriedGPA = nil
+                }
+                let uA: MLXArray
+                let gpA: MLXArray
+                if let cua = carriedUA, let cgpa = carriedGPA {
+                    uA = cua; gpA = cgpa
+                } else {
+                    (uA, gpA) = layer.hcAttnLayer.preNorm(h, norm: layer.inputLayerNorm)
+                }
+                let yA = layer.selfAttn(
+                    uA, cache: lc, capture: capture,
+                    sharedSWAMask: layer.isDSA ? nil : sharedSWAMask, skipPostNorm: true)
+                let (hMid, uM, gpM) = layer.hcMlpLayer.postAndPre(
+                    h, prevY: yA, prevGP: gpA,
+                    postNorm: layer.selfAttn.postProjNorm, nextNorm: layer.postAttentionLayerNorm)
+                let yM = layer.moeMLP?(uM, skipOutputNorm: canCross) ?? layer.denseMLP!(uM, skipOutputNorm: canCross)
+                if canCross {
+                    let nxt = layers[i + 1]
+                    let mlpPostNorm = layer.moeMLP?.combineOutputNorm ?? layer.denseMLP!.postFc2Norm
+                    let (hNext, nextUA, nextGPA) = nxt.hcAttnLayer.postAndPre(
+                        hMid, prevY: yM, prevGP: gpM,
+                        postNorm: mlpPostNorm, nextNorm: nxt.inputLayerNorm)
+                    hiddenHC = hNext
+                    carriedUA = nextUA
+                    carriedGPA = nextGPA
+                    if asyncStride > 0 && (i + 1) % asyncStride == 0 {
+                        asyncEval(hiddenHC, nextUA, nextGPA)
+                    }
+                } else {
+                    hiddenHC = HyV4IHCPre.post(hMid, yM, gPost: gpM)
+                    carriedUA = nil; carriedGPA = nil
+                    if asyncStride > 0 && (i + 1) % asyncStride == 0 && i + 1 < layers.count {
+                        asyncEval(hiddenHC)
+                    }
+                }
             }
+        }
+        if profile && (L >= 512 || (L == 1 && (holder?.offset ?? 0) % 64 == 0)) {
+            let tot = (Date().timeIntervalSinceReferenceDate - tForward0) * 1000.0
+            NSLog(
+                "[Hy4 PROFILE] L=%d S=%d total=%.1fms engramWait=%.1fms swa=%.1fms dsa=%.1fms moe=%.1fms",
+                L, holder?.offset ?? 0, tot, engWaitTotal * 1000.0,
+                swaTotal * 1000.0, dsaTotal * 1000.0, moeTotal * 1000.0)
         }
 
         let collapsedInput = (tailOnly && capture == nil)
@@ -882,6 +1190,7 @@ final class HyV4FlashBackbone: Module {
 public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, SafetensorsLoadKeyExcluding {
     let model: HyV4FlashBackbone
     var lmHeadWeight: MLXArray
+    var lmHeadLinear: (any UnaryLayer)? = nil
     let args: HyV4FlashConfiguration
     let excludedTensorNames: Set<String>
     let bundleDirectory: URL?
@@ -893,7 +1202,9 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
     public var modalities: Set<ModelRuntimeRequestModality> { [.text] }
     public var loraLayers: [Module] { model.layers }
     public var preservesCheckpointParameterDTypes: Bool { true }
-    public var cacheStorageDTypeIdentity: String? { "hy4-flash-mla-indexpool-bf16-v1" }
+    public var cacheStorageDTypeIdentity: String? {
+        HyV4FlashLayerCache.q8KVEnabled ? "hy4-flash-mla-indexpool-q8ckv-v2" : "hy4-flash-mla-indexpool-bf16-v1"
+    }
     public var cacheComputationIdentity: String? { "hy4-flash-mla-indexpool-engram-v1" }
     public var supportsWholeForwardCompilation: Bool { false }
     public var maximumSupportedDecodeBatchSize: Int? { 1 }
@@ -921,6 +1232,10 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
 
     func projectLogits(_ hidden: MLXArray, fp32: Bool? = nil) -> MLXArray {
         let wantFP32 = fp32 ?? args.enableLmHeadFp32
+        if let lmHeadLinear {
+            let logits = HyV4LinearHelper.apply(lmHeadLinear, hidden)
+            return wantFP32 ? logits.asType(.float32) : logits
+        }
         if wantFP32,
             let fast = Ernie55Kernels.lmHeadMultiMax(
                 hidden, weight: lmHeadWeight,
@@ -971,6 +1286,7 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
                 prevTail: holder?.engramTail ?? [])
             var curEnd = nextEnd
 
+            var prevMidHidden: MLXArray? = nil
             while pos < totalTokens {
                 try Task.checkCancellation()
                 let end = curEnd
@@ -991,9 +1307,15 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
                         prevTail: seedTail,
                         after: curPlan?.lastHandle)
 
-                    _ = model(chunkTokens, cache: cache, tailOnly: true, prelaunchedEngram: curPlan)
-                    MLX.eval(cache)
-                    try error.check()
+                    let midHidden = model(chunkTokens, cache: cache, tailOnly: true, prelaunchedEngram: curPlan)
+                    // Pipeline cross-chunk GPU execution: kick off asyncEval(midHidden) and only sync
+                    // the PREVIOUS chunk so Chunk N+1 dispatches while Chunk N finishes on GPU!
+                    asyncEval(midHidden)
+                    if let prevMidHidden {
+                        MLX.eval(prevMidHidden)
+                        try error.check()
+                    }
+                    prevMidHidden = midHidden
                     chunker.observe(
                         chunkTokens: end - pos,
                         elapsedSeconds: CFAbsoluteTimeGetCurrent() - chunkStart)
@@ -1005,6 +1327,7 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
                     let lastHidden = model(chunkTokens, cache: cache, tailOnly: true, prelaunchedEngram: curPlan)
                     let logits = projectLogits(lastHidden)
                     MLX.eval(logits, lastHidden)
+                    prevMidHidden = nil
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(totalTokens)
                     if totalTokens > 512 { Memory.clearCache() }

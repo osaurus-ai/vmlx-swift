@@ -1438,6 +1438,14 @@ internal func llmMergedAdditionalContext(
 
     var merged: [String: any Sendable] = defaultAdditionalContext ?? [:]
     if let requestAdditionalContext {
+        // When a caller explicitly toggles `enable_thinking` without passing a new
+        // `reasoning_effort`, drop any inherited default `reasoning_effort` so family
+        // adapters (e.g. Hy3/Hy4 `no_think`/`high`) honor the request's `enable_thinking`.
+        if requestAdditionalContext["enable_thinking"] != nil,
+            requestAdditionalContext["reasoning_effort"] == nil
+        {
+            merged.removeValue(forKey: "reasoning_effort")
+        }
         for (key, value) in requestAdditionalContext {
             merged[key] = value
         }

@@ -403,4 +403,237 @@ struct BailingMoeV3VLTests {
         let customLLM = BailingMoeV3Model(customText)
         #expect(customLLM.toolCallTurnStopTokenIds == [156_899])
     }
+
+    @Test("Ling-3.3 array layer_group_size, CSA indexer config, and bundledDSparkDrafter detection")
+    func testLing33ConfigAndDSparkDetection() throws {
+        let pattern = (0 ..< 72).map { ($0 + 1) % 8 == 0 ? 0 : 1 }
+        let json: [String: Any] = [
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": [
+                "hidden_size": 4096,
+                "num_hidden_layers": 72,
+                "intermediate_size": 10240,
+                "num_attention_heads": 64,
+                "vocab_size": 157_184,
+                "layer_group_size": pattern,
+                "index_compress_ratio": 4,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "index_weighted_pooling": true,
+                "index_k_norm_type": "LayerNorm",
+                "index_k_norm_eps": 1e-6,
+                "indexer_rope_interleave": true,
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let cfg = try JSONDecoder().decode(BailingMoeV3VLConfiguration.self, from: data)
+        let text = cfg.textConfiguration
+        let fullLayers = (0 ..< 72).filter { text.isFullAttentionLayer($0) }
+        #expect(fullLayers == [7, 15, 23, 31, 39, 47, 55, 63, 71])
+        #expect(text.hasCSAIndexer)
+        #expect(text.indexCompressRatio == 4)
+        #expect(text.indexTopk == 2048)
+        #expect(text.indexWeightedPooling)
+
+        // Verify ServerRuntimeSettings.bundledDSparkDrafter detection (ON vs OFF)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ling33_dspark_\(UUID().uuidString)")
+        let dsparkDir = tmp.appendingPathComponent("dspark", isDirectory: true)
+        try FileManager.default.createDirectory(at: dsparkDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data().write(to: dsparkDir.appendingPathComponent("dspark.safetensors"))
+        try Data("{\"format\":\"dspark_jangt\"}".utf8).write(to: dsparkDir.appendingPathComponent("dspark_config.json"))
+
+        let settingsOn = VMLXServerRuntimeSettings(mtp: .init(mode: .auto))
+        let resolved = settingsOn.bundledDSparkDrafter(configData: data, bundleDirectory: tmp, environment: [:])
+        #expect(resolved?.lastPathComponent == "dspark")
+
+        let settingsOff = VMLXServerRuntimeSettings(mtp: .init(mode: .off))
+        #expect(settingsOff.bundledDSparkDrafter(configData: data, bundleDirectory: tmp, environment: [:]) == nil)
+    }
+
+    @Test("KDAChunkedPrefill matches kdaRecurrence at non-aligned T=150 (cold and primed state)")
+    func testKDAChunkedPrefillParity() throws {
+        MLXRandom.seed(42)
+        let (B, T, H, K) = (1, 150, 4, 128)
+        let rawQ = MLXRandom.normal([B, T, H, K]).asType(.bfloat16)
+        let rawK = MLXRandom.normal([B, T, H, K]).asType(.bfloat16)
+        let invScale = pow(Float(K), -0.5)
+        let l2Eps = Float(1e-6) / Float(K)
+        let q = MLXArray(invScale * invScale, dtype: .bfloat16) * MLXFast.rmsNorm(rawQ, weight: MLXArray.mlxNone, eps: l2Eps)
+        let k = MLXArray(invScale, dtype: .bfloat16) * MLXFast.rmsNorm(rawK, weight: MLXArray.mlxNone, eps: l2Eps)
+        let v = (MLXRandom.normal([B, T, H, K]) * 0.3).asType(.bfloat16)
+        let fRaw = (MLXRandom.normal([B, T, H, K]) * 0.5).asType(.float32)
+        let aLog = MLXArray([Float(0.1), 0.3, -0.2, 0.5])
+        let dtBias = MLXRandom.normal([H * K]).asType(.float32) * 0.2
+        let beta = sigmoid(MLXRandom.normal([B, T, H])).asType(.float32)
+
+        let logG = -exp(aLog).reshaped(1, 1, H, 1) * logAddExp(fRaw + dtBias.reshaped(H, K), MLXArray(Float(0)))
+        let logGClamped = maximum(logG, MLXArray(Float(-5.0)))
+        let g = exp(logGClamped)
+
+        for primed in [false, true] {
+            let initState: MLXArray? = primed ? (MLXRandom.normal([B, H, K, K]) * 0.05).asType(.float32) : nil
+            let (yRef, sRef) = kdaRecurrence(q: q, k: k, v: v, g: g, beta: beta, state: initState, mask: nil)
+            let chunked = try #require(
+                KDAChunkedPrefill.run(q: q, k: k, v: v, logG: logGClamped, beta: beta, stateValueMajor: initState, scale: 1.0))
+            MLX.eval(yRef, sRef, chunked.0, chunked.1)
+
+            func rel(_ a: MLXArray, _ b: MLXArray) -> Float {
+                let d = (a.asType(.float32) - b.asType(.float32)).square().sum().item(Float.self)
+                let n = b.asType(.float32).square().sum().item(Float.self)
+                return (d / max(n, 1e-20)).squareRoot()
+            }
+            let yErr = rel(chunked.0, yRef)
+            let sErr = rel(chunked.1, sRef)
+            #expect(yErr < 2e-2, "KDAChunkedPrefill output diverged (primed=\(primed)): rel=\(yErr)")
+            #expect(sErr < 2e-2, "KDAChunkedPrefill state diverged (primed=\(primed)): rel=\(sErr)")
+        }
+    }
+
+    @Test("Fused groupTopKRouter and markovChainFused match FP32 reference")
+    func testFusedRouterAndMarkovChainParity() throws {
+        MLXRandom.seed(123)
+        // 1. Router parity for E=512 (Ling-3.3 target) and E=128 (Ling-3.3 DSpark drafter)
+        for (E, nG, topG, topK) in [(512, 8, 4, 8), (128, 8, 4, 4)] {
+            let logits = (MLXRandom.normal([6, E]) * 1.5).asType(.float32)
+            let bias = (MLXRandom.normal([E]) * 0.25).asType(.float32)
+            let fused = try #require(
+                BailingV3RouterAndDSparkKernels.groupTopKRouter(
+                    logits: logits, expertBias: bias, numExperts: E,
+                    nGroup: nG, topkGroup: topG, topK: topK,
+                    normTopkProb: true, routedScalingFactor: 2.5))
+            // Reference
+            let scores = sigmoid(logits)
+            var sel = scores + bias
+            var grouped = unflatten(sel, axis: -1, shape: [nG, -1])
+            let gScores = top(grouped, k: 2, axis: -1).sum(axis: -1, keepDims: true)
+            let dropIdx = argPartition(gScores, kth: nG - topG - 1, axis: -2)[.ellipsis, ..<(nG - topG), 0...]
+            grouped = putAlong(grouped, dropIdx, values: MLXArray(-Float.infinity, dtype: .float32), axis: -2)
+            sel = flattened(grouped, start: -2, end: -1)
+            let refIdx = argPartition(-sel, kth: topK - 1, axis: -1)[0..., ..<topK]
+            var refW = takeAlong(scores, refIdx, axis: -1)
+            refW = (refW / (refW.sum(axis: -1, keepDims: true) + 1e-20)) * 2.5
+            MLX.eval(fused.indices, fused.weights, refIdx, refW)
+            for row in 0 ..< 6 {
+                let fIds = Set(fused.indices[row].asArray(UInt32.self).map(Int.init))
+                let rIds = Set(refIdx[row].asArray(Int32.self).map(Int.init))
+                #expect(fIds == rIds, "Router expert set mismatch for E=\(E) row=\(row)")
+                let fSum = fused.weights[row].sum().item(Float.self)
+                let rSum = refW[row].sum().item(Float.self)
+                #expect(abs(fSum - rSum) < 1e-4)
+            }
+        }
+
+        // 2. Markov chain fused kernel parity
+        let count = 5, K = 32, R = 256, H = 512, V = 1024
+        let baseVals = MLXRandom.normal([count, K]).asType(.float32)
+        let candIds = MLXArray((0 ..< (count * K)).map { Int32(($0 * 17) % V) }).reshaped(count, K)
+        let w1 = (MLXRandom.normal([V, R]) * 0.2).asType(.bfloat16)
+        let w2 = (MLXRandom.normal([V, R]) * 0.2).asType(.bfloat16)
+        let blockH = (MLXRandom.normal([1, count, H]) * 0.2).asType(.bfloat16)
+        let confW = (MLXRandom.normal([H + R]) * 0.1).asType(.float32)
+        let confB = MLXArray([Float(0.25)])
+        let fusedM = try #require(
+            BailingV3RouterAndDSparkKernels.markovChainFused(
+                baseVals: baseVals, candIds: candIds, anchor: 7,
+                w1Weight: w1, w2Weight: w2, blockHidden: blockH,
+                confWeight: confW, confBias: confB))
+        var prev: Int32 = 7
+        var refToks: [Int32] = []
+        var refConfs: [Float] = []
+        for s in 0 ..< count {
+            let lat = w1[Int(prev)].asType(.float32)
+            let cRow = candIds[s]
+            let scores = baseVals[s] + matmul(take(w2, cRow, axis: 0).asType(.float32), lat)
+            let pick = argMax(scores, axis: -1).item(Int.self)
+            let tok = cRow[pick].item(Int32.self)
+            refToks.append(tok)
+            let feat = concatenated([blockH[0, s].asType(.float32), lat], axis: 0)
+            refConfs.append(sigmoid((feat * confW).sum() + confB[0]).item(Float.self))
+            prev = tok
+        }
+        MLX.eval(fusedM.tokens, fusedM.confs)
+        #expect(fusedM.tokens.asArray(Int32.self) == refToks)
+        let cDiff = zip(fusedM.confs.asArray(Float.self), refConfs).map { abs($0 - $1) }.max() ?? 0
+        #expect(cDiff < 1e-4)
+    }
+
+    @Test("Ling33SparseMLACache Q8 CSA short/long attention, SSD round-trip, and O(1) rollback")
+    func testLing33SparseMLACacheAndCSAEndToEnd() throws {
+        MLXRandom.seed(77)
+        let json: [String: Any] = [
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": [
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "intermediate_size": 256,
+                "first_k_dense_replace": 2,
+                "num_attention_heads": 64,
+                "head_dim": 128,
+                "kv_lora_rank": 512,
+                "q_lora_rank": 128,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "vocab_size": 256,
+                "layer_group_size": [1, 0],
+                "index_compress_ratio": 4,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 16,
+                "index_weighted_pooling": true,
+                "index_k_norm_type": "LayerNorm",
+                "index_k_norm_eps": 1e-6,
+                "indexer_rope_interleave": true,
+                "gated_attention_proj_granularity_type": "head_wise",
+                "short_conv_kernel_size": 4,
+                "no_kda_lora": true,
+                "kda_safe_gate": true,
+                "kda_lower_bound": -5.0,
+            ],
+        ]
+        let cfg = try JSONDecoder().decode(
+            BailingMoeV3VLConfiguration.self, from: JSONSerialization.data(withJSONObject: json))
+        let model = try BailingMoeV3VL(cfg, requesting: [.text])
+        let cache = model.newCache(parameters: nil)
+        #expect(cache.count == 2)
+        #expect(cache[0] is MambaCache)
+        let mlaCache = try #require(cache[1] as? Ling33SparseMLACache)
+        #expect(mlaCache.useQ8KV)
+
+        // Prefill 24 tokens (> (budget + 1) * 4 = 20 so CSA sparse path triggers!) + 1 decode step.
+        let prompt = MLXArray((0 ..< 24).map { Int32(($0 * 7 + 3) % 256) }).reshaped(1, 24)
+        let res = try model.prepare(LMInput(text: .init(tokens: prompt, mask: ones(like: prompt))), cache: cache, windowSize: 64)
+        guard case .logits(let out) = res else { Issue.record("Expected logits"); return }
+        let dec = model(MLXArray([Int32(9)]).reshaped(1, 1), cache: cache)
+        MLX.eval(out.logits, dec)
+        #expect(mlaCache.offset == 25)
+        #expect(mlaCache.fetchGroupKeys()?.dim(1) == 6)  // 25 / 4 = 6 complete groups, 1 pending
+
+        // SSD DiskCacheStateProviding round-trip (including dsparkTail!)
+        mlaCache.dsparkTail = HybridPoolHiddenTail(
+            capacity: 64, start: 20, rows: MLXRandom.normal([5, 768]).asType(.bfloat16))
+        let savedState = mlaCache.state
+        let savedMeta = mlaCache.metaState
+        let restored = Ling33SparseMLACache(compressRatio: 4, weightedPooling: true, useQ8KV: true)
+        #expect(restored.restoreDiskCacheState(savedState, metadata: savedMeta, offset: 25))
+        #expect(restored.offset == 25)
+        #expect(restored.fetchGroupKeys()?.dim(1) == 6)
+        #expect(restored.dsparkTail?.startPosition == 20)
+        #expect(restored.dsparkTail?.endPosition == 25)
+
+        // O(1) SpeculativeCheckpoint + commitDSparkVerifiedBlock exact rollback parity
+        let ckpt = try #require(SpeculativeCacheListCheckpoint(cache))
+        let capture = Ling33VerifyCapture()
+        mlaCache.verifyCapture = capture
+        let verifyIds = MLXArray([Int32(11), 12, 13, 14]).reshaped(1, 4)
+        _ = model(verifyIds, cache: cache)
+        #expect(mlaCache.offset == 29)
+        #expect(model.model.commitDSparkVerifiedBlock(cache: cache, checkpoint: ckpt, capture: capture, keep: 2))
+        mlaCache.verifyCapture = nil
+        #expect(cache[0].offset == 27)
+        #expect(mlaCache.offset == 27)
+        #expect(mlaCache.fetchGroupKeys()?.dim(1) == 6)  // 27 / 4 = 6 groups, 3 pending
+    }
 }
