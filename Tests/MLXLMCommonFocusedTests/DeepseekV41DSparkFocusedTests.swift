@@ -664,9 +664,14 @@ struct DeepseekV41DSparkFocusedTests {
 
     @Test("prefill chunking: the resident-head cap wins over a wider caller step; nothing changes without the head")
     func prefillChunkingResidentCap() {
-        func chunking(_ step: Int, resident: Bool, sub: Int = 512, _ env: [String: String] = [:]) -> [Int] {
+        // `hw` is the outer width the machine's memory allows: without ample headroom 1024 with the head
+        // resident and 2048 without it, else 4096 or 8192.
+        func chunking(
+            _ step: Int, resident: Bool, hw: Int? = nil, sub: Int = 512, _ env: [String: String] = [:]
+        ) -> [Int] {
             let c = DeepseekV4Model.prefillChunking(
-                requestedStep: step, attnSubchunk: sub, dsparkHeadResident: resident, environment: env)
+                requestedStep: step, attnSubchunk: sub, dsparkHeadResident: resident,
+                hardwareOuter: hw ?? (resident ? 1024 : 2048), environment: env)
             return [c.step, c.outer]
         }
         // No head: the outer chunk widens to 2048, never narrower than the caller's step.
@@ -678,6 +683,9 @@ struct DeepseekV41DSparkFocusedTests {
         #expect(chunking(1024, resident: true) == [1024, 1024])
         #expect(chunking(2048, resident: true) == [1024, 1024])
         #expect(chunking(4096, resident: true) == [1024, 1024])
+        // With ample memory the cap is wider, and it is still a cap.
+        #expect(chunking(4096, resident: true, hw: 8192) == [4096, 8192])
+        #expect(chunking(16384, resident: true, hw: 8192) == [8192, 8192])
         #expect(chunking(4096, resident: true, ["VMLX_DSV41_DSPARK_PREFILL_STEP": "1536"]) == [1536, 1536])
         #expect(chunking(512, resident: true, ["VMLX_DSV41_DSPARK_PREFILL_STEP": "2048"]) == [512, 2048])
         // The diagnostic outer-chunk override and the no-sub-chunking path are unchanged.

@@ -856,7 +856,12 @@ struct BatchEngineGrowingChatCacheSourceTests {
                 "Libraries/MLXLMCommon/BatchEngine/BatchEngine.swift"),
             encoding: .utf8)
 
-        #expect(engine.contains("Task.detached {\n            var detokenizer"))
+        // Detached at any priority: an inherited task would wait behind the actor's cache store.
+        let code = engine.filter { !$0.isWhitespace }
+        #expect(
+            code.range(
+                of: #"Task\.detached(\([^)]*\))?\{vardetokenizer"#, options: .regularExpression)
+                != nil)
         #expect(engine.contains("continuation.yield(.info(finalInfo))"))
         #expect(engine.contains("await engineRef.recordTurboQuantDiagnostics("))
         let terminalYield = try #require(

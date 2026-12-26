@@ -996,6 +996,7 @@ let package = Package(
                 "NemotronHJANGTQDispatchFocusedTests.swift",
                 "MTPRuntimeFocusedTests.swift",
                 "QuantizedSmallMScalingBenchTests.swift",
+                "Q6MultiRowAndFlatVerifyTests.swift",
                 "TopPSamplerShapeFocusedTests.swift",
                 "MTPLaunchPlanProbeTests.swift",
                 "DFlash2ReferenceParityTests.swift",

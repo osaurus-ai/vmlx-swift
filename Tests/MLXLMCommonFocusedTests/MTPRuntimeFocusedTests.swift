@@ -1793,10 +1793,10 @@ struct MTPRuntimeFocusedTests {
                 "Libraries/MLXLMCommon/SpecDec/DFlash2TokenIterator.swift"),
             encoding: .utf8)
 
-        #expect(source.contains(
-            "while start < tokens.count {\n            try Task.checkCancellation()"))
-        #expect(source.contains(
-            "try Task.checkCancellation()\n        MLX.eval(lastLogits, retained)"))
+        // Without whitespace: the loop's indentation is not the contract.
+        let code = source.filter { !$0.isWhitespace }
+        #expect(code.contains("whilestart<tokens.count{tryTask.checkCancellation()"))
+        #expect(code.contains("tryTask.checkCancellation()MLX.eval(lastLogits,retained)"))
     }
 
     /// Final sweep 2026-10-07: a single `mtp.fc.weight`, index-only names (shard missing or not containing the

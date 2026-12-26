@@ -73,6 +73,10 @@ final class Wave16RampupAndPrefixCacheTests: XCTestCase {
         MLX.eval(subset, expected)
         XCTAssertEqual(subset.shape, expected.shape)
         let maxDiff = MLX.max(abs(subset.asType(.float32) - expected.asType(.float32))).item(Float.self)
-        XCTAssertLessThan(maxDiff, 1e-3, "Subset projection diverged from full proposal head: maxDiff=\(maxDiff)")
+        // The two paths may use different kernels, so they may round differently: allow one bfloat16 step
+        // (2^-7) at the largest logit. A wrong row differs by about as much as the logits themselves.
+        let peak = MLX.max(abs(expected.asType(.float32))).item(Float.self)
+        XCTAssertLessThanOrEqual(
+            maxDiff, peak / 128, "Subset projection diverged from full proposal head: maxDiff=\(maxDiff), peak=\(peak)")
     }
 }
