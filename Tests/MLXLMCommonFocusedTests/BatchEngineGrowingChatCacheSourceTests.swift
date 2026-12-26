@@ -17,8 +17,8 @@ struct BatchEngineGrowingChatCacheSourceTests {
         let store = try #require(source.components(separatedBy: "mutating func storeCacheAfterGeneration(").last)
         let calls = store.components(separatedBy: "coordinator.storeAfterGeneration(").dropFirst()
         #expect(
-            calls.count == 5,
-            "hybrid junction, canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
+            calls.count == 6,
+            "hybrid junction (deferred and materialized), canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
         for call in calls {
             #expect(call.contains("chainId: cacheInitParameters.cacheChainId"))
         }
