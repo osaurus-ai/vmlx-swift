@@ -5100,11 +5100,13 @@ private final class Qwen4ExpAttention: Module {
         var query: MLXArray
         var key: MLXArray
         let gate: MLXArray
+        // Row-exact verify rows take the fused kernel as well: the decode step does, and it computes each row on its own
+        // (one threadgroup per head and row), from the same inputs, whatever the number of rows. The separate ops below
+        // sum the norm and compute the angles in another way, so their last bit can differ.
         #if canImport(Metal)
         let canFuseQKNormRope = B == 1
             && !CompiledDecodeTrace.isActive
             && !Qwen4ExpRowExactCapture.enabled
-            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
             && Device.defaultDevice().deviceType == .gpu
             && (treeScope != nil || explicitPositions == nil)
             && headDim >= 32 && headDim <= 512 && headDim % 32 == 0
@@ -5202,7 +5204,7 @@ private final class Qwen4ExpAttention: Module {
             } else if explicitPositions == nil, !CompiledDecodeTrace.isActive,
                 RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
             {
-                // Verify rows take this path too: the AR step uses it, and MLX's one-row and multi-row RoPE kernels
+                // Verify rows take this path whenever the AR step does, and MLX's one-row and multi-row RoPE kernels
                 // compute each row identically (same inverse frequency, position and fast cos/sin), so a chain verify
                 // row is bitwise the AR step. The cos/sin tables below round after each op and are not.
                 let rotaryDim = Int(Float(headDim) * text.partialRotaryFactor)
