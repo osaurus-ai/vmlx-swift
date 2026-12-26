@@ -4335,6 +4335,20 @@ private final class Qwen4ExpQSAIndexer: Module {
         let (qCos, qSin) = queryFactors
         query = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: query, k: query, cos: qCos, sin: qSin).0
+        if B == 1, (2 ... 8).contains(S), Qwen4ExpQSA.sparseGatherEnabled, !CompiledDecodeTrace.isActive,
+            FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
+        {
+            // Each row selects as the decode step at its position does.
+            let pooledKeys = expandedDimensions(pooled, axis: 1)
+            return .rowIndices((0 ..< S).map { row in
+                guard case .indices(let selectedIndices)? = Qwen4ExpQSA.select(
+                    query: query[0..., 0..., row ..< (row + 1), 0...], pooledKeys: pooledKeys,
+                    pastLen: past + row, compressRatio: extras.indexerCompressRatio,
+                    blockTopK: extras.indexerBudget / extras.indexerCompressRatio, keyLen: total)
+                else { return nil }
+                return selectedIndices
+            })
+        }
         let allowMTPSparseQSA = RuntimeEnvironment.value("VMLX_QWEN4_MTP_SPARSE_QSA") != "0"
         let linearSparseBlocks = allowSparseBlocks
             && !CompiledDecodeTrace.isActive
@@ -5217,6 +5231,22 @@ private final class Qwen4ExpAttention: Module {
             }
         }
 
+        // The rows that `attendDecodeRow` takes, each with its sparse selection (nil: all keys up to the row): the one row
+        // of a decode step, or every row of a row-exact verify window, which must round as the decode step does.
+        let decodeRows: [MLXArray?]? = {
+            guard treeScope == nil, B == 1, let cache else { return nil }
+            switch sparseSelection {
+            case .indices(let selectedIndices)?: return S == 1 ? [selectedIndices] : nil
+            case .rowIndices(let selections)?: return selections
+            case nil:
+                guard cache.isQ8KV || (cache.offset == 0 && cache.useQ8KV) else { return nil }
+                return S == 1
+                    || (S <= 8 && FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"))
+                    ? Array(repeating: nil, count: S) : nil
+            default: return nil
+            }
+        }()
+
         // Pass an explicit pre-update causal mask. Falling through to
         // `attentionWithCacheUpdate`'s cache-derived mask asks the cache for
         // a mask after `update()` advanced its offset, which double-counts
@@ -5272,55 +5302,19 @@ private final class Qwen4ExpAttention: Module {
                         mask: .array(treeScope.attentionMask(prefix: past, dtype: query.dtype)))
                 }
             }
-        } else if S == 1, B == 1, case .indices(let selectedIndices)? = sparseSelection, let cache {
-            // Long-context sparse QSA decode (> indexerBudget tokens): direct Split-K Q8 gather
-            // with fused sigmoid gate when Q8 KV is active, or BF16 gather + SDPA otherwise.
+        } else if let decodeRows, let cache {
             let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
-            if QSAQ8KV.isQ8(keys: cachedKeys, values: cachedValues, headDim: headDim) {
-                let canFuseGate = !CompiledDecodeTrace.isActive
-                    && !Qwen4ExpRowExactCapture.enabled
-                    && gate.dtype == query.dtype
-                    && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
-                if canFuseGate {
-                    let directGated = QSAQ8KV.attendDecode(
-                        queries: query, keys: cachedKeys, values: cachedValues,
-                        scale: scale, selectedIndices: selectedIndices, gate: gate)
-                    return Qwen4ExpVerifyTile.padded(directGated) { qwen4ExpProjection(oProj, $0) }
-                }
-                attended = QSAQ8KV.attendDecode(
-                    queries: query, keys: cachedKeys, values: cachedValues,
-                    scale: scale, selectedIndices: selectedIndices)
-            } else {
-                let gatheredKeys = cachedKeys[0..., 0..., selectedIndices, 0...]
-                let gatheredValues = cachedValues[0..., 0..., selectedIndices, 0...]
-                attended = MLXFast.scaledDotProductAttention(
-                    queries: query, keys: gatheredKeys, values: gatheredValues,
-                    scale: scale, mask: .none)
+            let rows = decodeRows.enumerated().map { row, selectedIndices in
+                attendDecodeRow(
+                    query: query[0..., 0..., row ..< (row + 1), 0...],
+                    keys: cachedKeys, values: cachedValues, length: past + row + 1,
+                    selectedIndices: selectedIndices, gate: gate[0..., row ..< (row + 1), 0...])
             }
-        } else if S == 1, B == 1, sparseSelection == nil, let cache,
-            (cache.isQ8KV || (cache.offset == 0 && cache.useQ8KV))
-        {
-            // Short-context dense QSA decode (<= indexerBudget tokens) on Q8 KV: direct Split-K
-            // Q8 attention with fused sigmoid gate (zero BF16 dequantization copy).
-            let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
-            if QSAQ8KV.isQ8(keys: cachedKeys, values: cachedValues, headDim: headDim) {
-                let canFuseGate = !CompiledDecodeTrace.isActive
-                    && !Qwen4ExpRowExactCapture.enabled
-                    && gate.dtype == query.dtype
-                    && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
-                if canFuseGate {
-                    let directGated = QSAQ8KV.attendDecode(
-                        queries: query, keys: cachedKeys, values: cachedValues,
-                        scale: scale, gate: gate)
-                    return Qwen4ExpVerifyTile.padded(directGated) { qwen4ExpProjection(oProj, $0) }
-                }
-                attended = QSAQ8KV.attendDecode(
-                    queries: query, keys: cachedKeys, values: cachedValues, scale: scale)
-            } else {
-                attended = MLXFast.scaledDotProductAttention(
-                    queries: query, keys: cachedKeys, values: cachedValues,
-                    scale: scale, mask: .none)
+            if rows[0].isGated {
+                let gated = rows.count == 1 ? rows[0].output : concatenated(rows.map(\.output), axis: 1)
+                return Qwen4ExpVerifyTile.padded(gated) { qwen4ExpProjection(oProj, $0) }
             }
+            attended = rows.count == 1 ? rows[0].output : concatenated(rows.map(\.output), axis: 2)
         } else if B == 1, (2 ... 16).contains(S),
             case .packedSparseBlocks(
                 let activeBlocks, let activeVis, let tailVis, let activeCount,
@@ -5497,19 +5491,6 @@ private final class Qwen4ExpAttention: Module {
                     {
                         attended = MultiRowDecodeAttention.attend(
                             queries: query, keys: cachedKeys, values: cachedValues, scale: scale)
-                    } else if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
-                        B == 1, (2 ... 8).contains(S), sparseMask == nil
-                    {
-                        // Bit-exact with S==1 AR Q8 decode for row-exact verification.
-                        var rowsOut: [MLXArray] = []
-                        rowsOut.reserveCapacity(S)
-                        for r in 0 ..< S {
-                            rowsOut.append(QSAQ8KV.attendDecode(
-                                queries: query[0..., 0..., r ..< (r + 1), 0...],
-                                keys: cachedKeys, values: cachedValues,
-                                scale: scale, effectiveLength: past + r + 1))
-                        }
-                        attended = concatenated(rowsOut, axis: 2)
                     } else {
                         let (dk, dv) = QSAQ8KV.dequantizeKV(
                             keys: cachedKeys, values: cachedValues,
@@ -5588,6 +5569,31 @@ private final class Qwen4ExpAttention: Module {
         #endif
         let result = Qwen4ExpVerifyTile.padded(gated) { qwen4ExpProjection(oProj, $0) }
         return result
+    }
+
+    /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
+    /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
+    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
+    private func attendDecodeRow(
+        query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
+        selectedIndices: MLXArray?, gate: MLXArray
+    ) -> (output: MLXArray, isGated: Bool) {
+        if QSAQ8KV.isQ8(keys: keys, values: values, headDim: query.dim(3)) {
+            let fusesGate = !CompiledDecodeTrace.isActive
+                && !Qwen4ExpRowExactCapture.enabled
+                && gate.dtype == query.dtype
+                && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+            let output = QSAQ8KV.attendDecode(
+                queries: query, keys: keys, values: values, scale: scale,
+                selectedIndices: selectedIndices, effectiveLength: length, gate: fusesGate ? gate : nil)
+            return (output, fusesGate)
+        }
+        let rowKeys = selectedIndices.map { keys[0..., 0..., $0, 0...] } ?? keys[0..., 0..., ..<length, 0...]
+        let rowValues = selectedIndices.map { values[0..., 0..., $0, 0...] } ?? values[0..., 0..., ..<length, 0...]
+        let output = MLXFast.scaledDotProductAttention(
+            queries: query, keys: rowKeys, values: rowValues, scale: scale, mask: .none)
+        return (output, false)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:

@@ -66,8 +66,10 @@ enum Qwen4ExpQSA {
     ///   `MultiRowDecodeAttention.attendSparseQSA`, keeping attention O(budget) constant time
     ///   from 2K to 128K+ context for any `compressRatio` (including `ratio = 4`) and 100% of
     ///   block-boundary-crossing trees.
+    /// - `rowIndices`: `indices` for each row of a row-exact verify window, nil for a row that sees every earlier key.
     enum Selection {
         case indices(MLXArray)
+        case rowIndices([MLXArray?])
         case mask(MLXArray)
         case packedSparseBlocks(
             activeBlocks: MLXArray,
