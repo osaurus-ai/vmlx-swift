@@ -316,9 +316,12 @@ final class HyV4DiskEngramTable: HyV4EngramTableProtocol, @unchecked Sendable {
     static var ioMode: IOMode {
         if useNoCache { return .pread }
         let raw = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_IO_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "pread" { return .pread }
         if raw == "mmap" { return .mmap }
-        return .mmap
+        if raw == "pread" { return .pread }
+        // Concurrent pread(F_RDAHEAD=0) bypasses macOS kernel VM page-fault lock serialization:
+        // measured 8.0-8.9x faster than mmap on cold Engram reads (T=1: 2.2ms vs 17.5ms,
+        // T=8 DFly2: 13.4ms vs 117.9ms, T=512 prefill: 769ms vs 6854ms) at 0 GiB GPU RAM.
+        return .pread
     }
 
     static var useMadvDontNeed: Bool {
@@ -332,8 +335,20 @@ final class HyV4DiskEngramTable: HyV4EngramTableProtocol, @unchecked Sendable {
         {
             return min(v, 128)
         }
-        return 32
+        return 64
     }
+
+    /// Tiny direct-mapped Zipf hot-row CPU cache (32,768 slots x 192 B = 6 MiB/table, 24 MiB total
+    /// across all 4 tables, 0 B GPU RAM). Absorbs frequent English/code 2-gram & 3-gram hits without
+    /// syscalls while keeping 118.02 GiB Engram 100% on SSD. Disable via `VMLX_HY4_ENGRAM_HOT_CACHE=0`.
+    private static let hotCacheSlots: Int = {
+        let raw = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_HOT_CACHE"]?.lowercased()
+        if raw == "0" || raw == "false" || raw == "off" || raw == "no" { return 0 }
+        return 32768  // power of 2
+    }()
+    private let hotLock = NSLock()
+    private var hotKeys: [Int64]
+    private var hotData: [UInt8]
 
     static var useNoCache: Bool {
         let raw = ProcessInfo.processInfo.environment["VMLX_HY4_ENGRAM_NOCACHE"]?.lowercased()
@@ -414,6 +429,13 @@ final class HyV4DiskEngramTable: HyV4EngramTableProtocol, @unchecked Sendable {
         #endif
         self.mappedBase = mapPtr
         self.mappedLength = mapLen
+        if self.scaleFd < 0 && Self.hotCacheSlots > 0 && self.rowBytes <= 512 {
+            self.hotKeys = [Int64](repeating: -1, count: Self.hotCacheSlots)
+            self.hotData = [UInt8](repeating: 0, count: Self.hotCacheSlots * self.rowBytes)
+        } else {
+            self.hotKeys = []
+            self.hotData = []
+        }
     }
 
     deinit {
@@ -475,81 +497,148 @@ final class HyV4DiskEngramTable: HyV4EngramTableProtocol, @unchecked Sendable {
         let scaleRowBytes = scaleCols * scaleElemBytes
         var scaleBuf: [UInt8]? = hasScales ? [UInt8](repeating: 0, count: U * scaleRowBytes) : nil
 
-        let maxLanes = U <= 256 ? min(Self.ioLanes, 8) : Self.ioLanes
-        let lanes = max(1, maxLanes)
-        let chunk = max(1, min(128, (U + lanes - 1) / lanes))
-        let tasks = (U + chunk - 1) / chunk
-
-        uniq.withUnsafeBufferPointer { ub in
+        // Fast direct-mapped Zipf hot-row cache probe (0 B GPU RAM, ~6 MiB CPU RAM per table).
+        let useHot = !hasScales && !hotKeys.isEmpty
+        var missPositions: [Int] = []
+        var missIds: [Int64] = []
+        if useHot {
+            let mask = hotKeys.count - 1
+            let rBytes = self.rowBytes
+            missPositions.reserveCapacity(U)
+            missIds.reserveCapacity(U)
+            hotLock.lock()
             rawBuf.withUnsafeMutableBytes { rdst in
-                let doRead: (UnsafeMutableRawPointer?) -> Void = { sbase in
-                    let rbase = rdst.baseAddress!
-                    let rBytes = self.rowBytes
-                    let wOff = self.dataOffset
-                    let wFd = self.fd
-                    let maxR = self.rowCount
-                    let sFd = self.scaleFd
-                    let sOff = self.scaleOffset
-                    let sBytes = scaleRowBytes
-
-                    let tName = self.tensorName
-                    let mBase: UnsafeRawPointer? = self.mappedBase.map { UnsafeRawPointer($0) }
-
-                    let readRange: @Sendable (Int, Int, Hy4DiskBuffers) -> Void = { lo, hi, io in
-                        if let mapped = io.mappedBase {
-                            for j in lo ..< hi {
-                                let r = Int(io.ids[j])
-                                guard r >= 0 && r < maxR else { continue }
-                                memcpy(io.rows.advanced(by: j * rBytes), mapped.advanced(by: wOff + r * rBytes), rBytes)
-                            }
-                            return
-                        }
-                        for j in lo ..< hi {
-                            let r = Int(io.ids[j])
-                            guard r >= 0 && r < maxR else { continue }
-                            let okW = Self.preadExactly(wFd, io.rows.advanced(by: j * rBytes), rBytes, wOff + r * rBytes)
-                            var okS = true
-                            if let sb = io.scales {
-                                okS = Self.preadExactly(sFd, sb.advanced(by: j * sBytes), sBytes, sOff + r * sBytes)
-                            }
-                            if !(okW && okS) && Self.readFailures.next() == 0 {
-                                NSLog("[Hy4 Engram] short pread on row \(r) of \(tName) (errno \(errno))")
-                            }
+                hotData.withUnsafeBytes { hsrc in
+                    let dstBase = rdst.baseAddress!
+                    let srcBase = hsrc.baseAddress!
+                    for pos in 0 ..< U {
+                        let r = uniq[pos]
+                        let slot = Int((UInt64(bitPattern: r) &* 0x9E37_79B9_7F4A_7C15) >> 32) & mask
+                        if hotKeys[slot] == r {
+                            memcpy(dstBase.advanced(by: pos * rBytes), srcBase.advanced(by: slot * rBytes), rBytes)
+                        } else {
+                            missPositions.append(pos)
+                            missIds.append(r)
                         }
                     }
-
-                    let io = Hy4DiskBuffers(ids: ub.baseAddress!, rows: rbase, scales: sbase, mappedBase: mBase)
-                    if tasks == 1 || lanes <= 1 {
-                        readRange(0, U, io)
-                        return
-                    }
-                    let group = DispatchGroup()
-                    let nextTask = Hy4AtomicCounter()
-                    let workers = min(lanes, tasks)
-                    for _ in 0 ..< workers {
-                        Self.ioQueue.async(group: group) {
-                            while true {
-                                let t = nextTask.next()
-                                if t >= tasks { break }
-                                let lo = t * chunk
-                                let hi = min(U, lo + chunk)
-                                readRange(lo, hi, io)
-                            }
-                        }
-                    }
-                    group.wait()
-                    #if canImport(Darwin)
-                    if U >= 2048, Self.useMadvDontNeed, let mb = self.mappedBase, self.mappedLength > 0 {
-                        _ = Darwin.madvise(mb, self.mappedLength, MADV_DONTNEED)
-                    }
-                    #endif
                 }
-                if scaleBuf != nil {
-                    scaleBuf!.withUnsafeMutableBytes { sdst in
-                        doRead(sdst.baseAddress)
+            }
+            hotLock.unlock()
+            if missIds.isEmpty {
+                return HyV4EngramReadResult(
+                    shape: shape, inverse: inv, uniqueCount: U, rawBytes: rawBuf,
+                    scaleBytes: nil, inMemoryValues: nil)
+            }
+        }
+
+        let readCount = useHot ? missIds.count : U
+        var missBuf: [UInt8] = useHot ? [UInt8](repeating: 0, count: readCount * rowBytes) : []
+
+        let maxLanes = readCount <= 64 ? min(Self.ioLanes, 32) : Self.ioLanes
+        let lanes = max(1, maxLanes)
+        let chunk = max(1, min(64, (readCount + lanes - 1) / lanes))
+        let tasks = (readCount + chunk - 1) / chunk
+
+        let executeIO: (UnsafePointer<Int64>, UnsafeMutableRawPointer, UnsafeMutableRawPointer?) -> Void = {
+            idsPtr, rbase, sbase in
+            let rBytes = self.rowBytes
+            let wOff = self.dataOffset
+            let wFd = self.fd
+            let maxR = self.rowCount
+            let sFd = self.scaleFd
+            let sOff = self.scaleOffset
+            let sBytes = scaleRowBytes
+            let tName = self.tensorName
+            let mBase: UnsafeRawPointer? = self.mappedBase.map { UnsafeRawPointer($0) }
+
+            let readRange: @Sendable (Int, Int, Hy4DiskBuffers) -> Void = { lo, hi, io in
+                if let mapped = io.mappedBase {
+                    for j in lo ..< hi {
+                        let r = Int(io.ids[j])
+                        guard r >= 0 && r < maxR else { continue }
+                        memcpy(io.rows.advanced(by: j * rBytes), mapped.advanced(by: wOff + r * rBytes), rBytes)
                     }
-                } else {
-                    doRead(nil)
+                    return
+                }
+                for j in lo ..< hi {
+                    let r = Int(io.ids[j])
+                    guard r >= 0 && r < maxR else { continue }
+                    let okW = Self.preadExactly(wFd, io.rows.advanced(by: j * rBytes), rBytes, wOff + r * rBytes)
+                    var okS = true
+                    if let sb = io.scales {
+                        okS = Self.preadExactly(sFd, sb.advanced(by: j * sBytes), sBytes, sOff + r * sBytes)
+                    }
+                    if !(okW && okS) && Self.readFailures.next() == 0 {
+                        NSLog("[Hy4 Engram] short pread on row \(r) of \(tName) (errno \(errno))")
+                    }
+                }
+            }
+
+            let io = Hy4DiskBuffers(ids: idsPtr, rows: rbase, scales: sbase, mappedBase: mBase)
+            if tasks == 1 || lanes <= 1 {
+                readRange(0, readCount, io)
+                return
+            }
+            let group = DispatchGroup()
+            let nextTask = Hy4AtomicCounter()
+            let workers = min(lanes, tasks)
+            for _ in 0 ..< workers {
+                Self.ioQueue.async(group: group) {
+                    while true {
+                        let t = nextTask.next()
+                        if t >= tasks { break }
+                        let lo = t * chunk
+                        let hi = min(readCount, lo + chunk)
+                        readRange(lo, hi, io)
+                    }
+                }
+            }
+            group.wait()
+            #if canImport(Darwin)
+            if readCount >= 2048, Self.useMadvDontNeed, let mb = self.mappedBase, self.mappedLength > 0 {
+                _ = Darwin.madvise(mb, self.mappedLength, MADV_DONTNEED)
+            }
+            #endif
+        }
+
+        if useHot {
+            missIds.withUnsafeBufferPointer { mb in
+                missBuf.withUnsafeMutableBytes { mdst in
+                    executeIO(mb.baseAddress!, mdst.baseAddress!, nil)
+                }
+            }
+            let mask = hotKeys.count - 1
+            let rBytes = self.rowBytes
+            hotLock.lock()
+            rawBuf.withUnsafeMutableBytes { rdst in
+                missBuf.withUnsafeBytes { msrc in
+                    hotData.withUnsafeMutableBytes { hdst in
+                        let dstBase = rdst.baseAddress!
+                        let srcBase = msrc.baseAddress!
+                        let hotBase = hdst.baseAddress!
+                        for j in 0 ..< readCount {
+                            let pos = missPositions[j]
+                            let r = missIds[j]
+                            let rowPtr = srcBase.advanced(by: j * rBytes)
+                            memcpy(dstBase.advanced(by: pos * rBytes), rowPtr, rBytes)
+                            let slot = Int((UInt64(bitPattern: r) &* 0x9E37_79B9_7F4A_7C15) >> 32) & mask
+                            hotKeys[slot] = r
+                            memcpy(hotBase.advanced(by: slot * rBytes), rowPtr, rBytes)
+                        }
+                    }
+                }
+            }
+            hotLock.unlock()
+        } else {
+            uniq.withUnsafeBufferPointer { ub in
+                rawBuf.withUnsafeMutableBytes { rdst in
+                    if scaleBuf != nil {
+                        scaleBuf!.withUnsafeMutableBytes { sdst in
+                            executeIO(ub.baseAddress!, rdst.baseAddress!, sdst.baseAddress)
+                        }
+                    } else {
+                        executeIO(ub.baseAddress!, rdst.baseAddress!, nil)
+                    }
                 }
             }
         }

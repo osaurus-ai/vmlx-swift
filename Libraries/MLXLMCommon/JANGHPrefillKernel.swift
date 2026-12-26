@@ -119,6 +119,11 @@ final class JANGHPrefillKernel {
         RuntimeEnvironment.value("VMLX_JANGH_STEEL_LARGE") != "0"
     }
 
+    static func steelMoETileRows(m: Int, experts: Int, n: Int, dtype: DType) -> Int {
+        let useWide = steelLargeTileEnabled && dtype != .float32 && n >= 64
+        return (useWide && experts > 1 && m >= experts * 24) ? 32 : 16
+    }
+
     private func kernel(
         dtype: DType, backend: Backend, fused: Bool, rotate: Bool, width: Int, tileRows: Int = 64,
         tileCols: Int = 32, wm: Int = 1, wn: Int = 2, expertAligned: Bool = false
@@ -286,7 +291,7 @@ final class JANGHPrefillKernel {
         // tiled helper requires device pointers for its index vector.
         let idx = contiguous(indices.size < 8
             ? concatenated([indices, broadcast(indices[(indices.size - 1)...], to: [8 - indices.size])]) : indices)
-        let planTileRows = selected == .nax ? 64 : 16
+        let planTileRows = selected == .nax ? 64 : Self.steelMoETileRows(m: m, experts: experts, n: n, dtype: input.dtype)
         let activePlan = (experts > 1 && plan?.tileRows == planTileRows) ? plan : nil
         let metadata = MLXArray([Int32(m), Int32(n), Int32(k), Int32(experts)]
             + (activePlan.map { [Int32($0.segments)] } ?? []))
@@ -329,7 +334,14 @@ final class JANGHPrefillKernel {
         // - FP32 or narrow N (< 64): legacy BM=16, BN=32, WM=1, WN=2 (64 threads)
         let useWideSteel = Self.steelLargeTileEnabled && input.dtype != .float32 && n >= 64
         if upPacked != nil, Self.steelFusedEnabled {
-            let steelBM = (useWideSteel && experts == 1 && m >= 32) ? 32 : 16
+            let steelBM: Int
+            if useWideSteel && experts == 1 && m >= 32 {
+                steelBM = 32
+            } else if experts > 1 {
+                steelBM = planTileRows
+            } else {
+                steelBM = 16
+            }
             let steelBN = useWideSteel ? 64 : 32
             let steelWM = useWideSteel ? 2 : 1
             let steelWN = 2
@@ -356,6 +368,8 @@ final class JANGHPrefillKernel {
             let steelBM: Int
             if useWideSteel && experts == 1 && m >= 32 {
                 steelBM = fuseRot ? 32 : 64
+            } else if experts > 1 {
+                steelBM = planTileRows
             } else {
                 steelBM = 16
             }

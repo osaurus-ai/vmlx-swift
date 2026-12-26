@@ -87,7 +87,7 @@ public enum AffinePrefillInt8NAX {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    private static let mppHeader = """
+    static let mppHeader = """
         #include <metal_stdlib>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace metal;
@@ -95,7 +95,7 @@ public enum AffinePrefillInt8NAX {
 
         """
 
-    private static func metalType(_ dtype: DType) -> String {
+    static func metalType(_ dtype: DType) -> String {
         switch dtype {
         case .bfloat16: return "bfloat"
         case .float16: return "half"
@@ -115,7 +115,7 @@ public enum AffinePrefillInt8NAX {
     ) -> MLXFast.MLXFastKernel {
         let inT = metalType(inDType)
         let twoPass = width > 8192
-        let name = "vmlx_aff_i8_bonsai_rowfwht_\(twoPass ? "2p_" : "")b\(blockSize)_k\(width)_\(inT)"
+        let name = "vmlx_aff_i8_bonsai_rowfwht_v2_\(twoPass ? "2p_" : "")b\(blockSize)_k\(width)_\(inT)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -179,7 +179,7 @@ public enum AffinePrefillInt8NAX {
                 const uint lane = thread_index_in_simdgroup;
                 const uint sg = simdgroup_index_in_threadgroup;
                 const uint r = threadgroup_position_in_grid.y;
-                if (r >= uint(ROWS)) return;
+                if (r >= uint(meta[0])) return;
 
                 alignas(16) threadgroup half rot_tg[K];
                 threadgroup float sh[BLOCK];
@@ -225,7 +225,7 @@ public enum AffinePrefillInt8NAX {
                 const uint lane = thread_index_in_simdgroup;
                 const uint sg = simdgroup_index_in_threadgroup;
                 const uint r = threadgroup_position_in_grid.y;
-                if (r >= uint(ROWS)) return;
+                if (r >= uint(meta[0])) return;
 
                 threadgroup float sh[BLOCK];
                 threadgroup float sg_max[\(sgs)];
@@ -272,7 +272,7 @@ public enum AffinePrefillInt8NAX {
         // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
         let built = MLXFast.metalKernel(
             name: name,
-            inputNames: ["x", "signs"],
+            inputNames: ["x", "signs", "meta"],
             outputNames: ["xq", "xscale"],
             source: source,
             ensureRowContiguous: true)
@@ -300,9 +300,9 @@ public enum AffinePrefillInt8NAX {
         }
         let tg = blockSize / 8
         let k = bonsaiFusedFWHTRowQuantKernel(inDType: x2.dtype, blockSize: blockSize, width: width)
+        let meta = MLXArray([Int32(rows)])
         let outs = k(
-            [contiguous(x2), contiguous(signs)],
-            template: [("ROWS", rows)],
+            [contiguous(x2), contiguous(signs), meta],
             grid: (tg, rows, 1),
             threadGroup: (tg, 1, 1),
             outputShapes: [[rows, width], [rows]],
@@ -315,7 +315,7 @@ public enum AffinePrefillInt8NAX {
     private static func quantRowsKLGatedKernel(inDType: DType, outlierGuard: Bool) -> MLXFast.MLXFastKernel {
         let inT = metalType(inDType)
         let inT4 = "\(inT)4"
-        let name = "vmlx_aff_i8_qrow_v3_og\(outlierGuard ? 1 : 0)_\(inT)"
+        let name = "vmlx_aff_i8_qrow_v4_og\(outlierGuard ? 1 : 0)_\(inT)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -327,9 +327,10 @@ public enum AffinePrefillInt8NAX {
                 const uint sg = simdgroup_index_in_threadgroup;
                 const uint tid = sg * 32u + lane;
                 const uint r = threadgroup_position_in_grid.y;
-                if (r >= uint(ROWS)) return;
+                const uint ROWS = uint(meta[0]);
+                if (r >= ROWS) return;
 
-                const uint K = uint(WIDTH);
+                const uint K = uint(meta[1]);
                 const uint K4 = K >> 2u;
                 const size_t row_off = (size_t)r * K;
                 const device \(inT4)* x4 = reinterpret_cast<const device \(inT4)*>(x + row_off);
@@ -436,9 +437,10 @@ public enum AffinePrefillInt8NAX {
                 const uint sg = simdgroup_index_in_threadgroup;
                 const uint tid = sg * 32u + lane;
                 const uint r = threadgroup_position_in_grid.y;
-                if (r >= uint(ROWS)) return;
+                const uint ROWS = uint(meta[0]);
+                if (r >= ROWS) return;
 
-                const uint K = uint(WIDTH);
+                const uint K = uint(meta[1]);
                 const uint K4 = K >> 2u;
                 const size_t row_off = (size_t)r * K;
                 const device \(inT4)* x4 = reinterpret_cast<const device \(inT4)*>(x + row_off);
@@ -471,7 +473,7 @@ public enum AffinePrefillInt8NAX {
         // METAL-ONLY: case 2. Guarded by usesNAX + GPU device at call site.
         let built = MLXFast.metalKernel(
             name: name,
-            inputNames: ["x"],
+            inputNames: ["x", "meta"],
             outputNames: outputs,
             source: source,
             ensureRowContiguous: true)
@@ -493,10 +495,10 @@ public enum AffinePrefillInt8NAX {
         let rows = x2.dim(0), width = x2.dim(1)
         guard rows > 0, width > 0, width % 64 == 0, width <= 65535 else { return nil }
         let k = quantRowsKLGatedKernel(inDType: x2.dtype, outlierGuard: outlierGuard)
+        let meta = MLXArray([Int32(rows), Int32(width)])
         if outlierGuard {
             let outs = k(
-                [contiguous(x2)],
-                template: [("ROWS", rows), ("WIDTH", width)],
+                [contiguous(x2), meta],
                 grid: (256, rows, 1),
                 threadGroup: (256, 1, 1),
                 outputShapes: [[rows, width], [rows], [rows, 4], [rows, 4]],
@@ -504,8 +506,7 @@ public enum AffinePrefillInt8NAX {
             return (outs[0], outs[1], outs[2], outs[3])
         } else {
             let outs = k(
-                [contiguous(x2)],
-                template: [("ROWS", rows), ("WIDTH", width)],
+                [contiguous(x2), meta],
                 grid: (256, rows, 1),
                 threadGroup: (256, 1, 1),
                 outputShapes: [[rows, width], [rows]],
@@ -520,7 +521,7 @@ public enum AffinePrefillInt8NAX {
     /// (`round((q * sc + bi) * inv_row_max)`).
     /// - `bits == 2` (Bonsai!): computes a 4-entry `int8_t lut[4]` ONCE per 32 weights (0 floats/weight!).
     /// - `bits == 3, 4, 6, 8`: computes `gs_sc = sc * inv_row_max`, `gs_bi = bi * inv_row_max` ONCE.
-    private static func decodeWeightsHelper(bits: Int) -> String {
+    static func decodeWeightsHelper(bits: Int) -> String {
         switch bits {
         case 2:
             return """
@@ -1425,7 +1426,9 @@ public enum AffinePrefillInt8NAX {
     /// Pre-compiles the bit-independent cooperative Two-Stage INT8 NAX pipelines (`BM=256` & `BM=512`,
     /// plain & single-pass fused SwiGLU) using tiny 64-element dummy tensors so the first long-prompt
     /// prefill chunk never stalls on Metal 4 shader JIT compilation.
-    public static func prewarmTwoStageKernels(outDType: DType = .bfloat16) {
+    public static func prewarmTwoStageKernels(
+        outDType: DType = .bfloat16, bits: [Int] = [], groupSizes: [Int] = [64]
+    ) {
         #if canImport(Metal)
         guard twoStageEnabled, Device.defaultDevice().deviceType == .gpu else { return }
         let xq = MLXArray.zeros([1, 64], dtype: .int8)
@@ -1436,6 +1439,22 @@ public enum AffinePrefillInt8NAX {
         let oc = MLXArray.full([1, 4], values: MLXArray(UInt16(0xFFFF)))
         let ov = MLXArray.zeros([1, 4], dtype: .float32)
         var outs: [MLXArray] = []
+        if let q = quantizeRowsInt8KLGated(MLXArray.zeros([1, 64], dtype: outDType), outlierGuard: true) {
+            outs.append(q.xq)
+        }
+        for b in bits where [2, 3, 4, 6, 8].contains(b) {
+            for gs in groupSizes where [32, 64, 128].contains(gs) {
+                let kDim = max(64, gs)
+                let w = MLXArray.zeros([64, (kDim * b) / 32], dtype: .uint32)
+                let sc = MLXArray.ones([64, kDim / gs], dtype: outDType)
+                let bi = MLXArray.zeros([64, kDim / gs], dtype: outDType)
+                let mw = MLXArray([Int32(64), Int32(kDim)])
+                let kDec = rowNormWeightDecodeKernel(bits: b, groupSize: gs, scaleDType: outDType)
+                outs.append(
+                    kDec([w, sc, bi, mw], grid: (128, 64, 1), threadGroup: (128, 1, 1),
+                         outputShapes: [[64, kDim], [64]], outputDTypes: [.int8, .float32])[0])
+            }
+        }
         for (bm, sgs) in [(256, 8), (512, 16)] {
             let k = coopTwoStageGemmKernel(
                 outDType: outDType, bm: bm, sgs: sgs, outlierGuard: true, fusedSwiGLU: false)

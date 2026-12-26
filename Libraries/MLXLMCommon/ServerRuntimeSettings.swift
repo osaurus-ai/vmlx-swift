@@ -687,6 +687,7 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
     /// (a 3-layer DSpark block drafter with `draft-manifest.json`, ``ernie55DSparkModelTypes``).
     public static let dsparkModelTypes: Set<String> = [
         "deepseek_v41", "deepseek_v41_text", "minimax_m3", "minimax_m3_vl", "ernie5_5_moe", "hy_v4_flash",
+        "bailing_moe_v3_vl",
     ]
 
     /// MiniMax-M3 / M3.1: `dspark/` holds a block drafter with its own `config.json`
@@ -832,6 +833,15 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
                 Self.declaresHyV4FlashInlineDFly2Drafter(bundleDirectory)
             else { return nil }
             return bundleDirectory
+        }
+        if types.contains("bailing_moe_v3_vl") {
+            guard !DSparkEnvironment.miniMaxDisabled(environment),
+                FileManager.default.fileExists(
+                    atPath: local.appendingPathComponent("dspark.safetensors").path),
+                FileManager.default.fileExists(
+                    atPath: local.appendingPathComponent("dspark_config.json").path)
+            else { return nil }
+            return local
         }
         guard
             FileManager.default.fileExists(
@@ -1359,7 +1369,35 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
         // Serving: the end of a turn or tool call never waits for SSD writes (see DiskCache).
         config.diskWriteBehind = true
         // Serving: SSD only by default; VMLX_RESIDENT_CACHE_GB keeps entries resident in RAM too.
-        config.residentEntryBytes = CacheCoordinatorConfig.servingResidentEntryBytes
+        // When the caller explicitly enables in-RAM caching (`cache.pagedKV.enabled = true`) under
+        // the default quantized (INT8/Q8) live KV codec, block-aligned float `PagedCacheManager` is
+        // bypassed in favor of the quantized exact-boundary resident RAM tier — derive a safe
+        // resident byte budget automatically so "Keep Cache in RAM" never degrades to 0 B RAM.
+        var residentBytes = CacheCoordinatorConfig.servingResidentEntryBytes
+        if residentBytes == 0, reuseEnabled, cache.pagedKV.enabled, cache.defaultKVMode != .none {
+            let totalRAM = ProcessInfo.processInfo.physicalMemory
+            let tierMaxBytes: UInt64
+            if totalRAM <= 18 * 1_073_741_824 {
+                tierMaxBytes = 512 * 1_048_576
+            } else if totalRAM <= 24 * 1_073_741_824 {
+                tierMaxBytes = 1_073_741_824
+            } else {
+                let pct = min(max(cache.prefix.memoryPercent ?? 15.0, 5.0), 25.0)
+                tierMaxBytes = UInt64(Double(totalRAM) * (pct / 100.0))
+            }
+            var derived = tierMaxBytes
+            if let limitMB = cache.prefix.memoryLimitMB, limitMB > 0 {
+                derived = min(derived, UInt64(limitMB) * 1_048_576)
+            }
+            if diskEnabled, diskMaxGB > 0 {
+                let diskCapBytes = UInt64(Double(diskMaxGB) * 1_073_741_824.0)
+                if diskCapBytes > 0 {
+                    derived = min(derived, diskCapBytes)
+                }
+            }
+            residentBytes = Int(min(derived, UInt64(Int.max)))
+        }
+        config.residentEntryBytes = residentBytes
         return config
     }
 

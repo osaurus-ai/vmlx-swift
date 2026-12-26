@@ -28,16 +28,22 @@ import MLXNN
 // Reference: fla `fused_recurrent_kda` (USE_GATE_IN_KERNEL branch) as invoked
 // by `modeling_bailing_moe_v3.BailingMoeV3KimiDeltaAttention`.
 
-/// Multiplicative per-channel decay from the raw f-projection.
-///
-/// `safe_gate` (Ling 3.0 ships `kda_safe_gate = true`): the log-decay is
-/// `lower_bound * sigmoid(exp(A_log) * (f + dt_bias))`, bounded to
-/// `(lower_bound, 0)`. The unsafe branch is `-exp(A_log) * softplus(f + dt_bias)`.
-func computeKDADecay(
+/// KDA log-decay gate parameterization:
+/// - `sigmoidBounded`: `lower_bound * sigmoid(exp(A_log) * (f + dt_bias))` (GLM-5.3, fla `lower_bound` mode).
+/// - `clampedSoftplus`: `max(-exp(A_log) * softplus(f + dt_bias), lower_bound)` (Ling-3 `kda_gate_ling3`).
+/// - `unboundedSoftplus`: `-exp(A_log) * softplus(f + dt_bias)` (`kda_safe_gate == false`).
+public enum KDAGateMode: String, Sendable, Equatable {
+    case sigmoidBounded = "sigmoid"
+    case clampedSoftplus = "softplus"
+    case unboundedSoftplus = "unbounded"
+}
+
+/// Log-space per-channel decay `logG <= 0` from the raw f-projection.
+func computeKDALogDecay(
     fRaw: MLXArray,  // [B, T, H, Dk] — f_proj output + nothing else
     aLog: MLXArray,  // [H]
     dtBias: MLXArray,  // [H * Dk]
-    safeGate: Bool,
+    gateMode: KDAGateMode,
     lowerBound: Float
 ) -> MLXArray {
     let H = aLog.dim(0)
@@ -45,13 +51,30 @@ func computeKDADecay(
     let bias = dtBias.reshaped(H, dk).asType(.float32)
     let x = fRaw.asType(.float32) + bias
     let aExp = exp(aLog.asType(.float32)).reshaped(1, 1, H, 1)
-    let logDecay: MLXArray
-    if safeGate {
-        logDecay = MLXArray(lowerBound) * sigmoid(aExp * x)
-    } else {
-        logDecay = -aExp * logAddExp(x, MLXArray(Float(0)))  // softplus
+    switch gateMode {
+    case .sigmoidBounded:
+        return MLXArray(lowerBound) * sigmoid(aExp * x)
+    case .clampedSoftplus:
+        let sp = logAddExp(x, MLXArray(Float(0)))
+        return maximum(-aExp * sp, MLXArray(lowerBound))
+    case .unboundedSoftplus:
+        return -aExp * logAddExp(x, MLXArray(Float(0)))
     }
-    return exp(logDecay)
+}
+
+/// Multiplicative per-channel decay from the raw f-projection.
+func computeKDADecay(
+    fRaw: MLXArray,  // [B, T, H, Dk] — f_proj output + nothing else
+    aLog: MLXArray,  // [H]
+    dtBias: MLXArray,  // [H * Dk]
+    safeGate: Bool,
+    lowerBound: Float,
+    gateMode: KDAGateMode? = nil
+) -> MLXArray {
+    let mode = gateMode ?? (safeGate ? .sigmoidBounded : .unboundedSoftplus)
+    return exp(
+        computeKDALogDecay(
+            fRaw: fRaw, aLog: aLog, dtBias: dtBias, gateMode: mode, lowerBound: lowerBound))
 }
 
 // MARK: - Metal kernel (whole-sequence, one dispatch per layer)

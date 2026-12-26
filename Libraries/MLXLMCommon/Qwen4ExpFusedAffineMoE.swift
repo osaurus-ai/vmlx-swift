@@ -48,7 +48,13 @@ public enum Qwen4ExpFusedAffineMoE {
     /// compute.
     private static let glm5NextShape = Shape(
         inputDimensions: 4096, expertDimensions: 2048, routes: 8)
-    private static let supportedShapes = [qwen4ExpShape, ornith35Shape, ornith122BShape, glm5NextShape]
+    /// Hy4.1-flash (`hy_v4_flash`) LatentMoE: latent dim 1536, `moe_intermediate_size` 1536,
+    /// 16 of 512 routed experts (`swiglu_limit = 10.0`, BF16 scales, 4/6/8-bit g32/g64).
+    private static let hyV4FlashShape = Shape(
+        inputDimensions: 1536, expertDimensions: 1536, routes: 16)
+    private static let supportedShapes = [
+        qwen4ExpShape, ornith35Shape, ornith122BShape, glm5NextShape, hyV4FlashShape,
+    ]
     private static let supportedBits = Set([2, 3, 4, 5, 6, 8])
     /// 128 joins 32 and 64 for GLM-5.3, whose 2-bit expert projections are grouped at 128.
     ///

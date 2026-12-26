@@ -351,10 +351,10 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             // Feeding it to the shared processor both executes examples and
             // contaminates its buffer before the real content-channel call.
             return false
-        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling:
+        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling, .hunyuan:
             // These contracts place complete reasoning inside
-            // <think>...</think> before any tool call. Tool-shaped examples or
-            // malformed protocol text inside reasoning_content are therefore
+            // <think>...</think> (or <think:opensource>...</think:opensource>) before any tool call.
+            // Tool-shaped examples or malformed protocol text inside reasoning_content are therefore
             // reasoning, never executable transport.
             return false
         default:

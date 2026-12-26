@@ -75,10 +75,13 @@ struct HyV4FlashPreparation {
         let config = configuration
         let weightMap = indexWeightMap
 
-        let isNVFP4 = config.isNVFP4Declared
-            || weightMap.keys.contains { $0.hasSuffix(".weight_global_scale") && $0.contains(".mlp.experts.") }
-        let isMXFP4 = !isNVFP4 && (config.isMXFP4Declared
+        let isJANGH2 = weightMap.keys.contains { $0.hasSuffix(".tq2_packed") && $0.contains(".mlp.experts.") }
+        let isNVFP4 = !isJANGH2 && (config.isNVFP4Declared
+            || weightMap.keys.contains { $0.hasSuffix(".weight_global_scale") && $0.contains(".mlp.experts.") })
+        let isMXFP4 = !isJANGH2 && !isNVFP4 && (config.isMXFP4Declared
             || weightMap.keys.contains { ($0.hasSuffix(".weight_packed") && $0.contains(".mlp.")) || $0.contains("gate_up_proj_packed") })
+        let isAffineJANG = !isJANGH2 && !isNVFP4 && !isMXFP4
+            && weightMap.keys.contains { $0.hasSuffix(".scales") && $0.contains(".mlp.experts.") }
         PrefillQMMNAX.installQuantizedLinearHook()
 
         // Classify required keys: exclude big Engram tables (disk-only!), vision (`vit.*`), and inline DFly2
@@ -181,9 +184,19 @@ struct HyV4FlashPreparation {
         // 1. Load global trunk tensors (embed_tokens, hc_head, norm, lm_head)
         do {
             let (gRaw, gShards) = try gatherStage(-1)
-            model.model.embedTokens = Embedding(weight: bf16(try req(gRaw, "model.embed_tokens.weight")))
+            model.model.embedTokens = try HyV4LinearHelper.makeEmbedding(
+                raw: gRaw, prefix: "model.embed_tokens", inputDimensions: config.hiddenSize)
             model.model.norm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(gRaw, "model.norm.weight")), eps: config.rmsNormEps)
-            model.lmHeadWeight = contiguous(bf16(try req(gRaw, "lm_head.weight")))
+            if let lmW = gRaw["lm_head.weight"], lmW.dtype == .uint32,
+                gRaw["lm_head.scales"] != nil, gRaw["lm_head.biases"] != nil
+            {
+                model.lmHeadLinear = try HyV4LinearHelper.makeLinear(
+                    raw: gRaw, prefix: "lm_head", inputDimensions: config.hiddenSize)
+                model.lmHeadWeight = MLXArray.zeros([1, 1], dtype: .bfloat16)
+            } else {
+                model.lmHeadWeight = contiguous(bf16(try req(gRaw, "lm_head.weight")))
+                model.lmHeadLinear = nil
+            }
             model.model.hcHead.hcHeadFn = contiguous(f32(try req(gRaw, "model.hc_head.hc_head_fn")))
             model.model.hcHead.hcHeadBase = contiguous(f32(try req(gRaw, "model.hc_head.hc_head_base")))
             model.model.hcHead.hcHeadScale = contiguous(f32(try req(gRaw, "model.hc_head.hc_head_scale")))
@@ -254,30 +267,30 @@ struct HyV4FlashPreparation {
             // 2c. Self-Attention (DSA / SWA Gated MLA)
             let sa = block.selfAttn
             let sp = prefix + "self_attn."
-            sa.qAProj = Linear(weight: bf16(try req(raw, sp + "q_a_proj.weight")), bias: nil)
+            sa.qAProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: sp + "q_a_proj", inputDimensions: config.hiddenSize)
             sa.qALayerNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, sp + "q_a_layernorm.weight")), eps: config.rmsNormEps)
-            sa.kvAProjWithMQA = Linear(weight: bf16(try req(raw, sp + "kv_a_proj_with_mqa.weight")), bias: nil)
+            sa.kvAProjWithMQA = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: sp + "kv_a_proj_with_mqa", inputDimensions: config.hiddenSize)
             sa.kvALayerNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, sp + "kv_a_layernorm.weight")), eps: config.rmsNormEps)
-            sa.setKVBWeight(try req(raw, sp + "kv_b_proj.weight"))
+            if let q8 = HyV4LinearHelper.extractQ8G64Affine(
+                raw: raw, prefix: sp + "kv_b_proj", inputDimensions: config.kvLoraRank)
+            {
+                sa.setKVBQuantizedQ8(weight: q8.weight, scales: q8.scales, biases: q8.biases)
+            } else {
+                sa.setKVBWeight(try HyV4LinearHelper.dequantizeIfAffine(raw: raw, prefix: sp + "kv_b_proj", inputDimensions: config.kvLoraRank))
+            }
             sa.setSinks(try req(raw, sp + "learnable_sink_param"))
             sa.postProjNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, sp + "post_proj_norm.weight")), eps: config.rmsNormEps)
 
-            sa.qBProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(raw, sp + "q_b_proj.weight"),
-                scale: raw[sp + "q_b_proj.weight_scale_inv"] ?? raw[sp + "q_b_proj.weight_scale"])
-            sa.linearGate = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(raw, sp + "linear_gate.weight"),
-                scale: raw[sp + "linear_gate.weight_scale_inv"] ?? raw[sp + "linear_gate.weight_scale"])
-            sa.oProj = HyV4LinearHelper.makeFP8OrBF16Linear(
-                weight: try req(raw, sp + "o_proj.weight"),
-                scale: raw[sp + "o_proj.weight_scale_inv"] ?? raw[sp + "o_proj.weight_scale"])
+            sa.qBProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "q_b_proj", inputDimensions: config.qLoraRank)
+            sa.linearGate = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "linear_gate", inputDimensions: config.hiddenSize)
+            sa.oProj = try HyV4LinearHelper.makeLinear(raw: raw, prefix: sp + "o_proj", inputDimensions: sa.nHeads * sa.vHeadDim)
             sa.fuseQKVA()
 
             if let ci = sa.compressedIndexer {
                 let cp = sp + "compressed_indexer."
-                ci.queryProjection = Linear(weight: bf16(try req(raw, cp + "query_projection.weight")), bias: nil)
-                ci.headWeightProjection = Linear(weight: bf16(try req(raw, cp + "head_weight_projection.weight")), bias: nil)
-                ci.tokenKeyProjection = Linear(weight: bf16(try req(raw, cp + "token_key_projection.weight")), bias: nil)
+                ci.queryProjection = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: cp + "query_projection", inputDimensions: config.qLoraRank)
+                ci.headWeightProjection = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: cp + "head_weight_projection", inputDimensions: config.hiddenSize)
+                ci.tokenKeyProjection = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: cp + "token_key_projection", inputDimensions: config.hiddenSize)
                 ci.tokenKeyNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, cp + "token_key_norm.weight")), eps: config.rmsNormEps)
                 ci.keyValueProjectionWeight = contiguous(f32(try req(raw, cp + "key_value_projection.weight")))
                 ci.keyGateProjectionWeight = contiguous(f32(try req(raw, cp + "key_gate_projection.weight")))
@@ -289,50 +302,37 @@ struct HyV4FlashPreparation {
             let mp = prefix + "mlp."
             if !block.isMoE {
                 let dense = HyV4DenseMLP(config)
-                dense.gateProj = Linear(weight: bf16(try req(raw, mp + "gate_proj.weight")), bias: nil)
-                dense.upProj = Linear(weight: bf16(try req(raw, mp + "up_proj.weight")), bias: nil)
-                dense.downProj = Linear(weight: bf16(try req(raw, mp + "down_proj.weight")), bias: nil)
+                dense.gateProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: mp + "gate_proj", inputDimensions: config.hiddenSize)
+                dense.upProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: mp + "up_proj", inputDimensions: config.hiddenSize)
+                dense.downProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: mp + "down_proj", inputDimensions: config.intermediateSize)
                 dense.postFc2Norm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, mp + "post_fc2_norm.weight")), eps: config.rmsNormEps)
                 block.denseMLP = dense
                 block.moeMLP = nil
             } else {
                 let routed = try Self.loadRoutedExperts(
                     raw: raw, expertPrefix: mp + "experts.", config: config,
+                    isJANGH2: isJANGH2, isAffineJANG: isAffineJANG,
                     isNVFP4: isNVFP4, isMXFP4: isMXFP4)
                 let moe = HyV4LatentMoE(config, routed: routed)
                 moe.gateWeight = contiguous(bf16(try req(raw, mp + "gate.weight")))
                 moe.eScoreCorrectionBias = contiguous(f32(try req(raw, mp + "gate.e_score_correction_bias")))
-                moe.routedExpertDownProj = Linear(weight: bf16(try req(raw, mp + "routed_expert_down_proj.weight")), bias: nil)
-                moe.routedExpertUpProj = Linear(weight: bf16(try req(raw, mp + "routed_expert_up_proj.weight")), bias: nil)
+                moe.routedExpertDownProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: mp + "routed_expert_down_proj", inputDimensions: config.hiddenSize)
+                moe.routedExpertUpProj = try HyV4LinearHelper.makeLinearAsLinear(raw: raw, prefix: mp + "routed_expert_up_proj", inputDimensions: config.routedExpertHiddenSize)
                 moe.combineOutputNorm = HyV4LinearHelper.makeRMSNorm(weight: bf16(try req(raw, mp + "combine_output_norm.weight")), eps: config.rmsNormEps)
 
-                // Shared experts (NVFP4, MXFP4, or FP8/BF16)
-                func loadSharedProj(_ attr: String) throws -> any UnaryLayer {
-                    let pk = "\(mp)shared_experts.\(attr).weight_packed"
-                    if let wp = raw[pk], let ws = raw["\(mp)shared_experts.\(attr).weight_scale"] {
-                        if let wgs = raw["\(mp)shared_experts.\(attr).weight_global_scale"],
-                           let built = UpstreamFPQuantization.makeQuantizedLinear(
-                               weight: wp, scale: ws, bias: nil, globalScale: wgs, isPacked4Bit: true)
-                        {
-                            eval(built.module.weight, built.module.scales)
-                            return built.module
-                        }
-                        return HyV4LinearHelper.makeMXFP4Linear(weightPacked: wp, weightScale: ws)
-                    }
-                    let wk = "\(mp)shared_experts.\(attr).weight"
-                    return HyV4LinearHelper.makeFP8OrBF16Linear(
-                        weight: try req(raw, wk),
-                        scale: raw[wk + "_scale_inv"] ?? raw[wk + "_scale"])
-                }
-                moe.sharedExperts.gateProj = try loadSharedProj("gate_proj")
-                moe.sharedExperts.upProj = try loadSharedProj("up_proj")
-                moe.sharedExperts.downProj = try loadSharedProj("down_proj")
+                // Shared experts (Affine JANG, NVFP4, MXFP4, or FP8/BF16)
+                moe.sharedExperts.gateProj = try HyV4LinearHelper.makeLinear(
+                    raw: raw, prefix: "\(mp)shared_experts.gate_proj", inputDimensions: config.hiddenSize)
+                moe.sharedExperts.upProj = try HyV4LinearHelper.makeLinear(
+                    raw: raw, prefix: "\(mp)shared_experts.up_proj", inputDimensions: config.hiddenSize)
+                moe.sharedExperts.downProj = try HyV4LinearHelper.makeLinear(
+                    raw: raw, prefix: "\(mp)shared_experts.down_proj", inputDimensions: config.moeIntermediateSize)
                 moe.fuseInputProjectionsIfBF16()
                 block.moeMLP = moe
                 block.denseMLP = nil
             }
 
-            eval(block.hcAttnLayer.hcFn, block.hcMlpLayer.hcFn, sa.embedQ, sa.unembedOut)
+            eval(block.hcAttnLayer.hcFn, block.hcMlpLayer.hcFn, sa.embedQT, sa.unembedOutT)
             releaseStageShards(layerShards)
             if (idx + 1) % 4 == 0 {
                 Memory.clearCache()
@@ -343,10 +343,135 @@ struct HyV4FlashPreparation {
             model.model.engramHasher = try HyV4EngramHasher(config: config, lookupTable: lt)
         }
 
+        if isJANGH2 || isAffineJANG {
+            AffinePrefillInt8NAX.prewarmTwoStageKernels(
+                outDType: .bfloat16, bits: [8], groupSizes: [64])
+        }
+        if NAXPrefillAttention.isEnabled {
+            NAXPrefillAttention.prewarm(
+                bd: config.qkNopeHeadDim + config.qkRopeHeadDim,
+                bdv: config.vHeadDim,
+                bdPe: config.qkRopeHeadDim,
+                windows: [config.slidingWindow, 0],
+                hasSinks: true,
+                dtype: .bfloat16)
+            HyV4SparseMLANAX.prewarm(dtype: .bfloat16, includeBF16: false)
+        } else if Device.defaultDevice().deviceType == .gpu {
+            // Metal 3 (M1-M4 / VMLX_EMULATE_NO_NAX=1): prewarm SWA + Q8 sparse MLA so Chunk 1
+            // never triggers a cold JIT stall that shrinks AdaptivePrefillChunker.
+            let q = MLXArray.zeros([1, 32, 16, 512], dtype: .bfloat16)
+            let qpe = MLXArray.zeros([1, 32, 16, 64], dtype: .bfloat16)
+            let ckv = MLXArray.zeros([1, 1, 16, 512], dtype: .bfloat16)
+            let kpe = MLXArray.zeros([1, 1, 16, 64], dtype: .bfloat16)
+            let kvQ = MLXArray.zeros([1, 1, 16, 512], dtype: .int8)
+            let kvS = MLXArray.ones([1, 1, 16, 8], dtype: .float16)
+            let idx = MLXArray.zeros([1, 1, 16, 16], dtype: .int32)
+            let sk = MLXArray.zeros([32], dtype: .bfloat16)
+            var m3Outs: [MLXArray] = []
+            if let o1 = HyV4FlashKernels.swaMLAPrefill(
+                qAbs: q, qPos: qpe, cKV: ckv, kPE: kpe, sinks: sk,
+                window: config.slidingWindow, scale: 0.0625)
+            { m3Outs.append(o1) }
+            if let o2 = HyV4FlashKernels.sparseMLAPrefillQ8(
+                qAbs: q, qPos: qpe, ctxKVQ: kvQ, ctxKVS: kvS, ctxPE: kpe,
+                indices: idx, sinks: sk, scale: 0.0625)
+            { m3Outs.append(o2) }
+            if !m3Outs.isEmpty { eval(m3Outs) }
+        }
+        // Prewarm ALL runtime decode/verify/indexer kernels so first prompt & mid-generation
+        // split-K transitions (`S = 128`, `S = 512`) never stall on shader JIT.
+        if Device.defaultDevice().deviceType == .gpu {
+            var kWarm: [MLXArray] = []
+            // fusedMLADecode splits=1 (S=16), splits=2 (L=2,S=256), splits=4 (L=1,S=256 & L=2,S=512), splits=8 (L=1,S=512)
+            let sk8 = MLXArray.zeros([8], dtype: .bfloat16)
+            for (l, s) in [(1, 16), (2, 256), (1, 256), (2, 512), (1, 512)] {
+                let qa = MLXArray.zeros([1, 8, l, 512], dtype: .bfloat16)
+                let qp = MLXArray.zeros([1, 8, l, 64], dtype: .bfloat16)
+                let kv = MLXArray.zeros([1, 1, s, 512], dtype: .bfloat16)
+                let kp = MLXArray.zeros([1, 1, s, 64], dtype: .bfloat16)
+                if let o = HyV4FlashKernels.fusedMLADecode(
+                    qAbs: qa, qPos: qp, cKV: kv, kPE: kp, sinks: sk8, window: 0, scale: 0.0625)
+                { kWarm.append(o) }
+            }
+            // sparseMLASplitKQ8 (DFly2 & DSA verify)
+            do {
+                let qa = MLXArray.zeros([1, 32, 2, 512], dtype: .bfloat16)
+                let qp = MLXArray.zeros([1, 32, 2, 64], dtype: .bfloat16)
+                let kvQ = MLXArray.zeros([1, 1, 32, 512], dtype: .int8)
+                let kvS = MLXArray.ones([1, 1, 32, 8], dtype: .float16)
+                let kp = MLXArray.zeros([1, 1, 32, 64], dtype: .bfloat16)
+                let idx = MLXArray.zeros([1, 1, 2, 32], dtype: .int32)
+                let sk32 = MLXArray.zeros([32], dtype: .bfloat16)
+                if let o = HyV4FlashKernels.sparseMLASplitKQ8(
+                    qAbs: qa, qPos: qp, ctxKVQ: kvQ, ctxKVS: kvS, ctxPE: kp,
+                    indices: idx, sinks: sk32, scale: 0.0625)
+                { kWarm.append(o) }
+            }
+            // Compressed indexer MPP scores + radix topK
+            do {
+                let qIdx16 = MLXArray.zeros([1, 16, config.indexNHeads, config.indexHeadDim], dtype: .bfloat16)
+                let qIdx1 = MLXArray.zeros([1, 1, config.indexNHeads, config.indexHeadDim], dtype: .bfloat16)
+                let pKeys = MLXArray.zeros([1, 128, config.indexHeadDim], dtype: .bfloat16)
+                let hw16 = MLXArray.ones([1, 16, config.indexNHeads], dtype: .float32)
+                let hw1 = MLXArray.ones([1, 1, config.indexNHeads], dtype: .float32)
+                if let s1 = DeepseekV41MPPIndexScores.poolIndexScores(
+                    q: qIdx16, poolKeys: pKeys, headW: hw16, scale: 1.0)
+                { kWarm.append(s1) }
+                if let s2 = DeepseekV41MPPIndexScores.decodeIndexScores(
+                    q: qIdx1, poolKeys: pKeys, headW: hw1, scale: 1.0)
+                { kWarm.append(s2) }
+                let sc3 = MLXArray.zeros([1, 2, 520], dtype: .float32)
+                let ve = MLXArray([Int32(515), Int32(516)])
+                if let tk = HyV4FlashKernels.radixTopKGroups(scores: sc3, validEnd: ve, topK: 511) {
+                    kWarm.append(tk)
+                }
+            }
+            if !kWarm.isEmpty { eval(kWarm) }
+        }
+        if isAffineJANG {
+            // Prewarm ALL unique mixed-precision (gate, up, down) bit/groupSize tuples across all
+            // 41 MoE layers (e.g. (6,64)+(6,64), (4,64)+(4,64), (4,64)+(4,32), (4,64)+(6,64)) for
+            // BOTH prefill (`AffineMoEPrefillNAX`) AND verify (`directMoEDedupVerify`)!
+            struct ExpertSig: Hashable {
+                let gb: Int; let ggs: Int; let ub: Int; let ugs: Int; let db: Int; let dgs: Int
+            }
+            var seenSigs = Set<ExpertSig>()
+            var dedupWarm: [MLXArray] = []
+            for layer in model.model.layers {
+                guard let aff = layer.moeMLP?.switchMLP as? HyV4AffineRoutedExpertLayer else { continue }
+                let sig = ExpertSig(
+                    gb: aff.gate.bits, ggs: aff.gate.groupSize,
+                    ub: aff.up.bits, ugs: aff.up.groupSize,
+                    db: aff.down.bits, dgs: aff.down.groupSize)
+                guard seenSigs.insert(sig).inserted else { continue }
+                AffineMoEPrefillNAX.prewarm(
+                    bitsGate: sig.gb, gsGate: sig.ggs,
+                    bitsUp: sig.ub, gsUp: sig.ugs,
+                    bitsDown: sig.db, gsDown: sig.dgs,
+                    dtype: .bfloat16, actMode: 0)
+                if Device.defaultDevice().deviceType == .gpu {
+                    let x2 = MLXArray.zeros([2, aff.latentDim], dtype: .bfloat16)
+                    let idx2 = MLXArray.zeros([2, config.numExpertsPerTok], dtype: .uint32)
+                    if let dOut = PrefillQMMNAX.directMoEDedupVerify(
+                        x: x2, indices: idx2, gate: aff.gate, up: aff.up, down: aff.down,
+                        swigluLimit: config.swigluLimit)
+                    {
+                        dedupWarm.append(dOut)
+                    }
+                }
+            }
+            if !dedupWarm.isEmpty { eval(dedupWarm) }
+        }
+        if isJANGH2 {
+            JANGHDirectRoutedBlock.prewarmRouted(
+                bits: 2, width: config.routedExpertHiddenSize,
+                activation: .silu, rotateOutputH32: true, outDType: .bfloat16)
+        }
+
         Memory.clearCache()
         let activeGiB = Double(Memory.activeMemory) / 1_073_741_824.0
         let diskGiB = Double(totalDiskEngramBytes) / 1_073_741_824.0
-        let fmtLabel = isNVFP4 ? "NVFP4" : (isMXFP4 ? "MXFP4" : "BF16/FP8")
+        let fmtLabel = isJANGH2 ? "JANGH2" : (isAffineJANG ? "JANG_Affine" : (isNVFP4 ? "NVFP4" : (isMXFP4 ? "MXFP4" : "BF16/FP8")))
         NSLog(
             "[Hy4-flash] loaded (%@): resident_gpu=%.2f GiB | disk_engram=%.2f GiB (0 GiB GPU RAM) | %.1f s",
             fmtLabel, activeGiB, diskGiB, Date().timeIntervalSince(t0))
@@ -360,8 +485,79 @@ struct HyV4FlashPreparation {
     // from this code regardless of any claim that copying is permitted.
     private static func loadRoutedExperts(
         raw: [String: MLXArray], expertPrefix: String, config: HyV4FlashConfiguration,
-        isNVFP4: Bool, isMXFP4: Bool
+        isJANGH2: Bool, isAffineJANG: Bool, isNVFP4: Bool, isMXFP4: Bool
     ) throws -> any HyV4RoutedExperts {
+        let latentDim = config.routedExpertHiddenSize
+        let interDim = config.moeIntermediateSize
+        let nExp = config.nRoutedExperts
+
+        if isJANGH2,
+            let guPacked = raw[expertPrefix + "gate_up_proj.tq2_packed"],
+            let guScales = raw[expertPrefix + "gate_up_proj.tq2_scales"],
+            let dnPacked = raw[expertPrefix + "down_proj.tq2_packed"],
+            let dnScales = raw[expertPrefix + "down_proj.tq2_scales"]
+        {
+            let guBits = (guPacked.dim(2) * 32) / latentDim
+            let dnBits = (dnPacked.dim(2) * 32) / interDim
+            let gateP = contiguous(guPacked[0..., ..<interDim, 0...])
+            let upP = contiguous(guPacked[0..., interDim..., 0...])
+            let gateS = contiguous(guScales[0..., ..<interDim].asType(.float16))
+            let upS = contiguous(guScales[0..., interDim...].asType(.float16))
+            let downP = contiguous(dnPacked)
+            let downS = contiguous(dnScales.asType(.float16))
+            eval(gateP, gateS, upP, upS, downP, downS)
+            let block = try JANGHDirectRoutedBlock(
+                gatePacked: gateP, gateScales: gateS, gateBits: guBits,
+                upPacked: upP, upScales: upS, upBits: guBits,
+                downPacked: downP, downScales: downS, downBits: dnBits,
+                inputDimensions: latentDim,
+                hadamard32: true,
+                activationLimit: config.swigluLimit,
+                activation: .silu)
+            return HyV4JANGHRoutedExpertLayer(block)
+        }
+
+        if isAffineJANG,
+            let guW = raw[expertPrefix + "gate_up_proj.weight"],
+            let guS = raw[expertPrefix + "gate_up_proj.scales"],
+            let guB = raw[expertPrefix + "gate_up_proj.biases"],
+            let dnW = raw[expertPrefix + "down_proj.weight"],
+            let dnS = raw[expertPrefix + "down_proj.scales"],
+            let dnB = raw[expertPrefix + "down_proj.biases"]
+        {
+            let (guBits, guGS) = try HyV4LinearHelper.inferAffineParams(
+                weightLastDim: guW.dim(2), scalesLastDim: guS.dim(2),
+                inputDimensions: latentDim, name: expertPrefix + "gate_up_proj")
+            let (dnBits, dnGS) = try HyV4LinearHelper.inferAffineParams(
+                weightLastDim: dnW.dim(2), scalesLastDim: dnS.dim(2),
+                inputDimensions: interDim, name: expertPrefix + "down_proj")
+            let gateW = contiguous(guW[0..., ..<interDim, 0...])
+            let gateS = contiguous(guS[0..., ..<interDim, 0...])
+            let gateB = contiguous(guB[0..., ..<interDim, 0...])
+            let upW = contiguous(guW[0..., interDim..., 0...])
+            let upS = contiguous(guS[0..., interDim..., 0...])
+            let upB = contiguous(guB[0..., interDim..., 0...])
+            let downW = contiguous(dnW)
+            let downS = contiguous(dnS)
+            let downB = contiguous(dnB)
+            eval(gateW, gateS, gateB, upW, upS, upB, downW, downS, downB)
+            let gateProj = QuantizedSwitchLinear(
+                inputDims: latentDim, outputDims: interDim, numExperts: nExp,
+                weight: gateW, bias: nil, scales: gateS, biases: gateB,
+                groupSize: guGS, bits: guBits, mode: .affine)
+            let upProj = QuantizedSwitchLinear(
+                inputDims: latentDim, outputDims: interDim, numExperts: nExp,
+                weight: upW, bias: nil, scales: upS, biases: upB,
+                groupSize: guGS, bits: guBits, mode: .affine)
+            let downProj = QuantizedSwitchLinear(
+                inputDims: interDim, outputDims: latentDim, numExperts: nExp,
+                weight: downW, bias: nil, scales: downS, biases: downB,
+                groupSize: dnGS, bits: dnBits, mode: .affine)
+            return HyV4AffineRoutedExpertLayer(
+                gate: gateProj, up: upProj, down: downProj,
+                latentDim: latentDim, intermediateDim: interDim,
+                swigluLimit: config.swigluLimit)
+        }
         func toU32(_ t: MLXArray) -> MLXArray {
             t.dtype == .uint8 ? contiguous(t).view(dtype: .uint32) : contiguous(t)
         }

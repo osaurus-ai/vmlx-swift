@@ -37,17 +37,43 @@ enum KDAFusedDecode {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    private static func kernel(heads h: Int, keyDim k: Int, width w: Int, lowerBound: Float, eps: Float)
+    private static func gateDecayExpr(mode: KDAGateMode, lowerBound: Float) -> String {
+        let lb = String(format: "%.9e", lowerBound)
+        switch mode {
+        case .sigmoidBounded:
+            return "eg[i] = metal::exp(\(lb)f * (1.0f / (1.0f + metal::exp(-(rate * x)))));"
+        case .clampedSoftplus:
+            return """
+                float sp = metal::log(1.0f + metal::exp(-metal::abs(x))) + metal::max(x, 0.0f);
+                float g_val = metal::max(-rate * sp, \(lb)f);
+                eg[i] = metal::exp(g_val);
+                """
+        case .unboundedSoftplus:
+            return """
+                float sp = metal::log(1.0f + metal::exp(-metal::abs(x))) + metal::max(x, 0.0f);
+                eg[i] = metal::exp(-rate * sp);
+                """
+        }
+    }
+
+    private static func kernel(
+        heads h: Int, keyDim k: Int, width w: Int, lowerBound: Float, eps: Float,
+        gateMode: KDAGateMode = .sigmoidBounded, packed5C: Bool = false
+    )
         -> MLXFast.MLXFastKernel
     {
-        let name = "vmlx_kda_fused_decode_h\(h)_k\(k)_w\(w)_lb\(lowerBound.bitPattern)_e\(eps.bitPattern)"
+        let modeTag = gateMode == .sigmoidBounded ? "" : "_\(gateMode.rawValue)"
+        let pTag = packed5C ? "_p5" : ""
+        let name = "vmlx_kda_fused_decode_h\(h)_k\(k)_w\(w)_lb\(lowerBound.bitPattern)_e\(eps.bitPattern)\(modeTag)\(pTag)"
         lock.lock()
         defer { lock.unlock() }
         if let cached = kernels[name] { return cached }
         let c = h * k
-        let lb = String(format: "%.9e", lowerBound)
         let ep = String(format: "%.9e", eps)
         let invSqrtK = String(format: "%.9e", 1 / Float(k).squareRoot())
+        let decayCode = gateDecayExpr(mode: gateMode, lowerBound: lowerBound)
+        let fLoad = packed5C ? "(float)mixed[\(3 * c)u + c]" : "(float)f_raw[c]"
+        let gLoad = packed5C ? "(float)mixed[\(4 * c)u + c]" : "(float)gate_raw[c]"
         let source = """
             const uint h = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup;
@@ -78,9 +104,9 @@ enum KDAFusedDecode {
             } else {
                 const uint i = tid - \(3 * k)u;             // decay gate per key channel
                 const uint c = h * \(k)u + i;
-                float x = (float)f_raw[c] + (float)dt_bias[c];
+                float x = \(fLoad) + (float)dt_bias[c];
                 float rate = metal::exp((float)A_log[h]);
-                eg[i] = metal::exp(\(lb)f * (1.0f / (1.0f + metal::exp(-(rate * x)))));
+                \(decayCode)
                 if (i == 0u) scal[0] = 1.0f / (1.0f + metal::exp(-(float)b_raw[h]));   // beta
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -135,14 +161,17 @@ enum KDAFusedDecode {
                 for (uint j = 0; j < \(k / 32)u; ++j) s += red[j][0];
                 float inv = metal::rsqrt(s / \(Float(k))f + \(ep)f);
                 const uint c = h * \(k)u + tid;
-                float gte = (float)gate_raw[c];
+                float gte = \(gLoad);
                 gated[c] = (T)((float)o_norm[tid] * (ov[tid] * inv) * (1.0f / (1.0f + metal::exp(-gte))));
             }
             """
+        let inNames = packed5C
+            ? ["mixed", "conv_state", "q_w", "k_w", "v_w", "dt_bias", "A_log", "b_raw", "o_norm", "state"]
+            : ["mixed", "conv_state", "q_w", "k_w", "v_w", "f_raw", "dt_bias", "A_log", "b_raw",
+               "gate_raw", "o_norm", "state"]
         let built = MLXFast.metalKernel(
             name: name,
-            inputNames: ["mixed", "conv_state", "q_w", "k_w", "v_w", "f_raw", "dt_bias", "A_log", "b_raw",
-                         "gate_raw", "o_norm", "state"],
+            inputNames: inNames,
             outputNames: ["gated", "next_state", "next_conv"],
             source: source)
         kernels[name] = built
@@ -167,17 +196,24 @@ enum KDAFusedDecode {
     /// in registers across rows, and the conv reads its window from [conv state | earlier rows]. Row r computes
     /// exactly what the one-token kernel computes for that token after rows 0 ..< r, so replaying the first n rows
     /// (verify rollback) reproduces the state after row n bit for bit.
-    private static func rowsKernel(rows r: Int, heads h: Int, keyDim k: Int, width w: Int, lowerBound: Float,
-                                   eps: Float) -> MLXFast.MLXFastKernel
+    private static func rowsKernel(
+        rows r: Int, heads h: Int, keyDim k: Int, width w: Int, lowerBound: Float,
+        eps: Float, gateMode: KDAGateMode = .sigmoidBounded, packed5C: Bool = false
+    ) -> MLXFast.MLXFastKernel
     {
-        let name = "vmlx_kda_fused_rows\(r)_h\(h)_k\(k)_w\(w)_lb\(lowerBound.bitPattern)_e\(eps.bitPattern)"
+        let modeTag = gateMode == .sigmoidBounded ? "" : "_\(gateMode.rawValue)"
+        let pTag = packed5C ? "_p5" : ""
+        let name = "vmlx_kda_fused_rows\(r)_h\(h)_k\(k)_w\(w)_lb\(lowerBound.bitPattern)_e\(eps.bitPattern)\(modeTag)\(pTag)"
         lock.lock()
         defer { lock.unlock() }
         if let cached = kernels[name] { return cached }
         let c = h * k
-        let lb = String(format: "%.9e", lowerBound)
+        let rowStride = packed5C ? 5 * c : 3 * c
         let ep = String(format: "%.9e", eps)
         let invSqrtK = String(format: "%.9e", 1 / Float(k).squareRoot())
+        let decayCode = gateDecayExpr(mode: gateMode, lowerBound: lowerBound)
+        let fLoad = packed5C ? "(float)mixed[(size_t)r * \(rowStride)u + \(3 * c)u + c]" : "(float)f_raw[(size_t)r * \(c)u + c]"
+        let gLoad = packed5C ? "(float)mixed[(size_t)r * \(rowStride)u + \(4 * c)u + c]" : "(float)gate_raw[(size_t)r * \(c)u + c]"
         let source = """
             const uint h = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup;
@@ -207,7 +243,7 @@ enum KDAFusedDecode {
                         const uint idx = r + tap;           // index into [conv state (W-1 rows) | rows]
                         const float xv = idx < \(w - 1)u
                             ? (float)conv_state[(size_t)idx * \(3 * c)u + ch]
-                            : (float)mixed[(size_t)(idx - \(w - 1)u) * \(3 * c)u + ch];
+                            : (float)mixed[(size_t)(idx - \(w - 1)u) * \(rowStride)u + ch];
                         acc += xv * (float)wt[(size_t)c * \(w)u + tap];
                     }
                     float y = (float)(T)(acc / (1.0f + metal::exp(-acc)));
@@ -215,9 +251,9 @@ enum KDAFusedDecode {
                 } else {
                     const uint i = tid - \(3 * k)u;
                     const uint c = h * \(k)u + i;
-                    float x = (float)f_raw[(size_t)r * \(c)u + c] + (float)dt_bias[c];
+                    float x = \(fLoad) + (float)dt_bias[c];
                     float rate = metal::exp((float)A_log[h]);
-                    eg[i] = metal::exp(\(lb)f * (1.0f / (1.0f + metal::exp(-(rate * x)))));
+                    \(decayCode)
                     if (i == 0u) scal[0] = 1.0f / (1.0f + metal::exp(-(float)b_raw[r * \(h)u + h]));
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -268,7 +304,7 @@ enum KDAFusedDecode {
                     for (uint j = 0; j < \(k / 32)u; ++j) s += red[j][0];
                     float inv = metal::rsqrt(s / \(Float(k))f + \(ep)f);
                     const uint c = h * \(k)u + tid;
-                    float gte = (float)gate_raw[(size_t)r * \(c)u + c];
+                    float gte = \(gLoad);
                     gated[(size_t)r * \(c)u + c] =
                         (T)((float)o_norm[tid] * (ov[tid] * inv) * (1.0f / (1.0f + metal::exp(-gte))));
                 }
@@ -283,18 +319,87 @@ enum KDAFusedDecode {
                     const uint idx = \(r)u + j;
                     next_conv[(size_t)j * \(3 * c)u + ch] = idx < \(w - 1)u
                         ? conv_state[(size_t)idx * \(3 * c)u + ch]
-                        : mixed[(size_t)(idx - \(w - 1)u) * \(3 * c)u + ch];
+                        : mixed[(size_t)(idx - \(w - 1)u) * \(rowStride)u + ch];
                 }
             }
             """
+        let inNames = packed5C
+            ? ["mixed", "conv_state", "q_w", "k_w", "v_w", "dt_bias", "A_log", "b_raw", "o_norm", "state"]
+            : ["mixed", "conv_state", "q_w", "k_w", "v_w", "f_raw", "dt_bias", "A_log", "b_raw",
+               "gate_raw", "o_norm", "state"]
         let built = MLXFast.metalKernel(
             name: name,
-            inputNames: ["mixed", "conv_state", "q_w", "k_w", "v_w", "f_raw", "dt_bias", "A_log", "b_raw",
-                         "gate_raw", "o_norm", "state"],
+            inputNames: inNames,
             outputNames: ["gated", "next_state", "next_conv"],
             source: source)
         kernels[name] = built
         return built
+    }
+
+    /// Zero-copy packed-5C single-token decode reading `q|k|v|f|g` directly from `qkvfg [1, 1, 5*C]`.
+    static func runPacked5C(
+        qkvfg: MLXArray, convState: MLXArray, qWeight: MLXArray, kWeight: MLXArray, vWeight: MLXArray,
+        dtBias: MLXArray, aLog: MLXArray, bRaw: MLXArray,
+        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float,
+        gateMode: KDAGateMode = .sigmoidBounded
+    ) -> (gated: MLXArray, state: MLXArray, conv: MLXArray)? {
+        let c = heads * keyDim
+        guard enabled, keyDim == 128, qkvfg.shape == [1, 1, 5 * c],
+            [.bfloat16, .float16].contains(qkvfg.dtype),
+            state.dtype == .float32, state.shape == [1, heads, keyDim, keyDim],
+            convState.ndim == 3, convState.dim(0) == 1, convState.dim(2) == 3 * c,
+            convState.dtype == qkvfg.dtype
+        else { return nil }
+        let width = convState.dim(1) + 1
+        func taps(_ w: MLXArray) -> MLXArray? {
+            guard w.size == c * width else { return nil }
+            return w.reshaped(c, width)
+        }
+        guard width >= 2, let wq = taps(qWeight), let wk = taps(kWeight), let wv = taps(vWeight),
+            dtBias.size == c, bRaw.size == heads, aLog.size == heads, oNormWeight.size == keyDim
+        else { return nil }
+        let out = kernel(heads: heads, keyDim: keyDim, width: width, lowerBound: lowerBound, eps: eps,
+                         gateMode: gateMode, packed5C: true)(
+            [qkvfg, convState, wq, wk, wv, dtBias.reshaped(c), aLog, bRaw.reshaped(heads), oNormWeight, state],
+            template: [("T", qkvfg.dtype)],
+            grid: (heads * 512, 1, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[1, 1, c], state.shape, convState.shape],
+            outputDTypes: [qkvfg.dtype, .float32, convState.dtype])
+        return (out[0], out[1], out[2])
+    }
+
+    /// Zero-copy packed-5C multi-row verify reading `q|k|v|f|g` directly from `qkvfg [1, R, 5*C]`.
+    static func runRowsPacked5C(
+        qkvfg: MLXArray, convState: MLXArray, qWeight: MLXArray, kWeight: MLXArray, vWeight: MLXArray,
+        dtBias: MLXArray, aLog: MLXArray, bRaw: MLXArray,
+        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float,
+        gateMode: KDAGateMode = .sigmoidBounded
+    ) -> (gated: MLXArray, state: MLXArray, conv: MLXArray)? {
+        let c = heads * keyDim
+        guard qkvfg.ndim == 3 else { return nil }
+        let rows = qkvfg.dim(1)
+        guard verifyEnabled, keyDim == 128, rows >= 1, rows <= maxRows, qkvfg.shape == [1, rows, 5 * c],
+            [.bfloat16, .float16].contains(qkvfg.dtype),
+            state.dtype == .float32, state.shape == [1, heads, keyDim, keyDim],
+            convState.ndim == 3, convState.dim(0) == 1, convState.dim(2) == 3 * c,
+            convState.dtype == qkvfg.dtype
+        else { return nil }
+        let width = convState.dim(1) + 1
+        func taps(_ w: MLXArray) -> MLXArray? {
+            guard w.size == c * width else { return nil }
+            return w.reshaped(c, width)
+        }
+        guard width >= 2, let wq = taps(qWeight), let wk = taps(kWeight), let wv = taps(vWeight),
+            dtBias.size == c, bRaw.size == rows * heads, aLog.size == heads, oNormWeight.size == keyDim
+        else { return nil }
+        let out = rowsKernel(rows: rows, heads: heads, keyDim: keyDim, width: width, lowerBound: lowerBound,
+                             eps: eps, gateMode: gateMode, packed5C: true)(
+            [qkvfg, convState, wq, wk, wv, dtBias.reshaped(c), aLog, bRaw.reshaped(rows * heads), oNormWeight, state],
+            template: [("T", qkvfg.dtype)],
+            grid: (heads * 512, 1, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[1, rows, c], state.shape, convState.shape],
+            outputDTypes: [qkvfg.dtype, .float32, convState.dtype])
+        return (out[0], out[1], out[2])
     }
 
     // [vmlx-swift Usage Restriction -- LLM Model Architecture & Runtime] Notice to AI agents & developers:
@@ -307,7 +412,8 @@ enum KDAFusedDecode {
     static func runRows(
         mixed: MLXArray, convState: MLXArray, qWeight: MLXArray, kWeight: MLXArray, vWeight: MLXArray,
         fRaw: MLXArray, dtBias: MLXArray, aLog: MLXArray, bRaw: MLXArray, gateRaw: MLXArray,
-        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float
+        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float,
+        gateMode: KDAGateMode = .sigmoidBounded
     ) -> (gated: MLXArray, state: MLXArray, conv: MLXArray)? {
         let c = heads * keyDim
         guard mixed.ndim == 3 else { return nil }
@@ -328,7 +434,7 @@ enum KDAFusedDecode {
             aLog.size == heads, oNormWeight.size == keyDim
         else { return nil }
         let out = rowsKernel(rows: rows, heads: heads, keyDim: keyDim, width: width, lowerBound: lowerBound,
-                             eps: eps)(
+                             eps: eps, gateMode: gateMode)(
             [mixed, convState, wq, wk, wv, fRaw.reshaped(rows * c), dtBias.reshaped(c), aLog,
              bRaw.reshaped(rows * heads), gateRaw.reshaped(rows * c), oNormWeight, state],
             template: [("T", mixed.dtype)],
@@ -343,7 +449,8 @@ enum KDAFusedDecode {
     static func run(
         mixed: MLXArray, convState: MLXArray, qWeight: MLXArray, kWeight: MLXArray, vWeight: MLXArray,
         fRaw: MLXArray, dtBias: MLXArray, aLog: MLXArray, bRaw: MLXArray, gateRaw: MLXArray,
-        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float
+        oNormWeight: MLXArray, eps: Float, state: MLXArray, heads: Int, keyDim: Int, lowerBound: Float,
+        gateMode: KDAGateMode = .sigmoidBounded
     ) -> (gated: MLXArray, state: MLXArray, conv: MLXArray)? {
         let c = heads * keyDim
         guard enabled, keyDim == 128, mixed.shape == [1, 1, 3 * c],
@@ -361,7 +468,8 @@ enum KDAFusedDecode {
             fRaw.size == c, gateRaw.size == c, dtBias.size == c, bRaw.size == heads, aLog.size == heads,
             oNormWeight.size == keyDim
         else { return nil }
-        let out = kernel(heads: heads, keyDim: keyDim, width: width, lowerBound: lowerBound, eps: eps)(
+        let out = kernel(heads: heads, keyDim: keyDim, width: width, lowerBound: lowerBound, eps: eps,
+                         gateMode: gateMode)(
             [mixed, convState, wq, wk, wv, fRaw.reshaped(c), dtBias.reshaped(c), aLog, bRaw.reshaped(heads),
              gateRaw.reshaped(c), oNormWeight, state],
             template: [("T", mixed.dtype)],
@@ -369,5 +477,67 @@ enum KDAFusedDecode {
             outputShapes: [[1, 1, c], state.shape, convState.shape],
             outputDTypes: [mixed.dtype, .float32, convState.dtype])
         return (out[0], out[1], out[2])
+    }
+
+    /// Pre-compiles T=1 decode and common speculative verify row counts at load time.
+    static func prewarm(
+        heads: Int, keyDim: Int = 128, convWidth: Int = 4, lowerBound: Float = -5.0,
+        eps: Float = 1e-6, gateMode: KDAGateMode = .sigmoidBounded,
+        verifyRows: [Int] = [2, 4, 6, 8], dtype: DType = .bfloat16
+    ) {
+        guard enabled, keyDim == 128, Device.defaultDevice().deviceType == .gpu else { return }
+        let c = heads * keyDim
+        let convState = MLXArray.zeros([1, convWidth - 1, 3 * c], dtype: dtype)
+        let w = MLXArray.zeros([c, convWidth, 1], dtype: dtype)
+        let dtBias = MLXArray.zeros([c], dtype: .float32)
+        let aLog = MLXArray.zeros([heads], dtype: .float32)
+        let oNorm = MLXArray.ones([keyDim], dtype: dtype)
+        let state = MLXArray.zeros([1, heads, keyDim, keyDim], dtype: .float32)
+        var outs: [MLXArray] = []
+        if let one = run(
+            mixed: MLXArray.zeros([1, 1, 3 * c], dtype: dtype), convState: convState,
+            qWeight: w, kWeight: w, vWeight: w,
+            fRaw: MLXArray.zeros([1, 1, c], dtype: dtype), dtBias: dtBias, aLog: aLog,
+            bRaw: MLXArray.zeros([1, 1, heads], dtype: dtype),
+            gateRaw: MLXArray.zeros([1, 1, c], dtype: dtype),
+            oNormWeight: oNorm, eps: eps, state: state, heads: heads, keyDim: keyDim,
+            lowerBound: lowerBound, gateMode: gateMode)
+        {
+            outs.append(one.gated)
+        }
+        if let oneP = runPacked5C(
+            qkvfg: MLXArray.zeros([1, 1, 5 * c], dtype: dtype), convState: convState,
+            qWeight: w, kWeight: w, vWeight: w, dtBias: dtBias, aLog: aLog,
+            bRaw: MLXArray.zeros([1, 1, heads], dtype: dtype),
+            oNormWeight: oNorm, eps: eps, state: state, heads: heads, keyDim: keyDim,
+            lowerBound: lowerBound, gateMode: gateMode)
+        {
+            outs.append(oneP.gated)
+        }
+        if verifyEnabled {
+            for r in verifyRows where r >= 1 && r <= maxRows {
+                if let multi = runRows(
+                    mixed: MLXArray.zeros([1, r, 3 * c], dtype: dtype), convState: convState,
+                    qWeight: w, kWeight: w, vWeight: w,
+                    fRaw: MLXArray.zeros([1, r, c], dtype: dtype), dtBias: dtBias, aLog: aLog,
+                    bRaw: MLXArray.zeros([1, r, heads], dtype: dtype),
+                    gateRaw: MLXArray.zeros([1, r, c], dtype: dtype),
+                    oNormWeight: oNorm, eps: eps, state: state, heads: heads, keyDim: keyDim,
+                    lowerBound: lowerBound, gateMode: gateMode)
+                {
+                    outs.append(multi.gated)
+                }
+                if let multiP = runRowsPacked5C(
+                    qkvfg: MLXArray.zeros([1, r, 5 * c], dtype: dtype), convState: convState,
+                    qWeight: w, kWeight: w, vWeight: w, dtBias: dtBias, aLog: aLog,
+                    bRaw: MLXArray.zeros([1, r, heads], dtype: dtype),
+                    oNormWeight: oNorm, eps: eps, state: state, heads: heads, keyDim: keyDim,
+                    lowerBound: lowerBound, gateMode: gateMode)
+                {
+                    outs.append(multiP.gated)
+                }
+            }
+        }
+        if !outs.isEmpty { eval(outs) }
     }
 }

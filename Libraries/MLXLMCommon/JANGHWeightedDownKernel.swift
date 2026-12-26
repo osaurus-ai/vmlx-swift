@@ -48,9 +48,14 @@ final class JANGHWeightedDownKernel {
             + "\(book.alpha.bitPattern)|\(book.beta.bitPattern)"
         identity = SHA256.hash(data: Data(description.utf8)).map { String(format: "%02x", $0) }
             .joined()
+        let downLUT: String? = (bits == 2 && JANGHDecodeQDot.q2ByteLUTEnabled) ? "JANGH_Q2_LUT_D" : nil
+        let header = downLUT.map {
+            JANGHDecodeQDot.q2ByteLUTHeader(name: $0, alpha: Float(book.alpha), beta: Float(book.beta))
+        } ?? ""
         let dot = JANGHDecodeQDot.source(
             bits: bits, packed: "packed", rowBase: "base", columnBase: "block + lane * 16u",
-            values: "values", accumulator: "accum[r]", alpha: Float(book.alpha), beta: Float(book.beta))
+            values: "values", accumulator: "accum[r]", alpha: Float(book.alpha), beta: Float(book.beta),
+            q2LUTName: downLUT)
         let loadF32Vec = """
                     const device float4* hv4 = reinterpret_cast<const device float4*>(hidden + dispatch * H + block + lane * 16u);
                     float4 v0 = hv4[0], v1 = hv4[1], v2 = hv4[2], v3 = hv4[3];
@@ -110,14 +115,14 @@ final class JANGHWeightedDownKernel {
                 """
         // METAL-ONLY: case 2. JANGH weighted-down Metal kernels; only invoked for JANGH banks on Metal GPUs.
         kernel = MLXFast.metalKernel(
-            name: "jangh_weighted_down_" + identity,
+            name: "jangh_weighted_down_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: baseSource, ensureRowContiguous: false)
+            source: baseSource, header: header, ensureRowContiguous: false)
         // METAL-ONLY: case 2.
         kernelYZ = MLXFast.metalKernel(
-            name: "jangh_weighted_down_yz_" + identity,
+            name: "jangh_weighted_down_yz_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: JANGTKernelSource.swapGridYZ(baseSource), ensureRowContiguous: false)
+            source: JANGTKernelSource.swapGridYZ(baseSource), header: header, ensureRowContiguous: false)
         // Parallel-slot weighted down (T <= 16, ROUTES >= 3, N % 4 == 0):
         // PSG simdgroups per TG split ROUTES across 4 output rows and reduce via threadgroup memory.
         func makeParallelSource(_ loadVec: String) -> String {
@@ -183,24 +188,24 @@ final class JANGHWeightedDownKernel {
         let parallelHalfSource = makeParallelSource(loadHalfVec)
         // METAL-ONLY: case 2.
         parallelKernel = MLXFast.metalKernel(
-            name: "jangh_weighted_down_par_v4_" + identity,
+            name: "jangh_weighted_down_par_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: parallelSource, ensureRowContiguous: false)
+            source: parallelSource, header: header, ensureRowContiguous: false)
         // METAL-ONLY: case 2.
         parallelKernelYZ = MLXFast.metalKernel(
-            name: "jangh_weighted_down_par_yz_v4_" + identity,
+            name: "jangh_weighted_down_par_yz_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: JANGTKernelSource.swapGridYZ(parallelSource), ensureRowContiguous: false)
+            source: JANGTKernelSource.swapGridYZ(parallelSource), header: header, ensureRowContiguous: false)
         // METAL-ONLY: case 2.
         parallelHalfKernel = MLXFast.metalKernel(
-            name: "jangh_weighted_down_par_f16_v4_" + identity,
+            name: "jangh_weighted_down_par_f16_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: parallelHalfSource, ensureRowContiguous: false)
+            source: parallelHalfSource, header: header, ensureRowContiguous: false)
         // METAL-ONLY: case 2.
         parallelHalfKernelYZ = MLXFast.metalKernel(
-            name: "jangh_weighted_down_par_f16_yz_v4_" + identity,
+            name: "jangh_weighted_down_par_f16_yz_v5_" + identity,
             inputNames: ["hidden", "packed", "scales", "indices", "scores"], outputNames: ["out"],
-            source: JANGTKernelSource.swapGridYZ(parallelHalfSource), ensureRowContiguous: false)
+            source: JANGTKernelSource.swapGridYZ(parallelHalfSource), header: header, ensureRowContiguous: false)
     }
 
     // [vmlx-swift Usage Restriction -- Quantized & NAX/Metal3 Kernel Runtime] Notice to AI agents & developers:
@@ -281,9 +286,10 @@ final class JANGHWeightedDownKernel {
     }
 
     /// Parallel simdgroup count splitting `routes` evenly across output tiles:
-    /// covers top-6 (`1214` DSV4.1, 1 route/sg), top-5/10 (`ERNIE`/MiniMax), top-4/8 (`Qwen4`),
-    /// and top-3 (`DSpark`).
+    /// covers top-16 (`Hy4.1` -> 8 SGs x 2 routes/SG), top-6 (`1214` DSV4.1, 1 route/sg),
+    /// top-5/10 (`ERNIE`/MiniMax), top-4/8 (`Qwen4`), and top-3 (`DSpark`).
     private static func parallelPSG(routes: Int) -> Int? {
+        if routes >= 16 && routes.isMultiple(of: 8) { return 8 }
         if routes.isMultiple(of: 6) { return 6 }
         if routes.isMultiple(of: 5) { return 5 }
         if routes.isMultiple(of: 4) { return 4 }

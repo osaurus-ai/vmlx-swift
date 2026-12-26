@@ -19,6 +19,7 @@ import MLXLMCommon
 /// `bailing_moe_v3_vl` (`Ling-3.2-Air`), including optional JANGHT/JANGH Layer-42 MTP
 /// routed experts and per-layer post-SiLU clamped SwiGLU (`L35..L41`, limit = 4.0).
 struct BailingMoeV3VLJANGHPreparation {
+    let directory: URL
     let configuration: BailingMoeV3VLConfiguration
     let banks: JANGHModelPreparation
     let hasMTPBank: Bool
@@ -55,7 +56,7 @@ struct BailingMoeV3VLJANGHPreparation {
                 sparseLayers: sparse,
                 routesPerToken: text.numExpertsPerTok))
 
-        return Self(configuration: config, banks: banks, hasMTPBank: hasMTPBank)
+        return Self(directory: directory, configuration: config, banks: banks, hasMTPBank: hasMTPBank)
     }
 
     func construct(
@@ -95,6 +96,7 @@ struct BailingMoeV3VLJANGHPreparation {
             routedExperts: mainRouted,
             mtpRoutedExperts: mtpRouted,
             includeMTP: enableMTP,
-            excludedTensorNames: banks.excludedTensorNames)
+            excludedTensorNames: banks.excludedTensorNames,
+            bundleDirectory: directory)
     }
 }

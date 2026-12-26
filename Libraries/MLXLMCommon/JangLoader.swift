@@ -453,6 +453,14 @@ public enum ParserResolution {
         if let chatTemplate, chatTemplate.contains("<mm:think>"), chatTemplate.contains("</mm:think>") {
             return (ReasoningParser.fromCapabilityName("minimax_m3"), .chatTemplate)
         }
+        // Hunyuan v3 / Hy4-flash templates render reasoning with `:opensource`-suffixed think tags
+        // (`<think:opensource>…</think:opensource>`, either literally or constructed via `HYTK = ':opensource'`).
+        if let chatTemplate,
+           (chatTemplate.contains("<think:opensource>") && chatTemplate.contains("</think:opensource>"))
+            || (chatTemplate.contains(":opensource") && chatTemplate.contains("<think{}>"))
+        {
+            return (ReasoningParser.fromCapabilityName("hy_v3"), .chatTemplate)
+        }
         // Template-native `<think>...</think>` envelope. This is the PRECISE
         // reasoning signal: a reasoning-tuned bundle (e.g. VibeThinker, a
         // qwen2-based thinker) carries the literal tag pair in its chat
@@ -494,6 +502,7 @@ public enum ParserResolution {
     public static func templateReasoningStampName(_ parser: ReasoningParser?) -> String {
         if parser?.preservesXMLFunctionPayloads == true { return "minicpm5" }
         if parser?.startTag == "<mm:think>" { return "minimax_m3" }
+        if parser?.startTag == "<think:opensource>" { return "hy_v3" }
         return "qwen3"
     }
 
@@ -513,8 +522,7 @@ public enum ParserResolution {
     ) -> Bool {
         guard let capabilities,
               let reasoningParser = capabilities.reasoningParser,
-              ReasoningParser.fromCapabilityName(reasoningParser) != nil,
-              capabilities.thinkInTemplate == false
+              let resolved = ReasoningParser.fromCapabilityName(reasoningParser)
         else { return false }
 
         let family = capabilities.family?
@@ -532,6 +540,21 @@ public enum ParserResolution {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
 
+        // Official Hunyuan v3 / Hy4-flash emits `:opensource`-suffixed think markers
+        // (`<think:opensource>…</think:opensource>`), regardless of `think_in_template`.
+        // If a converted bundle stamps a generic plain-`<think>` parser (`qwen3`/`think_xml`),
+        // demote it back to the model-type/template resolver so `<think:opensource>` matches.
+        let isHunyuanFamily = family == "hy_v3" || family.hasPrefix("hy_v3")
+            || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
+            || family == "hy_v4" || family.hasPrefix("hy_v4")
+            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
+            || compactType.hasPrefix("hunyuan")
+        if isHunyuanFamily && resolved.startTag != "<think:opensource>" {
+            return true
+        }
+
+        guard capabilities.thinkInTemplate == false else { return false }
+
         // LFM2/LFM2.5 JANG bundles are Pythonic-tool models. Some early
         // converted bundles stamped `reasoning_parser=qwen3` while also
         // stamping `think_in_template=false`; trusting that routes normal
@@ -547,18 +570,7 @@ public enum ParserResolution {
             return true
         }
 
-        // Official Hunyuan v3 emits `:opensource`-suffixed think markers
-        // (`<think:opensource>…</think:opensource>`), but converted bundles
-        // stamp the generic `reasoning_parser=qwen3` — a plain-`<think>`
-        // parser that can never match the model's actual markers, so the
-        // whole answer leaks as content with protocol tags embedded. Demote
-        // the generic stamp back to the model-type resolver, which returns
-        // the hy_v3-specific parser.
-        return family == "hy_v3" || family.hasPrefix("hy_v3")
-            || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
-            || family == "hy_v4" || family.hasPrefix("hy_v4")
-            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
-            || compactType.hasPrefix("hunyuan")
+        return isHunyuanFamily
     }
 
     private static func declaresLFM25ThinkingTemplate(
@@ -639,6 +651,12 @@ public enum ParserResolution {
         guard let chatTemplate else { return nil }
         if MiniCPM5ToolCallParser.matchesTemplate(chatTemplate) { return .minicpm5 }
         let lower = chatTemplate.lowercased()
+        // Hunyuan v3 / Hy4-flash `:opensource` XML tool envelope (`<tool_calls:opensource>` / `<arg_key:opensource>`).
+        if (lower.contains("<tool_calls:opensource>") && lower.contains("<arg_key:opensource>"))
+            || (lower.contains(":opensource") && lower.contains("<tool_calls{}>") && lower.contains("<arg_key{}>"))
+        {
+            return .hunyuan
+        }
         // XML-function envelope: `<tool_call><function=name><parameter=key>…`
         // (Qwen3-Coder, Qwen3.5/3.6, Nemotron-style). Checked BEFORE the bare-JSON
         // rule because a coder template still contains `<tool_call>` but carries
