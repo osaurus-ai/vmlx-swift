@@ -37,13 +37,25 @@ public enum Qwen4ExpRowExactCapture {
 }
 
 enum Qwen4ExpRowExactProjection {
+    /// `module`, if one row of it is MLX's quantized matmul over its `weight`, `scales` and `biases`, which is all the
+    /// exact-row arithmetic computes: a plain layer, or the multi-row layer `LaneQMM` puts in its place, for good, once
+    /// a request drafts adaptively or two requests decode together. That one picks another kernel for a verify window's
+    /// rows, so the rows must not be left to it. Nil for a tiled lane layer (its weight is laid out anew) and for every
+    /// other subclass: a LoRA layer adds its adapter, a Hadamard layer transforms its input.
+    static func rawLayout(_ module: Linear) -> QuantizedLinear? {
+        switch module {
+        case let lane as LaneQuantizedLinear: return lane.laneTiled ? nil : lane
+        case let lane as Metal3QuantizedLinear: return lane
+        default: return type(of: module) == QuantizedLinear.self ? module as? QuantizedLinear : nil
+        }
+    }
+
     /// Preserve qualified q8 single-row addressing for actual Flash verification.
     static func q8Projection(_ module: Linear, _ x: MLXArray) -> MLXArray? {
         guard FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "q8"),
             !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
             (2...8).contains(x.dim(1)), x.dtype == .bfloat16,
-            jangAllowsRawQuantizedProjection(module),
-            let q = module as? QuantizedLinear,
+            let q = rawLayout(module),
             q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
             q.weight.ndim == 2, q.scales.dtype == .float16,
             let biases = q.biases, biases.dtype == .float16
@@ -79,25 +91,33 @@ enum Qwen4ExpRowExactProjection {
         guard FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qaffine"),
             !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
             (2...8).contains(x.dim(1)),
-            jangAllowsRawQuantizedProjection(module),
-            type(of: module) == QuantizedLinear.self, let q = module as? QuantizedLinear,
-            q.mode == .affine, q.weight.ndim == 2
+            let q = rawLayout(module), q.mode == .affine, q.weight.ndim == 2
         else { return nil }
+        var y = affineRows(
+            x, weight: q.weight, scales: q.scales, biases: q.biases, groupSize: q.groupSize, bits: q.bits)
+        if let bias = q.bias { y = y + bias }
+        return y.dtype == x.dtype ? y : y.asType(x.dtype)
+    }
+
+    /// Each row of `x` (`[1, rows, D]`) as MLX's one-row affine matmul computes it, not cast to `x.dtype`.
+    static func affineRows(
+        _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray?, groupSize: Int, bits: Int
+    ) -> MLXArray {
         let rows = x.dim(1)
         func batched(_ input: MLXArray) -> MLXArray {
             quantizedMM(
-                input.reshaped(input.dim(0), 1, input.dim(-1)), q.weight[.newAxis],
-                scales: q.scales[.newAxis], biases: q.biases.map { $0[.newAxis] },
-                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode
+                input.reshaped(input.dim(0), 1, input.dim(-1)), weight[.newAxis],
+                scales: scales[.newAxis], biases: biases.map { $0[.newAxis] },
+                transpose: true, groupSize: groupSize, bits: bits, mode: .affine
             ).reshaped(input.dim(0), -1)
         }
         let flat = x.reshaped(rows, x.dim(-1))
-        let maxChunk = RowExactAffineQMV.launchRows(bits: q.bits)
+        let maxChunk = RowExactAffineQMV.launchRows(bits: bits)
         var y: MLXArray
         if rows <= maxChunk {
             y = RowExactAffineQMV.project(
-                flat, weight: q.weight, scales: q.scales, biases: q.biases,
-                groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(flat)
+                flat, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits, reference: batched) ?? batched(flat)
         } else {
             var chunks: [MLXArray] = []
             chunks.reserveCapacity((rows + maxChunk - 1) / maxChunk)
@@ -109,15 +129,13 @@ enum Qwen4ExpRowExactProjection {
                     chunkY = batched(slice)
                 } else {
                     chunkY = RowExactAffineQMV.project(
-                        slice, weight: q.weight, scales: q.scales, biases: q.biases,
-                        groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(slice)
+                        slice, weight: weight, scales: scales, biases: biases,
+                        groupSize: groupSize, bits: bits, reference: batched) ?? batched(slice)
                 }
                 chunks.append(chunkY)
             }
             y = concatenated(chunks, axis: 0)
         }
-        if let bias = q.bias { y = y + bias }
-        if y.dtype != x.dtype { y = y.asType(x.dtype) }
         return y.reshaped(1, rows, -1)
     }
 }
@@ -4140,7 +4158,16 @@ private final class Qwen4ExpQSAIndexer: Module {
         } else {
             qk = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(projection, $0) }
         }
-        let rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
+        var rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
+        // A verify window that crosses the budget: the decode step of its first rows still projects the keys alone.
+        let keyOnlyRows = extras.indexerBudget - past
+        if isRowExactQSA, Qwen4ExpQSARuntime.shortKeyOnly, cache != nil, (1 ..< S).contains(keyOnlyRows),
+            let head = projectKeyRowsOnly(
+                x[0..., ..<keyOnlyRows, 0...], range: keyStart ..< keyEnd, sharedXSum: nil,
+                rowExact: keyOnlyRows > 1)
+        {
+            rawKeys = concatenated([head, rawKeys[0..., keyOnlyRows..., 0...]], axis: 1)
+        }
         let allKeys = cache?.updateIndexerKeys(rawKeys) ?? rawKeys
         let total = allKeys.dim(1)
 
@@ -4651,9 +4678,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         if rowExact {
             guard !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
                 (2 ... 8).contains(x.dim(1)),
-                jangAllowsRawQuantizedProjection(projection),
-                type(of: projection) == QuantizedLinear.self,
-                let q = projection as? QuantizedLinear,
+                let q = Qwen4ExpRowExactProjection.rawLayout(projection),
                 q.mode == .affine, q.weight.ndim == 2
             else { return nil }
             let rows = x.dim(1)
@@ -4689,8 +4714,8 @@ private final class Qwen4ExpQSAIndexer: Module {
                 }
                 y = concatenated(chunks, axis: 0)
             }
-            let typed = y.dtype == x.dtype ? y : y.asType(x.dtype)
-            return typed.reshaped(1, rows, -1)
+            // Not cast to `x.dtype`: the decode step below does not cast its keys either.
+            return y.reshaped(1, rows, -1)
         }
         if let lane = projection as? LaneQuantizedLinear {
             guard !lane.laneTiled else { return nil }
@@ -4702,16 +4727,9 @@ private final class Qwen4ExpQSAIndexer: Module {
                 scales: lane.scales[range], biases: lane.biases?[range],
                 transpose: true, groupSize: lane.groupSize, bits: lane.bits, mode: lane.mode)
         }
-        if let m3 = projection as? Metal3QuantizedLinear {
-            if let fast = m3.callRowSlice(x, range: range) {
-                return fast
-            }
-            return quantizedMM(
-                x, m3.weight[range],
-                scales: m3.scales[range], biases: m3.biases?[range],
-                transpose: true, groupSize: m3.groupSize, bits: m3.bits, mode: m3.mode)
-        }
-        if type(of: projection) == QuantizedLinear.self, let q = projection as? QuantizedLinear {
+        // The same kernel for the plain layer and for the one `LaneQMM` puts in its place on M1-M4. That one's own
+        // rounds the keys, so the same long prompt selected other blocks once a request had installed it.
+        if let q = Qwen4ExpRowExactProjection.rawLayout(projection) {
             return quantizedMM(
                 x, q.weight[range],
                 scales: q.scales[range], biases: q.biases?[range],
