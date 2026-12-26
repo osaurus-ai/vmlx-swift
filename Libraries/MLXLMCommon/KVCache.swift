@@ -1480,13 +1480,18 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// forward appended `L > 1` rows via `updateConcatKeysOnly` (so `keys` is already in temporal
     /// order with `idx == keys.dim(2)` and the `L` verify rows sit contiguously at the tail).
     /// Drops the trailing `drop` unaccepted rows via an O(1) MLX view (0 GPU kernels, 0 DRAM copies).
+    ///
+    /// Returns `false`, with the cache unchanged, when the rows left would not fill the window: after
+    /// ``compactToWindow()`` the oldest rows that the verify rows pushed out are gone, and only the
+    /// checkpoint still has them.
     public func rollbackContiguousSharedVerify(drop: Int, expectedOffset: Int) -> Bool {
         guard keep == 0,
               drop > 0,
               offset == expectedOffset,
               let k = keys,
               idx == k.dim(2),
-              drop < k.dim(2)
+              drop < k.dim(2),
+              k.dim(2) - drop >= min(offset - drop, maxCacheSize)
         else { return false }
         let newLen = k.dim(2) - drop
         let sliced = k[.ellipsis, 0 ..< newLen, 0...]
