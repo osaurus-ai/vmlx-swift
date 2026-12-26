@@ -65,7 +65,7 @@ private final class NativeBoundaryRecordingModel: Module, NativeMTPModel, Native
             recurrent.state = [MLXArray([Float(value), Float(recurrent.offset)]).reshaped(1, 1, 2)]
         }
         if let attention = cache?.first as? KVCacheSimple {
-            let rows = MLXArray.zeros([1, 1, ids.count, 1])
+            let rows = MLXArray(ids.map(Float.init)).reshaped(1, 1, ids.count, 1)
             _ = attention.update(keys: rows, values: rows)
         }
         return .init(logits: MLXArray(logits).reshaped(1, ids.count, 32),
@@ -476,6 +476,16 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertTrue(stored.contains(stable.count - 1), "the system-prompt seed is keyed without the image")
     }
 
+    /// An attention-only cache is cut back to a boundary instead of keeping copies. A boundary before the image
+    /// is cut back too when its rows do not depend on the image, and stored without the image's salt.
+    func testAttentionOnlyCacheTrimsBackToAMediaIndependentBoundaryAsTokenIteratorDoes() throws {
+        let ids = stable + [placeholder, placeholder] + user + suffix
+        let stored = try assertMediaPrefillMatchesTokenIterator(
+            ids, dense: true, coordinated: true, mediaIndependentPrefix: true,
+            expectedCuts: [stable.count - 1, stable.count], expectedMedia: [false, false, true])
+        XCTAssertTrue(stored.contains(stable.count), "the system prompt is stored without the image's salt")
+    }
+
     /// A warm request: an earlier text-only turn stored the system prompt, the image request restores it (its rows
     /// do not depend on the image) and prefills the rest, image included, cutting that rest where TokenIterator does.
     func testRestoredPrefixBeforeTheImageCutsTheRestAsTokenIteratorDoes() throws {
@@ -496,7 +506,8 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
     /// lengths both stored, each looked up under the salt `CacheBoundarySaltPlan` gives that boundary.
     @discardableResult
     private func assertMediaPrefillMatchesTokenIterator(
-        _ ids: [Int], coordinated: Bool = false, paged: Bool = false, mediaIndependentPrefix: Bool = false,
+        _ ids: [Int], dense: Bool = false, coordinated: Bool = false, paged: Bool = false,
+        mediaIndependentPrefix: Bool = false,
         warmText: [Int]? = nil, expectedRestored: Int = 0,
         expectedCuts: [Int], expectedMedia: [Bool],
         file: StaticString = #filePath, line: UInt = #line
@@ -517,8 +528,14 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
             })
         }
 
-        func disk() -> CacheCoordinator? { coordinated ? coordinator(paged: paged) : nil }
+        func disk() -> CacheCoordinator? {
+            guard coordinated else { return nil }
+            let result = coordinator(paged: paged)
+            result.setHybrid(!dense)
+            return result
+        }
         let ar = NativeBoundaryRecordingModel()
+        ar.dense = dense
         ar.mediaIndependentPrefix = mediaIndependentPrefix
         var arParameters = parameters(step: 512)
         arParameters.draftStrategy = nil
@@ -541,6 +558,7 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         let arReplayed = ar.forwarded.count - arBefore
 
         let model = NativeBoundaryRecordingModel()
+        model.dense = dense
         model.mediaIndependentPrefix = mediaIndependentPrefix
         let nativeDisk = disk()
         if let warmText {
@@ -652,6 +670,78 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertEqual(cuts(model), cuts(ar), file: file, line: line)
         XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty, file: file, line: line)
         XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids, file: file, line: line)
+    }
+
+    private func assertRows(_ cache: [KVCache]?, _ prefix: [Int], _ what: String,
+                            file: StaticString = #filePath, line: UInt = #line) {
+        guard let attention = cache?.first as? KVCacheSimple, let keys = attention.state.first else {
+            return XCTFail("\(what): no attention rows", file: file, line: line)
+        }
+        XCTAssertEqual(attention.offset, prefix.count, what, file: file, line: line)
+        XCTAssertEqual(keys.reshaped([-1]).asArray(Float.self), prefix.map(Float.init), what, file: file, line: line)
+    }
+
+    /// An attention-only cache keeps one copy of the prompt, and the stores after generation cut it back to each
+    /// boundary. `prepare` hands the last piece of the prompt back to the iterator, which forwards it itself, so the
+    /// copy has to be taken after that forward: before it, the copy lacks those rows, and each boundary is refused
+    /// or rebuilt by replaying its prefix. `TokenIterator` replays nothing either.
+    func testDensePromptStoresItsBoundariesFromThePrefillWithoutReplay() throws {
+        let lock = lockSerializedMLXTest(); defer { lock.unlock() }
+        let ids = stable + user + suffix
+        let prepared = input(ids)
+        let strip = ids.count - suffix.count
+        for step in [3, 512] {
+            func disk() -> CacheCoordinator {
+                let result = coordinator()
+                result.setHybrid(false)
+                return result
+            }
+            let ar = NativeBoundaryRecordingModel()
+            ar.dense = true
+            var arParameters = parameters(step: step)
+            arParameters.draftStrategy = nil
+            var solo = try TokenIterator(input: prepared, model: ar, parameters: arParameters, cacheCoordinator: disk())
+            let soloForwarded = ar.forwarded.count
+            solo.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+            XCTAssertEqual(ar.forwarded.count - soloForwarded, 0, "TokenIterator's replayed tokens, step \(step)")
+
+            let model = NativeBoundaryRecordingModel()
+            model.dense = true
+            let stored = disk()
+            var iterator = try NativeMTPTokenIterator(input: prepared, model: model,
+                parameters: parameters(step: step), depth: 1, cacheCoordinator: stored)
+            assertRows(iterator.promptCacheSnapshot, ids, "the retained prompt, step \(step)")
+            let before = model.forwarded.count
+            iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+            XCTAssertEqual(model.forwarded.count - before, 0, "native MTP's replayed tokens, step \(step)")
+
+            let salt = computeCacheSalt(for: prepared, parameters: parameters(step: step))
+            for boundary in [stable.count, strip] {
+                guard let arrays = stored.diskCache?.fetch(tokens: Array(ids.prefix(boundary)), mediaSalt: salt) else {
+                    XCTFail("boundary \(boundary) is not stored, step \(step)")
+                    continue
+                }
+                var restored: [KVCache] = [KVCacheSimple()]
+                XCTAssertEqual(restoreFromDiskArrays(arrays, into: &restored), boundary)
+                assertRows(restored, Array(ids.prefix(boundary)), "boundary \(boundary), step \(step)")
+            }
+        }
+    }
+
+    /// A recurrent cache keeps a copy of the whole prompt when nothing names an earlier boundary to store instead
+    /// (a raw prompt, no generation suffix). Its state cannot be cut back, so a copy taken before the last piece is
+    /// forwarded is the state of another, shorter prompt.
+    func testRecurrentPromptWithoutAStripBoundaryRetainsTheWholePrompt() throws {
+        let lock = lockSerializedMLXTest(); defer { lock.unlock() }
+        let ids = stable + user + suffix
+        let raw = LMInput(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), tokenIds: ids)
+        for step in [3, 512] {
+            let disk = coordinator()
+            disk.setGenPromptSuffixTokens([])
+            let iterator = try NativeMTPTokenIterator(input: raw, model: NativeBoundaryRecordingModel(),
+                parameters: parameters(step: step), depth: 1, cacheCoordinator: disk)
+            assertSnapshot(iterator.promptCacheSnapshot, prefix: ids)
+        }
     }
 
     /// An auxiliary prompt (title, suggestions) stores nothing, but it is still prefilled in the pieces
