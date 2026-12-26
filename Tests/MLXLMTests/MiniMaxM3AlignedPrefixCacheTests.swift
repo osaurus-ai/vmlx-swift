@@ -148,6 +148,9 @@ struct MiniMaxM3AlignedPrefixCacheTests {
         var config = VMLXServerRuntimeSettings().cacheCoordinatorConfig(
             modelKey: "minimax-m3-aligned-test-\(step)", diskCacheDirectory: dir)
         config.enableDiskCache = true
+        // The server default is an 8-bit KV cache. The cold runs these are compared with have no coordinator, so
+        // they keep the native one.
+        config.defaultKVMode = .none
         let coordinator = CacheCoordinator(config: config)
         // What the host derives at load (ModelContainer): the template's generation-prompt suffix.
         coordinator.setGenPromptSuffixTokens(gen)

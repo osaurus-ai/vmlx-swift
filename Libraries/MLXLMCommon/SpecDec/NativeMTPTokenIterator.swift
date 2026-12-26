@@ -368,7 +368,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     let originalInput: LMInput
     let cacheInitParameters: GenerateParameters
     var promptCacheSnapshot: [KVCache]?
-    private var promptDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
+    private(set) var promptDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
     // Owned exact checkpoints captured during text prefill, not reconstructed after decode.
     var prefillBoundarySnapshots: [Int: [KVCache]] = [:]
     // Hybrid checkpoints sealing only fixed-size MambaCache state; append-only KV views

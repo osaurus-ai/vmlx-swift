@@ -271,7 +271,15 @@ public enum CacheStoreBudget {
 
     /// Queries macOS kernel host-wide VM memory pressure level (`kern.memorystatus_vm_pressure_level`).
     /// Returns `nil` when unavailable (e.g. non-Darwin platforms or sandboxed error).
+    ///
+    /// `VMLX_EMULATE_VM_PRESSURE_LEVEL` (1, 2 or 4) replaces it, for tests and diagnosis only: whether a prompt cache
+    /// is stored otherwise depends on what else the Mac is doing. Any other value is ignored. Unset in products.
     static func currentHostVMPressureLevel() -> Int32? {
+        if let raw = RuntimeEnvironment.value("VMLX_EMULATE_VM_PRESSURE_LEVEL"), let level = Int32(raw),
+            [1, 2, 4].contains(level)
+        {
+            return level
+        }
         #if canImport(Darwin)
             var level: Int32 = 0
             var size = MemoryLayout<Int32>.size

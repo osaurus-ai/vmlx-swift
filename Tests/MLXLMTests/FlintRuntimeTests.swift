@@ -63,7 +63,13 @@ struct FlintRuntimeTests {
             let fullCache = m.newCache(parameters: nil)
             let generationCache = m.newCache(parameters: nil)
             let full = m(tokens, cache: fullCache)
-            let generated = m(LMInput.Text(tokens: tokens), cache: generationCache, state: nil).logits
+            // Only the prefill's last forward drops the earlier rows; any other caller gets them all.
+            let unscoped = m(
+                LMInput.Text(tokens: tokens), cache: m.newCache(parameters: nil), state: nil).logits
+            #expect(unscoped.shape == [1, 13, m.vocabularySize])
+            let generated = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                m(LMInput.Text(tokens: tokens), cache: generationCache, state: nil).logits
+            }
             eval(full, generated, fullCache, generationCache)
             #expect(generated.shape == [1, 1, m.vocabularySize])
             #expect(allClose(generated, full[0..., (full.dim(1) - 1)..<full.dim(1), 0...], rtol: 0.02, atol: 0.02).item(Bool.self))

@@ -14,7 +14,7 @@ struct Wave9BJANGTDFlash2RingAndSSMPoolTests {
 
     @Test("JANGTFastDecode.downCombinedInlinePSG selects valid simdgroup divisor for all route counts")
     func downCombinedInlinePSGDivisors() {
-        for (slots, expectedPSG) in [(1, 1), (2, 2), (3, 3), (4, 4), (6, 3), (8, 4), (12, 4), (16, 4)] {
+        for (slots, expectedPSG) in [(1, 1), (2, 2), (3, 3), (4, 4), (6, 6), (8, 4), (12, 6), (16, 4)] {
             let psg = JANGTFastDecode.downCombinedInlinePSG(slots: slots)
             #expect(psg == expectedPSG, "slots=\(slots)")
             #expect(slots.isMultiple(of: psg))

@@ -167,10 +167,10 @@ struct WiredLimitAndNonBlockingEvictionTests {
         #expect(!MLXAllocatorPolicy.allowsLazyVisionTowerOffload(activeBytes: active128, workingSetBytes: ws128))
         let mtpCap16 = MLXAllocatorPolicy.nativeMTPHeadRowByteBudget(activeBytes: active16Large, workingSetBytes: ws16)
         #expect(mtpCap16 >= 32 * Self.mib && mtpCap16 <= 64 * Self.mib)
-        // Below 1 GiB headroom during a long prefill (e.g. 200 MiB left): pool clear floor drops to 64 MiB.
+        // Below 1 GiB headroom during a long prefill (e.g. 200 MiB left): the pool clear floor is 256 MiB (#907).
         let tightLongPrefillPool = MLXAllocatorPolicy.prefillPoolClearThresholdBytes(
             activeBytes: ws16 - 200 * Self.mib, workingSetBytes: ws16)
-        #expect(tightLongPrefillPool >= 64 * Self.mib && tightLongPrefillPool <= 70 * Self.mib)
+        #expect(tightLongPrefillPool == 256 * Self.mib)
 
         // 16 GB Mac with smaller 4 GiB model (~6.67 GiB headroom): keeps full proposalHead & budget.
         let active16Small = 4 * Self.gib

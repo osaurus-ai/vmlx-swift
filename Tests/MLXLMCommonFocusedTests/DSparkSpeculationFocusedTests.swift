@@ -299,7 +299,9 @@ struct DSparkPricedWidthFocusedTests {
         priced.observe(drafts: 4, accepted: 4)
         priced.observe(drafts: 4, accepted: 1)
         priced.observe(drafts: 4, accepted: 0)
-        let expected = [0.5971, 0.553, 0.79, 0.79, 0.7]
+        // Position 5 was never drafted: the fully accepted block moves it 0.45 of the way from its prior (0.7)
+        // to position 4's estimate (0.79), so the width can grow again.
+        let expected = [0.5971, 0.553, 0.79, 0.79, 0.7405, 0.7]
         for (j, value) in expected.enumerated() {
             #expect(abs(priced.acceptance[j] - value) < 1e-9, "position \(j + 1)")
         }
@@ -574,8 +576,43 @@ struct DSparkSpeculationFocusedTests {
     @Test("a checkpoint is refused for a cache layer it cannot snapshot exactly")
     func checkpointRefusesUnknownLayers() {
         #expect(SpeculativeCacheListCheckpoint([KVCacheSimple(), RotatingKVCache(maxSize: 4)]) != nil)
-        #expect(SpeculativeCacheListCheckpoint([KVCacheSimple(), QuantizedKVCache()]) == nil)
+        #expect(SpeculativeCacheListCheckpoint([KVCacheSimple(), QuantizedKVCache()]) != nil)
+        // A subclass holds state the base class's checkpoint does not know.
+        #expect(SpeculativeCacheListCheckpoint([KVCacheSimple(), ChunkedKVCache()]) == nil)
         #expect(!SpeculativeCacheListCheckpoint.supports([]))
+    }
+
+    /// The INT8 append may write into the cache's own buffers; the checkpoint must not see those writes.
+    @Test("a quantized cache restores exactly after a rejected block", arguments: [4, 8])
+    func quantizedCheckpointRestores(bits: Int) {
+        FocusedMLXTestSupport.withLock {
+            func rows(_ n: Int, seed: UInt64) -> MLXArray {
+                MLXRandom.normal([1, 2, n, 64], key: MLXRandom.key(seed)).asType(.bfloat16)
+            }
+            let cache = QuantizedKVCache(groupSize: 64, bits: bits)
+            _ = cache.updateQuantized(keys: rows(9, seed: 1), values: rows(9, seed: 2))
+            for step in 0 ..< 3 {
+                _ = cache.updateQuantized(
+                    keys: rows(1, seed: UInt64(10 + step)), values: rows(1, seed: UInt64(20 + step)))
+            }
+            eval(cache)
+            let before = cache.state.map { $0 + MLXArray(0).asType($0.dtype) }
+            eval(before)
+
+            let checkpoint = SpeculativeCacheListCheckpoint([cache])!
+            _ = cache.updateQuantized(keys: rows(5, seed: 30), values: rows(5, seed: 31))
+            eval(cache)
+            _ = cache.updateQuantized(keys: rows(1, seed: 32), values: rows(1, seed: 33))
+            eval(cache)
+            checkpoint.restore()
+
+            #expect(cache.offset == 12)
+            #expect(cache.state.count == before.count)
+            for (now, then) in zip(cache.state, before) {
+                #expect(now.shape == then.shape)
+                #expect(arrayEqual(now, then).item(Bool.self))
+            }
+        }
     }
 
     // MARK: Stop tokens and budget
