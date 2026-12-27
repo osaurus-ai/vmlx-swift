@@ -945,9 +945,43 @@ public enum BailingV3RouterAndDSparkKernels {
     }
 
     #if canImport(Metal)
+    private static let markovPhiloxHeader = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        inline uint4 vmlx_ling3_philox4x32(uint4 c, uint2 k) {
+          for (int r = 0; r < 10; r++) {
+            uint hi0 = metal::mulhi(0xD2511F53u, c.x), lo0 = 0xD2511F53u * c.x;
+            uint hi1 = metal::mulhi(0xCD9E8D57u, c.z), lo1 = 0xCD9E8D57u * c.z;
+            c = uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+            k += uint2(0x9E3779B9u, 0xBB67AE85u);
+          }
+          return c;
+        }
+
+        // Bit-identical to FastGPUSampler.swift vmlx_gumbel.
+        inline float vmlx_ling3_gumbel(uint2 seed, ulong position, uint token) {
+          uint4 r = vmlx_ling3_philox4x32(
+              uint4(token, uint(position), uint(position >> 32), 0u),
+              seed);
+          const float s32 = 2.3283064365386963e-10f;
+          float e;
+          if (r.x < 0x80000000u) {
+            e = -metal::precise::log((float(r.x) + (float(r.y) + 0.5f) * s32) * s32);
+          } else {
+            float v = (float(~r.x) + (float(~r.y) + 0.5f) * s32) * s32;
+            e = v > 0.0625f
+                ? -metal::precise::log(1.0f - v)
+                : v * (1.0f + v * (0.5f + v * (1.0f / 3.0f + v * (0.25f + v * (0.2f +
+                      v * (1.0f / 6.0f + v * (1.0f / 7.0f)))))));
+          }
+          return -metal::precise::log(e);
+        }
+        """
+
     private static let markovChainKernel = MLXFast.metalKernel(
-        name: "vmlx_ling3_dspark_markov_chain_v1",
-        inputNames: ["base_vals", "cand_ids", "anchor", "w1", "w2", "block_hidden", "conf_w", "conf_b", "params"],
+        name: "vmlx_ling3_dspark_markov_chain_v2",
+        inputNames: ["base_vals", "cand_ids", "anchor", "w1", "w2", "block_hidden", "conf_w", "conf_b", "params", "inv_temp"],
         outputNames: ["tokens_out", "confs_out"],
         source: """
             const uint tid = thread_position_in_threadgroup.x;
@@ -960,6 +994,10 @@ public enum BailingV3RouterAndDSparkKernels {
             const uint H = params[3];
             const uint V1 = params[4];
             const uint V2 = params[5];
+            const uint sampled = params[6];
+            const uint2 p_seed = uint2(params[7], params[8]);
+            const ulong base_pos = (ulong(params[10]) << 32) | ulong(params[9]);
+            const float inv_t = inv_temp[0];
 
             threadgroup float lat_sh[512];
             threadgroup float scores_sh[64];
@@ -996,7 +1034,13 @@ public enum BailingV3RouterAndDSparkKernels {
                         for (uint r = lane; r < R; r += 32u) d = fma(float(w2_row[r]), lat_sh[r], d);
                     }
                     d = simd_sum(d);
-                    if (lane == 0u) scores_sh[k] = base_row[k] + d;
+                    if (lane == 0u) {
+                        float sc = base_row[k] + d;
+                        if (sampled != 0u) {
+                            sc = sc * inv_t + vmlx_ling3_gumbel(p_seed, base_pos + ulong(step), cid);
+                        }
+                        scores_sh[k] = sc;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1024,10 +1068,12 @@ public enum BailingV3RouterAndDSparkKernels {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
+        header: markovPhiloxHeader,
         ensureRowContiguous: true)
     #endif
 
-    /// Single-TG Metal 3 + NAX fused sequential top-K Markov rescoring + confidence chain (`K <= 64, R <= 512`).
+    /// Single-TG Metal 3 + NAX fused sequential top-K Markov rescoring + confidence chain (`K <= 64, R <= 512`),
+    /// supporting both greedy (`philoxSeed == nil`) and inline Philox-4x32-10 Gumbel coupled sampling.
     public static func markovChainFused(
         baseVals: MLXArray,    // [count, K] float32
         candIds: MLXArray,     // [count, K] int32
@@ -1036,7 +1082,10 @@ public enum BailingV3RouterAndDSparkKernels {
         w2Weight: MLXArray,    // [V2, R] bf16/f16/f32
         blockHidden: MLXArray, // [1, count, H] or [count, H]
         confWeight: MLXArray,  // [H + R] float32
-        confBias: MLXArray     // [1] float32
+        confBias: MLXArray,    // [1] float32
+        philoxSeed: UInt64? = nil,
+        firstPosition: UInt64 = 0,
+        inverseTemperature: Float = 1.0
     ) -> (tokens: MLXArray, confs: MLXArray)? {
         #if canImport(Metal)
         guard Device.defaultDevice().deviceType == .gpu,
@@ -1052,7 +1101,14 @@ public enum BailingV3RouterAndDSparkKernels {
             [.bfloat16, .float16, .float32].contains(h2d.dtype),
             confWeight.size == H + R
         else { return nil }
-        let params = MLXArray([UInt32(count), UInt32(K), UInt32(R), UInt32(H), UInt32(V1), UInt32(V2)])
+        let sampled: UInt32 = philoxSeed != nil ? 1 : 0
+        let seedVal = philoxSeed ?? 0
+        let params = MLXArray([
+            UInt32(count), UInt32(K), UInt32(R), UInt32(H), UInt32(V1), UInt32(V2),
+            sampled,
+            UInt32(truncatingIfNeeded: seedVal), UInt32(truncatingIfNeeded: seedVal >> 32),
+            UInt32(truncatingIfNeeded: firstPosition), UInt32(truncatingIfNeeded: firstPosition >> 32),
+        ])
         let outs = markovChainKernel(
             [
                 contiguous(baseVals.asType(.float32)),
@@ -1064,6 +1120,7 @@ public enum BailingV3RouterAndDSparkKernels {
                 contiguous(confWeight.asType(.float32).reshaped(H + R)),
                 contiguous(confBias.asType(.float32).reshaped(1)),
                 params,
+                MLXArray([inverseTemperature]),
             ],
             template: [("TW", w1Weight.dtype), ("TH", h2d.dtype)],
             grid: (128, 1, 1),

@@ -608,7 +608,63 @@ public final class LingV3DSparkDrafter {
         for layer in layers {
             layer.prepareRuntime(quantBits: bits)
         }
+        prewarmDraftKernels()
         MLX.Memory.clearCache()
+    }
+
+    /// Pre-compile the drafter's Metal PSOs (`topK`, greedy + coupled-sampled `markovChainFused`,
+    /// non-causal `fusedMLADecode`, and `groupTopKRouter`) at load time so Prompt #1 pays zero
+    /// Metal JIT drag inside `draft_ms`.
+    private func prewarmDraftKernels() {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        var outs: [MLXArray] = []
+        let kCand = 64
+        if let tk = DFlash2Kernels.topK(
+            logits: MLXArray.zeros([1, min(config.vocabSize, 1024)], dtype: .bfloat16), topK: kCand)
+        {
+            outs += [tk.unary, tk.candidates]
+        }
+        let dummyBase = MLXArray.zeros([1, kCand], dtype: .float32)
+        let dummyCands = MLXArray.zeros([1, kCand], dtype: .int32)
+        let dummyH = MLXArray.zeros([1, 2, config.hiddenSize], dtype: .bfloat16)
+        if let fg = BailingV3RouterAndDSparkKernels.markovChainFused(
+            baseVals: dummyBase, candIds: dummyCands, anchor: 0,
+            w1Weight: markovW1, w2Weight: markovW2,
+            blockHidden: dummyH, confWeight: confWeight, confBias: confBias)
+        {
+            outs += [fg.tokens, fg.confs]
+        }
+        if let fs = BailingV3RouterAndDSparkKernels.markovChainFused(
+            baseVals: dummyBase, candIds: dummyCands, anchor: 0,
+            w1Weight: markovW1, w2Weight: markovW2,
+            blockHidden: dummyH, confWeight: confWeight, confBias: confBias,
+            philoxSeed: 1, firstPosition: 0, inverseTemperature: 1.0)
+        {
+            outs += [fs.tokens, fs.confs]
+        }
+        if let attn0 = layers.first?.attention {
+            let qAbs = MLXArray.zeros([1, config.numHeads, 1, config.kvLoraRank], dtype: .bfloat16)
+            let qPos = MLXArray.zeros([1, config.numHeads, 1, config.qkRopeHeadDim], dtype: .bfloat16)
+            let cKV = MLXArray.zeros([1, 1, 2, config.kvLoraRank], dtype: .bfloat16)
+            let kPE = MLXArray.zeros([1, 1, 2, config.qkRopeHeadDim], dtype: .bfloat16)
+            if let fm = BailingV3RouterAndDSparkKernels.fusedMLADecode(
+                qAbs: qAbs, qPos: qPos, cKV: cKV, kPE: kPE,
+                sinks: attn0.zeroSinks, window: 0, scale: attn0.scale, nonCausal: true)
+            {
+                outs.append(fm)
+            }
+        }
+        if config.nGroup > 1, config.topkGroup < config.nGroup,
+            let gr = BailingV3RouterAndDSparkKernels.groupTopKRouter(
+                logits: MLXArray.zeros([1, config.numExperts], dtype: .float32),
+                expertBias: MLXArray.zeros([config.numExperts], dtype: .float32),
+                numExperts: config.numExperts, nGroup: config.nGroup, topkGroup: config.topkGroup,
+                topK: config.numExpertsPerTok, normTopkProb: config.normTopkProb,
+                routedScalingFactor: config.routedScalingFactor)
+        {
+            outs += [gr.indices, gr.weights]
+        }
+        if !outs.isEmpty { eval(outs) }
     }
 
     func projectContextKV(
@@ -728,12 +784,64 @@ final class LingV3DSparkSession: DSparkDraftSession {
         return 64
     }
 
+    fileprivate static var confPruneEnabled: Bool {
+        guard let raw = ProcessInfo.processInfo.environment["VMLX_LING3_DSPARK_CONF_PRUNE"] else {
+            return true
+        }
+        return !["0", "false", "off", "no"].contains(raw.trimmingCharacters(in: .whitespaces).lowercased())
+    }
+
+    private static var confRowCost: Double {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_LING3_DSPARK_CONF_ROW_COST"],
+            let v = Double(raw), v > 0
+        {
+            return v
+        }
+        if let raw = ProcessInfo.processInfo.environment["VMLX_LING3_DSPARK_ROW_COST"],
+            let v = Double(raw), v > 0
+        {
+            return v
+        }
+        return 0.095
+    }
+
+    private static var confDebugEnabled: Bool {
+        ProcessInfo.processInfo.environment["VMLX_LING3_DSPARK_CONF_DEBUG"] == "1"
+    }
+
+    /// Per-step confidence-head width selector: picks `1 <= k <= maxDraft` maximizing
+    /// `E[tokens | k] / (baseCost + costPerRow * k)` using the drafter's calibrated `confidence_head`.
+    /// Default `baseCost = 1.15` accounts for fixed draft + verify launch overhead relative to AR.
+    static func chooseConfidenceWidth(
+        _ confs: [Float], maxDraft: Int, costPerRow: Double, baseCost: Double = 1.15
+    ) -> Int {
+        let limit = min(maxDraft, confs.count)
+        guard limit > 1 else { return max(1, limit) }
+        var bestVal = 0.0
+        var bestK = 1
+        var run = 1.0
+        var expected = 1.0
+        for k in 1 ... limit {
+            let p = max(0.0, min(1.0, Double(confs[k - 1])))
+            run *= p
+            expected += run
+            let val = expected / (baseCost + costPerRow * Double(k))
+            if val > bestVal {
+                bestVal = val
+                bestK = k
+            }
+        }
+        return bestK
+    }
+
     private func runDraft(
         seed: Int,
         cache: [KVCache],
         count: Int,
         noise: MLXArray?,
-        inverseTemperature: Float
+        inverseTemperature: Float,
+        philoxSeed: UInt64? = nil,
+        firstPosition: UInt64 = 0
     ) -> [Int] {
         guard let target, count > 0 else { return [] }
         let firstFull = target.model.firstFullIdx
@@ -759,7 +867,8 @@ final class LingV3DSparkSession: DSparkDraftSession {
         let kCand = markovCandidateK()
         let vocab = drafter.config.vocabSize
 
-        // Greedy fast path: top-K candidates + 1-dispatch fused Metal Markov chain!
+        // Single-dispatch fused Metal Markov + confidence chain for BOTH greedy (`philoxSeed == nil`)
+        // and coupled sampled (`philoxSeed != nil`, bit-exact inline Philox-4x32-10 Gumbel)!
         if noise == nil, kCand > 0, kCand <= 64, kCand < vocab {
             let baseVals: MLXArray
             let candIds: MLXArray
@@ -774,8 +883,24 @@ final class LingV3DSparkSession: DSparkDraftSession {
             if let fused = BailingV3RouterAndDSparkKernels.markovChainFused(
                 baseVals: baseVals, candIds: candIds, anchor: Int32(seed),
                 w1Weight: drafter.markovW1, w2Weight: drafter.markovW2,
-                blockHidden: confH, confWeight: drafter.confWeight, confBias: drafter.confBias)
+                blockHidden: confH, confWeight: drafter.confWeight, confBias: drafter.confBias,
+                philoxSeed: philoxSeed, firstPosition: firstPosition,
+                inverseTemperature: inverseTemperature)
             {
+                let shouldPrune = Self.confPruneEnabled && target.dsparkPinnedWidth == nil && count > 1
+                if shouldPrune || Self.confDebugEnabled {
+                    eval(fused.tokens, fused.confs)
+                    let toks = fused.tokens.asArray(Int32.self).map(Int.init)
+                    let confs = fused.confs.asArray(Float.self)
+                    let keep = shouldPrune
+                        ? Self.chooseConfidenceWidth(confs, maxDraft: count, costPerRow: Self.confRowCost)
+                        : count
+                    if Self.confDebugEnabled {
+                        let cStr = confs.map { String(format: "%.2f", $0) }.joined(separator: ",")
+                        NSLog("[Ling3DSparkConf] req=%d keep=%d confs=[%@]", count, keep, cStr)
+                    }
+                    return Array(toks.prefix(keep))
+                }
                 eval(fused.tokens)
                 return fused.tokens.asArray(Int32.self).map(Int.init)
             }
@@ -799,7 +924,7 @@ final class LingV3DSparkSession: DSparkDraftSession {
             return joined.asArray(Int32.self).map(Int.init)
         }
 
-        // Coupled sampled (or full-vocab) sequential Markov path.
+        // Coupled sampled (explicit materialized noise) or full-vocab sequential Markov path.
         let logits32 = rawLogits.asType(.float32)
         var prev = Int32(seed)
         var result: [Int] = []
@@ -838,6 +963,16 @@ final class LingV3DSparkSession: DSparkDraftSession {
         seed: Int, cache: [KVCache], count: Int, noise: MLXArray, inverseTemperature: Float
     ) -> [Int] {
         runDraft(seed: seed, cache: cache, count: count, noise: noise, inverseTemperature: inverseTemperature)
+    }
+
+    func draft(
+        seed: Int, cache: [KVCache], count: Int,
+        philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
+    ) -> [Int]? {
+        runDraft(
+            seed: seed, cache: cache, count: count, noise: nil,
+            inverseTemperature: inverseTemperature,
+            philoxSeed: philoxSeed, firstPosition: firstPosition)
     }
 
     func beginVerifyCapture(cache: [KVCache]) -> Bool {
@@ -905,6 +1040,20 @@ extension BailingMoeV3VL: DSparkSpeculativeModel {
             let v = Int(raw), v > 0
         else { return nil }
         return v
+    }
+    public var dsparkWidthCostPerRow: Double? {
+        guard dsparkDrafter != nil, DSparkPricedWidth.enabledByEnvironment else { return nil }
+        if let raw = ProcessInfo.processInfo.environment["VMLX_LING3_DSPARK_ROW_COST"],
+            let v = Double(raw), v > 0
+        {
+            return v
+        }
+        // When per-step confidence-head pruning is active, keep the acceptance ladder wide so
+        // `chooseConfidenceWidth` selects the exact optimal `k*` per step without double-shrinking.
+        if LingV3DSparkSession.confPruneEnabled {
+            return nil
+        }
+        return DSparkPricedWidth.defaultCostPerRow
     }
     public var dsparkSupportsPostMediaPrefill: Bool { true }
 

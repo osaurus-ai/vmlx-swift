@@ -114,32 +114,26 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             || (gOc.shape == uOc.shape && (gOc .== uOc).all().item(Bool.self))
         let sameSu = (gate.signs .== up.signs).all().item(Bool.self)
 
-        let suG = gate.outlierColumns > 0
-            ? gate.signs * Self.keepMask(width: hiddenSize, columns: gFirst)[0]
-            : gate.signs
+        let suG: MLXArray
+        if gSharedOcol && gate.outlierColumns > 0 {
+            suG = gate.signs * Self.keepMask(width: hiddenSize, columns: gFirst)[0]
+        } else {
+            // Per-expert outlier columns are masked inline from compact `(E, outliers)` int32
+            // tables in GPU kernels — avoids allocating 16.8 MB/layer (1.19 GB on Ling-3.3) of
+            // `(E, D)` float32 `svG`/`svU` matrices and eliminates DRAM misses on every step.
+            suG = gate.signs
+        }
         let suU: MLXArray
         if sameSu && sameOcol && gSharedOcol {
             suU = suG
+        } else if uSharedOcol && up.outlierColumns > 0 {
+            suU = up.signs * Self.keepMask(width: hiddenSize, columns: uFirst)[0]
         } else {
-            suU = up.outlierColumns > 0
-                ? up.signs * Self.keepMask(width: hiddenSize, columns: uFirst)[0]
-                : up.signs
+            suU = up.signs
         }
-        let svG: MLXArray? = gSharedOcol
-            ? nil
-            : gate.signs.expandedDimensions(axis: 0) * Self.keepMask(width: hiddenSize, columns: gOc)
-        let svU: MLXArray?
-        if uSharedOcol {
-            svU = nil
-        } else if sameSu && sameOcol, let svG {
-            svU = svG
-        } else {
-            svU = up.signs.expandedDimensions(axis: 0) * Self.keepMask(width: hiddenSize, columns: uOc)
-        }
-        var toEval: [MLXArray] = [suG, suU]
-        if let svG { toEval.append(svG) }
-        if let svU { toEval.append(svU) }
-        eval(toEval)
+        let svG: MLXArray? = nil
+        let svU: MLXArray? = nil
+        eval(suG, suU)
 
         var sharedCols: MLXArray? = nil
         if gate.outlierColumns > 0 && gSharedOcol && sameOcol
@@ -577,6 +571,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                             x, ids: ids, gate: gate, up: up, signs: signs.suG,
                             signsU: signs.sharedX ? nil : signs.suU,
                             perExpertSignsG: signs.svG, perExpertSignsU: signs.svU,
+                            gSharedOcol: signs.gSharedOcol, uSharedOcol: signs.uSharedOcol,
                             sameOcol: signs.sameOcol,
                             limit: limit, activation: activation, outputDType: .float32)
                     }
@@ -591,6 +586,10 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                     let xrG: MLXArray
                     if let svG = signs.svG {
                         xrG = JANGTKernels.rotateRows(xForRot, signs: svG, rowExperts: flatIDs)
+                    } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                        xrG = JANGTKernels.rotateRowsOcol(
+                            xForRot, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                            outliers: gate.outlierColumns, rowExperts: flatIDs)
                     } else {
                         xrG = perSlot
                             ? repeated(JANGTKernels.rotateRows(x, signs: signs.suG), count: routes, axis: 0)
@@ -599,6 +598,10 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                     let xrU: MLXArray
                     if let svU = signs.svU {
                         xrU = JANGTKernels.rotateRows(xForRot, signs: svU, rowExperts: flatIDs)
+                    } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                        xrU = JANGTKernels.rotateRowsOcol(
+                            xForRot, signs: signs.suU, ocol: up.outlierColumnIndices,
+                            outliers: up.outlierColumns, rowExperts: flatIDs)
                     } else {
                         xrU = perSlot
                             ? repeated(JANGTKernels.rotateRows(x, signs: signs.suU), count: routes, axis: 0)
@@ -885,6 +888,8 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                         signsU: suIn,
                         sharedOutlierColumns: _sharedOutlierColumns,
                         perExpertOutliers: perExpOC,
+                        gSharedOcol: signs.gSharedOcol, uSharedOcol: signs.uSharedOcol,
+                        sameOcol: signs.sameOcol,
                         limit: limit, activation: activation,
                         rotateH32: rotate, outputDType: dtype)
                 }
@@ -899,12 +904,20 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 let xrG: MLXArray
                 if let svG = signs.svG {
                     xrG = JANGTKernels.rotateRows(raw, signs: svG, rowExperts: sortedIDs, outputDType: dtype)
+                } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                    xrG = JANGTKernels.rotateRowsOcol(
+                        raw, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                        outliers: gate.outlierColumns, rowExperts: sortedIDs, outputDType: dtype)
                 } else {
                     xrG = take(JANGTKernels.rotateRows(x, signs: signs.suG, outputDType: dtype), tok, axis: 0)
                 }
                 let xrU: MLXArray
                 if let svU = signs.svU {
                     xrU = JANGTKernels.rotateRows(raw, signs: svU, rowExperts: sortedIDs, outputDType: dtype)
+                } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                    xrU = JANGTKernels.rotateRowsOcol(
+                        raw, signs: signs.suU, ocol: up.outlierColumnIndices,
+                        outliers: up.outlierColumns, rowExperts: sortedIDs, outputDType: dtype)
                 } else {
                     xrU = take(JANGTKernels.rotateRows(x, signs: signs.suU, outputDType: dtype), tok, axis: 0)
                 }
@@ -1184,12 +1197,28 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 let flatIDs = ids.flattened()
                 let perSlot = !signs.gSharedOcol || !signs.uSharedOcol
                 let xForRot = perSlot ? repeated(x, count: routes, axis: 0) : x
-                let xrG = signs.svG.map { JANGTKernels.rotateRows(xForRot, signs: $0, rowExperts: flatIDs) }
-                    ?? (perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suG), count: routes, axis: 0)
-                                : JANGTKernels.rotateRows(x, signs: signs.suG))
-                let xrU = signs.svU.map { JANGTKernels.rotateRows(xForRot, signs: $0, rowExperts: flatIDs) }
-                    ?? (perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suU), count: routes, axis: 0)
-                                : JANGTKernels.rotateRows(x, signs: signs.suU))
+                let xrG: MLXArray
+                if let svG = signs.svG {
+                    xrG = JANGTKernels.rotateRows(xForRot, signs: svG, rowExperts: flatIDs)
+                } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                    xrG = JANGTKernels.rotateRowsOcol(
+                        xForRot, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                        outliers: gate.outlierColumns, rowExperts: flatIDs)
+                } else {
+                    xrG = perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suG), count: routes, axis: 0)
+                                  : JANGTKernels.rotateRows(x, signs: signs.suG)
+                }
+                let xrU: MLXArray
+                if let svU = signs.svU {
+                    xrU = JANGTKernels.rotateRows(xForRot, signs: svU, rowExperts: flatIDs)
+                } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                    xrU = JANGTKernels.rotateRowsOcol(
+                        xForRot, signs: signs.suU, ocol: up.outlierColumnIndices,
+                        outliers: up.outlierColumns, rowExperts: flatIDs)
+                } else {
+                    xrU = perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suU), count: routes, axis: 0)
+                                  : JANGTKernels.rotateRows(x, signs: signs.suU)
+                }
                 return JANGTKernels.gateUp(
                     xr: xrG, xrUp: xrU, perSlotX: perSlot, sepOcol: !signs.sameOcol,
                     x: x, indices: ids, gate: gate, up: up,

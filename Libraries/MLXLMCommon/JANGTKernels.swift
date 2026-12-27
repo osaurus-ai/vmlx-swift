@@ -653,6 +653,46 @@ enum JANGTKernelSource {
             for (uint i = 0; i < 4u; i++) out[base + i] = \(store);
             """
     }
+
+    /// out[r] = H128_blockwise(x[r] * s * mask(ocol[sidx[r]])) in `outType`, using shared 1D `s (K,)`
+    /// and per-expert `ocol (E, outliers)` without materializing an `(E, K)` float32 sign matrix.
+    static func rotateRowsOcol(width: Int, outliers: Int, outType: String = "float") -> String {
+        let store = outType == "float"
+            ? "v[i] * 0.08838834764831845f"
+            : "\(outType)(v[i] * 0.08838834764831845f)"
+        let maskSrc: String
+        if outliers > 0 {
+            maskSrc = """
+                const uint e = sidx[r];
+                const device int* ocp = ocol + (size_t)e * \(outliers)u;
+                const int col0 = int(blk * 128u + lane * 4u);
+                #pragma clang loop unroll(full)
+                for (uint oi = 0u; oi < \(outliers)u; ++oi) {
+                  const int oc = ocp[oi];
+                  v[0] = (oc == col0)      ? 0.0f : v[0];
+                  v[1] = (oc == col0 + 1)  ? 0.0f : v[1];
+                  v[2] = (oc == col0 + 2)  ? 0.0f : v[2];
+                  v[3] = (oc == col0 + 3)  ? 0.0f : v[3];
+                }
+                """
+        } else {
+            maskSrc = ""
+        }
+        return """
+            uint lane = thread_index_in_simdgroup; uint blk = threadgroup_position_in_grid.x; uint r = threadgroup_position_in_grid.y;
+            size_t base = (size_t)r * \(width)u + blk * 128u + lane * 4u;
+            float v[4];
+            for (uint i = 0; i < 4u; i++) v[i] = float(x[base + i]) * s[blk * 128u + lane * 4u + i];
+            \(maskSrc)
+            { float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2]; b = v[3]; v[2] = a + b; v[3] = a - b; }
+            { float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1]; b = v[3]; v[1] = a + b; v[3] = a - b; }
+            for (uint d = 1u; d < 32u; d <<= 1) {
+              bool upper = (lane & d) != 0u;
+              for (uint i = 0; i < 4u; i++) { float o = simd_shuffle_xor(v[i], d); v[i] = upper ? (o - v[i]) : (v[i] + o); }
+            }
+            for (uint i = 0; i < 4u; i++) out[base + i] = \(store);
+            """
+    }
 }
 
 /// Compiled JANGT decode kernels, cached by their generated name (one per shape/width/dtype combination).
@@ -697,6 +737,24 @@ enum JANGTKernels {
         if let rowExperts { inputs.append(contiguous(rowExperts.asType(.uint32))) }
         return k(inputs, grid: (32 * (width / 128), rows, 1), threadGroup: (32, 1, 1),
                  outputShapes: [[rows, width]], outputDTypes: [outputDType])[0]
+    }
+
+    /// x (R, K) -> `outputDType` H128(x * s * mask(ocol[rowExperts[r]])), avoiding `(E, K)` sign matrices.
+    static func rotateRowsOcol(
+        _ x: MLXArray, signs: MLXArray, ocol: MLXArray, outliers: Int,
+        rowExperts: MLXArray, outputDType: DType = .float32
+    ) -> MLXArray {
+        let rows = x.dim(0), width = x.dim(1)
+        let outType = metalType(outputDType)
+        let suffix = outputDType == .float32 ? "" : "_\(outType)"
+        let name = "jt_rotrows_oc_k\(width)_o\(outliers)_\(metalType(x.dtype))\(suffix)"
+        let k = kernel(name, inputs: ["x", "s", "ocol", "sidx"], outputs: ["out"]) {
+            JANGTKernelSource.rotateRowsOcol(width: width, outliers: outliers, outType: outType)
+        }
+        return k(
+            [contiguous(x), contiguous(signs.asType(.float32)), contiguous(ocol.asType(.int32)), contiguous(rowExperts.asType(.uint32))],
+            grid: (32 * (width / 128), rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[rows, width]], outputDTypes: [outputDType])[0]
     }
 
     /// Fused per-128 E4M3FN rounding + JANGT sign multiply + H128 rotation -> `(xq, xr_f32)`.
