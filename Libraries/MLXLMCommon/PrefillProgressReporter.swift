@@ -19,6 +19,8 @@ public enum PrefillProgressReporter {
 
     private final class HandlerBox {
         let handler: Handler
+        /// Units of the pieces that are finished. A model counts from the start of the piece it is given.
+        var finishedUnits = 0
 
         init(_ handler: @escaping Handler) {
             self.handler = handler
@@ -53,6 +55,15 @@ public enum PrefillProgressReporter {
         guard let box = Thread.current.threadDictionary[threadDictionaryKey] as? HandlerBox else {
             return
         }
-        box.handler(max(0, count))
+        box.handler(box.finishedUnits + max(0, count))
+    }
+
+    /// The caller cut the prompt, and `prepare` is done with one piece of `units`. Later reports count from its end.
+    public static func finishPiece(units: Int) {
+        guard let box = Thread.current.threadDictionary[threadDictionaryKey] as? HandlerBox else {
+            return
+        }
+        box.finishedUnits += max(0, units)
+        box.handler(box.finishedUnits)
     }
 }

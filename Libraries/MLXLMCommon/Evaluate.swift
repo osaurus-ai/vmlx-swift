@@ -3658,6 +3658,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             MLX.eval(cache)
             try error.check()
         }
+        PrefillProgressReporter.finishPiece(units: input.text.tokens.size)
     }
 
     /// A hybrid-pool cache with no recurrent state (DeepSeek-V4 / V4.1): its
