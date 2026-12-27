@@ -133,6 +133,12 @@ struct RotatingBoundaryReplayTests {
                         _ = model(remaining[text: .newAxis], cache: reference, state: nil)
                     }
                     MLX.eval(reference, restored)
+                    #expect(cachedTokens(restored[0], count: boundary.count) == boundary)
+                    #expect(cachedTokens(restored[1], count: boundary.count) == Array(boundary.suffix(16)))
+                    let suffix = MLXArray([Int32(7), Int32(9)])[.newAxis]
+                    _ = model(suffix, cache: reference)
+                    _ = model(suffix, cache: restored)
+                    MLX.eval(reference, restored)
                     for (a, b) in zip(reference, restored) {
                         #expect(a.metaState == b.metaState)
                         for (x, y) in zip(a.state, b.state) {
@@ -143,6 +149,18 @@ struct RotatingBoundaryReplayTests {
                 }
             }
         }
+    }
+
+    /// The tokens a cache holds, oldest first, read from its keys and checked against its values (twice the key).
+    /// A sliding window is unrolled at its write position, the last entry of `metaState`, and cut to its 16 rows.
+    private func cachedTokens(_ cache: KVCache, count: Int) -> [Int] {
+        let keys = cache.state[0].asType(.float32).asArray(Float.self)
+        let values = cache.state[1].asType(.float32).asArray(Float.self)
+        #expect(values == keys.map { $0 * 2 })
+        let rows = keys.map { Int($0) }
+        guard cache is RotatingKVCache else { return rows }
+        let next = cache.metaState.last.flatMap { Int($0) } ?? rows.count
+        return Array((rows[next...] + rows[..<next]).suffix(min(count, 16)))
     }
 
     private func verify(length: Int, masked: Bool, stableBoundaries: [Int]? = nil) async throws {
@@ -201,15 +219,14 @@ struct RotatingBoundaryReplayTests {
                     _ = model(remaining[text: .newAxis], cache: reference, state: nil)
                 }
                 MLX.eval(reference, restored)
+                // Where the window's rows sit in its buffer depends on the last piece's length, so compare the tokens it
+                // holds. The continuation below compares the whole state.
                 for (expected, actual) in zip(reference, restored) {
                     #expect(actual.offset == expected.offset)
-                    #expect(actual.metaState == expected.metaState)
                     #expect(actual.state.count == expected.state.count)
-                    for (a, b) in zip(expected.state, actual.state) {
-                        #expect(a.shape == b.shape)
-                        #expect(a.asType(.float32).asArray(Float.self) == b.asType(.float32).asArray(Float.self))
-                    }
                 }
+                #expect(cachedTokens(restored[0], count: count) == prefix)
+                #expect(cachedTokens(restored[1], count: count) == Array(prefix.suffix(16)))
                 // Advancing one restored boundary must not mutate another seed
                 // or change the next cache state compared with a cold prefix.
                 let suffix = MLXArray([Int32(7), Int32(9)])[.newAxis]
