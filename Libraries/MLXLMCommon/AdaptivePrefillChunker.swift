@@ -49,7 +49,8 @@ public struct AdaptivePrefillChunker: Sendable {
     }()
 
     public static var isEnabledByDefault: Bool {
-        RuntimeEnvironment.value("VMLX_ADAPTIVE_PREFILL_CHUNKING") != "0"
+        !PrefillEveryRowLogitsScope.isActive
+            && RuntimeEnvironment.value("VMLX_ADAPTIVE_PREFILL_CHUNKING") != "0"
     }
 
     public let requestedStep: Int
