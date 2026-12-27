@@ -469,18 +469,15 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             XCTAssertEqual(emitted, [1])
             XCTAssertEqual(completion?.stopReason, .stop)
             XCTAssertNil(completion?.generationFailure)
-            let key = prompt + emitted
+            // The end-of-reply token was fed back, so the state after the answer includes it.
+            let key = prompt + emitted + [2]
             let arrays = try XCTUnwrap(coordinator.diskCache?.fetch(tokens: key,
                 mediaSalt: salt))
             var restored = model.newCache(parameters: parameters)
             XCTAssertEqual(restoreFromDiskArrays(arrays, into: &restored), key.count)
             let expected = Float(key.reduce(0, +))
             XCTAssertEqual(restored[0].state[0].asArray(Float.self), [expected, Float(key.count)])
-            // The scheduler's existing stripped-prompt fallback replays the
-            // user prefix. The added post-answer store must not replay the
-            // generated suffix or the full completed answer as well.
-            XCTAssertEqual(model.forwarded, key + Array(prompt.dropLast(suffix.count)),
-                "Completed-answer persistence must not add an answer replay")
+            XCTAssertEqual(model.forwarded, key, "Storing the prompt and the answer must not replay either")
         }
     }
 
