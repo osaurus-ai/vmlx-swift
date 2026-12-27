@@ -85,11 +85,16 @@ final class Qwen4ExpJANGTPreparationTests: XCTestCase {
 
     /// The routed layers the preparation builds, against the float64 reference: decode kernels (30 slots) and, on
     /// NAX GPUs, the expert-sorted prefill tiles (600 slots >= the 512-slot crossover), at mixed widths per layer.
+    /// Gate and up with their own rotation signs each, then with the same signs, which other kernels serve.
     func testRoutedLayersMatchDenseReferenceDecodeAndPrefill() throws {
+        for sharedSigns in [false, true] { try assertRoutedLayersMatchDenseReference(sharedSigns: sharedSigns) }
+    }
+
+    private func assertRoutedLayersMatchDenseReference(sharedSigns: Bool) throws {
         try MLXMetalTestLock.withLock {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("q38t-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
-            let banks = f.makeBanks(seed: 2)
+            let banks = f.makeBanks(seed: 2, sharedSigns: sharedSigns)
             let data = try f.fixture(directory, banks: banks)
             let prepared = try XCTUnwrap(Qwen4ExpJANGHPreparation.loadIfDeclared(directory: directory,
                                                                                  configurationData: data))
@@ -117,9 +122,10 @@ final class Qwen4ExpJANGTPreparationTests: XCTestCase {
                     let err = JANGTLowBitKernelTests.relL2(got.asType(.float32).asArray(Float.self), want)
                     let route = c.tokens * topK >= JANGTRoutedExpertLayer.sortThreshold
                         && JANGTPrefillKernel.available ? "prefill" : "decode"
+                    let signs = sharedSigns ? "shared signs" : "own signs"
                     print("Q38T routed layer \(layer) (gate+up K=\(plan[layer].0), down K=\(plan[layer].1)) "
-                          + "\(route) T=\(c.tokens) \(c.dtype): rel-L2 \(err)")
-                    XCTAssertLessThan(err, c.bound, "layer \(layer) \(route) T=\(c.tokens) \(c.dtype)")
+                          + "\(route) T=\(c.tokens) \(c.dtype) \(signs): rel-L2 \(err)")
+                    XCTAssertLessThan(err, c.bound, "layer \(layer) \(route) T=\(c.tokens) \(c.dtype) \(signs)")
                 }
             }
         }
@@ -380,7 +386,8 @@ struct Q38TFixture: Sendable {
     }
 
     /// Synthetic trellis banks for every backbone routed projection, in the bundle layout of `assemble_q38t.py`.
-    func makeBanks(seed: UInt64, wordsOverride: [String: Double] = [:]) -> Banks {
+    /// `sharedSigns`: the up projection rotates with the gate's signs (`jt_su`); otherwise each has its own.
+    func makeBanks(seed: UInt64, wordsOverride: [String: Double] = [:], sharedSigns: Bool = false) -> Banks {
         var rng = JANGTLowBitKernelTests.Rng(state: seed)
         var b = Banks()
         for (layer, widths) in plan.enumerated() {
@@ -392,10 +399,15 @@ struct Q38TFixture: Sendable {
             for role in roles {
                 let module = "model.layers.\(layer).mlp.switch_mlp.\(role)"
                 let k = role == "down_proj" ? widths.1 : widths.0
-                let p = P(&rng, k: wordsOverride[module] ?? k, experts: experts,
+                var p = P(&rng, k: wordsOverride[module] ?? k, experts: experts,
                           outputs: role == "down_proj" ? hidden : inter,
                           inputs: role == "down_proj" ? inter : hidden,
                           columns: role == "down_proj" ? dn : gu, columnScales: role == "down_proj")
+                if sharedSigns, role == "up_proj",
+                    let gate = b.projections["model.layers.\(layer).mlp.switch_mlp.gate_proj"]
+                {
+                    p.signs = gate.signs
+                }
                 b.projections[module] = p
                 b.arrays[module + ".jt_packed"] = MLXArray(p.packed, [p.experts, p.outputs, p.words])
                 b.arrays[module + ".jt_scale"] = MLXArray(p.scale, [p.experts, p.outputs])
@@ -483,7 +495,8 @@ struct Q38TFixture: Sendable {
         var y = [Float](repeating: 0, count: tokens * d)
         for t in 0 ..< tokens {
             let xt = Array(x[t * d ..< (t + 1) * d])
-            let xr = JANGTLowBitKernelTests.h128((0 ..< d).map { xt[$0] * gate.signs[$0] * keep[$0] })
+            let xrGate = JANGTLowBitKernelTests.h128((0 ..< d).map { xt[$0] * gate.signs[$0] * keep[$0] })
+            let xrUp = JANGTLowBitKernelTests.h128((0 ..< d).map { xt[$0] * up.signs[$0] * keep[$0] })
             var acc = [Double](repeating: 0, count: d)
             for s in 0 ..< k {
                 let e = Int(indices[t * k + s])
@@ -491,8 +504,8 @@ struct Q38TFixture: Sendable {
                 gate.values.withUnsafeBufferPointer { gv in
                     up.values.withUnsafeBufferPointer { uv in
                         for n in 0 ..< i {
-                            var g = JANGTLowBitKernelTests.dot(gv, (e * i + n) * d, xr) * Double(gate.scale[e * i + n])
-                            var u = JANGTLowBitKernelTests.dot(uv, (e * i + n) * d, xr) * Double(up.scale[e * i + n])
+                            var g = JANGTLowBitKernelTests.dot(gv, (e * i + n) * d, xrGate) * Double(gate.scale[e * i + n])
+                            var u = JANGTLowBitKernelTests.dot(uv, (e * i + n) * d, xrUp) * Double(up.scale[e * i + n])
                             for (j, c) in gate.columns(e) {
                                 g += Double(xt[c]) * Double(gate.wout[(e * i + n) * gate.outliers + j])
                                 u += Double(xt[c]) * Double(up.wout[(e * i + n) * up.outliers + j])

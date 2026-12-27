@@ -84,7 +84,9 @@ final class JANGTLowBitKernelTests: XCTestCase {
     /// One synthetic JANGT projection plus its CPU-decoded rows.
     struct Projection {
         let k: Double, experts: Int, outputs: Int, inputs: Int, words: Int
-        let packed: [UInt32], scale: [Float], signs: [Float], ocol: [Int32], outliers: Int, wout: [Float]
+        let packed: [UInt32], scale: [Float], ocol: [Int32], outliers: Int, wout: [Float]
+        /// Set it to another projection's signs for a gate/up pair that shares them.
+        var signs: [Float]
         let cs: [Float]?
         /// (E * N * kin) normalized (unscaled) trellis values.
         let values: [Float]
