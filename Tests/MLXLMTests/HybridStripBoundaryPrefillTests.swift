@@ -546,6 +546,32 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         }
     }
 
+    /// The companion cache may hold as few as two recurrent states, or one (Osaurus sizes it by memory mode; two is
+    /// its default), and prefill also puts the whole prompt's state there. The states captured at the cuts must reach
+    /// the store all the same: otherwise the system prompt is replayed after the answer and the history is not stored.
+    func testContinuousBatchingStoresItsCutsWithASmallCompanionCache() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let history = system + [21, 22, 23, 24]
+        for (head, preFinal) in [(system, nil), (history, history.count)] as [([Int], Int?)] {
+            let prompt = head + userTurn + genPromptSuffix
+            let strip = head.count + userTurn.count
+            for limit in [2, 1] {
+                let chat = "\(preFinal == nil ? "first turn" : "later turn"), room for \(limit)"
+                let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: 512,
+                    prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: preFinal,
+                    companionLimit: limit)
+                XCTAssertTrue(solo.stored.isSuperset(of: [system.count - 1, strip] + [preFinal].compactMap { $0 }),
+                    "\(chat): the solo path stores each cut")
+                let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: 512,
+                    prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: preFinal,
+                    companionLimit: limit)
+                XCTAssertEqual(batched.stored, solo.stored, "\(chat): boundaries stored")
+                XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count,
+                    "\(chat): each prompt token is forwarded once; the store must not replay")
+            }
+        }
+    }
+
     /// Without any cache the solo path still cuts at each stable boundary and the token before
     /// it (the final-suffix partition native MTP mirrors), so continuous batching alone must not
     /// drop those cuts.
@@ -677,7 +703,7 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
     private func prefillSchedule(
         prompt: [Int], maxBatchSize: Int, step: Int,
         prefixCounts: [Int] = [], stableCounts: [Int] = [], preFinalUser: Int? = nil, cached: Bool = true,
-        media: [Int]? = nil
+        companionLimit: Int = 50, media: [Int]? = nil
     ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool], stored: Set<Int>) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
@@ -689,7 +715,7 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                 cached
                 ? CacheCoordinator(config: CacheCoordinatorConfig(
                     usePagedCache: false, enableDiskCache: true, diskCacheDir: directory,
-                    modelKey: "hybrid-batch-cut"))
+                    ssmMaxEntries: companionLimit, modelKey: "hybrid-batch-cut"))
                 : nil
             coordinator?.setHybrid(true)
             coordinator?.setGenPromptSuffixTokens(suffix)
