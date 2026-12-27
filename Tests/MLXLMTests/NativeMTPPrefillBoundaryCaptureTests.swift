@@ -416,6 +416,76 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertGreaterThan(after, before)
     }
 
+    // MARK: Chats with an earlier turn: the cut before the last user message
+
+    /// A chat with an earlier turn: with a hybrid disk cache `TokenIterator` also cuts before the last user
+    /// message and stores that boundary, so editing or regenerating the message keeps the history before it.
+    /// Native MTP must cut there too, or its greedy text differs from plain decoding in every multi-turn chat.
+    func testMultiTurnPromptIsCutAndStoredBeforeTheLastUserMessageAsTokenIteratorDoes() throws {
+        let ids = multiTurn(user)
+        let ar = try multiTurnRun(ids, native: false, disk: coordinator())
+        XCTAssertEqual(ar.cuts, [stable.count - 1, history.count, ids.count - suffix.count], "TokenIterator's cuts")
+        XCTAssertTrue(ar.stored.contains(history.count), "TokenIterator stores the history")
+        let native = try multiTurnRun(ids, native: true, disk: coordinator())
+        XCTAssertEqual(native.cuts, ar.cuts, "native MTP's cuts")
+        XCTAssertEqual(native.stored, ar.stored, "boundaries stored")
+        XCTAssertEqual(native.replayed, ar.replayed, "tokens replayed after generation")
+    }
+
+    /// Without a hybrid disk cache there is no such cut, in either engine.
+    func testMultiTurnPromptWithoutAHybridCacheHasNoCutBeforeTheLastUserMessage() throws {
+        let ids = multiTurn(user)
+        let ar = try multiTurnRun(ids, native: false, disk: nil)
+        XCTAssertEqual(ar.cuts, [stable.count - 1, stable.count], "TokenIterator's cuts")
+        XCTAssertEqual(try multiTurnRun(ids, native: true, disk: nil).cuts, ar.cuts, "native MTP's cuts")
+    }
+
+    /// The next request carries another last message: only that message is prefilled again, not the history.
+    func testEditedLastMessageRestoresTheHistoryAsTokenIteratorDoes() throws {
+        let edited = multiTurn([31, 32, 33, 34])
+        for native in [false, true] {
+            let disk = coordinator()
+            _ = try multiTurnRun(multiTurn(user), native: native, disk: disk)
+            let second = try multiTurnRun(edited, native: native, disk: disk)
+            XCTAssertEqual(second.prefilled, Array(edited.dropFirst(history.count)), native ? "native MTP" : "TokenIterator")
+        }
+    }
+
+    /// The system prompt and one earlier turn.
+    private var history: [Int] { stable + [21, 22, 23, 24] }
+
+    private func multiTurn(_ last: [Int]) -> [Int] { history + last + suffix }
+
+    private func multiTurnRun(_ ids: [Int], native: Bool, disk: CacheCoordinator?) throws
+        -> (cuts: [Int], prefilled: [Int], replayed: Int, stored: Set<Int>)
+    {
+        let lock = lockSerializedMLXTest(); defer { lock.unlock() }
+        let prompt = LMInput(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), tokenIds: ids,
+            cachePrefixTokenCounts: [stable.count, ids.count - suffix.count],
+            cacheStablePrefixTokenCounts: [stable.count], cachePreFinalUserBoundary: history.count)
+        let model = NativeBoundaryRecordingModel()
+        var parameters = parameters(step: 512)
+        if !native { parameters.draftStrategy = nil }
+        func finish(_ store: () -> Void) -> (cuts: [Int], prefilled: [Int], replayed: Int, stored: Set<Int>) {
+            let prefilled = model.prepareTokenCounts.reduce(0, +)
+            let cuts = model.prepareTokenCounts.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1) }.dropLast()
+            let before = model.forwarded.count
+            store()
+            let salt = computeCacheSalt(for: prompt, parameters: parameters)
+            let stored = (1..<ids.count).filter {
+                disk?.hasDurableDiskEntry(tokens: Array(ids.prefix($0)), mediaSalt: salt) ?? false
+            }
+            return (Array(cuts), Array(model.forwarded.prefix(prefilled)), model.forwarded.count - before, Set(stored))
+        }
+        if native {
+            var iterator = try NativeMTPTokenIterator(
+                input: prompt, model: model, parameters: parameters, depth: 1, cacheCoordinator: disk)
+            return finish { iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false) }
+        }
+        var iterator = try TokenIterator(input: prompt, model: model, parameters: parameters, cacheCoordinator: disk)
+        return finish { iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false) }
+    }
+
     // MARK: Media prompts: the same cuts, payload placement and stored boundaries as TokenIterator
 
     /// The image placeholder token of the media prompts below.
@@ -652,74 +722,6 @@ final class NativeMTPPrefillBoundaryCaptureTests: XCTestCase {
         XCTAssertEqual(cuts(model), cuts(ar), file: file, line: line)
         XCTAssertTrue(iterator.prefillBoundarySnapshots.isEmpty, file: file, line: line)
         XCTAssertEqual(Array(model.forwarded.prefix(ids.count)), ids, file: file, line: line)
-    }
-
-    /// A chat with an earlier turn: with a hybrid disk cache `TokenIterator` also cuts before the last user
-    /// message and stores that boundary, so editing or regenerating the message keeps the history before it.
-    /// Native MTP must cut there too, or its greedy text differs from plain decoding in every multi-turn chat.
-    func testMultiTurnPromptIsCutAndStoredBeforeTheLastUserMessageAsTokenIteratorDoes() throws {
-        let ids = multiTurn(user)
-        let ar = try multiTurnRun(ids, native: false, disk: coordinator())
-        XCTAssertEqual(ar.cuts, [stable.count - 1, history.count, ids.count - suffix.count], "TokenIterator's cuts")
-        XCTAssertTrue(ar.stored.contains(history.count), "TokenIterator stores the history")
-        let native = try multiTurnRun(ids, native: true, disk: coordinator())
-        XCTAssertEqual(native.cuts, ar.cuts, "native MTP's cuts")
-        XCTAssertEqual(native.stored, ar.stored, "boundaries stored")
-        XCTAssertEqual(native.replayed, ar.replayed, "tokens replayed after generation")
-    }
-
-    /// Without a hybrid disk cache there is no such cut, in either engine.
-    func testMultiTurnPromptWithoutAHybridCacheHasNoCutBeforeTheLastUserMessage() throws {
-        let ids = multiTurn(user)
-        let ar = try multiTurnRun(ids, native: false, disk: nil)
-        XCTAssertEqual(ar.cuts, [stable.count - 1, stable.count], "TokenIterator's cuts")
-        XCTAssertEqual(try multiTurnRun(ids, native: true, disk: nil).cuts, ar.cuts, "native MTP's cuts")
-    }
-
-    /// The next request carries another last message: only that message is prefilled again, not the history.
-    func testEditedLastMessageRestoresTheHistoryAsTokenIteratorDoes() throws {
-        let edited = multiTurn([31, 32, 33, 34])
-        for native in [false, true] {
-            let disk = coordinator()
-            _ = try multiTurnRun(multiTurn(user), native: native, disk: disk)
-            let second = try multiTurnRun(edited, native: native, disk: disk)
-            XCTAssertEqual(second.prefilled, Array(edited.dropFirst(history.count)), native ? "native MTP" : "TokenIterator")
-        }
-    }
-
-    /// The system prompt and one earlier turn.
-    private var history: [Int] { stable + [21, 22, 23, 24] }
-
-    private func multiTurn(_ last: [Int]) -> [Int] { history + last + suffix }
-
-    private func multiTurnRun(_ ids: [Int], native: Bool, disk: CacheCoordinator?) throws
-        -> (cuts: [Int], prefilled: [Int], replayed: Int, stored: Set<Int>)
-    {
-        let lock = lockSerializedMLXTest(); defer { lock.unlock() }
-        let prompt = LMInput(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), tokenIds: ids,
-            cachePrefixTokenCounts: [stable.count, ids.count - suffix.count],
-            cacheStablePrefixTokenCounts: [stable.count], cachePreFinalUserBoundary: history.count)
-        let model = NativeBoundaryRecordingModel()
-        var parameters = parameters(step: 512)
-        if !native { parameters.draftStrategy = nil }
-        func finish(_ store: () -> Void) -> (cuts: [Int], prefilled: [Int], replayed: Int, stored: Set<Int>) {
-            let prefilled = model.prepareTokenCounts.reduce(0, +)
-            let cuts = model.prepareTokenCounts.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1) }.dropLast()
-            let before = model.forwarded.count
-            store()
-            let salt = computeCacheSalt(for: prompt, parameters: parameters)
-            let stored = (1..<ids.count).filter {
-                disk?.hasDurableDiskEntry(tokens: Array(ids.prefix($0)), mediaSalt: salt) ?? false
-            }
-            return (Array(cuts), Array(model.forwarded.prefix(prefilled)), model.forwarded.count - before, Set(stored))
-        }
-        if native {
-            var iterator = try NativeMTPTokenIterator(
-                input: prompt, model: model, parameters: parameters, depth: 1, cacheCoordinator: disk)
-            return finish { iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false) }
-        }
-        var iterator = try TokenIterator(input: prompt, model: model, parameters: parameters, cacheCoordinator: disk)
-        return finish { iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false) }
     }
 
     /// An auxiliary prompt (title, suggestions) stores nothing, but it is still prefilled in the pieces
