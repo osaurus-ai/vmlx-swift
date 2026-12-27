@@ -150,6 +150,49 @@ struct Qwen4ExpBF16AffineTests {
         #expect(abs(batched - rowWise).max().item(Float.self) == 0)
     }
 
+    /// Lanes past the end of a row narrower than a whole kernel block have no input. They must not read the scale and
+    /// bias behind the last group either: 0 * inf and 0 * NaN are NaN, and what lies behind a tensor is arbitrary.
+    /// 640 inputs is the MTP head's `down_proj` in Qwen3.8 Flash-Next, 2.5 blocks of 256.
+    @Test("a projection does not read the scales behind its last group", arguments: [64, 640], [4, 8])
+    func idleLanesDoNotReadBehindTheMetadata(inputs: Int, bits: Int) throws {
+        let input = (MLXArray(0 ..< (2 * inputs), [2, inputs]).asType(.float32) / Float(2 * inputs))
+            .asType(.bfloat16)
+        let denseWeight =
+            (MLXArray(0 ..< (8 * inputs), [8, inputs]).asType(.float32) / Float(8 * inputs)) - 0.5
+        let (weight, scales, quantizedBiases) = quantized(
+            denseWeight.asType(.float16), groupSize: 64, bits: bits, mode: .affine)
+        let biases = try #require(quantizedBiases)
+
+        // The same metadata at the start of a longer buffer, followed by `value`.
+        func followed(_ metadata: MLXArray, by value: Float) -> MLXArray {
+            let tail = MLXArray.full(metadata.shape, values: MLXArray(value)).asType(.float16)
+            let buffer = concatenated([metadata, tail], axis: 0)
+            MLX.eval(buffer)
+            return buffer[0 ..< metadata.dim(0), 0...]
+        }
+        func dense(followedBy value: Float) -> MLXArray {
+            Qwen4ExpBF16Affine.dense(
+                input, weight, scales: followed(scales, by: value), biases: followed(biases, by: value),
+                groupSize: 64, bits: bits, mode: .affine)
+        }
+        func gathered(followedBy value: Float) throws -> MLXArray {
+            try #require(Qwen4ExpBF16Affine.gathered(
+                input, weight.reshaped(2, 4, -1),
+                scales: followed(scales, by: value).reshaped(2, 4, -1),
+                biases: followed(biases, by: value).reshaped(2, 4, -1),
+                indices: MLXArray([0, 1, 1, 0], [2, 2]).asType(.uint32),
+                groupSize: 64, bits: bits, mode: .affine))
+        }
+        for (name, clean, dirty) in [
+            ("dense", dense(followedBy: 0), dense(followedBy: .nan)),
+            ("gathered", try gathered(followedBy: 0), try gathered(followedBy: .nan)),
+        ] {
+            MLX.eval(clean, dirty)
+            #expect(!isNaN(dirty).any().item(Bool.self), "\(name)")
+            #expect((clean .== dirty).all().item(Bool.self), "\(name)")
+        }
+    }
+
     @Test("gathered routed projection keeps BF16 I/O")
     func gatheredParity() throws {
         let input = (MLXArray(0 ..< 128, [2, 64]).asType(.float32) / 127)
