@@ -3101,7 +3101,7 @@ public actor BatchEngine {
         func captureState(atCut cut: Int) {
             guard let coordinator = cutCaptureCoordinator else { return }
             let boundary = cutOrigin + cut
-            captureCleanSSMStateInline(
+            slot.prefillBoundaryStates[boundary] = captureCleanSSMStateInline(
                 coordinator: coordinator,
                 liveCache: slot.cache,
                 promptTokenIds: slot.cachePromptTokenIds,
@@ -4283,6 +4283,7 @@ public actor BatchEngine {
             liveSlot.appendOnlyPromptCheckpoint = nil
             liveSlot.appendOnlyDiskSeed = nil
             liveSlot.diskSeedSnapshot = nil
+            liveSlot.prefillBoundaryStates = [:]
             liveSlot.prefillReplaySeed?.discard()
             liveSlot.prefillReplaySeed = nil
         }
@@ -4520,20 +4521,21 @@ public actor BatchEngine {
 
                 // Hybrid fast path: only the recurrent layers make the trim
                 // fail — the KV layers trim fine. When the companion state for
-                // this exact boundary is already in the SSM cache (captured
-                // inline during this turn's prefill, or stored by an earlier
-                // turn), rebuild the boundary as trimmed-KV + restored-SSM
-                // instead of falling through to the fresh full prefill below.
+                // this exact boundary is at hand (captured inline during this
+                // turn's prefill, or in the SSM cache from an earlier turn),
+                // rebuild the boundary as trimmed-KV + restored-SSM instead of
+                // falling through to the fresh full prefill below.
                 // That replay is a whole-prompt forward that runs synchronously
                 // in finishSlot — measured ~21s at a 13.8k prompt, a fixed tail
                 // every turn paid AFTER its answer, which presented as "decode
                 // collapsed at depth" until the wall was decomposed.
                 if let coordinator = cacheCoordinator,
                    coordinator.isHybrid,
-                   let states = coordinator.ssmStateCache.fetch(
-                       tokens: tokens,
-                       boundary: tokens.count,
-                       mediaSalt: slot.cacheSalt(forBoundary: tokens.count)),
+                   let states = slot.prefillBoundaryStates[tokens.count].map({ $0.map { $0 * 1 } })
+                       ?? coordinator.ssmStateCache.fetch(
+                           tokens: tokens,
+                           boundary: tokens.count,
+                           mediaSalt: slot.cacheSalt(forBoundary: tokens.count)),
                    !states.isEmpty
                 {
                     let rebuilt = storageTopologySnapshot.map { $0.copy() }
