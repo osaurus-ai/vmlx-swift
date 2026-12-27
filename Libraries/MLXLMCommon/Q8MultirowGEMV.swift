@@ -728,10 +728,20 @@ public enum Q8MultirowGEMV {
         #endif
     }
 
+    public static var forceVerifyFast: Bool {
+        #if canImport(Metal)
+        return RuntimeEnvironment.value("VMLX_Q8_MULTIROW_GEMV")?.lowercased() == "force"
+        #else
+        return false
+        #endif
+    }
+
     /// Unified fast linear dispatch across decode (`M=1`), verify (`M=2..16`), and prefill (`M>=minRows`):
     /// 1. M5+ NAX prefill (`M >= AffinePrefillInt8NAX.minRows`) -> `AffinePrefillInt8NAX.matmul` (2x INT8 TOPS)
-    /// 2. Q8 verify (`M = 5..16` NAX / `M = 2..12` Metal 3) -> `verifyFastMatmul` (no 2.4x-3.2x Q8 verify cliff)
-    /// 3. Affine `QuantizedLinear` with mixed `bf16 x f16` scales -> `lazyMatchedQuantizedMatmul` (0 RAM, no FP32 fallback)
+    /// 2. Selective Q8 verify GEMV (`nb4x4` at `M == 5` NAX / `M == 4..5` Metal 3 for wide `N >= 16384`,
+    ///    before Cmlx's native `affine_qmv_nax` (`M >= 6`) / `affine_qmv_mma` take over via step 3)
+    /// 3. Affine `QuantizedLinear` with mixed `bf16 x f16` scales -> `lazyMatchedQuantizedMatmul` (0 RAM,
+    ///    unlocks Cmlx `affine_qmv_nax` on M5 and `affine_qmv_mma` on M1-M4 with no FP32 fallback)
     /// 4. Plain `Linear` or already-matched `QuantizedLinear` -> `linear(x)`
     public static func linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         guard let ql = linear as? QuantizedLinear,
@@ -744,6 +754,7 @@ public enum Q8MultirowGEMV {
         let k = x.dim(-1)
         guard k > 0 else { return linear(x) }
         let m = x.size / k
+        let n = ql.weight.dim(0)
 
         // 1. M5+ NAX INT8xINT8->INT32 prefill (handles F16 or BF16 scales directly).
         if m >= AffinePrefillInt8NAX.minRows,
@@ -754,8 +765,20 @@ public enum Q8MultirowGEMV {
             return yI8
         }
 
-        // 2. Q8 multi-row verify / Metal 3 GEMV (eliminates M=5..16 cliff on M5 & M=2..12 on M1-M4).
-        if ql.bits == 8, m <= 16,
+        // 2. Selective Q8 verify GEMV: Cmlx's native `affine_qmv_nax` (M >= 6 on M5) and
+        // `affine_qmv_mma` (M >= 3/4 on M1-M4) run at full HBM bandwidth once step 3 matches
+        // scale dtype; only invoke `nb4x4` in the narrow wide-N crossover band (`N >= 16384`,
+        // `M == 5` on NAX / `M == 4..5` on Metal 3) or when explicitly forced.
+        let useCustomVerify: Bool = {
+            if forceVerifyFast { return true }
+            if singleRowEnabled && m == 1 { return true }
+            if JANGTPrefillKernel.usesNAX {
+                return m == 5 && n >= 16384
+            } else {
+                return (m == 4 || m == 5) && n >= 16384
+            }
+        }()
+        if ql.bits == 8, m <= 16, useCustomVerify,
             let yVerify = verifyFastMatmul(
                 x, weight: ql.weight, scales: ql.scales, biases: biases,
                 groupSize: ql.groupSize, bits: 8, mode: .affine)

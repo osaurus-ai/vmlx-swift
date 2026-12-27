@@ -547,8 +547,8 @@ public final class BailingV3KDAAttention: Module {
                     heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
             {
                 cache.verifyInputStash = MambaCache.VerifyInputStash(
-                    arrays: [y5, bRaw], baseOffset: cache.offset, initialState: statePrev * 1,
-                    initialConvState: convPrev * 1)
+                    arrays: [y5, bRaw], baseOffset: cache.offset, initialState: statePrev[.ellipsis],
+                    initialConvState: convPrev[.ellipsis])
                 cache[0] = fused.conv
                 cache[1] = fused.state
                 cache.offset += T
@@ -580,8 +580,8 @@ public final class BailingV3KDAAttention: Module {
                     // cache[0]/cache[1]/offset stay untouched until commitVerifyStaged.
                 } else {
                     cache.verifyInputStash = MambaCache.VerifyInputStash(
-                        arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev * 1,
-                        initialConvState: convPrev * 1)
+                        arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev[.ellipsis],
+                        initialConvState: convPrev[.ellipsis])
                     cache[0] = fused.conv
                     cache[1] = fused.state
                     cache.offset += T
@@ -763,7 +763,7 @@ public final class BailingV3KDAAttention: Module {
             if stashVerify, let cache, let convInputForStash {
                 cache.verifyInputStash = MambaCache.VerifyInputStash(
                     arrays: [q, k, v, gForStash ?? exp(logG), beta, convInputForStash],
-                    baseOffset: cache.offset, initialState: initialState.map { $0 * 1 }, initialConvState: nil)
+                    baseOffset: cache.offset, initialState: initialState.map { $0[.ellipsis] }, initialConvState: nil)
             } else if T > 1, let cache {
                 cache.clearVerifyInputStash()
             }
@@ -803,11 +803,11 @@ public final class BailingV3KDAAttention: Module {
             let n = acceptedInputs
             if n < blockLength {
                 guard let state = stash.initialState, let conv = stash.initialConvState,
-                    let replay = KDAFusedDecode.runRowsPacked5C(
-                        qkvfg: y5[0..., ..<n], convState: conv, qWeight: qConv.weight, kWeight: kConv.weight,
+                    let replay = KDAFusedDecode.runRowsStateOnlyPacked5C(
+                        qkvfg: y5[0..., ..<n], convState: conv, kWeight: kConv.weight,
                         vWeight: vConv.weight, dtBias: dtBias, aLog: aLog, bRaw: bRaw[0..., ..<n],
-                        oNormWeight: oNorm.weight, eps: oNorm.eps, state: state,
-                        heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
+                        state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound,
+                        gateMode: gateMode)
                 else { return false }
                 cache[0] = replay.conv
                 cache[1] = replay.state
@@ -824,12 +824,11 @@ public final class BailingV3KDAAttention: Module {
             let n = acceptedInputs
             if n < blockLength {
                 guard let state = stash.initialState, let conv = stash.initialConvState,
-                    let replay = KDAFusedDecode.runRows(
-                        mixed: mixed[0..., ..<n], convState: conv, qWeight: qConv.weight, kWeight: kConv.weight,
+                    let replay = KDAFusedDecode.runRowsStateOnly(
+                        mixed: mixed[0..., ..<n], convState: conv, kWeight: kConv.weight,
                         vWeight: vConv.weight, fRaw: fRaw[0..., ..<n], dtBias: dtBias, aLog: aLog,
-                        bRaw: bRaw[0..., ..<n], gateRaw: fRaw[0..., ..<n], oNormWeight: oNorm.weight,
-                        eps: oNorm.eps, state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound,
-                        gateMode: gateMode)
+                        bRaw: bRaw[0..., ..<n], state: state, heads: numHeads, keyDim: headDim,
+                        lowerBound: lowerBound, gateMode: gateMode)
                 else { return false }
                 cache[0] = replay.conv
                 cache[1] = replay.state
@@ -1912,7 +1911,7 @@ open class BailingMoeV3LanguageModel: Module {
                 heads: args.numAttentionHeads, keyDim: args.headDim,
                 convWidth: args.shortConvKernelSize, lowerBound: args.kdaLowerBound,
                 eps: args.rmsNormEps, gateMode: args.effectiveKDAGateMode,
-                verifyRows: [2, 4, 5, 6, 8, 10], dtype: .bfloat16)
+                verifyRows: Array(1 ... 11), dtype: .bfloat16)
         }
         MLX.Memory.clearCache()
     }
