@@ -523,6 +523,29 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         }
     }
 
+    /// A chat with an earlier turn: the solo path also cuts before the last user message and stores that
+    /// boundary, so an edited message keeps the history before it. Continuous batching must do both.
+    func testContinuousBatchingCutsBeforeTheLastUserMessageWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let history = system + [21, 22, 23, 24]
+        let prompt = history + userTurn + genPromptSuffix
+        let strip = history.count + userTurn.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: history.count)
+            if step == 512 {
+                XCTAssertEqual(solo.cuts, [system.count - 1, history.count, strip], "the solo path's cuts")
+            }
+            XCTAssertTrue(solo.stored.contains(history.count), "the solo path stores the history")
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: history.count)
+            XCTAssertEqual(batched.schedule, solo.schedule, "window \(step): pieces")
+            XCTAssertEqual(batched.stored, solo.stored, "window \(step): boundaries stored")
+            XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count,
+                "window \(step): each prompt token is forwarded once; the store must not replay")
+        }
+    }
+
     /// Without any cache the solo path still cuts at each stable boundary and the token before
     /// it (the final-suffix partition native MTP mirrors), so continuous batching alone must not
     /// drop those cuts.
@@ -653,8 +676,9 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
     /// one `prepare` call ends and the next begins, and `mediaFlags` says which call carried the payload.
     private func prefillSchedule(
         prompt: [Int], maxBatchSize: Int, step: Int,
-        prefixCounts: [Int] = [], stableCounts: [Int] = [], cached: Bool = true, media: [Int]? = nil
-    ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool]) {
+        prefixCounts: [Int] = [], stableCounts: [Int] = [], preFinalUser: Int? = nil, cached: Bool = true,
+        media: [Int]? = nil
+    ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool], stored: Set<Int>) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
         tempDirs.append(directory)
@@ -682,12 +706,18 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                     cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
             } ?? LMInput(
                 tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
-                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
+                cachePreFinalUserBoundary: preFinalUser)
+            let parameters = GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step)
+            let salt = computeCacheSalt(for: input, parameters: parameters)
             let stream = await engine.generate(
-                input: input,
-                parameters: GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step))
+                input: input, parameters: parameters)
             for await _ in stream {}
             await engine.shutdown()
+            _ = coordinator?.waitForPendingDiskWrites()
+            let stored = Set((1..<prompt.count).filter {
+                coordinator?.hasDurableDiskEntry(tokens: Array(prompt.prefix($0)), mediaSalt: salt) ?? false
+            })
             // The chunks that cover the prompt; decode steps and store-time work follow them.
             var total = 0
             let schedule = Array(model.forwardChunkSizes.prefix { size in
@@ -701,7 +731,7 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                 return covered < prompt.count
             })
             let cuts = Array(segments.dropLast().reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.count) })
-            return (schedule, model.forwarded, cuts, Array(model.prepareMediaFlags.prefix(segments.count)))
+            return (schedule, model.forwarded, cuts, Array(model.prepareMediaFlags.prefix(segments.count)), stored)
         }
     }
 

@@ -3028,7 +3028,8 @@ public actor BatchEngine {
         let completedBeforePrefill = max(0, totalPromptUnits - remainingPromptUnits)
 
         // Cut this prefill where the solo iterator cuts it (`TokenIterator.prefillCutBoundaries`):
-        // at the hybrid strip boundary and at the stable system/tool boundaries, and nowhere else.
+        // at the hybrid strip boundary, at the stable system/tool boundaries and before the last user
+        // message, and nowhere else.
         // Recurrent state and chunked attention are path-dependent, so a prompt cut elsewhere is a
         // different computation, and greedy output depended on whether continuous batching was on:
         // this scheduler paused one token short of the strip boundary to capture an N-1 sibling
@@ -3078,6 +3079,7 @@ public actor BatchEngine {
                 promptTokenCount: fullLen,
                 restored: processed,
                 stablePrefixTokenCounts: slot.originalInput.cacheStablePrefixTokenCounts,
+                preFinalUser: slot.originalInput.cachePreFinalUserBoundary,
                 strip: hybridStripBoundary,
                 seedsOneShort: cacheRequiresDiskBackedCoordinatorRestore(slot.cache),
                 headSeeds: storage != nil && !ownsCanonicalSchedule,
@@ -4809,10 +4811,14 @@ public actor BatchEngine {
                     }
                 }
 
+                // The history before the last user message, where an edited or regenerated message resumes.
+                // The loop above stores only stable boundaries for a path-dependent hybrid. Its snapshot
+                // needs the state prefill captured at this cut; without it nothing is stored or replayed.
                 if let preFinal = slot.originalInput.cachePreFinalUserBoundary,
                    preFinal > 0, preFinal < promptTokens.count,
-                   !usesCanonicalHybridBoundary,
-                   !slot.originalInput.cachePrefixTokenCounts.contains(preFinal),
+                   !(usesCanonicalHybridBoundary
+                       ? slot.originalInput.cacheStablePrefixTokenCounts
+                       : slot.originalInput.cachePrefixTokenCounts).contains(preFinal),
                    !(slot.prefillStoredDiskSeed && preFinal == promptTokens.count - 1)
                 {
                     let preFinalTokens = Array(promptTokens.prefix(preFinal))
