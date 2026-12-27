@@ -158,6 +158,9 @@ public enum Qwen4ExpBF16Affine {
           for (int k = 0; k < in_vec_size; k += block_size) {
             int valid = clamp(in_vec_size - k - int(simd_lid) * values_per_thread,
                               0, values_per_thread);
+            // No input left for this lane, in this block and in all later ones. Its scale and bias would lie
+            // behind the row's last group, for the last row behind the tensor, and 0 * inf or NaN is NaN.
+            if (valid == 0) break;
             float sum = qwen_load_vector<T, values_per_thread, bits>(
                 xs, x_thread, valid);
             for (int r = 0; r < results_per_simd && n0 + r < out_vec_size; ++r) {
