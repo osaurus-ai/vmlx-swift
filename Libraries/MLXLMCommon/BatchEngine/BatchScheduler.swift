@@ -107,6 +107,10 @@ struct BatchSlot {
     /// The companion cache holds them too, but it may have room for only one or two. Cleared at completion.
     var prefillBoundaryStates: [Int: [MLXArray]] = [:]
 
+    /// The same for a cache with standalone sliding windows, which can't be trimmed back once they have wrapped:
+    /// a copy of the windows at each cut. The full-attention layers are cut from the finished cache. Cleared at completion.
+    var prefillBoundaryCheckpoints: [Int: AppendOnlyPromptCheckpoint] = [:]
+
     /// Sealed, already-computed chunk boundary for this request's rotating
     /// finalization replay. Bounded to one snapshot and cleared at completion.
     var prefillReplaySeed: BatchPrefillReplaySeed?
