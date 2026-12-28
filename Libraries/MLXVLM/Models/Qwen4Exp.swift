@@ -7323,8 +7323,6 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
 
     public var supportsCapturingPrefixCommitRecording: Bool { true }
 
-    public var dflash2PrefillSeparatesFinalToken: Bool { false }
-
     public func embed(_ tokenIds: MLXArray) -> MLXArray {
         let raw = textModel.embedding(tokenIds)
         if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {

@@ -1364,12 +1364,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 let chunkStart = CFAbsoluteTimeGetCurrent()
                 let remaining = tokens.count - start
                 let effectiveStep = chunker.nextChunkSize(pastTokens: initialOffset + start)
-                // Leave the final token to its own chunk so the last logits
-                // row is the one the first sample comes from, matching the
-                // reference's `min(step_size, remaining - 1)`.
-                var take = target.dflash2PrefillSeparatesFinalToken
-                    ? (remaining == 1 ? 1 : Swift.min(effectiveStep, remaining - 1))
-                    : Swift.min(effectiveStep, remaining)
+                // The last chunk includes the final token, as in plain decoding: read on its own it is computed
+                // differently (another attention and matmul path), and the first logits could then differ.
+                var take = Swift.min(effectiveStep, remaining)
                 // Force a chunk edge at the earliest upcoming cut. For a capture boundary that also makes
                 // the snapshot the state after EXACTLY that many tokens — a snapshot taken mid-chunk would
                 // describe a prefix no key ever matches.
@@ -1392,9 +1389,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                         guard end < tokens.count else { return nil }
                         let remNext = tokens.count - end
                         let stepNext = chunker.nextChunkSize(pastTokens: initialOffset + end)
-                        var takeNext = target.dflash2PrefillSeparatesFinalToken
-                            ? (remNext == 1 ? 1 : Swift.min(stepNext, remNext - 1))
-                            : Swift.min(stepNext, remNext)
+                        var takeNext = Swift.min(stepNext, remNext)
                         if let nb = sortedCuts.first(where: { $0 > end && $0 < end + takeNext }) {
                             takeNext = nb - end
                         }

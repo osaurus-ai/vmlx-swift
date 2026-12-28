@@ -385,9 +385,6 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
     MediaItemPrefixCacheModel, ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
-    public var dflash2PrefillSeparatesFinalToken: Bool {
-        languageModel.dflash2PrefillSeparatesFinalToken
-    }
     public var laneQMMTiled: Bool { languageModel.laneQMMTiled }
     public var laneQMMUntiledMinRows: Int { languageModel.laneQMMUntiledMinRows }
     public var laneQMMPackedScales: Bool { languageModel.laneQMMPackedScales }
