@@ -290,7 +290,12 @@ struct SentryRegressionFixesTests {
             let lastRowCache = model.newCache()
 
             let full = model(tokens, cache: fullCache)
-            let textOut = model(LMInput.Text(tokens: tokens), cache: lastRowCache, state: nil)
+            // Only the prefill's last forward drops the earlier rows; any other caller gets them all.
+            let unscoped = model(LMInput.Text(tokens: tokens), cache: model.newCache(), state: nil)
+            #expect(unscoped.logits.shape == [1, 5, model.vocabularySize])
+            let textOut = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                model(LMInput.Text(tokens: tokens), cache: lastRowCache, state: nil)
+            }
             eval(full, textOut.logits)
 
             #expect(textOut.logits.shape == [1, 1, model.vocabularySize])

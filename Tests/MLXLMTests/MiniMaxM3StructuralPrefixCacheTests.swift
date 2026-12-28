@@ -49,6 +49,9 @@ struct MiniMaxM3StructuralPrefixCacheTests {
         var config = VMLXServerRuntimeSettings().cacheCoordinatorConfig(
             modelKey: "minimax-m3-structural-test-\(step)", diskCacheDirectory: dir)
         config.enableDiskCache = true
+        // The server default is an 8-bit KV cache. The cold runs these are compared with have no coordinator, so
+        // they keep the native one.
+        config.defaultKVMode = .none
         let coordinator = CacheCoordinator(config: config)
         coordinator.setGenPromptSuffixTokens(gen)
         return coordinator

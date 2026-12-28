@@ -90,7 +90,7 @@ struct DeepseekV41SplitAttentionFocusedTests {
     }
 
     @Test(
-        "not admitted off-shape: 9 rows, non-bf16, no contiguous 4-bit slab; production takes one row"
+        "not admitted off-shape: 9 rows, non-bf16, no contiguous 4-bit slab; production keeps to its row limit"
     )
     func admission() {
         let c = Case(rows: 1, window: 16, picks: 8, poolRows: 32, offset: 64, ratio: 1, sink: true)
@@ -103,13 +103,16 @@ struct DeepseekV41SplitAttentionFocusedTests {
         #expect(
             !DeepseekV41SplitAttention.admitted(
                 queries: q.asType(.float16), localKV: local, pooled: pooled, topK: topK))
-        // Production takes one decode row; verify-shaped calls keep the dense path.
-        let two = MLX.concatenated([q, q], axis: 2)
-        #expect(
+        // Production's row limit depends on the GPU (one row where the NAX kernels exist, else all the kernel
+        // handles); past it a verify-shaped call keeps the dense path.
+        func attend(rows: Int) -> MLXArray? {
             DeepseekV41SplitAttention.attend(
-                queries: two, localKV: local, pooled: pooled,
-                topK: MLX.concatenated([topK!, topK!], axis: 1),
-                offset: 64, window: 128, ratio: 1, scale: 0.04, sinks: nil) == nil)
+                queries: MLX.concatenated(Array(repeating: q, count: rows), axis: 2), localKV: local,
+                pooled: pooled, topK: MLX.concatenated(Array(repeating: topK!, count: rows), axis: 1),
+                offset: 64, window: 128, ratio: 1, scale: 0.04, sinks: nil)
+        }
+        #expect(attend(rows: DeepseekV41SplitAttention.maxRows) != nil)
+        #expect(attend(rows: DeepseekV41SplitAttention.maxRows + 1) == nil)
         let dense = DeepseekV4PoolView(dense: MLXRandom.normal([1, 32, 512]).asType(.bfloat16))
         #expect(
             !DeepseekV41SplitAttention.admitted(

@@ -123,11 +123,15 @@ final class Q6MultiRowAndFlatVerifyTests: XCTestCase {
             }
             let (layer, _) = makeQ6Layer(n: 512, k: 512, groupSize: 64, scaleDType: .float16)
             let x = MLXRandom.normal([1, 4, 512]).asType(.bfloat16)
-            let inside = FlashVerificationScope.withVerification(inputShape: x.shape) {
+            func project() -> MLXArray? {
                 PrefillQMMNAX.q6MultiRowMatmul(
                     x, weight: layer.weight, scales: layer.scales,
                     biases: layer.biases!, groupSize: 64)
             }
+            // Control: the kernel takes this input, so the nil below comes from the scope.
+            XCTAssertNotNil(project())
+            // The scope is opened with the token shape [1, rows], as the models do.
+            let inside = FlashVerificationScope.withVerification(inputShape: [1, 4], operation: project)
             XCTAssertNil(inside, "q6MultiRowMatmul must stand down under row-exact FlashVerificationScope")
         }
     }
