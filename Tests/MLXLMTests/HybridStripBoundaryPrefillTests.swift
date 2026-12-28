@@ -673,6 +673,9 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             XCTAssertEqual(batched.schedule, solo.schedule, "window \(step): the batch scheduler's pieces")
             XCTAssertEqual(batched.cuts, solo.cuts, "window \(step): the batch scheduler's cuts")
             XCTAssertEqual(batched.images, solo.images, "window \(step): the batch scheduler's images")
+            // The state between the images is what an edited last message resumes from.
+            XCTAssertTrue(solo.stored.contains(history.count), "window \(step): solo stored \(solo.stored.sorted())")
+            XCTAssertTrue(batched.stored.contains(history.count), "window \(step): batched stored \(batched.stored.sorted())")
         }
     }
 
@@ -804,7 +807,7 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         tempDirs.append(directory)
         let suffix = genPromptSuffix
         return try await MLXMetalTestLock.withLock {
-            let model = twoImages
+            let model: RecordingHybridModel = twoImages
                 ? RecordingTwoImageModel()
                 : slidingWindow ? RecordingSlidingWindowModel() : RecordingHybridModel()
             let coordinator: CacheCoordinator? =
@@ -831,26 +834,32 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             }
             let (served, chunksBefore, callsBefore) =
                 (model.forwarded.count, model.forwardChunkSizes.count, model.prepareTokenSegments.count)
-            let input = twoImages
-                ? TwoImagePrompt.input(prompt, stable: stableCounts[0], preFinalUser: preFinalUser, strip: prefixCounts[1])
-                : media.map { placeholders in
-                LMInput(
-                    text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
-                        tokenIds: prompt),
-                    image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
-                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
-            } ?? LMInput(
-                tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
-                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
-                cachePreFinalUserBoundary: preFinalUser)
+            func makeInput() -> LMInput {
+                twoImages
+                    ? TwoImagePrompt.input(prompt, stable: stableCounts[0], preFinalUser: preFinalUser, strip: prefixCounts[1])
+                    : media.map { placeholders in
+                    LMInput(
+                        text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
+                            tokenIds: prompt),
+                        image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
+                        cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+                } ?? LMInput(
+                    tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
+                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
+                    cachePreFinalUserBoundary: preFinalUser)
+            }
+            let input = makeInput()
             let salt = computeCacheSalt(for: input, parameters: parameters)
             let stream = await engine.generate(
                 input: input, parameters: parameters)
             for await _ in stream {}
             await engine.shutdown()
             _ = coordinator?.waitForPendingDiskWrites()
+            let salts = CacheBoundarySaltPlan.make(
+                requestSalt: salt, input: makeInput(), lookupTokenIds: prompt, model: model, parameters: parameters)
             let stored = Set((1..<prompt.count).filter {
-                coordinator?.hasDurableDiskEntry(tokens: Array(prompt.prefix($0)), mediaSalt: salt) ?? false
+                coordinator?.hasDurableDiskEntry(
+                    tokens: Array(prompt.prefix($0)), mediaSalt: salts.salt(forBoundary: $0)) ?? false
             })
             // The chunks that cover the prompt; decode steps and store-time work follow them.
             var total = 0
