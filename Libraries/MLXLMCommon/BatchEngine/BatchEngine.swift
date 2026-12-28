@@ -3295,7 +3295,7 @@ public actor BatchEngine {
                             MLX.eval(slot.cache)
                             try error.check()
                             captureState(atCut: cut)
-                            progressAccumulator.report(completedInPrepare: cut)
+                            PrefillProgressReporter.finishPiece(units: cut - consumed)
                             remaining = split.tail
                             consumed = cut
                         }
