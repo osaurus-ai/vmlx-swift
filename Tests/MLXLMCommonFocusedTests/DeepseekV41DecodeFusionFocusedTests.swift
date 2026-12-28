@@ -335,7 +335,15 @@ struct DeepseekV41DecodeFusionFocusedTests {
             DeepseekV4Math.reduceRoutedExpertsFP32(routed), shared: moe.sharedExperts(x), outputDType: x.dtype)
     }
 
-    @Test("fused MoE kernels are bit-identical to the stock graph at 1-8 rows (2- and 3-bit gate/up)")
+    /// The reference of the kernels: `stockExperts` on every row alone, as in one-token decoding.
+    static func stockRows(_ moe: DeepseekV4MoE, _ x: MLXArray, _ idx: MLXArray, _ sc: MLXArray) -> MLXArray {
+        concatenated(
+            (0 ..< x.dim(1)).map { r in
+                stockExperts(moe, x[0..., r ..< (r + 1)], idx[0..., r ..< (r + 1)], sc[0..., r ..< (r + 1)])
+            }, axis: 1)
+    }
+
+    @Test("fused MoE: each of 1-8 rows is bit-identical to the stock graph run on it alone (2- and 3-bit gate/up)")
     func fusedMoEBitExact() throws {
         guard let c = DSV41Synth.config else { return }
         try Device.withDefaultDevice(.gpu) {
@@ -346,10 +354,8 @@ struct DeepseekV41DecodeFusionFocusedTests {
                     for seed in UInt64(1) ... 3 {
                         let x = DSV41Synth.hidden(rows: rows, c, seed: seed &* 31 &+ UInt64(rows))
                         let (idx, sc) = moe.gate(x, inputIds: nil)
-                        let ref = Self.stockExperts(moe, x, idx, sc)
-                        let wide = rows >= 2 && DeepseekV41FusedMoE.architecture.gen >= 15
-                        let got = DeepseekV41FusedMoE.run(
-                            x, indices: idx, scores: sc, layer: l, limit: c.swigluLimit, wide: wide)
+                        let ref = Self.stockRows(moe, x, idx, sc)
+                        let got = DeepseekV41FusedMoE.run(x, indices: idx, scores: sc, layer: l, limit: c.swigluLimit)
                         eval(got, ref)
                         let peak = MLX.abs(ref.asType(.float32)).max().item(Float.self)
                         #expect(peak.isFinite && peak > 1e-3, "non-degenerate reference (peak \(peak))")
@@ -361,7 +367,7 @@ struct DeepseekV41DecodeFusionFocusedTests {
         }
     }
 
-    @Test("MoE forward with the fused kernels on equals the forward with them off (admission included)")
+    @Test("MoE forward with the fused kernels on equals the forward with them off, a row at a time (admission included)")
     func fusedMoEForwardParity() throws {
         guard let c = DSV41Synth.config else { return }
         try Device.withDefaultDevice(.gpu) {
@@ -384,16 +390,15 @@ struct DeepseekV41DecodeFusionFocusedTests {
                 let on = moeOn(x, inputIds: nil)
                 eval(on)
                 DeepseekV41FusedMoE.enabled = false
-                let off = moeOff(x, inputIds: nil)
+                let off = concatenated((0 ..< rows).map { moeOff(x[0..., $0 ..< ($0 + 1)], inputIds: nil) }, axis: 1)
                 eval(off)
                 #expect(DSV41Synth.bitEqual(on, off), "step \(step) rows \(rows)")
             }
             DeepseekV41FusedMoE.enabled = true
             for rows in [1, 2, 4, 6, 8] {
-                let wide = rows >= 2 && DeepseekV41FusedMoE.architecture.gen >= 15
                 let key = DeepseekV41FusedMoE.Key(
                     rows: rows, hidden: c.hiddenSize, inter: c.moeIntermediateSize, topK: c.numExpertsPerTok,
-                    gateBits: 2, downBits: 3, sharedBits: 8, wide: wide)
+                    gateBits: 2, downBits: 3, sharedBits: 8)
                 #expect(DeepseekV41FusedMoE.verdict(key) == true, "rows \(rows) admitted")
             }
             // 9+ rows (prefill) never take the kernels.
@@ -401,7 +406,7 @@ struct DeepseekV41DecodeFusionFocusedTests {
             let (i9, s9) = moeOn.gate(x9, inputIds: nil)
             #expect(DeepseekV41FusedMoE.apply(
                 x9, indices: i9, scores: s9, switchMLP: moeOn.switchMLP as! SwitchGLU, shared: moeOn.sharedExperts,
-                limit: c.swigluLimit, stock: { Self.stockExperts(moeOn, x9, i9, s9) }) == nil)
+                limit: c.swigluLimit, stock: { Self.stockExperts(moeOn, $0, $1, $2) }) == nil)
         }
     }
 
@@ -432,10 +437,8 @@ struct DeepseekV41DecodeFusionFocusedTests {
                     let x = DSV41Synth.hidden(rows: rows, c, seed: UInt64(40 + rows))
                     let (idx, sc) = Self.overlappingRoutes(
                         rows: rows, topK: c.numExpertsPerTok, shared: sharedCount, experts: c.nRoutedExperts, seed: 3)
-                    let ref = Self.stockExperts(moe, x, idx, sc)
-                    let got = DeepseekV41FusedMoE.run(
-                        x, indices: idx, scores: sc, layer: l, limit: c.swigluLimit,
-                        wide: DeepseekV41FusedMoE.architecture.gen >= 15)
+                    let ref = Self.stockRows(moe, x, idx, sc)
+                    let got = DeepseekV41FusedMoE.run(x, indices: idx, scores: sc, layer: l, limit: c.swigluLimit)
                     eval(got, ref)
                     #expect(DSV41Synth.bitEqual(got, ref), "rows \(rows) shared \(sharedCount)")
                 }
@@ -463,7 +466,7 @@ struct DeepseekV41DecodeFusionFocusedTests {
                     let t = DSV41Synth.abMinMs([
                         { zip(xs, routes).map { Self.stockExperts(moe, $0, $1.0, $1.1) } },
                         { zip(xs, routes).map {
-                            DeepseekV41FusedMoE.run($0, indices: $1.0, scores: $1.1, layer: l, limit: c.swigluLimit, wide: true)
+                            DeepseekV41FusedMoE.run($0, indices: $1.0, scores: $1.1, layer: l, limit: c.swigluLimit)
                         } },
                     ]).map { $0 / Double(layers) }
                     print(String(format: "[dsv41-dec-bench] experts rows=%d shared=%d/6: stock %.4f, fused %.4f ms/layer",
@@ -481,14 +484,13 @@ struct DeepseekV41DecodeFusionFocusedTests {
             let l = try #require(DeepseekV41FusedMoE.layer(moe.switchMLP as! SwitchGLU, shared: moe.sharedExperts))
             let layers = 40
             for rows in [1, 2, 4, 6, 8] {
-                let wide = rows >= 2 && DeepseekV41FusedMoE.architecture.gen >= 15
                 let xs = (0 ..< layers).map { DSV41Synth.hidden(rows: rows, c, seed: UInt64(900 + $0)) }
                 let routes = xs.map { moe.gate($0, inputIds: nil) }
                 eval(routes.flatMap { [$0.0, $0.1] })
                 let t = DSV41Synth.abMinMs([
                     { zip(xs, routes).map { Self.stockExperts(moe, $0, $1.0, $1.1) } },
                     { zip(xs, routes).map {
-                        DeepseekV41FusedMoE.run($0, indices: $1.0, scores: $1.1, layer: l, limit: c.swigluLimit, wide: wide)
+                        DeepseekV41FusedMoE.run($0, indices: $1.0, scores: $1.1, layer: l, limit: c.swigluLimit)
                     } },
                 ]).map { $0 / Double(layers) }
                 let (stock, fused) = (t[0], t[1])
@@ -670,17 +672,18 @@ struct DeepseekV41DecodeFusionFocusedTests {
         }
     }
 
-    /// The verify-row kernels stay off here: each of their rows equals its own 1-row result, which the batched
-    /// stock matmuls (the "off" side at 4 and 7 rows) do not. `DeepseekV41VerifyRowLayerTests` covers them.
-    @Test("decode and verify through synthetic V4.1 layers: all kernels on == all kernels off, bitwise")
+    /// One-token steps only. At more rows each row of the kernels equals its own 1-row result, which the batched stock
+    /// matmuls (the "off" side) do not; `DeepseekV41VerifyRowLayerTests` covers those.
+    @Test("decode through synthetic V4.1 layers: all kernels on == all kernels off, bitwise")
     func layerStackParity() throws {
         guard let c = DSV41Synth.config else { return }
         try Device.withDefaultDevice(.gpu) {
             let flags = (DeepseekV41RouterGEMV.enabled, DeepseekV41FusedMoE.enabled, DeepseekV41HCStage.enabled)
             let rowFlags = (DeepseekV41HCRows.enabled, DeepseekV41RouterGEMV.rowsEnabled, DeepseekV41RouteRows.enabled)
+            let prefillFlag = DeepseekV41HCPrefill.enabled
             defer {
                 DeepseekV41RouterGEMV.enabled = flags.0; DeepseekV41FusedMoE.enabled = flags.1
-                DeepseekV41HCStage.enabled = flags.2
+                DeepseekV41HCStage.enabled = flags.2; DeepseekV41HCPrefill.enabled = prefillFlag
                 DeepseekV41HCRows.enabled = rowFlags.0; DeepseekV41RouterGEMV.rowsEnabled = rowFlags.1
                 DeepseekV41RouteRows.enabled = rowFlags.2
             }
@@ -689,29 +692,25 @@ struct DeepseekV41DecodeFusionFocusedTests {
             func set(_ on: Bool) {
                 DeepseekV41RouterGEMV.enabled = on; DeepseekV41FusedMoE.enabled = on; DeepseekV41HCStage.enabled = on
             }
-            let savedRows = DeepseekV41FusedMoE.maxRows
-            defer { DeepseekV41FusedMoE.maxRows = savedRows }
-            DeepseekV41FusedMoE.maxRows = DeepseekV41FusedMoE.maxSupportedRows  // exercise every verify size
             DeepseekV41FusedMoE.resetVerdicts(); DeepseekV41HCStage.resetVerdicts()
             let idx = [8, 9, 20, 21, 24]
             set(true); let on = try LayerStack(c, indices: idx, context: 700)
             set(false); let off = try LayerStack(c, indices: idx, context: 700)
-            for (step, rows) in [1, 1, 1, 1, 4, 1, 1, 7, 1, 1].enumerated() {
-                let h = MLXRandom.normal([1, rows, c.hcMult, c.hiddenSize], key: MLXRandom.key(UInt64(9000 + step)))
+            // Without the hc stage a single token would take the prompt kernels, not the stock graph.
+            DeepseekV41HCPrefill.enabled = false
+            for step in 0 ..< 10 {
+                let h = MLXRandom.normal([1, 1, c.hcMult, c.hiddenSize], key: MLXRandom.key(UInt64(9000 + step)))
                     .asType(.bfloat16)
                 set(true); let a = on.forward(h); eval(a)
                 set(false); let b = off.forward(h); eval(b)
-                #expect(DSV41Synth.bitEqual(a, b), "step \(step) rows \(rows): max |d| \(DSV41Synth.maxAbsDiff(a, b))")
+                #expect(DSV41Synth.bitEqual(a, b), "step \(step): max |d| \(DSV41Synth.maxAbsDiff(a, b))")
             }
             set(true)
             // Prefill runs before decode, so the decode MoE region's first trace must wait for admission.
-            for rows in [1, 4, 7] {
-                let key = DeepseekV41FusedMoE.Key(
-                    rows: rows, hidden: c.hiddenSize, inter: c.moeIntermediateSize, topK: c.numExpertsPerTok,
-                    gateBits: 2, downBits: 3, sharedBits: 8,
-                    wide: rows >= 2 && DeepseekV41FusedMoE.architecture.gen >= 15)
-                #expect(DeepseekV41FusedMoE.verdict(key) == true, "fused MoE admitted at rows \(rows)")
-            }
+            let key = DeepseekV41FusedMoE.Key(
+                rows: 1, hidden: c.hiddenSize, inter: c.moeIntermediateSize, topK: c.numExpertsPerTok,
+                gateBits: 2, downBits: 3, sharedBits: 8)
+            #expect(DeepseekV41FusedMoE.verdict(key) == true, "fused MoE admitted")
             #expect(DeepseekV41HCStage.verdict(.init(hc: c.hcMult, hidden: c.hiddenSize, expand: false)) == true)
             #expect(DeepseekV41HCStage.verdict(.init(hc: c.hcMult, hidden: c.hiddenSize, expand: true)) == true)
         }

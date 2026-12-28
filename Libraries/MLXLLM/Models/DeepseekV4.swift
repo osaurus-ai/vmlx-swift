@@ -1292,11 +1292,11 @@ class DeepseekV4MoE: Module, UnaryLayer {
     }
 
     /// Routed + shared experts after the gate. DeepSeek-V4.1 with affine SwitchGLU experts at decode / verify sizes
-    /// (<= 8 rows) runs the two-dispatch fused kernels (`DeepseekV41FusedMoE`, bit-identical to this graph and admitted
-    /// per shape against it; `VMLX_DSV41_FUSED_MOE=0` keeps the graph). JANGT routed experts run their own kernels
+    /// (<= 8 rows) runs the two-dispatch fused kernels (`DeepseekV41FusedMoE`, each row bit-identical to this graph run on
+    /// that row alone, and admitted per shape against it; `VMLX_DSV41_FUSED_MOE=0` keeps the graph). JANGT routed experts run their own kernels
     /// through `routedSum`. Everything else is the graph.
     fileprivate func experts(_ x: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray {
-        func stock() -> MLXArray {
+        func stock(_ x: MLXArray, _ indices: MLXArray, _ scores: MLXArray) -> MLXArray {
             let routed = routedSum(x, indices, scores)
             DeepseekV41PrefillProfile.mark("routed_experts", [routed])
             let shared = sharedExperts(x)
@@ -1311,7 +1311,7 @@ class DeepseekV4MoE: Module, UnaryLayer {
         {
             return fused
         }
-        return stock()
+        return stock(x, indices, scores)
     }
 
     // `UnaryLayer` conformance. Hash layers need the token ids, so anything
