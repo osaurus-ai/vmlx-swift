@@ -127,7 +127,7 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
             var kept: [KVCache] = []
             _ = try model.dflash2MediaPrefill(
                 full, cache: cache, captureLayerIDs: [0], stepSize: 512, restoredPrefix: 0,
-                boundary: prefix.count, onBoundary: { kept = cache.map { $0.copy() } }, onChunk: { _ in })
+                cuts: [prefix.count], onCut: { _ in kept = cache.map { $0.copy() } }, onChunk: { _ in })
             let alone = model.newCache(parameters: nil)
             _ = try model.prepare(input(prefix, imageCount: images), cache: alone, windowSize: 512)
             MLX.eval(alone)

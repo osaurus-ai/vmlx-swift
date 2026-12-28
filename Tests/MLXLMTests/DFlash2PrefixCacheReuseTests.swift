@@ -149,19 +149,18 @@ private final class RecordingMediaDFlash2Target: RecordingDFlash2Target,
 
     func dflash2MediaPrefill(
         _ input: LMInput, cache: [KVCache], captureLayerIDs: Set<Int>, stepSize: Int,
-        restoredPrefix: Int, boundary: Int?, onBoundary: () -> Void,
+        restoredPrefix: Int, cuts: [Int], onCut: (Int) -> Void,
         onChunk: ([Int: MLXArray]) -> Void
     ) throws -> MLXArray {
         var offset = restoredPrefix
         var logits: MLXArray?
         while offset < input.text.tokens.dim(1) {
-            var end = min(offset + stepSize, input.text.tokens.dim(1))
-            if let boundary, offset < boundary, boundary < end { end = boundary }
+            let end = dflash2ChunkEnd(from: offset, step: stepSize, total: input.text.tokens.dim(1), cuts: cuts)
             let output = callAsFunction(input.text.tokens[0..., offset..<end], cache: cache,
                                         captureLayerIDs: captureLayerIDs)
             onChunk(output.capturedHiddenStates)
             MLX.eval(cache)
-            if end == boundary { onBoundary() }
+            if cuts.contains(end) { onCut(end) }
             logits = output.logits[0..., (end - offset - 1)..., 0...]
             offset = end
         }

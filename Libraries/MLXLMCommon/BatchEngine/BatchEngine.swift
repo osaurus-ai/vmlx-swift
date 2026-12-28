@@ -2869,25 +2869,34 @@ public actor BatchEngine {
     /// Split the still-unprocessed prompt at an arbitrary index. Same metadata
     /// contract as ``splitPrefillInputBeforeFinalToken``: the head keeps
     /// request metadata, the tail is text-only. A media payload goes with the
-    /// side that holds its placeholder tokens, and a split with placeholders on
-    /// both sides is refused (as `TokenIterator.boundarySplit`): the payload
-    /// cannot be partitioned.
+    /// side that holds its placeholder tokens; with placeholders on both sides
+    /// each takes its own items of `slot`'s request, or the split is refused
+    /// (`PrefillMediaSplit`, as `TokenIterator.boundarySplit`).
     private func splitPrefillInput(
-        _ input: LMInput, at split: Int
+        _ input: LMInput, at split: Int, of slot: BatchSlot? = nil
     ) -> (head: LMInput?, tail: LMInput)? {
         let size = input.text.tokens.size
         guard size > 0, split >= 0, split < size else { return nil }
 
-        var mediaInHead = false
         var mediaInTail = false
+        var itemsInHead: ArraySlice<MediaItemSpan>?
+        var itemsInTail: ArraySlice<MediaItemSpan>?
         if input.hasMediaContent {
             guard let mediaTokenIds = input.mediaTokenIds, !mediaTokenIds.isEmpty else { return nil }
             let ids = input.text.tokenIds ?? input.text.tokens.reshaped(-1).asArray(Int.self)
             guard ids.count == size else { return nil }
-            let media = Set(mediaTokenIds)
-            mediaInHead = ids[..<split].contains(where: media.contains)
-            mediaInTail = ids[split...].contains(where: media.contains)
-            guard mediaInHead != mediaInTail else { return nil }
+            let start = (slot?.cachePromptTokenIds.count ?? size) - size
+            guard let sides = PrefillMediaSplit(
+                ids: ids, start: start, boundary: start + split, mediaTokenIds: mediaTokenIds,
+                items: slot?.cacheSaltPlan?.itemSpans ?? [])
+            else { return nil }
+            switch sides {
+            case .allInHead: break
+            case .allInTail: mediaInTail = true
+            case .items(let head, let tail):
+                itemsInHead = head
+                itemsInTail = tail
+            }
         }
 
         var flatMask: MLXArray? = nil
@@ -2903,12 +2912,23 @@ public actor BatchEngine {
         let flat = input.text.tokens.reshaped([-1])
         let headTokenIds = input.text.tokenIds.map { Array($0[..<split]) }
         let tailTokenIds = input.text.tokenIds.map { Array($0[split...]) }
+        let headText = LMInput.Text(
+            tokens: flat[..<split][.newAxis, 0...],
+            mask: flatMask.map { maskSlice($0[..<split]) },
+            tokenIds: headTokenIds)
+        let tailText = LMInput.Text(
+            tokens: flat[split...][.newAxis, 0...],
+            mask: flatMask.map { maskSlice($0[split...]) },
+            tokenIds: tailTokenIds)
+        if let slot, let itemsInHead, let itemsInTail {
+            return (
+                mediaSubsetInput(slot.originalInput, items: itemsInHead, text: headText),
+                mediaSubsetInput(slot.originalInput, items: itemsInTail, text: tailText)
+            )
+        }
         let head = split > 0
             ? LMInput(
-                text: LMInput.Text(
-                    tokens: flat[..<split][.newAxis, 0...],
-                    mask: flatMask.map { maskSlice($0[..<split]) },
-                    tokenIds: headTokenIds),
+                text: headText,
                 image: mediaInTail ? nil : input.image,
                 video: mediaInTail ? nil : input.video,
                 audio: mediaInTail ? nil : input.audio,
@@ -2921,10 +2941,7 @@ public actor BatchEngine {
                 toolSchemas: input.toolSchemas)
             : nil
         let tail = LMInput(
-            text: LMInput.Text(
-                tokens: flat[split...][.newAxis, 0...],
-                mask: flatMask.map { maskSlice($0[split...]) },
-                tokenIds: tailTokenIds),
+            text: tailText,
             image: mediaInTail ? input.image : nil,
             video: mediaInTail ? input.video : nil,
             audio: mediaInTail ? input.audio : nil,
@@ -3296,7 +3313,7 @@ public actor BatchEngine {
                         var remaining = inputForPrepare
                         var consumed = 0
                         for cut in prefillCuts {
-                            guard let split = splitPrefillInput(remaining, at: cut - consumed),
+                            guard let split = splitPrefillInput(remaining, at: cut - consumed, of: slot),
                                 let head = split.head
                             else { continue }
                             let result = try context.model.prepare(
