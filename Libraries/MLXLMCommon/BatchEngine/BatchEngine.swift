@@ -4544,7 +4544,8 @@ public actor BatchEngine {
                     return makePromptBoundaryCacheSnapshot(from: seed.cache)
                 }
                 guard let mediaBoundaryInput = slot.originalInput.inputForCacheBoundary(
-                    tokens: tokens, fullPromptTokenIds: promptTokens) else { return nil }
+                    tokens: tokens, fullPromptTokenIds: promptTokens, items: slot.cacheSaltPlan?.itemSpans ?? [])
+                else { return nil }
                 // A pre-media boundary of a media request drops the media from its input, but
                 // its rows are still this cache's rows when the model declares them media-independent.
                 let keepsMedia = !slot.originalInput.hasMediaContent || mediaBoundaryInput.hasMediaContent
@@ -4679,7 +4680,8 @@ public actor BatchEngine {
                     let reusedCount = reusableSeed?.tokens.count ?? 0
                     let remainingTokens = Array(tokens.dropFirst(reusedCount))
                     guard let boundaryInput = slot.originalInput.inputForCacheBoundary(
-                        tokens: remainingTokens, fullPromptTokenIds: promptTokens) else { return nil }
+                        tokens: remainingTokens, fullPromptTokenIds: promptTokens,
+                        items: slot.cacheSaltPlan?.itemSpans ?? []) else { return nil }
                     let cache = reusableSeed.map {
                         // Full chunked prefill clears freed allocator blocks
                         // between chunks. Reuse skips those chunks, so preserve

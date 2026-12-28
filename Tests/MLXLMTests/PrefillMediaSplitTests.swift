@@ -34,4 +34,20 @@ struct PrefillMediaSplitTests {
         #expect(head.map(\.frameIndex) == [1])
         #expect(tail.map(\.frameIndex) == [2])
     }
+
+    @Test("the input that ends between two images carries the first one only")
+    func boundaryInput() throws {
+        let ids = Array(Self.ids.prefix(9))  // images at 2 and 6
+        let input = TwoImagePrompt.input(ids, stable: 1, preFinalUser: 5, strip: 8)
+        func images(_ boundary: Int, _ items: [MediaItemSpan]) -> [Int]? {
+            input.inputForCacheBoundary(tokens: Array(ids.prefix(boundary)), fullPromptTokenIds: ids, items: items)
+                .map(TwoImagePrompt.images)
+        }
+        let items = TwoImagePrompt.spans(ids)
+        #expect(images(2, items) == [])
+        #expect(images(5, items) == [1])
+        #expect(images(7, items) == nil, "inside the second image")
+        #expect(images(8, items) == [1, 2])
+        #expect(images(5, []) == nil, "the model does not say which pixels belong to which image")
+    }
 }

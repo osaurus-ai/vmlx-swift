@@ -20,7 +20,7 @@ final class MediaCacheBoundaryInputTests: XCTestCase {
 
     func testPrefixBeforeMediaDropsTowerPayloadsPreservingRequestContract() throws {
         let head = try XCTUnwrap(input(audio: true).inputForCacheBoundary(
-            tokens: [1, 2], fullPromptTokenIds: ids))
+            tokens: [1, 2], fullPromptTokenIds: ids, items: []))
         XCTAssertFalse(head.hasMediaContent)
         XCTAssertEqual(head.text.tokens.shape, [1, 2])
         XCTAssertEqual(head.text.tokenIds, [1, 2])
@@ -33,7 +33,7 @@ final class MediaCacheBoundaryInputTests: XCTestCase {
     func testCompleteMediaKeepsOrderedImageVideoAndAudioPayloads() throws {
         let original = input(audio: true)
         let head = try XCTUnwrap(original.inputForCacheBoundary(
-            tokens: Array(ids.prefix(7)), fullPromptTokenIds: ids))
+            tokens: Array(ids.prefix(7)), fullPromptTokenIds: ids, items: []))
         XCTAssertTrue(head.image?.pixels === original.image?.pixels)
         XCTAssertTrue(head.video?.pixels === original.video?.pixels)
         XCTAssertTrue(head.audio?.waveform === original.audio?.waveform)
@@ -42,22 +42,22 @@ final class MediaCacheBoundaryInputTests: XCTestCase {
     func testInsideImageVideoOrBetweenDistinctMediaFailsClosed() {
         for length in [3, 4, 5, 6] {
             XCTAssertNil(input().inputForCacheBoundary(
-                tokens: Array(ids.prefix(length)), fullPromptTokenIds: ids))
+                tokens: Array(ids.prefix(length)), fullPromptTokenIds: ids, items: []))
         }
     }
 
     func testUnknownPlaceholderContractAndPrunedVideoFailClosed() {
         for original in [input(declared: nil), input(declared: []), input(prunedVideo: true)] {
-            XCTAssertNil(original.inputForCacheBoundary(tokens: ids, fullPromptTokenIds: ids))
+            XCTAssertNil(original.inputForCacheBoundary(tokens: ids, fullPromptTokenIds: ids, items: []))
         }
-        XCTAssertNil(input().inputForCacheBoundary(tokens: [9, 2], fullPromptTokenIds: ids))
-        XCTAssertNil(input().inputForCacheBoundary(tokens: [], fullPromptTokenIds: ids))
+        XCTAssertNil(input().inputForCacheBoundary(tokens: [9, 2], fullPromptTokenIds: ids, items: []))
+        XCTAssertNil(input().inputForCacheBoundary(tokens: [], fullPromptTokenIds: ids, items: []))
     }
 
     func testTextOnlyCanonicalTailRetainsTokensAndSettings() throws {
         let original = LMInput(tokens: MLXArray([Int32(1), 2, 3]))
             .withCacheRestorePolicy(.freshRequiredToolSelection)
-        let tail = try XCTUnwrap(original.inputForCacheBoundary(tokens: [3], fullPromptTokenIds: [1, 2, 3]))
+        let tail = try XCTUnwrap(original.inputForCacheBoundary(tokens: [3], fullPromptTokenIds: [1, 2, 3], items: []))
         XCTAssertEqual(tail.text.tokenIds, [3])
         XCTAssertFalse(tail.hasMediaContent)
         XCTAssertEqual(tail.cacheRestorePolicy, .freshRequiredToolSelection)
@@ -65,9 +65,9 @@ final class MediaCacheBoundaryInputTests: XCTestCase {
 
     func testTokenAlignedMaskSlicesAndOpaqueAttentionMaskDeclines() throws {
         let head = try XCTUnwrap(input(mask: MLXArray.ones([1, ids.count])).inputForCacheBoundary(
-            tokens: [1, 2], fullPromptTokenIds: ids))
+            tokens: [1, 2], fullPromptTokenIds: ids, items: []))
         XCTAssertEqual(head.text.mask?.shape, [1, 2])
         XCTAssertNil(input(mask: MLXArray.ones([1, 1, ids.count, ids.count]))
-            .inputForCacheBoundary(tokens: [1, 2], fullPromptTokenIds: ids))
+            .inputForCacheBoundary(tokens: [1, 2], fullPromptTokenIds: ids, items: []))
     }
 }

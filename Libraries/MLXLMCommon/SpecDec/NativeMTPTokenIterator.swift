@@ -2423,7 +2423,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             return captured
         }
         guard let boundaryInput = originalInput.inputForCacheBoundary(
-            tokens: tokens, fullPromptTokenIds: promptTokenIds) else { return nil }
+            tokens: tokens, fullPromptTokenIds: promptTokenIds, items: cacheSaltPlan?.itemSpans ?? []) else { return nil }
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
         let trimCount = promptTokenIds.count - tokens.count
         if keepsMedia, canTrimPromptCache(promptSnapshot) {

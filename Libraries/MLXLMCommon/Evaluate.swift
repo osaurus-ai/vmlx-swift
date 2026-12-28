@@ -5038,7 +5038,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             return storageSnapshot.map { $0.copy() }
         }
         guard let boundaryInput = originalInput.inputForCacheBoundary(
-            tokens: tokens, fullPromptTokenIds: promptTokenIds) else { return nil }
+            tokens: tokens, fullPromptTokenIds: promptTokenIds, items: cacheSaltPlan.itemSpans) else { return nil }
         // A pre-media boundary of a media request drops the media from its input, but its rows
         // are still this cache's rows when the model declares them media-independent.
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
