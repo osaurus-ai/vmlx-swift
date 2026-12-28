@@ -21,10 +21,58 @@ import Testing
 @testable import MLXLMCommon
 
 enum DSV41Synth {
+    /// The config of a real V4.1 bundle when one is named (`DSV41TestBundle`), else `builtInConfig`, so that these
+    /// suites always run.
     static let config: DeepseekV4Configuration? = {
         guard let url = DSV41TestBundle.config, let data = FileManager.default.contents(atPath: url.path)
-        else { return nil }
+        else { return builtInConfig }
         return try? JSONDecoder().decode(DeepseekV4Configuration.self, from: data)
+    }()
+
+    /// The text geometry of DeepSeek-V4.1-Flash with 64 routed experts instead of 384 (a sixth of the memory).
+    static let builtInConfig: DeepseekV4Configuration = {
+        let json = """
+            {"model_type": "deepseek_v41", "text_config": {
+              "model_type": "deepseek_v41_text", "vocab_size": 129280, "hidden_size": 5120,
+              "moe_intermediate_size": 2304, "num_hidden_layers": 40, "num_attention_heads": 64,
+              "num_key_value_heads": 1, "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
+              "o_lora_rank": 1024, "o_groups": 8, "swiglu_limit": 10.0, "rms_norm_eps": 1e-20,
+              "attention_bias": false, "tie_word_embeddings": false, "max_position_embeddings": 1048576,
+              "rope_theta": 10000,
+              "rope_scaling": {"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1,
+                               "original_max_position_embeddings": 65536},
+              "n_routed_experts": 64, "n_shared_experts": 1, "num_experts_per_tok": 6,
+              "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc", "norm_topk_prob": true,
+              "routed_scaling_factor": 1.5, "sliding_window": 128,
+              "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                                  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+              "compress_rope_theta": 160000, "kv_source_layer_ids": [2, 8, 14, 20],
+              "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32,
+              "index_head_dim": 128, "index_topk": 512, "candidate_source_layer_id": 20,
+              "candidate_topk_blocks": 2048, "candidate_block_size": 8, "hc_mult": 4,
+              "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 14],
+              "engram_num_embeddings": [384006168, 384016682], "engram_max_ngram_size": 4,
+              "engram_vocab_size": 16000000, "engram_n_heads": 8, "engram_head_dim": 256,
+              "engram_pad_token_id": 2, "engram_compressed_vocab_size": 99092, "num_nextn_predict_layers": 3}}
+            """
+        // A literal: a decoding error is a mistake in this file, and must not switch the suites off.
+        return try! JSONDecoder().decode(DeepseekV4Configuration.self, from: Data(json.utf8))
+    }()
+
+    /// `config` with at least V4.1's 384 routed experts, for the router kernel. It copies the tiling that MLX's GEMV
+    /// picks only while the hidden size is below 16 x the number of experts; otherwise its self-check keeps it off.
+    static let routerConfig: DeepseekV4Configuration? = {
+        var c = config
+        c?.nRoutedExperts = max(384, config?.nRoutedExperts ?? 0)
+        return c
+    }()
+
+    static let canRun: Bool = {
+        #if canImport(Metal)
+            return config != nil
+        #else
+            return false
+        #endif
     }()
 
     static let benchEnabled = ProcessInfo.processInfo.environment["VMLX_DSV41_DEC_BENCH"] == "1"
@@ -195,7 +243,7 @@ enum DSV41Synth {
 
 @Suite(
     "DeepSeek-V4.1 decode fusion", .serialized,
-    .enabled(if: DSV41Synth.config != nil, "needs VMLX_DSV41_CONFIG or VMLX_DSV41_BUNDLE"))
+    .enabled(if: DSV41Synth.canRun, "needs Metal, and a readable config if VMLX_DSV41_CONFIG or _BUNDLE names one"))
 struct DeepseekV41DecodeFusionFocusedTests {
 
     // MARK: - Router GEMV (bf16 rows, fp32 math)
