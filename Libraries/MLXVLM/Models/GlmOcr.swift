@@ -1438,19 +1438,22 @@ public struct GlmOcrMessageGenerator: MessageGenerator {
     public init() {}
 
     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
-        [
-            "role": message.role.rawValue,
-            "content": [
+        var result = defaultMessageDict(for: message)
+        // As for GLM-4V: a list in a tool result would show as one.
+        guard message.role != .tool || !(message.images.isEmpty && message.videos.isEmpty)
+        else { return result }
+        result["content"] =
+            [
                 ["type": "text", "text": message.content]
             ]
-                + message.images.map { _ in
-                    ["type": "image"]
-                }
-                // Videos were absent here, so the chat template never rendered a video placeholder
-                // and the processor had nothing to replace — the frames were decoded and dropped.
-                + message.videos.map { _ in
-                    ["type": "video"]
-                },
-        ]
+            + message.images.map { _ in
+                ["type": "image"]
+            }
+            // Videos were absent here, so the chat template never rendered a video placeholder
+            // and the processor had nothing to replace — the frames were decoded and dropped.
+            + message.videos.map { _ in
+                ["type": "video"]
+            }
+        return result
     }
 }
