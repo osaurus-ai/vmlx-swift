@@ -16,6 +16,7 @@ struct PrefillMediaSplitTests {
     @Test("a cut never divides an image, and an opaque payload is not cut between images")
     func allowedCuts() {
         #expect(allowed([1, 5, 7, 9, 13]) == [1, 5, 9, 13], "7 lies inside the second image")
+        #expect(allowed([7, 9]) == [9], "7 lies inside the second image, with an image of the same piece on each side")
         #expect(allowed([1, 5, 7, 9, 13], separate: false) == [1, 13])
         #expect(allowed([7, 9], restored: 5) == [9], "a restored prefix holds the first image")
         #expect(allowed([13, 14], restored: 12) == [13, 14], "only text is left")
