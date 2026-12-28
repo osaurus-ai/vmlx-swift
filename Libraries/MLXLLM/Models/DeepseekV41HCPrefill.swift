@@ -27,7 +27,8 @@ import MLXLMCommon
 import MLXNN
 
 enum DeepseekV41HCPrefill {
-    static let enabled: Bool = {
+    /// `VMLX_DSV41_HC_PREFILL=0` (or false/off/no) keeps the stock graph. Tests flip it.
+    nonisolated(unsafe) static var enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["VMLX_DSV41_HC_PREFILL"]?.lowercased() ?? "1"
         return !["0", "false", "off", "no"].contains(raw)
     }()

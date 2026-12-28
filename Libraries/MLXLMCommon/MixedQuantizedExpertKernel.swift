@@ -120,7 +120,7 @@ final class MixedQuantizedExpertKernel {
                     float upSum = simd_sum(ur[j]);
                     if (lane == 0) {
                         T gate = T(gateSum), up = T(upSum);
-                        auto y = 1 / (1 + metal::exp(metal::abs(gate)));
+                        auto y = 1 / (1 + metal::precise::exp(metal::abs(gate)));
                         T sigmoid = (gate < 0) ? y : 1 - y;
                         T activated = gate * sigmoid;
                         out[r * OUT_DIM + row + j] = T(activated * up);

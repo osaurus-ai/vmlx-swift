@@ -715,11 +715,11 @@ struct DeepseekV41VerifyRowKernelsTests {
     }
 }
 
-// MARK: - Through the model's layer path (needs a V4.1 config; about 5 GB of synthetic banks: run under the heavy lock)
+// MARK: - Through the model's layer path (about 5 GB of synthetic banks: run under the heavy lock)
 
 @Suite(
     "DeepSeek-V4.1 verify-row kernels through the decoder layers", .serialized,
-    .enabled(if: DSV41Synth.config != nil, "needs VMLX_DSV41_CONFIG or VMLX_DSV41_BUNDLE"))
+    .enabled(if: DSV41Synth.canRun, "needs Metal, and a readable config if VMLX_DSV41_CONFIG or _BUNDLE names one"))
 struct DeepseekV41VerifyRowLayerTests {
     private func setKernels(_ on: Bool) {
         DeepseekV41HCRows.enabled = on; DeepseekV41RouterGEMV.rowsEnabled = on; DeepseekV41RouteRows.enabled = on
@@ -737,7 +737,7 @@ struct DeepseekV41VerifyRowLayerTests {
     /// large rows too, so those are what must agree.
     @Test("verify rows through synthetic layers: the kernels ran, and every large row agrees with the stock graph")
     func layerForward() throws {
-        guard let c = DSV41Synth.config else { return }
+        guard let c = DSV41Synth.routerConfig else { return }
         try Device.withDefaultDevice(.gpu) {
             try VR.withRowKernels {
                 let idx = [8, 9, 20, 21, 24]
@@ -802,7 +802,7 @@ struct DeepseekV41VerifyRowLayerTests {
     /// One 6-row verify step through the layers, on and off, per layer: $VMLX_DSV41_GRAPH_DIR/layer_<on|off>_<k>.txt.
     @Test("6-row layer dispatch census (VMLX_DSV41_GRAPH_DIR)")
     func layerCensus() throws {
-        guard let dir = ProcessInfo.processInfo.environment["VMLX_DSV41_GRAPH_DIR"], let c = DSV41Synth.config
+        guard let dir = ProcessInfo.processInfo.environment["VMLX_DSV41_GRAPH_DIR"], let c = DSV41Synth.routerConfig
         else { return }
         try Device.withDefaultDevice(.gpu) {
             try VR.withRowKernels {
@@ -833,7 +833,7 @@ struct DeepseekV41VerifyRowLayerTests {
     /// A 6-row step through the stack, kernels on vs off, in one process on one stack (alternating, first steps dropped).
     @Test("6-row layer microbenchmark, interleaved (VMLX_DSV41_DEC_BENCH=1)")
     func layerBench() throws {
-        guard VR.benchEnabled, let c = DSV41Synth.config else { return }
+        guard VR.benchEnabled, let c = DSV41Synth.routerConfig else { return }
         try Device.withDefaultDevice(.gpu) {
             try VR.withRowKernels {
                 let stack = try DeepseekV41DecodeFusionFocusedTests.LayerStack(c, context: 2048)

@@ -174,7 +174,7 @@ enum Spark25DualProjection {
             ensureRowContiguous: true)
 
         // Preserve the types and association of the original q6 load_vector
-        // expression, including BF16 partial additions before adding to float sum.
+        // expression: the inputs are BF16, their sum is formed in float.
         private static let inputCastLoadHeader = """
             template <typename T>
             inline float load_vector_q6_input_cast(const device float* x, thread float* x_thread) {
@@ -184,7 +184,7 @@ enum Spark25DualProjection {
                 T x1 = static_cast<T>(x[i + 1]);
                 T x2 = static_cast<T>(x[i + 2]);
                 T x3 = static_cast<T>(x[i + 3]);
-                sum += x0 + x1 + x2 + x3;
+                sum += float(x0) + float(x1) + float(x2) + float(x3);
                 x_thread[i] = x0;
                 x_thread[i + 1] = x1 / 64.0f;
                 x_thread[i + 2] = x2 / 16.0f;
@@ -227,7 +227,7 @@ enum Spark25DualProjection {
 
           else if (bits == 2) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 4.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -237,8 +237,8 @@ enum Spark25DualProjection {
 
           else if (bits == 3) {
             for (int i = 0; i < values_per_thread; i += 8) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-                  x[i + 6] + x[i + 7];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+                  U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 8.0f;
               x_thread[i + 2] = x[i + 2] / 64.0f;
@@ -252,7 +252,7 @@ enum Spark25DualProjection {
 
           else if (bits == 4) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 16.0f;
               x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -262,8 +262,8 @@ enum Spark25DualProjection {
 
           else if (bits == 5) {
             for (int i = 0; i < values_per_thread; i += 8) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-                  x[i + 6] + x[i + 7];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+                  U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 32.0f;
               x_thread[i + 2] = x[i + 2] / 4.0f;
@@ -277,7 +277,7 @@ enum Spark25DualProjection {
 
           else if (bits == 6) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 64.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
