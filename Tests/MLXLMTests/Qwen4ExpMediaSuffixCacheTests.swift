@@ -114,4 +114,27 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
         try compareSplit(prefix: input(a, imageCount: 1), suffix: input(b, imageCount: 1),
                          full: input(a + b, imageCount: 2))
     }
+
+    /// The DFlash2 prefill places the whole prompt at once, but a state kept at a cut is restored by requests that share
+    /// only the media before it: it must continue as a prefill of that prefix alone does.
+    func testStateKeptAtADFlash2CutCarriesOnlyTheMediaBeforeIt() throws {
+        let image: [Int32] = [1, 124, 125, 125, 125, 125, 2]
+        let text: [Int32] = [5, 6]
+        let (model, _) = try mediaPrefix()
+        let full = input(text + image + image + [7, 8], imageCount: 2)
+        for (prefix, images) in [(text, 0), (text + image, 1), (text + image + image, 2)] {
+            let cache = model.newCache(parameters: nil)
+            var kept: [KVCache] = []
+            _ = try model.dflash2MediaPrefill(
+                full, cache: cache, captureLayerIDs: [0], stepSize: 512, restoredPrefix: 0,
+                boundary: prefix.count, onBoundary: { kept = cache.map { $0.copy() } }, onChunk: { _ in })
+            let alone = model.newCache(parameters: nil)
+            _ = try model.prepare(input(prefix, imageCount: images), cache: alone, windowSize: 512)
+            MLX.eval(alone)
+            XCTAssertEqual(kept.first?.offset, prefix.count)
+            XCTAssertEqual(alone.first?.offset, prefix.count)
+            let token = MLXArray([Int32(3)]).reshaped(1, 1)
+            assertEqualLogits(model(token, cache: kept), model(token, cache: alone))
+        }
+    }
 }
