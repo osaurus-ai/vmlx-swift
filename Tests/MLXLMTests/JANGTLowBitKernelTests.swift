@@ -445,9 +445,14 @@ final class JANGTLowBitKernelTests: XCTestCase {
 
     // MARK: - NAX prefill tiles
 
-    /// Expert-sorted prefill tiles with one-hot bf16 rows: every weight of two experts, bit-exact in bf16.
+    /// Expert-sorted prefill tiles with one-hot bf16 rows: every weight of two experts.
+    ///
+    /// The NAX tile holds the weights in bf16, so the output is each weight rounded to bf16 once. The Metal 3 tile
+    /// holds them in fp16 (`simdgroup_half8x8`), three more significand bits than bf16. Its output is that fp16 value
+    /// rounded to bf16, which differs from rounding the weight once in about one value of sixteen (1 in 8 fp16 values
+    /// is a bf16 tie, half of those go the other way). There the fp32 output shows the fp16 weight itself.
     private func runPrefillEveryWeight(k: Double, kin: Int, outputs: Int) throws {
-        try XCTSkipUnless(JANGTPrefillKernel.available, "NAX prefill tiles need an M5-class GPU")
+        try XCTSkipUnless(JANGTPrefillKernel.available, "the prefill tiles need a Metal GPU")
         var rng = Rng(state: UInt64(k * 10) + UInt64(kin) + 31)
         let experts = 2
         let p = Projection(&rng, k: k, experts: experts, outputs: outputs, inputs: kin, columns: [[-1], [-1]],
@@ -455,7 +460,7 @@ final class JANGTLowBitKernelTests: XCTestCase {
         let eye = MLXArray.eye(kin, dtype: .float32)
         let x = concatenated([eye, eye], axis: 0).asType(.bfloat16)
         let ids = MLXArray([UInt32](repeating: 0, count: kin) + [UInt32](repeating: 1, count: kin))
-        let y = JANGTPrefillKernel.project(x, try p.mlx(), indices: ids).asType(.float32).asArray(Float.self)
+        let y = JANGTPrefillKernel.project(x, try p.mlx(), indices: ids)
         var exact = [Float](repeating: 0, count: experts * kin * outputs)
         for e in 0 ..< experts {
             for t in 0 ..< kin {
@@ -464,12 +469,35 @@ final class JANGTLowBitKernelTests: XCTestCase {
                 }
             }
         }
-        let want = MLXArray(exact).asType(.bfloat16).asType(.float32).asArray(Float.self)
-        Self.assertLive(want, "prefill one-hot K=\(k) kin=\(kin)")
-        var bad = 0
-        for i in want.indices where y[i].bitPattern != want[i].bitPattern { bad += 1 }
-        print("JANGT_LOWBIT prefill every-weight K=\(k) kin=\(kin): \(bad)/\(want.count) not bf16-exact")
-        XCTAssertEqual(bad, 0, "prefill K=\(k) kin=\(kin)")
+        Self.assertLive(exact, "prefill one-hot K=\(k) kin=\(kin)")
+        let what = "prefill K=\(k) kin=\(kin)"
+        let weights = MLXArray(exact, y.shape)
+        guard !JANGTPrefillKernel.usesNAX else {
+            let (bad, _) = Self.steps(y, weights, .bfloat16)
+            print("JANGT_LOWBIT \(what): \(bad)/\(exact.count) not bf16-exact")
+            XCTAssertEqual(bad, 0, what)
+            return
+        }
+        let tile = JANGTPrefillKernel.project(x, try p.mlx(), indices: ids, floatOutput: true)
+        XCTAssertEqual(tile.dtype, .float32)
+        let (inTile, tileWorst) = Self.steps(tile, weights, .float16)
+        let (inOutput, _) = Self.steps(y, tile, .bfloat16)
+        print("JANGT_LOWBIT \(what): \(inTile)/\(exact.count) not fp16-exact in the tile, worst \(tileWorst) steps")
+        // The tile's scale is folded into the code's constants, so a weight next to an fp16 tie can go either way.
+        XCTAssertLessThanOrEqual(tileWorst, 1, what)
+        XCTAssertLessThan(inTile, exact.count / 10_000, what)
+        XCTAssertEqual(inOutput, 0, "\(what): the bf16 output is the tile's value, rounded once")
+    }
+
+    /// How many values of `a` and `b` differ once both are rounded to the 16-bit float `dtype`, and by how many of its
+    /// steps at most.
+    private static func steps(_ a: MLXArray, _ b: MLXArray, _ dtype: DType) -> (count: Int, worst: Int) {
+        func ordered(_ x: MLXArray) -> MLXArray {
+            let bits = x.asType(dtype).view(dtype: .int16).asType(.int32)
+            return MLX.where(bits .< 0, -(bits + 32768), bits)
+        }
+        let d = abs(ordered(a) - ordered(b))
+        return ((d .> 0).asType(.int32).sum().item(Int.self), d.max().item(Int.self))
     }
 
     func testPrefillEveryWeightK1() throws {

@@ -227,8 +227,9 @@ final class DeepseekV41PrefillKernelTests: XCTestCase {
         }
     }
 
-    /// The expert tile plan of a DSV4.1-like sort: one 64-row tile per non-empty expert at <= 64 rows, segment starts
-    /// at the first row of each expert.
+    /// The expert tile plan of a DSV4.1-like sort: ceil(rows / tile height) tiles per expert, none for an empty one, and
+    /// segment starts at the first row of each expert. The heights are the ones the kernels use: 64 rows on NAX (32 and
+    /// 16 by request), 16 without. Without an explicit height, the plan takes the one of this GPU.
     func testExpertTilePlanAtDSV41Geometry() {
         let experts = 384
         var counts = Array(repeating: 0, count: experts)
@@ -236,18 +237,26 @@ final class DeepseekV41PrefillKernelTests: XCTestCase {
         counts[5] = 64; counts[6] = 65; counts[7] = 130
         var ids: [UInt32] = []
         for (e, c) in counts.enumerated() { ids += Array(repeating: UInt32(e), count: c) }
-        let plan = JANGTPrefillKernel.expertTilePlan(sortedIndices: MLXArray(ids), experts: experts)
-        let starts = plan.starts.asArray(Int32.self), tiles = plan.tiles.asArray(Int32.self)
-        var s = 0, t = 0
-        for e in 0 ..< experts {
-            XCTAssertEqual(Int(starts[e]), s, "start of expert \(e)")
-            XCTAssertEqual(Int(tiles[e]), t, "tiles before expert \(e)")
-            s += counts[e]; t += (counts[e] + 63) / 64
+        let sorted = MLXArray(ids)
+        for requested in [64, 32, 16, nil] {
+            let plan = JANGTPrefillKernel.expertTilePlan(sortedIndices: sorted, experts: experts, tileRows: requested)
+            let height = requested ?? JANGTPrefillKernel.preferredNAXTileRows(rows: ids.count, experts: experts)
+            XCTAssertEqual(plan.tileRows, height)
+            let starts = plan.starts.asArray(Int32.self), tiles = plan.tiles.asArray(Int32.self)
+            var s = 0, t = 0
+            for e in 0 ..< experts {
+                XCTAssertEqual(Int(starts[e]), s, "start of expert \(e), \(height)-row tiles")
+                XCTAssertEqual(Int(tiles[e]), t, "tiles before expert \(e), \(height)-row tiles")
+                s += counts[e]; t += (counts[e] + height - 1) / height
+            }
+            XCTAssertEqual(Int(starts[experts]), ids.count)   // the invalid-id segment is empty
+            XCTAssertEqual(Int(starts[experts + 1]), ids.count)
+            XCTAssertEqual(Int(tiles[experts + 1]), t)
+            XCTAssertEqual(plan.segments, experts + 1)
         }
-        XCTAssertEqual(Int(starts[experts]), ids.count)   // the invalid-id segment is empty
-        XCTAssertEqual(Int(starts[experts + 1]), ids.count)
-        XCTAssertEqual(Int(tiles[experts + 1]), t)
-        XCTAssertEqual(plan.segments, experts + 1)
+        if !JANGTPrefillKernel.usesNAX {
+            XCTAssertEqual(JANGTPrefillKernel.preferredNAXTileRows(rows: ids.count, experts: experts), 16)
+        }
     }
 
     /// M5 NAX INT8xINT8 -> INT32 JANGT prefill (`JANGTPrefillInt8Kernel` v2) matches BF16 NAX across
