@@ -8,7 +8,8 @@
 //      with the AR logits of the same position: bitwise equality, max |diff|, argmax agreement.
 // A row-exact verifier must report bitwise=all for every W. Env: BENCH_ROWEXACT_TOKENS (default 96),
 // BENCH_ROWEXACT_PROMPT (default: the speed probe's first prose prompt), BENCH_ROWEXACT_THINKING=1 (render the prompt
-// with thinking on; the stream is then reasoning, which reaches content the thinking-off stream does not).
+// with thinking on; the stream is then reasoning, which reaches content the thinking-off stream does not),
+// BENCH_ROWEXACT_LANES=1 (first install the multi-row layers, as the app's first adaptive MTP request does for good).
 
 import Foundation
 import MLX
@@ -45,6 +46,13 @@ func runRowExactBench(modelPath: String) async throws {
     else {
         print("[ROWEXACT] model lacks native MTP / staged verify")
         return
+    }
+    if env["BENCH_ROWEXACT_LANES"] == "1" {
+        LaneQMM.installForSpeculativeOrBatchedTarget(context.model)
+        let lanes = context.model.leafModules().flattened().count {
+            $0.1 is Metal3QuantizedLinear || $0.1 is LaneQuantizedLinear
+        }
+        print("[ROWEXACT] multi-row layers installed: \(lanes)")
     }
     if let output = env["BENCH_ROWEXACT_IDENTITY_OUT"] {
         let topology = ModelCacheTopologySnapshot(

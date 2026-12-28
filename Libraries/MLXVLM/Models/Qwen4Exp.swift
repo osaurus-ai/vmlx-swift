@@ -37,13 +37,25 @@ public enum Qwen4ExpRowExactCapture {
 }
 
 enum Qwen4ExpRowExactProjection {
+    /// `module`, if one row of it is MLX's quantized matmul over its `weight`, `scales` and `biases`, which is all the
+    /// exact-row arithmetic computes: a plain layer, or the multi-row layer `LaneQMM` puts in its place, for good, once
+    /// a request drafts adaptively or two requests decode together. That one picks another kernel for a verify window's
+    /// rows, so the rows must not be left to it. Nil for a tiled lane layer (its weight is laid out anew) and for every
+    /// other subclass: a LoRA layer adds its adapter, a Hadamard layer transforms its input.
+    static func rawLayout(_ module: Linear) -> QuantizedLinear? {
+        switch module {
+        case let lane as LaneQuantizedLinear: return lane.laneTiled ? nil : lane
+        case let lane as Metal3QuantizedLinear: return lane
+        default: return type(of: module) == QuantizedLinear.self ? module as? QuantizedLinear : nil
+        }
+    }
+
     /// Preserve qualified q8 single-row addressing for actual Flash verification.
     static func q8Projection(_ module: Linear, _ x: MLXArray) -> MLXArray? {
         guard FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "q8"),
             !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
             (2...8).contains(x.dim(1)), x.dtype == .bfloat16,
-            jangAllowsRawQuantizedProjection(module),
-            let q = module as? QuantizedLinear,
+            let q = rawLayout(module),
             q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
             q.weight.ndim == 2, q.scales.dtype == .float16,
             let biases = q.biases, biases.dtype == .float16
@@ -79,25 +91,33 @@ enum Qwen4ExpRowExactProjection {
         guard FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qaffine"),
             !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
             (2...8).contains(x.dim(1)),
-            jangAllowsRawQuantizedProjection(module),
-            type(of: module) == QuantizedLinear.self, let q = module as? QuantizedLinear,
-            q.mode == .affine, q.weight.ndim == 2
+            let q = rawLayout(module), q.mode == .affine, q.weight.ndim == 2
         else { return nil }
+        var y = affineRows(
+            x, weight: q.weight, scales: q.scales, biases: q.biases, groupSize: q.groupSize, bits: q.bits)
+        if let bias = q.bias { y = y + bias }
+        return y.dtype == x.dtype ? y : y.asType(x.dtype)
+    }
+
+    /// Each row of `x` (`[1, rows, D]`) as MLX's one-row affine matmul computes it, not cast to `x.dtype`.
+    static func affineRows(
+        _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray?, groupSize: Int, bits: Int
+    ) -> MLXArray {
         let rows = x.dim(1)
         func batched(_ input: MLXArray) -> MLXArray {
             quantizedMM(
-                input.reshaped(input.dim(0), 1, input.dim(-1)), q.weight[.newAxis],
-                scales: q.scales[.newAxis], biases: q.biases.map { $0[.newAxis] },
-                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode
+                input.reshaped(input.dim(0), 1, input.dim(-1)), weight[.newAxis],
+                scales: scales[.newAxis], biases: biases.map { $0[.newAxis] },
+                transpose: true, groupSize: groupSize, bits: bits, mode: .affine
             ).reshaped(input.dim(0), -1)
         }
         let flat = x.reshaped(rows, x.dim(-1))
-        let maxChunk = RowExactAffineQMV.launchRows(bits: q.bits)
+        let maxChunk = RowExactAffineQMV.launchRows(bits: bits)
         var y: MLXArray
         if rows <= maxChunk {
             y = RowExactAffineQMV.project(
-                flat, weight: q.weight, scales: q.scales, biases: q.biases,
-                groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(flat)
+                flat, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits, reference: batched) ?? batched(flat)
         } else {
             var chunks: [MLXArray] = []
             chunks.reserveCapacity((rows + maxChunk - 1) / maxChunk)
@@ -109,15 +129,13 @@ enum Qwen4ExpRowExactProjection {
                     chunkY = batched(slice)
                 } else {
                     chunkY = RowExactAffineQMV.project(
-                        slice, weight: q.weight, scales: q.scales, biases: q.biases,
-                        groupSize: q.groupSize, bits: q.bits, reference: batched) ?? batched(slice)
+                        slice, weight: weight, scales: scales, biases: biases,
+                        groupSize: groupSize, bits: bits, reference: batched) ?? batched(slice)
                 }
                 chunks.append(chunkY)
             }
             y = concatenated(chunks, axis: 0)
         }
-        if let bias = q.bias { y = y + bias }
-        if y.dtype != x.dtype { y = y.asType(x.dtype) }
         return y.reshaped(1, rows, -1)
     }
 }
@@ -4140,7 +4158,16 @@ private final class Qwen4ExpQSAIndexer: Module {
         } else {
             qk = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(projection, $0) }
         }
-        let rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
+        var rawKeys = qk[0..., 0..., keyStart ..< keyEnd]
+        // A verify window that crosses the budget: the decode step of its first rows still projects the keys alone.
+        let keyOnlyRows = extras.indexerBudget - past
+        if isRowExactQSA, Qwen4ExpQSARuntime.shortKeyOnly, cache != nil, (1 ..< S).contains(keyOnlyRows),
+            let head = projectKeyRowsOnly(
+                x[0..., ..<keyOnlyRows, 0...], range: keyStart ..< keyEnd, sharedXSum: nil,
+                rowExact: keyOnlyRows > 1)
+        {
+            rawKeys = concatenated([head, rawKeys[0..., keyOnlyRows..., 0...]], axis: 1)
+        }
         let allKeys = cache?.updateIndexerKeys(rawKeys) ?? rawKeys
         let total = allKeys.dim(1)
 
@@ -4335,6 +4362,20 @@ private final class Qwen4ExpQSAIndexer: Module {
         let (qCos, qSin) = queryFactors
         query = Qwen35Language.applyMultimodalRotaryPosEmb(
             q: query, k: query, cos: qCos, sin: qSin).0
+        if B == 1, (2 ... 8).contains(S), Qwen4ExpQSA.sparseGatherEnabled, !CompiledDecodeTrace.isActive,
+            FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn")
+        {
+            // Each row selects as the decode step at its position does.
+            let pooledKeys = expandedDimensions(pooled, axis: 1)
+            return .rowIndices((0 ..< S).map { row in
+                guard case .indices(let selectedIndices)? = Qwen4ExpQSA.select(
+                    query: query[0..., 0..., row ..< (row + 1), 0...], pooledKeys: pooledKeys,
+                    pastLen: past + row, compressRatio: extras.indexerCompressRatio,
+                    blockTopK: extras.indexerBudget / extras.indexerCompressRatio, keyLen: total)
+                else { return nil }
+                return selectedIndices
+            })
+        }
         let allowMTPSparseQSA = RuntimeEnvironment.value("VMLX_QWEN4_MTP_SPARSE_QSA") != "0"
         let linearSparseBlocks = allowSparseBlocks
             && !CompiledDecodeTrace.isActive
@@ -4637,9 +4678,7 @@ private final class Qwen4ExpQSAIndexer: Module {
         if rowExact {
             guard !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(0) == 1,
                 (2 ... 8).contains(x.dim(1)),
-                jangAllowsRawQuantizedProjection(projection),
-                type(of: projection) == QuantizedLinear.self,
-                let q = projection as? QuantizedLinear,
+                let q = Qwen4ExpRowExactProjection.rawLayout(projection),
                 q.mode == .affine, q.weight.ndim == 2
             else { return nil }
             let rows = x.dim(1)
@@ -4675,8 +4714,8 @@ private final class Qwen4ExpQSAIndexer: Module {
                 }
                 y = concatenated(chunks, axis: 0)
             }
-            let typed = y.dtype == x.dtype ? y : y.asType(x.dtype)
-            return typed.reshaped(1, rows, -1)
+            // Not cast to `x.dtype`: the decode step below does not cast its keys either.
+            return y.reshaped(1, rows, -1)
         }
         if let lane = projection as? LaneQuantizedLinear {
             guard !lane.laneTiled else { return nil }
@@ -4688,16 +4727,9 @@ private final class Qwen4ExpQSAIndexer: Module {
                 scales: lane.scales[range], biases: lane.biases?[range],
                 transpose: true, groupSize: lane.groupSize, bits: lane.bits, mode: lane.mode)
         }
-        if let m3 = projection as? Metal3QuantizedLinear {
-            if let fast = m3.callRowSlice(x, range: range) {
-                return fast
-            }
-            return quantizedMM(
-                x, m3.weight[range],
-                scales: m3.scales[range], biases: m3.biases?[range],
-                transpose: true, groupSize: m3.groupSize, bits: m3.bits, mode: m3.mode)
-        }
-        if type(of: projection) == QuantizedLinear.self, let q = projection as? QuantizedLinear {
+        // The same kernel for the plain layer and for the one `LaneQMM` puts in its place on M1-M4. That one's own
+        // rounds the keys, so the same long prompt selected other blocks once a request had installed it.
+        if let q = Qwen4ExpRowExactProjection.rawLayout(projection) {
             return quantizedMM(
                 x, q.weight[range],
                 scales: q.scales[range], biases: q.biases?[range],
@@ -5086,11 +5118,13 @@ private final class Qwen4ExpAttention: Module {
         var query: MLXArray
         var key: MLXArray
         let gate: MLXArray
+        // Row-exact verify rows take the fused kernel as well: the decode step does, and it computes each row on its own
+        // (one threadgroup per head and row), from the same inputs, whatever the number of rows. The separate ops below
+        // sum the norm and compute the angles in another way, so their last bit can differ.
         #if canImport(Metal)
         let canFuseQKNormRope = B == 1
             && !CompiledDecodeTrace.isActive
             && !Qwen4ExpRowExactCapture.enabled
-            && !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
             && Device.defaultDevice().deviceType == .gpu
             && (treeScope != nil || explicitPositions == nil)
             && headDim >= 32 && headDim <= 512 && headDim % 32 == 0
@@ -5188,7 +5222,7 @@ private final class Qwen4ExpAttention: Module {
             } else if explicitPositions == nil, !CompiledDecodeTrace.isActive,
                 RuntimeEnvironment.value("VMLX_QWEN4_FAST_ROPE") != "0"
             {
-                // Verify rows take this path too: the AR step uses it, and MLX's one-row and multi-row RoPE kernels
+                // Verify rows take this path whenever the AR step does, and MLX's one-row and multi-row RoPE kernels
                 // compute each row identically (same inverse frequency, position and fast cos/sin), so a chain verify
                 // row is bitwise the AR step. The cos/sin tables below round after each op and are not.
                 let rotaryDim = Int(Float(headDim) * text.partialRotaryFactor)
@@ -5216,6 +5250,22 @@ private final class Qwen4ExpAttention: Module {
                     q: query, k: key, cos: cos, sin: sin)
             }
         }
+
+        // The rows that `attendDecodeRow` takes, each with its sparse selection (nil: all keys up to the row): the one row
+        // of a decode step, or every row of a row-exact verify window, which must round as the decode step does.
+        let decodeRows: [MLXArray?]? = {
+            guard treeScope == nil, B == 1, let cache else { return nil }
+            switch sparseSelection {
+            case .indices(let selectedIndices)?: return S == 1 ? [selectedIndices] : nil
+            case .rowIndices(let selections)?: return selections
+            case nil:
+                guard cache.isQ8KV || (cache.offset == 0 && cache.useQ8KV) else { return nil }
+                return S == 1
+                    || (S <= 8 && FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"))
+                    ? Array(repeating: nil, count: S) : nil
+            default: return nil
+            }
+        }()
 
         // Pass an explicit pre-update causal mask. Falling through to
         // `attentionWithCacheUpdate`'s cache-derived mask asks the cache for
@@ -5272,55 +5322,19 @@ private final class Qwen4ExpAttention: Module {
                         mask: .array(treeScope.attentionMask(prefix: past, dtype: query.dtype)))
                 }
             }
-        } else if S == 1, B == 1, case .indices(let selectedIndices)? = sparseSelection, let cache {
-            // Long-context sparse QSA decode (> indexerBudget tokens): direct Split-K Q8 gather
-            // with fused sigmoid gate when Q8 KV is active, or BF16 gather + SDPA otherwise.
+        } else if let decodeRows, let cache {
             let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
-            if QSAQ8KV.isQ8(keys: cachedKeys, values: cachedValues, headDim: headDim) {
-                let canFuseGate = !CompiledDecodeTrace.isActive
-                    && !Qwen4ExpRowExactCapture.enabled
-                    && gate.dtype == query.dtype
-                    && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
-                if canFuseGate {
-                    let directGated = QSAQ8KV.attendDecode(
-                        queries: query, keys: cachedKeys, values: cachedValues,
-                        scale: scale, selectedIndices: selectedIndices, gate: gate)
-                    return Qwen4ExpVerifyTile.padded(directGated) { qwen4ExpProjection(oProj, $0) }
-                }
-                attended = QSAQ8KV.attendDecode(
-                    queries: query, keys: cachedKeys, values: cachedValues,
-                    scale: scale, selectedIndices: selectedIndices)
-            } else {
-                let gatheredKeys = cachedKeys[0..., 0..., selectedIndices, 0...]
-                let gatheredValues = cachedValues[0..., 0..., selectedIndices, 0...]
-                attended = MLXFast.scaledDotProductAttention(
-                    queries: query, keys: gatheredKeys, values: gatheredValues,
-                    scale: scale, mask: .none)
+            let rows = decodeRows.enumerated().map { row, selectedIndices in
+                attendDecodeRow(
+                    query: query[0..., 0..., row ..< (row + 1), 0...],
+                    keys: cachedKeys, values: cachedValues, length: past + row + 1,
+                    selectedIndices: selectedIndices, gate: gate[0..., row ..< (row + 1), 0...])
             }
-        } else if S == 1, B == 1, sparseSelection == nil, let cache,
-            (cache.isQ8KV || (cache.offset == 0 && cache.useQ8KV))
-        {
-            // Short-context dense QSA decode (<= indexerBudget tokens) on Q8 KV: direct Split-K
-            // Q8 attention with fused sigmoid gate (zero BF16 dequantization copy).
-            let (cachedKeys, cachedValues) = cache.update(keys: key, values: value)
-            if QSAQ8KV.isQ8(keys: cachedKeys, values: cachedValues, headDim: headDim) {
-                let canFuseGate = !CompiledDecodeTrace.isActive
-                    && !Qwen4ExpRowExactCapture.enabled
-                    && gate.dtype == query.dtype
-                    && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
-                if canFuseGate {
-                    let directGated = QSAQ8KV.attendDecode(
-                        queries: query, keys: cachedKeys, values: cachedValues,
-                        scale: scale, gate: gate)
-                    return Qwen4ExpVerifyTile.padded(directGated) { qwen4ExpProjection(oProj, $0) }
-                }
-                attended = QSAQ8KV.attendDecode(
-                    queries: query, keys: cachedKeys, values: cachedValues, scale: scale)
-            } else {
-                attended = MLXFast.scaledDotProductAttention(
-                    queries: query, keys: cachedKeys, values: cachedValues,
-                    scale: scale, mask: .none)
+            if rows[0].isGated {
+                let gated = rows.count == 1 ? rows[0].output : concatenated(rows.map(\.output), axis: 1)
+                return Qwen4ExpVerifyTile.padded(gated) { qwen4ExpProjection(oProj, $0) }
             }
+            attended = rows.count == 1 ? rows[0].output : concatenated(rows.map(\.output), axis: 2)
         } else if B == 1, (2 ... 16).contains(S),
             case .packedSparseBlocks(
                 let activeBlocks, let activeVis, let tailVis, let activeCount,
@@ -5497,19 +5511,6 @@ private final class Qwen4ExpAttention: Module {
                     {
                         attended = MultiRowDecodeAttention.attend(
                             queries: query, keys: cachedKeys, values: cachedValues, scale: scale)
-                    } else if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
-                        B == 1, (2 ... 8).contains(S), sparseMask == nil
-                    {
-                        // Bit-exact with S==1 AR Q8 decode for row-exact verification.
-                        var rowsOut: [MLXArray] = []
-                        rowsOut.reserveCapacity(S)
-                        for r in 0 ..< S {
-                            rowsOut.append(QSAQ8KV.attendDecode(
-                                queries: query[0..., 0..., r ..< (r + 1), 0...],
-                                keys: cachedKeys, values: cachedValues,
-                                scale: scale, effectiveLength: past + r + 1))
-                        }
-                        attended = concatenated(rowsOut, axis: 2)
                     } else {
                         let (dk, dv) = QSAQ8KV.dequantizeKV(
                             keys: cachedKeys, values: cachedValues,
@@ -5588,6 +5589,31 @@ private final class Qwen4ExpAttention: Module {
         #endif
         let result = Qwen4ExpVerifyTile.padded(gated) { qwen4ExpProjection(oProj, $0) }
         return result
+    }
+
+    /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
+    /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
+    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
+    private func attendDecodeRow(
+        query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
+        selectedIndices: MLXArray?, gate: MLXArray
+    ) -> (output: MLXArray, isGated: Bool) {
+        if QSAQ8KV.isQ8(keys: keys, values: values, headDim: query.dim(3)) {
+            let fusesGate = !CompiledDecodeTrace.isActive
+                && !Qwen4ExpRowExactCapture.enabled
+                && gate.dtype == query.dtype
+                && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+            let output = QSAQ8KV.attendDecode(
+                queries: query, keys: keys, values: values, scale: scale,
+                selectedIndices: selectedIndices, effectiveLength: length, gate: fusesGate ? gate : nil)
+            return (output, fusesGate)
+        }
+        let rowKeys = selectedIndices.map { keys[0..., 0..., $0, 0...] } ?? keys[0..., 0..., ..<length, 0...]
+        let rowValues = selectedIndices.map { values[0..., 0..., $0, 0...] } ?? values[0..., 0..., ..<length, 0...]
+        let output = MLXFast.scaledDotProductAttention(
+            queries: query, keys: rowKeys, values: rowValues, scale: scale, mask: .none)
+        return (output, false)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:

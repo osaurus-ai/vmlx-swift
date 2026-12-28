@@ -3202,13 +3202,24 @@ enum Qwen35Language {
                 let splitIndices = [
                     convDim, convDim + valueDim, convDim + valueDim + numVHeads,
                 ]
-                let combined = Qwen4ExpBF16Affine.dense(
-                    inputs, fusedDecodeInputProjection.weight,
-                    scales: fusedDecodeInputProjection.scales,
-                    biases: fusedDecodeInputProjection.biases,
-                    groupSize: fusedDecodeInputProjection.groupSize,
-                    bits: fusedDecodeInputProjection.bits,
-                    mode: fusedDecodeInputProjection.mode)
+                let fused = fusedDecodeInputProjection
+                let combined: MLXArray
+                if exactRowVerifier, fused.mode == .affine,
+                    !Qwen4ExpBF16Affine.supports(
+                        input: inputs, weight: fused.weight, scales: fused.scales, biases: fused.biases,
+                        groupSize: fused.groupSize, bits: fused.bits, mode: fused.mode)
+                {
+                    // `dense` has row-exact kernels for 4 and 8 bits only. A 6-bit layer (JANG_2L) takes MLX's matmul
+                    // there, whose kernel for several rows sums in another order than the decode step's for one.
+                    combined = Qwen4ExpRowExactProjection.affineRows(
+                        inputs, weight: fused.weight, scales: fused.scales, biases: fused.biases,
+                        groupSize: fused.groupSize, bits: fused.bits
+                    ).asType(inputs.dtype)
+                } else {
+                    combined = Qwen4ExpBF16Affine.dense(
+                        inputs, fused.weight, scales: fused.scales, biases: fused.biases,
+                        groupSize: fused.groupSize, bits: fused.bits, mode: fused.mode)
+                }
                 return MLX.split(
                     combined,
                     indices: splitIndices,
@@ -5140,6 +5151,10 @@ enum Qwen35Language {
                 // differed in the last bit (Ornith 122B 4M layer 43, identical expert indices).
                 gates = MLX.concatenated(
                     MLX.split(x, parts: x.dim(1), axis: 1).map { gate($0) }, axis: 1)
+            } else if gate is QuantizedLinear {
+                // Verify rows of a quantized router: the AR step's arithmetic per row, whichever kernel the layer
+                // itself would take for that many rows. Outside a verify window this is the layer's own call.
+                gates = qwen4ExpProjection(gate, x)
             } else {
                 gates = PrefillQMMNAX.narrowLinear(gate, x)
             }
