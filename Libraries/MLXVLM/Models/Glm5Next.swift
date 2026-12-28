@@ -2943,6 +2943,7 @@ public final class Glm5NextProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
                 cachePrefixTokenCounts: boundaries.all,
                 cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
                 toolSchemas: input.tools,
                 canonicalRequiredToolContext: CanonicalRequiredToolContext(
                     additionalContext: input.additionalContext, tools: input.tools))
