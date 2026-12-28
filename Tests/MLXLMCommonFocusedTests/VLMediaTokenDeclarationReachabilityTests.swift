@@ -1,18 +1,10 @@
 // Copyright © 2026 Osaurus AI. All rights reserved.
 //
-// The VL reuse mechanism is correct and almost nothing reaches it.
+// The VL reuse mechanism only works for a processor that feeds it.
 //
 // `VLGrowingConversationReuseTests` builds every `LMInput` with
 // `mediaTokenIds: [imageToken]` and shows a text follow-up resuming from the
-// cached prefix. That is what the mechanism does when it is fed. It is not
-// what shipped: of the VLM processors that construct an `LMInput` carrying
-// media, only **three** declared `mediaTokenIds` — Audex, DeepSeek-OCR and
-// Nemotron-H Omni. Qwen3-VL, Qwen2.5-VL, Qwen2-VL, Gemma 4, Muse Glimmer,
-// LFM2-VL, Mistral 3, GLM-4V, Zaya1-VL and the rest passed none.
-//
-// The three Qwen VL processors now declare theirs through
-// `QwenVL.mediaTokenIds`. Every other family still does not, so the assertions
-// below are half regression guard and half worklist.
+// cached prefix. This file checks that the processors do the same.
 //
 // Without declared ids `cacheHitSuffixContainsMediaPlaceholder` takes its
 // `guard let mediaTokenIds else { return true }` branch and rolls back on ANY
@@ -24,9 +16,8 @@
 // mechanism already has tests and they pass regardless. It is the same shape
 // as the guards that shipped correct-but-unreached twice before.
 //
-// These are characterization assertions about TODAY. When a family starts
-// declaring its ids, the count here SHOULD be updated deliberately rather than
-// quietly relaxed.
+// The rule is checked, not a list of the files that follow it: a new processor
+// that declares its ids needs no change here, one that does not fails.
 
 import Foundation
 import MLX
@@ -87,44 +78,61 @@ struct VLMediaTokenDeclarationReachabilityTests {
         }
     }
 
-    /// The reachability claim itself: which processors feed the mechanism.
-    ///
-    /// Every processor whose placeholder tokens could be established now
-    /// declares them, through the shared `MediaTokenIds.resolve`.
-    @Test("every processor with knowable placeholder tokens declares them")
-    func declaringSetCoversEveryKnowableProcessor() throws {
-        let declaring =
-            try Self.vlmSources()
-            .filter { $0.text.contains("mediaTokenIds:") }
-            .map(\.name)
-            .sorted()
-
-        #expect(
-            declaring == [
-                "Apertus1p5.swift",
-                "Audex.swift", "DeepseekOCRProcessor.swift", "FastVLM.swift",
-                "Gemma4.swift", "LFM2VL.swift", "Mistral3.swift",
-                "MuseGlimmerProcessor.swift", "NemotronHOmni.swift", "Pixtral.swift",
-                "Qwen25VL.swift", "Qwen2VL.swift", "Qwen3VL.swift", "SmolVLM2.swift",
-                "Zaya1VL.swift",
-            ],
-            "declaring processors changed: \(declaring)")
+    /// The argument list of every `LMInput(...)` in `source` that passes media
+    /// on without declaring its placeholder ids.
+    private static func undeclaredMediaInputs(in source: String) -> [String] {
+        mediaInputs(in: source).filter { !$0.contains("mediaTokenIds:") }
     }
 
-    /// The remaining three carry their placeholder only as a numeric config id
-    /// the processor cannot see, so there is no string to round-trip. They keep
-    /// the conservative blanket rollback rather than a guessed id — a WRONG id
-    /// is worse than none, because it would wave through a suffix that really
-    /// does carry a placeholder.
-    @Test("config-id-only families are deliberately left undeclared")
-    func configIdOnlyFamiliesRemainUndeclared() throws {
-        let sources = try Self.vlmSources()
-        for name in ["Gemma3.swift", "Glm4v.swift", "Idefics3.swift"] {
-            guard let file = sources.first(where: { $0.name == name }) else { continue }
-            #expect(
-                !file.text.contains("mediaTokenIds:"),
-                "\(name) declared ids — verify the token string round-trips first")
+    private static func mediaInputs(in source: String) -> [String] {
+        var found: [String] = []
+        var rest = source[...]
+        while let call = rest.range(of: "LMInput(") {
+            var depth = 1
+            var end = call.upperBound
+            while depth > 0, end < rest.endIndex {
+                if rest[end] == "(" { depth += 1 } else if rest[end] == ")" { depth -= 1 }
+                end = rest.index(after: end)
+            }
+            found.append(String(rest[call.upperBound ..< end]))
+            rest = rest[end...]
         }
+        return found.filter {
+            $0.range(
+                of: #"\b(image|video|audio):\s*+(?!nil\b)"#, options: .regularExpression) != nil
+        }
+    }
+
+    /// Shows that the scan below can fail.
+    @Test("the scan sees a media input without declared ids")
+    func scanFindsAnUndeclaredInput() {
+        let source = """
+            return LMInput(text: .init(tokens: tokens, mask: mask), image: nil)
+            return LMInput(
+                text: .init(tokens: tokens), image: .init(pixels: pixels), mediaTokenIds: [7])
+            return LMInput(text: .init(tokens: tokens), video: clip)
+            """
+        #expect(Self.mediaInputs(in: source).count == 2)
+        #expect(
+            Self.undeclaredMediaInputs(in: source) == ["text: .init(tokens: tokens), video: clip)"])
+    }
+
+    /// Every processor that passes media on declares its placeholder ids.
+    ///
+    /// The exceptions keep the blanket rollback: slower for a follow-up, never
+    /// wrong. Before one of them declares, check that its token string
+    /// round-trips (a WRONG id waves through a suffix that does carry a
+    /// placeholder) and that the model resumes correctly behind an image.
+    /// `Glm4v` uses the processor of `GlmOcr`.
+    @Test("every processor that passes media on declares its placeholder tokens")
+    func everyMediaInputDeclaresItsTokens() throws {
+        let sources = try Self.vlmSources()
+        #expect(sources.filter { !Self.mediaInputs(in: $0.text).isEmpty }.count > 15)
+
+        let undeclared = sources.filter { !Self.undeclaredMediaInputs(in: $0.text).isEmpty }
+        #expect(
+            undeclared.map(\.name).sorted()
+                == ["Gemma3.swift", "GlmOcr.swift", "Idefics3.swift", "Paligemma.swift"])
     }
 
     /// A family that emits more than one KIND of placeholder must declare all
@@ -177,40 +185,30 @@ struct VLMediaTokenDeclarationReachabilityTests {
                     || file.text.contains("QwenVL.mediaTokenIds")
                     || file.name == "Audex.swift"
                     || file.name == "DeepseekOCRProcessor.swift"
-                    || file.name == "NemotronHOmni.swift",
+                    || file.name == "NemotronHOmni.swift"
+                    // Builds the prompt's placeholders from the same config ids.
+                    || file.name == "MiMoV26Processor.swift",
                 "\(file.name) hand-rolls its ids instead of using MediaTokenIds.resolve")
         }
     }
 
-    /// The second half of why VL prompts do not resume, and the one that is
-    /// easy to miss: Qwen3-VL's TEXT branch computes canonical boundaries and
-    /// passes them, while its MEDIA branch returns an `LMInput` with neither
-    /// `cachePrefixTokenCounts` nor `cacheStablePrefixTokenCounts`. A prompt
-    /// that declares no boundaries has nothing for the coordinator to probe,
-    /// so the rollback above is never even reached — there is no candidate hit
-    /// to roll back.
-    @Test("Qwen3-VL declares cache boundaries on the text path but not the media path")
-    func qwen3VLMediaPathDeclaresNoBoundaries() throws {
+    /// A prompt that declares no boundaries has nothing for the coordinator to
+    /// probe, so there would be no candidate hit to resume from. Both the text
+    /// and the media branch declare them.
+    @Test("Qwen3-VL declares cache boundaries on the text path and on the media path")
+    func qwen3VLDeclaresBoundariesOnBothPaths() throws {
         let source = try String(
             contentsOf: Self.repoRoot()
                 .appendingPathComponent("Libraries/MLXVLM/Models/Qwen3VL.swift"),
             encoding: .utf8)
 
-        // The text-only branch is the one that carries boundaries.
-        #expect(source.contains("cachePrefixTokenCounts: cacheBoundaries.all"))
-        #expect(source.contains("cacheStablePrefixTokenCounts: cacheBoundaries.stable"))
-
-        // Exactly one construction site does, and it is not the media one.
-        let boundaryDeclarations = source.components(
-            separatedBy: "cachePrefixTokenCounts: cacheBoundaries.all"
-        ).count - 1
-        #expect(
-            boundaryDeclarations == 1,
-            "expected the single text-path declaration, found \(boundaryDeclarations)")
-
-        // The media construction passes image/video and stops there.
-        #expect(source.contains("image: processedImage"))
-        #expect(source.contains("video: processedVideo"))
+        for declaration in [
+            "cachePrefixTokenCounts: cacheBoundaries.all",
+            "cacheStablePrefixTokenCounts: cacheBoundaries.stable",
+        ] {
+            #expect(
+                source.components(separatedBy: declaration).count - 1 == 2, "\(declaration)")
+        }
     }
 }
 
