@@ -29,7 +29,8 @@ import MLXNN
 ///
 /// Row invariant (a row's arithmetic never depends on the other rows of the launch). vMLX's kernels follow vMLX
 /// Python's unfused ops op for op, so they are bit-identical to THAT path; the Swift unfused path (mlx-swift's ops,
-/// this repo's JANGT kernels) is compared and reported, not assumed equal.
+/// this repo's JANGT kernels) is compared and reported, not assumed equal. One line differs from vMLX: the input sum of
+/// the shared expert (see `asShipped`).
 ///
 /// Shared expert: K7 / K8 compute it in-kernel (one-row qmv_fast per output row, MLX's bf16 rounding, the COMPILED
 /// SwiGLU op by op: JIT fast-exp sigmoid) up to `sharedInKernelRows` rows. Past that the host computes it on row-exact
@@ -39,6 +40,17 @@ import MLXNN
 /// available through `VMLX_M3_FUSED_SHARED_ROWS` once its row invariance is shown (tests check both).
 final class MiniMaxM3FusedMoE: @unchecked Sendable {
     static let shared = MiniMaxM3FusedMoE()
+
+    /// vMLX's sources transcribe the one-row affine kernel of MLX 0.32.2, which adds four bf16 inputs in bf16 before
+    /// the float sum. MLX widens each input first since ml-explore/mlx#4516, so the shared expert's rows no longer
+    /// matched its stock projections. The kernels are built with MLX's current sum; `asShipped` keeps vMLX's
+    /// text, for the comparison with outputs recorded by vMLX.
+    private let asShipped: Bool
+    private static let shippedInputSum = "sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];"
+    private static let inputSum = "sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);"
+
+    init(asShipped: Bool = false) { self.asShipped = asShipped }
+
     static let maxRows = 16
     private static let sharedRowsLock = NSLock()
     nonisolated(unsafe) private static var _sharedInKernelRows: Int =
@@ -113,7 +125,11 @@ final class MiniMaxM3FusedMoE: @unchecked Sendable {
     /// template arguments to the name).
     func kernel(_ name: String) -> MLXFast.MLXFastKernel {
         if let k = lock.withLock({ kernels[name] }) { return k }
-        let header = MiniMaxM3FusedKernelSources.m3MoeCommon
+        var header = MiniMaxM3FusedKernelSources.m3MoeCommon
+        if !asShipped {
+            precondition(header.contains(Self.shippedInputSum), "fused M3 MoE: input sum not found in the sources")
+            header = header.replacingOccurrences(of: Self.shippedInputSum, with: Self.inputSum)
+        }
         let body = MiniMaxM3FusedKernelSources.byName[name]!
         let k = MLXFast.metalKernel(
             name: "vmlx_\(name)_\(MiniMaxM3FusedAttention.digest(header + body))", inputNames: Self.inputs[name]!,

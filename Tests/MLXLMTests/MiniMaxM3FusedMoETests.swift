@@ -186,7 +186,8 @@ struct MiniMaxM3FusedMoETests {
                 for (name, want) in g.arrays {
                     #expect(digests[name] == want, "\(g.name): input array \(name) differs from the generator's")
                 }
-                let fm = FM.shared
+                // vMLX recorded these outputs with its own text of the kernels.
+                let fm = FM(asShipped: true)
                 let L = try #require(fm.layer(block), "\(g.name): block not covered")
                 let (xAll, rAll) = Self.rows(seed: g.seed)
                 for c in g.cases {

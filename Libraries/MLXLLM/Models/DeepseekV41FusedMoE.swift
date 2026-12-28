@@ -15,7 +15,7 @@
 //
 // Exactness. Bit-identical to the stock MLX path:
 // each dot product is a VERBATIM transcription of the kernel MLX itself dispatches for that projection
-// (fork kernels/quantized.h, mlx 169ba206):
+// (fork kernels/quantized.h, mlx 4394aed0):
 //   - routed gate/up (`gather_qmv_fast`, K = 5120): `qmv_fast_impl` with `load_vector` / `qdot`;
 //   - routed down (`gather_qmv`, K = 2304 is not a multiple of the 512 fast step): `qmv_impl`;
 //   - shared expert at one row (`qmv_fast`): `qmv_fast_impl`;
@@ -143,13 +143,13 @@ enum DeepseekV41FusedMoE {
     // MARK: - Kernels
 
     static let header = """
-        // ---- verbatim from mlx/backend/metal/kernels/quantized.h (fork 169ba206), bits 2/3/4/8 ----
+        // ---- verbatim from mlx/backend/metal/kernels/quantized.h (fork 4394aed0), bits 2/3/4/8 ----
         template <typename T, typename U, int values_per_thread, int bits>
         inline U dq_load_vector(const device T* x, thread U* x_thread) {
           U sum = 0;
           if (bits == 2) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 4.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -158,8 +158,8 @@ enum DeepseekV41FusedMoE {
           }
           else if (bits == 3) {
             for (int i = 0; i < values_per_thread; i += 8) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-                  x[i + 6] + x[i + 7];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+                  U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 8.0f;
               x_thread[i + 2] = x[i + 2] / 64.0f;
@@ -172,7 +172,7 @@ enum DeepseekV41FusedMoE {
           }
           else if (bits == 4) {
             for (int i = 0; i < values_per_thread; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 16.0f;
               x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -193,7 +193,7 @@ enum DeepseekV41FusedMoE {
           U sum = 0;
           if (bits == 2) {
             for (int i = 0; i < N; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 4.0f;
               x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -202,8 +202,8 @@ enum DeepseekV41FusedMoE {
           }
           else if (bits == 3) {
             for (int i = 0; i < N; i += 8) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
-                  x[i + 6] + x[i + 7];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+                  U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
 
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 8.0f;
@@ -217,7 +217,7 @@ enum DeepseekV41FusedMoE {
           }
           else if (bits == 4) {
             for (int i = 0; i < N; i += 4) {
-              sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+              sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
               x_thread[i] = x[i];
               x_thread[i + 1] = x[i + 1] / 16.0f;
               x_thread[i + 2] = x[i + 2] / 256.0f;
