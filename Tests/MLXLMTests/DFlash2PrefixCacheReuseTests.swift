@@ -42,8 +42,6 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
     let vocab: Int
     /// Attention only, without the recurrent layer.
     var dense = false
-    var separatesFinalToken = true
-    var dflash2PrefillSeparatesFinalToken: Bool { separatesFinalToken }
 
     init(hidden: Int, vocab: Int) {
         self.hidden = hidden
@@ -690,7 +688,6 @@ final class DFlash2PrefixCacheReuseTests: XCTestCase {
             {
                 let target = RecordingDFlash2Target(hidden: hiddenSize, vocab: vocabSize)
                 target.dense = item.dense
-                target.separatesFinalToken = false
                 let coordinator = item.stores ? makeCoordinator(usePagedCache: false) : nil
                 coordinator?.setHybrid(!item.dense)
                 var settings = parameters()
