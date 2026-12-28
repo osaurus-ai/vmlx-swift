@@ -740,15 +740,8 @@ public struct LFM3OmniProcessor: UserInputProcessor {
                     count: LFM3SpeechFeatures.encoderTokens(
                         frames: LFM3SpeechFeatures.frameCount(samples: clip.count)))
             }
-            let all = try LFM3VLProcessor.expand(
-                media.tokens, placeholder: id, replacements: replacements,
-                boundaries: media.boundaries.all)
-            let stable = try LFM3VLProcessor.expand(
-                media.tokens, placeholder: id, replacements: replacements,
-                boundaries: media.boundaries.stable)
-            media.tokens = all.tokens
-            media.boundaries = CanonicalChatCacheBoundaries(
-                all: all.boundaries, stable: stable.boundaries)
+            (media.tokens, media.boundaries) = try LFM3VLProcessor.expand(
+                media.tokens, placeholder: id, replacements: replacements, boundaries: media.boundaries)
             processedAudio = LMInput.ProcessedAudio(
                 waveform: MLXArray(clips.flatMap { $0 }),
                 sampleRate: LFM3SpeechFeatures.sampleRate,
@@ -768,6 +761,7 @@ public struct LFM3OmniProcessor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: media.boundaries.all,
             cacheStablePrefixTokenCounts: media.boundaries.stable,
+            cachePreFinalUserBoundary: media.boundaries.preFinalUserBoundary,
             toolSchemas: input.tools)
     }
 }

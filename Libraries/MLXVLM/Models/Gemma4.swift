@@ -1906,6 +1906,7 @@ public struct Gemma4Processor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: cacheBoundaries.all,
             cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+            cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary,
             toolSchemas: input.tools)
     }
 

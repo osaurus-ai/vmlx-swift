@@ -263,9 +263,7 @@ public struct QwenVL {
             }
             return mapped
         }
-        return (result, CanonicalChatCacheBoundaries(
-            all: boundaries.all.compactMap(remap),
-            stable: boundaries.stable.compactMap(remap)))
+        return (result, boundaries.mapped(remap))
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
