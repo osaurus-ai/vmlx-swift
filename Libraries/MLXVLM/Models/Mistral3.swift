@@ -1219,7 +1219,9 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
     private struct PreprocessResult {
         let pixels: MLXArray  // BCHW
         let frames: [THW]
-        let numImageTokens: Int
+        /// What the image has in the prompt: rows of image tokens.
+        let rows: Int
+        let columns: Int
     }
 
     public init(_ config: Mistral3VLMProcessorConfiguration, tokenizer: any Tokenizer) {
@@ -1259,30 +1261,17 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
         // only when the bundle declares no size.
         let targetEdge = longestEdge ?? (patchSize * 73)
 
-        let originalSize = image.extent.size
-        let scale = min(CGFloat(targetEdge) / max(originalSize.width, originalSize.height), 1.0)
-        let newWidth = max(1, Int((originalSize.width * scale).rounded()))
-        let newHeight = max(1, Int((originalSize.height * scale).rounded()))
+        // As the reference does (transformers, `get_resize_output_image_size`): down to the longest edge,
+        // rounded down, then up to whole tokens, each `patchSize * spatialMergeSize` pixels wide.
+        let unit = patchSize * spatialMergeSize
+        let ratio = max(max(image.extent.width, image.extent.height) / CGFloat(targetEdge), 1)
+        let columns = max(1, (Int(image.extent.width / ratio) + unit - 1) / unit)
+        let rows = max(1, (Int(image.extent.height / ratio) + unit - 1) / unit)
 
-        // Round to patch size multiples for padding
-        let paddedWidth = ((newWidth + patchSize - 1) / patchSize) * patchSize
-        let paddedHeight = ((newHeight + patchSize - 1) / patchSize) * patchSize
-
-        // Resize
         image = MediaProcessing.resampleBicubic(
             image,
-            to: CGSize(width: newWidth, height: newHeight)
+            to: CGSize(width: columns * unit, height: rows * unit)
         )
-
-        // Pad to patch boundaries (bottom-right padding)
-        if newWidth != paddedWidth || newHeight != paddedHeight {
-            let background = CIImage(color: .black).cropped(
-                to: CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight))
-            let tx = 0.0
-            let ty = CGFloat(paddedHeight - newHeight)
-            let transformed = image.transformed(by: CGAffineTransform(translationX: tx, y: ty))
-            image = transformed.composited(over: background)
-        }
 
         image = MediaProcessing.normalize(
             image,
@@ -1303,18 +1292,23 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             pixels = pixels.transposed(0, 3, 1, 2)
         }
 
-        // Calculate number of image tokens needed after spatial merging
-        let numPatchesH = paddedHeight / patchSize
-        let numPatchesW = paddedWidth / patchSize
-        let mergedPatchesH = numPatchesH / spatialMergeSize
-        let mergedPatchesW = numPatchesW / spatialMergeSize
-        let numImageTokens = mergedPatchesH * mergedPatchesW
-
         return PreprocessResult(
             pixels: pixels,
-            frames: [THW(1, paddedHeight, paddedWidth)],
-            numImageTokens: numImageTokens
+            frames: [THW(1, rows * unit, columns * unit)],
+            rows: rows, columns: columns
         )
+    }
+
+    /// `[IMG]` for each token of the image, `[IMG_BREAK]` after each row but the last, `[IMG_END]` after
+    /// the last. The model reads the shape of the image from them.
+    private func imageTokens(rows: Int, columns: Int) -> [Int] {
+        func id(_ token: String?) -> [Int] {
+            token.flatMap { MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [$0]) } ?? []
+        }
+        let row = Array(repeating: imageTokenId, count: columns)
+        return Array(
+            Array(repeating: row, count: rows).joined(separator: id(config.imageBreakToken)))
+            + id(config.imageEndToken)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -1354,9 +1348,6 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             additionalContext: input.additionalContext
         )
 
-        // Decode to find and replace image placeholder token
-        let decoded = tokenizer.decode(tokenIds: promptTokens, skipSpecialTokens: false)
-
         // Process image to get dimensions
         let preprocessResult = try preprocessImage(
             input.images[0].asCIImage(),
@@ -1366,58 +1357,20 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             longestEdge: config.imageProcessor.size.longestEdge
         )
 
-        // Replace the image placeholder token with the correct number of image tokens
-        // The chat template should have inserted the imageToken (e.g., "[IMG]") which we need to expand
-        if decoded.contains(imageToken) {
-            // Split by image token and re-encode with expanded image tokens
-            let pieces = decoded.components(separatedBy: imageToken)
-            var expandedTokens: [Int] = []
-
-            for (index, piece) in pieces.enumerated() {
-                if !piece.isEmpty {
-                    let pieceTokens = tokenizer.encode(text: piece)
-                    expandedTokens.append(contentsOf: pieceTokens)
-                }
-                // Add image tokens between pieces (not after the last one)
-                if index < pieces.count - 1 {
-                    expandedTokens.append(
-                        contentsOf: Array(
-                            repeating: imageTokenId, count: preprocessResult.numImageTokens))
-                }
-            }
-            promptTokens = expandedTokens
+        // Replace the placeholder of the chat template with the rows of the image
+        let imageTokens = self.imageTokens(
+            rows: preprocessResult.rows, columns: preprocessResult.columns)
+        let positions = promptTokens.indices.filter { promptTokens[$0] == imageTokenId }
+        guard positions.count <= 1 else {
+            // One of them comes from the text, and would take image features.
+            throw VLMError.processing(
+                "Mistral3: \(positions.count) \(imageToken) in the rendered prompt for 1 image")
+        }
+        if let position = positions.first {
+            promptTokens.replaceSubrange(position ... position, with: imageTokens)
         } else {
-            // Fallback: If no image token placeholder found, try to find and replace the single image token ID
-            // or insert at the beginning after BOS
-            var foundImageToken = false
-            var expandedTokens: [Int] = []
-
-            for token in promptTokens {
-                if token == imageTokenId && !foundImageToken {
-                    // Replace single image token with expanded tokens
-                    expandedTokens.append(
-                        contentsOf: Array(
-                            repeating: imageTokenId, count: preprocessResult.numImageTokens))
-                    foundImageToken = true
-                } else {
-                    expandedTokens.append(token)
-                }
-            }
-
-            if foundImageToken {
-                promptTokens = expandedTokens
-            } else {
-                // Last resort: insert image tokens after BOS (if present) or at start
-                var insertIndex = 0
-                if !promptTokens.isEmpty && promptTokens[0] == 1 {
-                    insertIndex = 1  // After BOS token
-                }
-                promptTokens.insert(
-                    contentsOf: Array(
-                        repeating: imageTokenId, count: preprocessResult.numImageTokens),
-                    at: insertIndex
-                )
-            }
+            // Last resort: insert image tokens after BOS (if present) or at start
+            promptTokens.insert(contentsOf: imageTokens, at: promptTokens.first == 1 ? 1 : 0)
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
