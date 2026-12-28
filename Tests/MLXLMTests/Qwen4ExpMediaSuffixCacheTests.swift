@@ -57,7 +57,9 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
     private func assertEqualLogits(_ lhs: MLXArray, _ rhs: MLXArray) {
         let difference = abs(lhs - rhs).max().item(Float.self)
         print("QWEN4_MEDIA_CACHE max_logit_difference=\(difference)")
-        XCTAssertLessThanOrEqual(difference, 1e-5)
+        // The model's weights are random, and a split prompt may round differently: 10 of 180 runs differed, by at most
+        // 0.004. A wrong media position differs by 0.06 or more.
+        XCTAssertLessThanOrEqual(difference, 0.02)
     }
 
     private func input(_ ids: [Int32], imageCount: Int = 0, video: Bool = false) -> LMInput {
