@@ -29,25 +29,28 @@ import MLXNN
 ///
 /// Row invariant (a row's arithmetic never depends on the other rows of the launch). vMLX's kernels follow vMLX
 /// Python's unfused ops op for op, so they are bit-identical to THAT path; the Swift unfused path (mlx-swift's ops,
-/// this repo's JANGT kernels) is compared and reported, not assumed equal. One line differs from vMLX: the input sum of
-/// the shared expert (see `asShipped`).
+/// this repo's JANGT kernels) is compared and reported, not assumed equal. Two lines of the shared expert differ
+/// from vMLX: its input sum and its sigmoid (see `asShipped`).
 ///
 /// Shared expert: K7 / K8 compute it in-kernel (one-row qmv_fast per output row, MLX's bf16 rounding, the COMPILED
-/// SwiGLU op by op: JIT fast-exp sigmoid) up to `sharedInKernelRows` rows. Past that the host computes it on row-exact
+/// SwiGLU op by op) up to `sharedInKernelRows` rows. Past that the host computes it on row-exact
 /// projections (`MiniMaxM3RowExact.linear`) with a compiled SwiGLU of vMLX's op order (`swiglu`, `mx.compile`), and K8
-/// reads it (`SHARED = 0`). The default here is 16 (always in-kernel): Swift's stock SwiGLU is NOT compiled (precise
-/// sigmoid), so only the in-kernel path is known to give a row the same arithmetic at every row count; vMLX's 2 is
+/// reads it (`SHARED = 0`). The default here is 16 (always in-kernel), one path for every row count; vMLX's 2 is
 /// available through `VMLX_M3_FUSED_SHARED_ROWS` once its row invariance is shown (tests check both).
 final class MiniMaxM3FusedMoE: @unchecked Sendable {
     static let shared = MiniMaxM3FusedMoE()
 
-    /// vMLX's sources transcribe the one-row affine kernel of MLX 0.32.2, which adds four bf16 inputs in bf16 before
-    /// the float sum. MLX widens each input first since ml-explore/mlx#4516, so the shared expert's rows no longer
-    /// matched its stock projections. The kernels are built with MLX's current sum; `asShipped` keeps vMLX's
-    /// text, for the comparison with outputs recorded by vMLX.
+    /// vMLX's sources transcribe MLX 0.32.2. Two of its lines have changed in MLX since then, so the shared expert's rows
+    /// no longer matched its stock projections and activation. The kernels are built with MLX's current lines;
+    /// `asShipped` keeps vMLX's text, for the comparison with outputs recorded by vMLX.
     private let asShipped: Bool
-    private static let shippedInputSum = "sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];"
-    private static let inputSum = "sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);"
+    private static let changedInMLX = [
+        // ml-explore/mlx#4516: each bf16 input is widened before the sum, not after four of them are added.
+        ("sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];",
+            "sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);"),
+        // ml-explore/mlx#4461: a kernel compiled at run time takes the fast approximation for a plain `metal::exp`.
+        ("auto y = 1 / (1 + metal::exp(metal::abs(x)));", "auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));"),
+    ]
 
     init(asShipped: Bool = false) { self.asShipped = asShipped }
 
@@ -62,7 +65,7 @@ final class MiniMaxM3FusedMoE: @unchecked Sendable {
     }
 
     /// vMLX's `swiglu` (`@mx.compile(shapeless=True)`): clip the gate above, clip the up both ways,
-    /// `(g * sigmoid(alpha * g)) * (u + 1)`, compiled so the sigmoid is the JIT one.
+    /// `(g * sigmoid(alpha * g)) * (u + 1)`.
     private var compiledSwiGLU: [String: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 
     func swiglu(up: MLXArray, gate: MLXArray, alpha: Float, limit: Float) -> MLXArray {
@@ -121,15 +124,20 @@ final class MiniMaxM3FusedMoE: @unchecked Sendable {
     private let lock = NSLock()
     private var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
+    /// vMLX's `m3_moe_common`, with the lines that have changed in MLX brought up to date.
+    var header: String {
+        guard !asShipped else { return MiniMaxM3FusedKernelSources.m3MoeCommon }
+        return Self.changedInMLX.reduce(MiniMaxM3FusedKernelSources.m3MoeCommon) { text, line in
+            precondition(text.contains(line.0), "fused M3 MoE: not found in the sources: \(line.0)")
+            return text.replacingOccurrences(of: line.0, with: line.1)
+        }
+    }
+
     /// The compiled kernel (vMLX `_kernel`: the body as the source, `m3_moe_common` as the header; MLX appends the
     /// template arguments to the name).
     func kernel(_ name: String) -> MLXFast.MLXFastKernel {
         if let k = lock.withLock({ kernels[name] }) { return k }
-        var header = MiniMaxM3FusedKernelSources.m3MoeCommon
-        if !asShipped {
-            precondition(header.contains(Self.shippedInputSum), "fused M3 MoE: input sum not found in the sources")
-            header = header.replacingOccurrences(of: Self.shippedInputSum, with: Self.inputSum)
-        }
+        let header = self.header
         let body = MiniMaxM3FusedKernelSources.byName[name]!
         let k = MLXFast.metalKernel(
             name: "vmlx_\(name)_\(MiniMaxM3FusedAttention.digest(header + body))", inputNames: Self.inputs[name]!,

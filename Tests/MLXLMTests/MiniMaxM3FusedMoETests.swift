@@ -218,6 +218,24 @@ struct MiniMaxM3FusedMoETests {
 
     // MARK: row invariance
 
+    @Test("The kernels' sigmoid == MLX's, for every finite bf16 value")
+    func sigmoidMatchesMLX() {
+        MLXMetalTestLock.withLock {
+            Device.withDefaultDevice(.gpu) {
+                let bits = MLXArray(0 ..< Int32(65536)).asType(.uint16)
+                let every = bits.view(dtype: .bfloat16)
+                let x = MLX.where(isFinite(every), every, MLXArray(Float(0)).asType(.bfloat16))
+                let kernel = MLXFast.metalKernel(
+                    name: "m3_sigmoid_probe", inputNames: ["x"], outputNames: ["y"],
+                    source: "y[thread_position_in_grid.x] = m3_sigmoid<bfloat16_t>(x[thread_position_in_grid.x]);",
+                    header: FM.shared.header)
+                let got = kernel(
+                    [x], grid: (65536, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[65536]], outputDTypes: [.bfloat16])[0]
+                #expect((got .!= sigmoid(x)).sum().item(Int.self) == 0)
+            }
+        }
+    }
+
     @Test("Rows 1...16 in one call == one row at a time (shared expert in-kernel, and off-kernel past 2 rows)")
     func rowsAreBitIdenticalAloneOrTogether() throws {
         try Device.withDefaultDevice(.gpu) {
