@@ -122,22 +122,32 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
     }
 
-    /// Resize so the merged-token count fits `max_image_tokens`, keeping both
-    /// sides a multiple of `patchSize * mergeSize`.
-    ///
-    /// `QwenVL.targetSize` speaks in pixels, so the token budget is converted
-    /// into a pixel ceiling first. The floor of one merge block per side keeps
-    /// a very small or very thin image from resizing to a zero-sized grid,
-    /// which would produce an empty patch tensor rather than an error.
-    private func targetSize(height: Int, width: Int) throws -> CGSize {
-        let factor = config.patchSize * config.mergeSize
-        let maxPixels = config.maxImageTokens * config.pixelsPerMergedToken
-        let (h, w) = try QwenVL.targetSize(
-            height: height, width: width,
-            factor: factor,
-            minPixels: factor * factor,
-            maxPixels: maxPixels)
-        return CGSize(width: w, height: h)
+    /// The size the reference picks (transformers, `smart_resize`): of the grids of merged tokens beside the size of
+    /// the picture, the one closest to its shape that fits `max_image_tokens`. Between two that are equally close, as
+    /// for every square, the reference takes either; here it is the one closest to the size.
+    private func targetSize(height: Int, width: Int) -> CGSize {
+        let unit = config.patchSize * config.mergeSize
+        let limit = config.maxImageTokens
+        let shape = Double(height) / Double(width)
+        var rows = Double(height) / Double(unit)
+        var columns = Double(width) / Double(unit)
+        if rows * columns > Double(limit) {
+            rows = (Double(limit) * shape).squareRoot()
+            columns = rows / shape
+        }
+        // For a very thin or small picture no grid beside it is valid.
+        var best = (rows: max(1, rows.rounded(.toNearestOrEven)), columns: max(1, columns.rounded(.toNearestOrEven)))
+        var smallest = (shape: Double.infinity, size: Double.infinity)
+        for r in [floor(rows), ceil(rows)] where r >= 1 {
+            for c in [floor(columns), ceil(columns)] where c >= 1 && r * c <= Double(limit) {
+                let distance = (shape: abs(r / c - shape), size: abs(r - rows) + abs(c - columns))
+                if distance < smallest {
+                    smallest = distance
+                    best = (r, c)
+                }
+            }
+        }
+        return CGSize(width: best.columns * Double(unit), height: best.rows * Double(unit))
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -150,7 +160,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     ) {
         let images = images.map { MediaProcessing.apply($0, processing: processing) }
         let (extentH, extentW) = try QwenVL.intExtent(images[0].extent.size)
-        let resizedSize = try targetSize(height: extentH, width: extentW)
+        let resizedSize = targetSize(height: extentH, width: extentW)
 
         let processed = images.map { preprocess(image: $0, resizedSize: resizedSize).asMLXArray() }
         return try QwenVL.patchify(
@@ -172,6 +182,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     /// a placeholder adjacent to other characters cannot be missed.
     static func expandPlaceholders(
         in promptTokens: [Int], frames: [THW], placeholder: String,
+        start: String? = nil, end: String? = nil,
         mergeSize: Int, tokenizer: any Tokenizer
     ) throws -> [Int] {
         let encoded = tokenizer.encode(text: placeholder, addSpecialTokens: false)
@@ -188,6 +199,10 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                     + "number of frames (\(frames.count))")
         }
 
+        func id(_ token: String?) -> [Int] {
+            token.flatMap { MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [$0]) } ?? []
+        }
+        let (start, end) = (id(start), id(end))
         let mergeLength = mergeSize * mergeSize
         var result: [Int] = []
         result.reserveCapacity(promptTokens.count)
@@ -197,7 +212,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             // One placeholder per merged vision token: this count must equal
             // the rows the tower emits, or the scatter silently misaligns.
             let count = frame.product / mergeLength
-            result.append(contentsOf: Array(repeating: placeholderId, count: count))
+            result += start + Array(repeating: placeholderId, count: count) + end
             cursor = promptTokens.index(after: position)
         }
         if cursor < promptTokens.endIndex {
@@ -231,6 +246,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             if let frames = processedImage?.frames {
                 promptTokens = try Self.expandPlaceholders(
                     in: promptTokens, frames: frames, placeholder: "<|patch|>",
+                    start: "<|image_start|>", end: "<|image_end|>",
                     mergeSize: config.mergeSize, tokenizer: tokenizer)
             }
         }
@@ -246,7 +262,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                     let resized = MediaProcessing.apply(frame.frame, processing: input.processing)
                     if resizedSize == .zero {
                         let (h, w) = try QwenVL.intExtent(resized.extent.size)
-                        resizedSize = try targetSize(height: h, width: w)
+                        resizedSize = targetSize(height: h, width: w)
                     }
                     return VideoFrame(
                         frame: preprocess(image: resized, resizedSize: resizedSize),
