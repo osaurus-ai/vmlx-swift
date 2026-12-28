@@ -103,6 +103,10 @@ struct BatchSlot {
     /// prefill. Keep only this receipt, not a second full cache through decode.
     var prefillStoredDiskSeed = false
 
+    /// The recurrent states prefill captured at its cuts, by prompt offset, for this request's cache stores.
+    /// The companion cache holds them too, but it may have room for only one or two. Cleared at completion.
+    var prefillBoundaryStates: [Int: [MLXArray]] = [:]
+
     /// Sealed, already-computed chunk boundary for this request's rotating
     /// finalization replay. Bounded to one snapshot and cleared at completion.
     var prefillReplaySeed: BatchPrefillReplaySeed?
