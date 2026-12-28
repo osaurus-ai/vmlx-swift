@@ -26,6 +26,16 @@ public enum PrefillLastRowLogitsScope {
     @TaskLocal public static var isActive = false
 }
 
+/// The opposite of ``PrefillLastRowLogitsScope``: for a caller of ``LanguageModel/prepare(_:cache:windowSize:)`` that reads
+/// the logits of every prompt position, such as teacher-forced log-likelihood. Pass a `windowSize` larger than the prompt
+/// as well. While active, ``AdaptivePrefillChunker`` keeps to that window. Otherwise it may cut the prompt to bound the
+/// time of one GPU command, and `prepare` then returns the last position only.
+///
+/// Meant for short prompts: macOS can end a GPU command that blocks the display for about two seconds.
+public enum PrefillEveryRowLogitsScope {
+    @TaskLocal public static var isActive = false
+}
+
 /// A `LogitSampler` is responsible for sampling `logits` produced by
 /// a ``LanguageModel`` to produce a token.
 ///
