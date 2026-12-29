@@ -113,8 +113,12 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// The numeric ID of the unknown token.
     let unknownTokenId: Int?
 
-    /// Whether consecutive unknown tokens should be fused together.
+    /// Whether consecutive unknown tokens should be fused together, also across pre-tokens.
     let fuseUnknownTokens: Bool
+    /// `fuse_unk` of the model: consecutive unknown characters of one pre-token are one unknown token.
+    let fuseUnknownCharacters: Bool
+    /// `byte_fallback` of the model: an unknown character is written as its bytes if the vocabulary has all of them.
+    let byteFallback: Bool
     /// A serialized BPE contract: an existing whole-piece vocabulary token wins
     /// without consulting merge ranks when `ignore_merges` is enabled.
     let ignoreMerges: Bool
@@ -192,6 +196,8 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         bosTokenId = bosToken == nil ? nil : tokensToIds[UTF8TokenKey(bosToken!)]
 
         fuseUnknownTokens = tokenizerConfig.fuseUnk.boolean(or: false)
+        fuseUnknownCharacters = tokenizerData.model.fuseUnk.boolean(or: false)
+        byteFallback = tokenizerData.model.byteFallback.boolean(or: false)
     }
 
     /// Converts a token string to its corresponding numeric ID.
@@ -215,12 +221,12 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         return text.ranges(of: RE).map { byteLevelEncode(String(text[$0])) }
     }
 
-    func hexaEncode(text: String) -> [String] {
-        let RE = #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#
-        let tokens = text.ranges(of: RE).map { String(text[$0]) }
-        return tokens.flatMap { token -> [String] in
-            return Array(token.utf8).map { String(format: "<0x%02X>", $0) }
-        }
+    private static let bytePieces = (0..<256).map { String(format: "<0x%02X>", $0) }
+
+    /// The bytes of the text as tokens, or nil if the vocabulary lacks one of them.
+    private func bytePieces(of text: String) -> [String]? {
+        let pieces = text.utf8.map { Self.bytePieces[Int($0)] }
+        return pieces.allSatisfy { tokensToIds[UTF8TokenKey($0)] != nil } ? pieces : nil
     }
 
     private func getPairs(word: [String]) -> Set<BytePair> {
@@ -385,13 +391,19 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Returns: An array of BPE token strings
     func tokenize(text: String) -> [String] {
         var tokens: [String] = []
+        var previousIsUnknown = false
         for token in bpe(token: text) {
+            var isUnknown = false
             if convertTokenToId(token) != unknownTokenId {
                 tokens.append(token)
+            } else if byteFallback, let pieces = bytePieces(of: token) {
+                tokens += pieces
             } else {
-                // TODO: if config.byte_fallback is False, append the unknown token instead
-                tokens.append(contentsOf: hexaEncode(text: token))
+                isUnknown = true
+                // Without an unknown token the text itself stays, for the error that names it.
+                if !(fuseUnknownCharacters && previousIsUnknown) { tokens.append(unknownToken ?? token) }
             }
+            previousIsUnknown = isUnknown
         }
         return tokens
     }

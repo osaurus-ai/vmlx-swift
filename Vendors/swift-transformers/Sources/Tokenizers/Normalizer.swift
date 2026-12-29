@@ -342,12 +342,12 @@ extension StringReplacePattern {
         switch self {
         case let .regexp(regexp, replacement):
             let range = NSRange(text.startIndex..., in: text)
-            let replaced = regexp.stringByReplacingMatches(
-                in: text, options: [], range: range, withTemplate: replacement
+            return regexp.stringByReplacingMatches(
+                in: text, options: [], range: range, withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
             )
-            return replaced
         case let .string(toReplace, replacement):
-            return text.replacingOccurrences(of: toReplace, with: replacement)
+            // Literal: a default search skips a space with a combining mark after it.
+            return text.replacingOccurrences(of: toReplace, with: replacement, options: .literal)
         }
     }
 }

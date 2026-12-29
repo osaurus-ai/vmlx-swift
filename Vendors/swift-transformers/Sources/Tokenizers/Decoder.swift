@@ -84,8 +84,8 @@ class WordPieceDecoder: Decoder {
     }
 
     func decode(tokens: [String]) -> [String] {
-        let firstToken = cleanup ? cleanUpTokenization(tokens.first!) : tokens.first!
-        return [firstToken]
+        guard let first = tokens.first else { return [] }
+        return [cleanup ? cleanUpTokenization(first) : first]
             + tokens.dropFirst().map { token in
                 let token = token.hasPrefix(prefix) ? token.replacingCharacters(in: token.range(of: prefix)!, with: "") : " \(token)"
                 return cleanup ? cleanUpTokenization(token) : token
@@ -128,31 +128,23 @@ class ByteLevelDecoder: Decoder {
 
     func decode(tokens: [String]) -> [String] {
         var subTexts: [String] = []
-        var currentSubText: [String] = []
+        var bytes: [UInt8] = []
 
-        func convertTokensToString(_ tokens: [String]) -> String {
-            let text = tokens.joined(separator: "")
-
-            let utfCodepoints = text.map { byteDecoder[String($0)]! }
-            return String(decoding: utfCodepoints, as: UTF8.self)
+        func flush() {
+            guard !bytes.isEmpty else { return }
+            subTexts.append(String(decoding: bytes, as: UTF8.self))
+            bytes.removeAll()
         }
 
         for token in tokens {
             if addedTokens.contains(token) {
-                if !currentSubText.isEmpty {
-                    subTexts.append(convertTokensToString(currentSubText))
-                    currentSubText = []
-                }
+                flush()
                 subTexts.append(token)
             } else {
-                currentSubText.append(token)
+                bytes += byteLevelDecode(token)
             }
         }
-
-        if !currentSubText.isEmpty {
-            subTexts.append(convertTokensToString(currentSubText))
-        }
-
+        flush()
         return subTexts
     }
 }
@@ -175,30 +167,28 @@ class ByteFallbackDecoder: Decoder {
 
     func decode(tokens: [String]) -> [String] {
         var newTokens: [String] = []
-        var byteTokens: [Int] = []
+        var bytes: [UInt8] = []
 
-        func parseByte(_ token: String) -> Int? {
-            guard token.count == 6, token.hasPrefix("<0x"), token.hasSuffix(">") else {
-                return nil
-            }
-            let startIndex = token.index(token.startIndex, offsetBy: 3)
-            let endIndex = token.index(token.startIndex, offsetBy: 5)
-            return Int(token[startIndex..<endIndex], radix: 16)
+        func parseByte(_ token: String) -> UInt8? {
+            guard token.utf8.count == 6, token.hasPrefix("<0x"), token.hasSuffix(">") else { return nil }
+            return UInt8(token.dropFirst(3).prefix(2), radix: 16)
+        }
+
+        func flush() {
+            guard !bytes.isEmpty else { return }
+            newTokens.append(String(decoding: bytes, as: UTF8.self))
+            bytes.removeAll()
         }
 
         for token in tokens {
             if let byte = parseByte(token) {
-                byteTokens.append(byte)
+                bytes.append(byte)
             } else {
-                if !byteTokens.isEmpty {
-                    // decode as utf8 and append
-                    let codeUnits = byteTokens.map { UTF8.CodeUnit($0) }
-                    newTokens.append(String(decoding: codeUnits, as: UTF8.self))
-                    byteTokens.removeAll()
-                }
+                flush()
                 newTokens.append(token)
             }
         }
+        flush()
         return newTokens
     }
 }
@@ -212,12 +202,12 @@ class FuseDecoder: Decoder {
 }
 
 class StripDecoder: Decoder {
-    let content: String
+    let content: Unicode.Scalar
     let start: Int
     let stop: Int
 
     required init(config: Config) {
-        guard let content = config.content.string() else { fatalError("Incorrect StripDecoder configuration: can't parse `content`.") }
+        guard let content = config.content.string()?.unicodeScalars.first else { fatalError("Incorrect StripDecoder configuration: can't parse `content`.") }
         guard let start = config.start.integer() else { fatalError("Incorrect StripDecoder configuration: can't parse `start`.") }
         guard let stop = config.stop.integer() else { fatalError("Incorrect StripDecoder configuration: can't parse `stop`.") }
         self.content = content
@@ -227,50 +217,28 @@ class StripDecoder: Decoder {
 
     func decode(tokens: [String]) -> [String] {
         tokens.map { token in
-            token.trimmingFromStart(upto: start).trimmingFromEnd(upto: stop)
+            var scalars = Substring(token).unicodeScalars
+            for _ in 0..<start where scalars.first == content { scalars.removeFirst() }
+            for _ in 0..<stop where scalars.last == content { scalars.removeLast() }
+            return String(scalars)
         }
     }
 }
 
 class MetaspaceDecoder: Decoder {
+    /// Whether the pre-tokenizer put a space before the text, which decoding then takes away.
     let addPrefixSpace: Bool
     let replacement: String
 
     required init(config: Config) {
-        addPrefixSpace = config.addPrefixSpace.boolean(or: false)
-        replacement = config.replacement.string(or: "_")
+        addPrefixSpace = MetaspacePreTokenizer(config: config).prependScheme != .never
+        replacement = config.replacement.string(or: "▁")
     }
 
     func decode(tokens: [String]) -> [String] {
-        var replaced = tokens.map { token in
-            token.replacingOccurrences(of: replacement, with: " ")
+        tokens.enumerated().map { index, token in
+            let space = index == 0 && addPrefixSpace ? "" : " "
+            return token.replacingOccurrences(of: replacement, with: space, options: .literal)
         }
-        if addPrefixSpace, replaced.first?.starts(with: " ") ?? false {
-            replaced[0].removeFirst()
-        }
-        return replaced
-    }
-}
-
-/// We could use firstIndex(where:), lastIndex(where:) for possibly better efficiency (and do both ends at once)
-private extension String {
-    func trimmingFromStart(character: Character = " ", upto: Int) -> String {
-        var result = self
-        var trimmed = 0
-        while trimmed < upto, result.first == character {
-            result.removeFirst()
-            trimmed += 1
-        }
-        return result
-    }
-
-    func trimmingFromEnd(character: Character = " ", upto: Int) -> String {
-        var result = self
-        var trimmed = 0
-        while trimmed < upto, result.last == character {
-            result.removeLast()
-            trimmed += 1
-        }
-        return result
     }
 }
