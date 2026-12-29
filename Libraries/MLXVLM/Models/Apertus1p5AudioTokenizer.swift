@@ -104,20 +104,32 @@ private class AudioResidualUnit: Module {
 /// done once in `sanitize`, so at inference this is an ordinary Conv1d.
 private class WeightNormConv1d: Module, UnaryLayer {
     @ModuleInfo(key: "conv") var conv: Conv1d
-    let padding: Int
+    let kernelSize: Int
+    let stride: Int
 
     init(inC: Int, outC: Int, k: Int, stride: Int) {
-        // SEANet pads causally-ish: total padding k - stride, applied on the left. Doing it here
-        // rather than via Conv1d's symmetric `padding` keeps the output length exact.
-        self.padding = max(0, k - stride)
+        self.kernelSize = k
+        self.stride = stride
         self._conv.wrappedValue = Conv1d(
             inputChannels: inC, outputChannels: outC, kernelSize: k, stride: stride, padding: 0)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        // NLC layout: pad the LENGTH axis on the left.
-        let padded = padded(x, widths: [.init((0, 0)), .init((padding, 0)), .init((0, 0))])
-        return conv(padded)
+    func callAsFunction(_ x: MLXArray) -> MLXArray { conv(mirrored(x)) }
+
+    /// The encoder is not causal (`use_causal_conv` false, `pad_mode` reflect): the signal (NLC) continues as its
+    /// mirror image on both sides, k - stride in all, and on the right as far as completes the last stride.
+    private func mirrored(_ x: MLXArray) -> MLXArray {
+        let padding = kernelSize - stride
+        guard padding > 0 else { return x }
+        let right = padding / 2 + (stride - x.dim(1) % stride) % stride
+        let left = padding - padding / 2
+        // Too short to mirror: zeros at the end make it long enough, and as much is cut off again.
+        let missing = max(0, max(left, right) - x.dim(1) + 1)
+        let signal = missing == 0
+            ? x : padded(x, widths: [.init((0, 0)), .init((0, missing)), .init((0, 0))])
+        let last = signal.dim(1) - 1
+        let positions = (-left ... last + right).dropLast(missing).map { Int32(last - abs(last - abs($0))) }
+        return take(signal, MLXArray(positions), axis: 1)
     }
 }
 

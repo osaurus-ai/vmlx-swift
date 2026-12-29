@@ -30,7 +30,7 @@
 //     mid     block_1, attn_1, block_2                     16x16
 //     norm_out, conv_out 1024 -> 256                       16x16
 //     quant_conv 256 -> 256 (1x1)                          16x16
-//     quantize: nearest neighbour in a [131072, 256] codebook
+//     quantize: largest inner product with a [131072, 256] codebook
 //
 // 16 x 16 = 256 latent positions, hence exactly 256 image tokens per image.
 
@@ -281,52 +281,24 @@ public class Apertus1p5VisionTokenizer: Module {
 
     /// Encode one preprocessed image (NHWC, [-1, 1]) to codebook ids in raster order.
     ///
-    /// The quantiser is nearest-neighbour in L2, expanded to `|z|^2 - 2 z.e + |e|^2` so it is two
-    /// reductions and one matmul rather than materialising a [positions, 131072, 256] difference
-    /// tensor — which at 256 positions would be 34 GB.
-    ///
-    /// `|z|^2` is dropped because it is constant across the argmin, and its absence is deliberate
-    /// rather than an oversight: keeping it would change nothing but the arithmetic cost.
+    /// The quantiser is index backpropagation (IBQ), as in Emu3.5: the code is the entry with the largest inner
+    /// product, not the nearest one. The entries differ in length (1.5 to 17.9), so the two rules disagree on
+    /// about a quarter of the codes.
     public func encode(_ pixels: MLXArray) -> MLXArray {
         let latent = quantConv(encoder(pixels))          // [B, 16, 16, embedDim]
         let dim = latent.dim(3)
         let flat = latent.reshaped(-1, dim)              // [B*256, embedDim]
         let codebook = quantize.embedding.weight         // [codebookSize, embedDim]
-        let codebookSq = (codebook * codebook).sum(axis: 1)          // [codebookSize]
-        let cross = matmul(flat, codebook.transposed(1, 0))          // [B*256, codebookSize]
-        let distances = codebookSq.expandedDimensions(axis: 0) - 2 * cross
-        return argMin(distances, axis: 1)                // [B*256]
+        return argMax(matmul(flat, codebook.transposed(1, 0)), axis: 1)  // [B*256]
     }
 
     /// Reorder torch's OIHW convolution weights to MLX's OHWI, and leave everything else alone.
-    /// Bundles converted by MLX tooling are already OHWI, so the reorder is gated on shape rather
-    /// than applied blindly — a double transpose is silent and catastrophic.
-
+    /// Bundles converted by MLX tooling are already OHWI, and a double transpose is silent and catastrophic, so the
+    /// shapes decide, but for all weights together: `encoder.conv_in`, 3 channels by 3 x 3, has the same shape in
+    /// both orders. In every other weight the channels outnumber the kernel's rows.
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var out = [String: MLXArray]()
-        for (k, v) in weights {
-            // Quantised bundles ship the codebook TWICE: the plain float tensor plus a packed
-            // `.weight`/`.scales`/`.biases` triple. Keeping both makes the loader see a nested
-            // module where the tree has a leaf parameter (`incompatibleItems`). The float copy is
-            // full precision here, so the packed siblings are simply dropped -- and the codebook is
-            // the one tensor that must NOT be quantised anyway, since the encoder does a
-            // nearest-neighbour search in it.
-            guard k.contains("conv") || k.hasSuffix(".q.weight") || k.hasSuffix(".k.weight")
-                || k.hasSuffix(".v.weight") || k.hasSuffix(".proj_out.weight")
-                || k.contains("nin_shortcut")
-            else {
-                out[k] = v
-                continue
-            }
-            // torch: [O, I, kH, kW]. MLX: [O, kH, kW, I]. Already-MLX weights have their SMALLEST
-            // trailing dims in positions 1-2 (the kernel), so test that rather than guessing.
-            if v.ndim == 4, v.dim(1) > v.dim(2) || v.dim(1) > v.dim(3) {
-                out[k] = v.transposed(0, 2, 3, 1)
-            } else {
-                out[k] = v
-            }
-        }
-        return out
+        let isTorchOrder = weights.values.contains { $0.ndim == 4 && $0.dim(1) > $0.dim(3) }
+        return isTorchOrder ? weights.mapValues { $0.ndim == 4 ? $0.transposed(0, 2, 3, 1) : $0 } : weights
     }
 }
 
