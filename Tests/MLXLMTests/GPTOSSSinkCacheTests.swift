@@ -119,6 +119,15 @@ struct GPTOSSSinkCacheTests {
         }
     }
 
+    /// Otherwise a choice probe copies the whole cache for every branch.
+    @Test("A choice probe can still roll the cache back")
+    func probesRollBack() throws {
+        try MLXMetalTestLock.withLock {
+            let cache = try Self.model().newCache(parameters: nil)
+            #expect(cacheCanSafelyTrim(cache, extraTokens: 2))
+        }
+    }
+
     @Test("A quantized cache from a caller is read as floats, with the sinks applied")
     func quantizedCacheFromACaller() throws {
         try MLXMetalTestLock.withLock {

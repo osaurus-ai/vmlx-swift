@@ -242,11 +242,8 @@ class AttentionBlock: Module {
                 return active
             }()
 
-        // Quantized cache path
-        if let qcache = cache as? QuantizedKVCacheProtocol {
-            if sinksActive {
-                fatalError("Quantized attention does not support non-zero sinks.")
-            }
+        // Quantized cache path. Quantized attention has no sinks: with sinks, a quantized cache is read as floats below.
+        if !sinksActive, let qcache = cache as? QuantizedKVCacheProtocol {
             q = applyRotaryPosition(rope, to: q, cache: cache)
             k = applyRotaryPosition(rope, to: k, cache: cache)
 
@@ -552,7 +549,10 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
 
         for lt in model.layerTypes {
             if lt == "full_attention" {
-                caches.append(StandardKVCache())
+                // The sinks need float keys and values, so this cache must not be quantized.
+                caches.append(
+                    AttentionSinkKVCache(
+                        headCount: configuration.kvHeads, headDimension: configuration.headDim))
             } else {
                 caches.append(
                     RotatingKVCache(maxSize: configuration.slidingWindow, keep: 0)
