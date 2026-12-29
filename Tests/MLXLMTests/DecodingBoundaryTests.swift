@@ -42,6 +42,7 @@ final class DecodingBoundaryTests: XCTestCase {
             [
                 "tokenizer_class": "GPT2Tokenizer",
                 "clean_up_tokenization_spaces": cleanup,
+                "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output": cleanup,
             ] as [NSString: Any])
         var steps: [[String: Any]] = [
             ["type": "Replace", "pattern": [regex ? "Regex" : "String": "▁"], "content": " "],

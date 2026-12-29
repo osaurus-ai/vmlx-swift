@@ -8,7 +8,7 @@ import XCTest
 final class IncrementalByteLevelDetokenizerTests: XCTestCase {
     final class DerivedTokenizer: PreTrainedTokenizer, @unchecked Sendable {}
 
-    private func fixture(cleanup: Bool? = false, decoder: String = "ByteLevel",
+    private func fixture(cleanup: Bool? = false, forced: Bool = false, decoder: String = "ByteLevel",
                          derived: Bool = false) throws -> PreTrainedTokenizer {
         var bytes = Array(33...126) + Array(161...172) + Array(174...255)
         var scalars = bytes
@@ -22,6 +22,7 @@ final class IncrementalByteLevelDetokenizerTests: XCTestCase {
         for (byte, scalar) in zip(bytes, scalars) { vocab[String(Unicode.Scalar(scalar)!)] = byte }
         var config: [NSString: Any] = ["tokenizer_class": "GPT2Tokenizer"]
         if let cleanup { config["clean_up_tokenization_spaces"] = cleanup }
+        if forced { config["clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output"] = true }
         let decoderConfig: [String: Any] = decoder == "Sequence"
             ? ["type": "Sequence", "decoders": [["type": "ByteLevel"]]]
             : ["type": decoder]
@@ -38,11 +39,13 @@ final class IncrementalByteLevelDetokenizerTests: XCTestCase {
     }
 
     func testCapabilityRequiresPlainByteLevelWithoutCleanupAndExactClass() throws {
-        let accepted = try fixture()
-        XCTAssertNotNil(accepted.incrementalByteLevelDecoder)
-        let bridge = #adaptHuggingFaceTokenizer(accepted)
-        XCTAssertNotNil(bridge.incrementalByteLevelDecoder)
-        for rejected in [try fixture(cleanup: true), try fixture(cleanup: nil),
+        // A BPE model is cleaned up only when its file forces it.
+        for accepted in [try fixture(), try fixture(cleanup: true), try fixture(cleanup: nil)] {
+            XCTAssertNotNil(accepted.incrementalByteLevelDecoder)
+            let bridge = #adaptHuggingFaceTokenizer(accepted)
+            XCTAssertNotNil(bridge.incrementalByteLevelDecoder)
+        }
+        for rejected in [try fixture(cleanup: true, forced: true),
                          try fixture(decoder: "Sequence"), try fixture(decoder: "Fuse"),
                          try fixture(derived: true)] {
             XCTAssertNil(rejected.incrementalByteLevelDecoder)
@@ -60,7 +63,7 @@ final class IncrementalByteLevelDetokenizerTests: XCTestCase {
             if let chunk = detokenizer.next() { chunks.append(chunk) }
         }
         if let chunk = detokenizer.flush() { chunks.append(chunk) }
-        XCTAssertNil(detokenizer.flush())
+        XCTAssertEqual(detokenizer.flush() ?? "", "")
         return chunks
     }
 
@@ -73,6 +76,16 @@ final class IncrementalByteLevelDetokenizerTests: XCTestCase {
         for middle in cases + (0...255).map({ [$0] }) {
             let ids = prefix + middle + [0x41]
             XCTAssertEqual(stream(ids, tokenizer: tokenizer).joined(), tokenizer.decode(tokens: ids, skipSpecialTokens: false))
+        }
+    }
+
+    func testStreamedTextKeepsItsSpaces() throws {
+        let text = "git add . && ls .. ; if a != b , print ( 'x ?' ) ! It 's"
+        for cleanup in [nil, true, false] {
+            for decoder in ["ByteLevel", "Sequence"] {
+                let tokenizer = try fixture(cleanup: cleanup, decoder: decoder)
+                XCTAssertEqual(stream(Array(text.utf8).map(Int.init), tokenizer: tokenizer).joined(), text)
+            }
         }
     }
 
