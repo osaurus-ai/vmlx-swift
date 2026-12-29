@@ -680,6 +680,112 @@ struct CanonicalChatCacheBoundariesTests {
             promptTokens: promptTokens)
     }
 
+    /// Two shapes of real templates in which the start of the last user message was not found. One token per scalar;
+    /// the other tokens are below 40.
+    enum TemplateShape: CaseIterable, Sendable {
+        /// Nothing follows the last message, so the prompt ends where the history ends: Inkling 2, Mistral 3, K2-Think.
+        case noGenerationPrompt
+        /// An answer shows its thinking block only while no user message follows it: Qwen 3.6, gpt-oss, Olmo 3. The
+        /// chat without its last message is then not a prefix of the prompt.
+        case thinkingInLastAnswer
+    }
+
+    private struct ShapedTokenizer: GenerationPromptControllableTokenizer {
+        let shape: TemplateShape
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.unicodeScalars.map { Int($0.value) } }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            try applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: additionalContext, addGenerationPrompt: true)
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?, addGenerationPrompt: Bool
+        ) throws -> [Int] {
+            let lastUser = messages.lastIndex { $0["role"] as? String == "user" } ?? -1
+            var tokens: [Int] = []
+            for (index, message) in messages.enumerated() {
+                let role = message["role"] as? String
+                tokens.append(role == "system" ? 1 : role == "user" ? 2 : 3)
+                if shape == .thinkingInLastAnswer, role == "assistant", index > lastUser { tokens += [30, 31] }
+                for part in message["content"] as? [[String: any Sendable]] ?? [["text": message["content"] ?? ""]] {
+                    tokens += (part["text"] as? String).map { encode(text: $0, addSpecialTokens: false) } ?? [7]
+                }
+                tokens.append(9)
+            }
+            return addGenerationPrompt && shape == .thinkingInLastAnswer ? tokens + [3, 30] : tokens
+        }
+    }
+
+    private func boundaries(
+        _ messages: [[String: any Sendable]], _ shape: TemplateShape
+    ) throws -> (prompt: [Int], boundaries: CanonicalChatCacheBoundaries) {
+        let tokenizer = ShapedTokenizer(shape: shape)
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+        return (
+            prompt,
+            canonicalChatCacheBoundaries(
+                tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt)
+        )
+    }
+
+    @Test(
+        "The start of the last user message is found, whatever the message is",
+        arguments: TemplateShape.allCases, ["Which pier?", "0 crates?", "z"])
+    func lastUserMessageStart(shape: TemplateShape, text: String) throws {
+        let earlier = longTranscript(turns: 2)
+        let (prompt, found) = try boundaries(earlier + [["role": "user", "content": text]], shape)
+        let boundary = try #require(found.preFinalUserBoundary)
+        // One token for the role, 600 + 1 for the text, one for the end; the first message has no number.
+        let start = 602 + 603 + 603
+        #expect((start ... start + 1).contains(boundary), "found \(boundary), the message starts at \(start)")
+
+        let (edited, again) = try boundaries(earlier + [["role": "user", "content": "Name the crate."]], shape)
+        #expect(again.preFinalUserBoundary == boundary)
+        #expect(edited.prefix(boundary).elementsEqual(prompt.prefix(boundary)))
+    }
+
+    @Test("A picture in the last user message stays behind the boundary", arguments: TemplateShape.allCases)
+    func lastUserMessageWithPicture(shape: TemplateShape) throws {
+        let parts: [[String: any Sendable]] = [["type": "image"], ["type": "text", "text": "Which pier?"]]
+        let (prompt, found) = try boundaries(longTranscript(turns: 2) + [["role": "user", "content": parts]], shape)
+        let boundary = try #require(found.preFinalUserBoundary)
+        #expect(boundary <= (try #require(prompt.firstIndex(of: 7))))
+        #expect(boundary >= 602 + 603 + 603)
+    }
+
+    /// Caches that cannot be rolled back (sliding windows, recurrent state) are kept only at the last entry of `all`.
+    @Test("Without a generation prompt, the history ends where the last user message starts")
+    func lastUserMessageStartEndsTheHistory() throws {
+        let messages = longTranscript(turns: 2) + [["role": "user", "content": "Which pier?"]]
+        let (_, found) = try boundaries(messages, .noGenerationPrompt)
+        #expect(found.all.last == (try #require(found.preFinalUserBoundary)))
+
+        // With one, the boundary before it is further on.
+        let (_, usual) = try boundaries(messages, .thinkingInLastAnswer)
+        #expect(try #require(usual.all.last) > (try #require(usual.preFinalUserBoundary)))
+    }
+
+    @Test("A template without a generation prompt has history rungs, too")
+    func rungsWithoutGenerationPrompt() throws {
+        let messages = longTranscript(turns: 11)
+        let (prompt, found) = try boundaries(messages, .noGenerationPrompt)
+        let rungs = found.all.filter { !found.stable.contains($0) }
+        #expect((1 ... 3).contains(rungs.count), "\(rungs)")
+        assertEveryBoundaryIsAnExactMessagePrefix(
+            found, tokenizer: ShapedTokenizer(shape: .noGenerationPrompt), messages: messages, promptTokens: prompt)
+    }
+
     /// K2 Horizon shape: the template requires a thinking field on assistant messages and, under
     /// swift-jinja, renders error text (here 900…) for one without it instead of throwing. Real history
     /// carries `reasoning_content` (K2HorizonTemplateContract.prepare); the continuation probe's bare
