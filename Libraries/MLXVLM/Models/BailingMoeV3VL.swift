@@ -1048,7 +1048,8 @@ public struct BailingMM2Processor: UserInputProcessor {
     private let inner: Qwen3VLProcessor
 
     public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer) {
-        self.inner = Qwen3VLProcessor(config, tokenizer: tokenizer)
+        // `getRopeIndex` of this model takes a video as one block.
+        self.inner = Qwen3VLProcessor(config, tokenizer: tokenizer, videoTimestamps: false)
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {

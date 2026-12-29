@@ -161,4 +161,19 @@ struct Qwen3VLVideoPromptTests {
             ])
         #expect(delta == [-8])
     }
+
+    /// The end of the first message stays a place where a later chat can continue: its state holds the whole video.
+    @Test("A cache boundary after a video moves with it") func boundary() throws {
+        let tokenizer = VideoTokenizer()
+        let placeholder = "<|vision_start|><|video_pad|><|vision_end|>"
+        let start = tokenizer.encode(text: "a" + placeholder, addSpecialTokens: false)
+        let pairs = [Array(repeating: 7, count: 5), Array(repeating: 8, count: 3)]
+        let expanded = try QwenVL.expandPaddingTokens(
+            in: start + tokenizer.encode(text: "b" + placeholder + "c", addSpecialTokens: false),
+            frames: [THW(3, 2, 4), THW(1, 2, 4)], paddingToken: "<|video_pad|>", mergeSize: 2, tokenizer: tokenizer,
+            boundaries: .init(all: [1, 3, start.count + 1], stable: [1]), replacements: pairs)
+        #expect(expanded.tokens == [97] + pairs[0] + [98] + pairs[1] + [99])
+        #expect(expanded.boundaries.all == [1, 7])
+        #expect(expanded.boundaries.stable == [1])
+    }
 }
