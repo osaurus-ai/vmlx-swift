@@ -57,7 +57,14 @@ class UnigramTokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// Whether consecutive unknown tokens should be fused (always true for Unigram).
     let fuseUnknownTokens: Bool = true
 
-    private let trie: Trie<Character>
+    /// Whether an unknown piece is written as its UTF-8 bytes, as `<0xE2>`, when the vocabulary has them all.
+    let byteFallback: Bool
+
+    private static let bytePieces = (0...255).map { String(format: "<0x%02X>", $0) }
+
+    /// Keyed by code point. `Character`s are equal when they are canonically equivalent, so with them the trie found
+    /// text that `tokensToIds`, which compares literally, does not hold.
+    private let trie: Trie<Unicode.Scalar>
 
     /// Initializes a Unigram tokenizer from configuration data.
     ///
@@ -100,6 +107,7 @@ class UnigramTokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         guard let unknownTokenId = tokenizerData.model["unkId"].integer() else { throw TokenizerError.malformedVocab }
         self.unknownTokenId = unknownTokenId
         unknownPiece = SentencePieceToken(token: vocab[unknownTokenId].token, score: minScore - 10)
+        byteFallback = tokenizerData.model["byteFallback"].boolean(or: false)
 
         tokensToIds = Dictionary(uniqueKeysWithValues: vocab.map { $0.token as NSString }.enumerated().map { ($1, $0) })
         bosTokenId = tokensToIds[bosToken! as NSString] // May be nil
@@ -108,7 +116,7 @@ class UnigramTokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         eosTokenId = eosToken == nil ? nil : tokensToIds[eosToken! as NSString]
 
         trie = Trie()
-        trie.append(contentsOf: vocab.map { $0.token })
+        trie.append(contentsOf: vocab.map { $0.token.unicodeScalars })
     }
 
     /// Converts a token string to its corresponding numeric ID.
@@ -132,21 +140,21 @@ class UnigramTokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// - Parameter text: The input text to tokenize
     /// - Returns: An array of token strings representing the most probable segmentation
     func tokenize(text: String) -> [String] {
-        var lattice = TokenLattice(sentence: text, bosTokenId: bosTokenId ?? 0, eosTokenId: eosTokenId ?? 0)
+        let sentence = Array(text.unicodeScalars)
+        var lattice = TokenLattice(sentence: sentence, bosTokenId: bosTokenId ?? 0, eosTokenId: eosTokenId ?? 0)
 
         // Populate nodes
-        let sentence = lattice.sentence
         var beginPos = 0
         while beginPos < sentence.count {
             let mblen = 1
             var hasSingleNode = false
 
-            let beginIndex = sentence.index(sentence.startIndex, offsetBy: beginPos)
-            for token in trie.commonPrefixSearchIterator(sentence[beginIndex...]).map({ String($0) }) {
+            for scalars in trie.commonPrefixSearchIterator(sentence[beginPos...]) {
+                let token = String(String.UnicodeScalarView(scalars))
                 guard let tokenId = tokensToIds[token as NSString] else { fatalError("Token not in vocab: \(token)") }
                 let tokenScore = vocab[tokenId].score
-                lattice.insert(startOffset: beginPos, length: token.count, score: tokenScore, tokenId: tokenId)
-                if !hasSingleNode, token.count == mblen {
+                lattice.insert(startOffset: beginPos, length: scalars.count, score: tokenScore, tokenId: tokenId)
+                if !hasSingleNode, scalars.count == mblen {
                     hasSingleNode = true
                 }
             }
@@ -156,6 +164,11 @@ class UnigramTokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
             beginPos += mblen
         }
 
-        return lattice.tokens
+        guard byteFallback else { return lattice.tokens }
+        return lattice.tokens.flatMap { piece -> [String] in
+            guard tokensToIds[piece as NSString] == nil else { return [piece] }
+            let bytes = piece.utf8.map { Self.bytePieces[Int($0)] }
+            return bytes.allSatisfy { tokensToIds[$0 as NSString] != nil } ? bytes : [piece]
+        }
     }
 }
