@@ -1193,9 +1193,8 @@ public class MuseGlimmerModelInner: Module {
     ) -> (MLXArray, [Int: MLXArray]) {
         var h: MLXArray
         if let inputEmbedding {
-            // Callers pass already-normed embeddings (see `embed`); vision
-            // features scattered into that stream stay raw, matching the
-            // reference's masked_scatter over the normed lookup.
+            // Callers pass already-normed embeddings (see `embed`), the vision
+            // features among them included.
             h = inputEmbedding
         } else if let inputs {
             h = embed(inputs)
