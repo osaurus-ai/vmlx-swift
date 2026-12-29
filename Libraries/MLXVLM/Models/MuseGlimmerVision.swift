@@ -147,6 +147,7 @@ private class MuseGlimmerPatchEmbedder: Module {
     @ModuleInfo(key: "position_embedding_table") var positionTable: Embedding
 
     let side: Int
+    let usesIJOrder: Bool
     let channels: Int
     let temporal: Int
     let patchSize: Int
@@ -162,6 +163,7 @@ private class MuseGlimmerPatchEmbedder: Module {
             embeddingCount: config.posEmbHeight * config.posEmbWidth,
             dimensions: config.hiddenSize)
         self.side = config.posEmbHeight
+        self.usesIJOrder = config.useIJPosEncoding
         super.init()
     }
 
@@ -194,12 +196,16 @@ private class MuseGlimmerPatchEmbedder: Module {
 
     /// Four gathers plus a weighted sum — the explicit form of a bilinear
     /// sample over the `side × side` table.
+    ///
+    /// 1.0 was trained with `meshgrid(pos_h, pos_w, indexing="xy")`: its patches, in raster order, take the samples
+    /// of a grid with height and width exchanged. 1.5 (`use_ij_pos_encoding`) samples the grid as it is. A square
+    /// grid gives the same either way.
     private func interpolatedPositions(frames: [THW]) -> MLXArray {
         var cornerIndices: [[Int32]] = [[], [], [], []]
         var cornerWeights: [[Float]] = [[], [], [], []]
 
         for frame in frames {
-            let (t, h, w) = frame.values
+            let (t, h, w) = usesIJOrder ? frame.values : (frame.t, frame.w, frame.h)
 
             // Cell centers mapped into table space, align_corners=false.
             var hFloor = [Int](repeating: 0, count: h)
