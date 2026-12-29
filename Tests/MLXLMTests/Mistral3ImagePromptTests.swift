@@ -29,7 +29,7 @@ struct Mistral3ImagePromptTests {
                     tokens.append(id)
                     rest = rest.dropFirst(token.count)
                 } else {
-                    tokens += character.unicodeScalars.map { Int($0.value) }
+                    tokens += character.unicodeScalars.map { Int($0.value) + 100 }  // a line break is 10, as [IMG]
                     rest = rest.dropFirst()
                 }
             }
@@ -38,7 +38,8 @@ struct Mistral3ImagePromptTests {
 
         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
             tokenIds.map { id in
-                convertIdToToken(id) ?? Unicode.Scalar(UInt32(id)).map { String(Character($0)) } ?? "?"
+                convertIdToToken(id)
+                    ?? UInt32(exactly: id - 100).flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? "?"
             }.joined()
         }
 
