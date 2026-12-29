@@ -100,7 +100,9 @@ struct LastUserMessageBoundaryTests {
         #expect(hasImage == (images != nil))
         let start = try #require(prompt.lastIndex(of: ChatTokenizer.user))
         #expect(boundary == start)
-        #expect(prompt.suffix(Self.last.utf8.count + 3) == Self.last.utf8.map { 100 + Int($0) } + [20, 12, 14])
+        // Its image stands before the text or after it, as the family's message generator has it.
+        #expect(prompt[start...].firstRange(of: Self.last.utf8.map { 100 + Int($0) }) != nil)
+        #expect(prompt.suffix(3) == [20, 12, 14])
         // The start token and three messages of 300 characters precede it, and an earlier image in its full length.
         let textOnly = 1 + 3 * 302
         if earlier { #expect(start > textOnly + tokenizer.image.count) } else { #expect(start == textOnly) }
@@ -116,6 +118,30 @@ struct LastUserMessageBoundaryTests {
             {"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"merge_size":2,"patch_size":14,
              "temporal_patch_size":1,"image_processor_type":"Qwen3VLImageProcessor",
              "size":{"min_pixels":3136,"max_pixels":12845056}}
+            """)
+    }
+
+    private func museConfiguration() throws -> MuseGlimmerProcessorConfiguration {
+        try decoded(
+            """
+            {"image_processor":{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_image_tokens":4096}}
+            """)
+    }
+
+    private func mistralConfiguration() throws -> Mistral3VLMProcessorConfiguration {
+        try decoded(
+            """
+            {"image_processor":{"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"patch_size":14,
+             "size":{"longest_edge":1540}},"spatial_merge_size":2}
+            """)
+    }
+
+    private func gemma3Configuration() throws -> Gemma3ProcessorConfiguration {
+        try decoded(
+            """
+            {"processor_class":"Gemma3Processor","image_processor_type":"Gemma3ImageProcessor","do_normalize":true,
+             "do_rescale":true,"do_resize":true,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+             "image_seq_length":4,"resample":2,"rescale_factor":0.0039,"size":{"height":28,"width":28}}
             """)
     }
 
@@ -170,6 +196,31 @@ struct LastUserMessageBoundaryTests {
         try await check { NemotronHOmniProcessor(config, tokenizer: $0) }
     }
 
+    @Test("Muse-Glimmer processor") func muse() async throws {
+        let config = try museConfiguration()
+        try await check { MuseGlimmerProcessor(config, tokenizer: $0) }
+    }
+
+    @Test("LFM2-VL processor") func lfm2() async throws {
+        let config: LFM2VLProcessorConfiguration = try decoded("{}")
+        try await check { LFM2VLProcessor(config, tokenizer: $0) }
+    }
+
+    @Test("Mistral 3 processor") func mistral() async throws {
+        let config = try mistralConfiguration()
+        try await check { Mistral3VLMProcessor(config, tokenizer: $0) }
+    }
+
+    @Test("Gemma 3 processor") func gemma3() async throws {
+        let config = try gemma3Configuration()
+        try await check { Gemma3Processor(config, tokenizer: $0) }
+    }
+
+    @Test("Apertus 1.5 processor") func apertus() async throws {
+        let config: Apertus1p5ProcessorConfiguration = try decoded("{}")
+        try await check { Apertus1p5Processor(config, tokenizer: $0) }
+    }
+
     // MARK: Chats with images: the boundary moves along with the expanded placeholders
 
     @Test("Qwen3-VL processor, images", arguments: Images.allCases)
@@ -195,6 +246,45 @@ struct LastUserMessageBoundaryTests {
         let config = try qwenConfiguration()
         try await check(ChatTokenizer(image: [30, 31, 32], special: ["<|image|>": 31]), images: images) {
             LFM3VLProcessor(config, tokenizer: $0)
+        }
+    }
+
+    @Test("Muse-Glimmer processor, images", arguments: Images.allCases)
+    func museImages(images: Images) async throws {
+        let config = try museConfiguration()
+        try await check(ChatTokenizer(image: [30, 31, 32], special: ["<|patch|>": 31]), images: images) {
+            MuseGlimmerProcessor(config, tokenizer: $0)
+        }
+    }
+
+    @Test("LFM2-VL processor, images", arguments: Images.allCases)
+    func lfm2Images(images: Images) async throws {
+        let config: LFM2VLProcessorConfiguration = try decoded("{}")
+        try await check(ChatTokenizer(image: [30, 31, 32], special: ["<image>": 31]), images: images) {
+            LFM2VLProcessor(config, tokenizer: $0)
+        }
+    }
+
+    @Test("Mistral 3 processor, images", arguments: Images.allCases)
+    func mistralImages(images: Images) async throws {
+        let config = try mistralConfiguration()
+        try await check(ChatTokenizer(image: [31], special: ["[IMG]": 31]), images: images) {
+            Mistral3VLMProcessor(config, tokenizer: $0)
+        }
+    }
+
+    @Test("Gemma 3 processor, images", arguments: Images.allCases)
+    func gemma3Images(images: Images) async throws {
+        let config = try gemma3Configuration()
+        try await check(ChatTokenizer(image: [255_999]), images: images) { Gemma3Processor(config, tokenizer: $0) }
+    }
+
+    /// Its generator writes the placeholder into the text.
+    @Test("Apertus 1.5 processor, images", arguments: Images.allCases)
+    func apertusImages(images: Images) async throws {
+        let config: Apertus1p5ProcessorConfiguration = try decoded("{}")
+        try await check(ChatTokenizer(special: ["<|image|>": 31]), images: images) {
+            Apertus1p5Processor(config, tokenizer: $0)
         }
     }
 
