@@ -163,12 +163,12 @@ struct VLMediaTokenDeclarationReachabilityTests {
         }
 
         // Mistral/Pixtral repeat [IMG] and separate spans with BREAK/END.
-        for name in ["Mistral3.swift", "Pixtral.swift"] {
-            let t = text(name)
-            #expect(t.contains(#""[IMG]""#), "\(name)")
-            #expect(t.contains(#""[IMG_BREAK]""#), "\(name)")
-            #expect(t.contains(#""[IMG_END]""#), "\(name)")
-        }
+        // Pixtral's prompts are built by Mistral 3's processor.
+        let mistral3 = text("Mistral3.swift")
+        #expect(mistral3.contains(#""[IMG]""#))
+        #expect(mistral3.contains(#""[IMG_BREAK]""#))
+        #expect(mistral3.contains(#""[IMG_END]""#))
+        #expect(text("Pixtral.swift").contains("Mistral3VLMProcessor("))
     }
 
     /// Named individually so the failure message says WHICH family regained or
