@@ -2099,3 +2099,10 @@ extension VisionTower: ModelCapabilityProviding {
     /// Gemma4's encoder is image-only; this family has no video lane at all.
     var providedModalities: Set<ModelRuntimeRequestModality> { [.vision] }
 }
+
+extension Gemma4: PrefixCacheInvariantModel {
+    /// Causal attention (full and sliding), positions counted in tokens; picture and audio features replace only their
+    /// placeholders, and the per-layer inputs are looked up token by token.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+}
