@@ -46,21 +46,17 @@ struct LFM3VLTests {
             ((5000, 5000), (4096, 4096), (1440, 1440)),
         ]
         for (size, vl, omni) in cases {
-            let a = try LFM3VLProcessor.imageTargetSize(
+            let a = try QwenVL.targetSize(
                 height: size.0, width: size.1, factor: 32, minPixels: 65536, maxPixels: 16_777_216)
-            let b = try LFM3VLProcessor.imageTargetSize(
+            let b = try QwenVL.targetSize(
                 height: size.0, width: size.1, factor: 32, minPixels: 65536, maxPixels: 2_097_152)
             #expect(a.0 == vl.0 && a.1 == vl.1, "VL \(size): \(a)")
             #expect(b.0 == omni.0 && b.1 == omni.1, "Omni \(size): \(b)")
         }
         #expect(throws: (any Error).self) {
-            try LFM3VLProcessor.imageTargetSize(
+            try QwenVL.targetSize(
                 height: 1, width: 300, factor: 32, minPixels: 65536, maxPixels: 16_777_216)
         }
-        // Control: the shared Qwen-VL helper rounds 22.5 up, which is why LFM3 carries its own.
-        let shared = try QwenVL.targetSize(
-            height: 720, width: 1280, factor: 32, minPixels: 65536, maxPixels: 16_777_216)
-        #expect(shared.0 == 736, "shared helper now \(shared); if it rounds half-even, reuse it")
     }
 
     /// Expected sizes from the reference `Lfm3VlVideoProcessor._process_one` rule (min 4096,
