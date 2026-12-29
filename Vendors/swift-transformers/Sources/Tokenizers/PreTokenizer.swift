@@ -103,7 +103,8 @@ struct PreTokenizerFactory {
         case .Punctuation: return PunctuationPreTokenizer(config: config)
         case .Digits: return DigitsPreTokenizer(config: config)
         case .Split: return SplitPreTokenizer(config: config)
-        case .Whitespace, .WhitespaceSplit: return WhitespacePreTokenizer(config: config)
+        case .Whitespace: return WhitespacePreTokenizer(config: config)
+        case .WhitespaceSplit: return WhitespaceSplitPreTokenizer(config: config)
         case .Metaspace: return MetaspacePreTokenizer(config: config)
         case .BertPreTokenizer: return BertPreTokenizer(config: config)
         default: fatalError("Unsupported PreTokenizer type: \(typeName)")
@@ -111,16 +112,29 @@ struct PreTokenizerFactory {
     }
 }
 
-class BertPreTokenizer: PreTokenizer {
-    let re: String
+/// A pre-tokenizer that cuts at the matches of a fixed regex.
+class RegexPreTokenizer: PreTokenizer {
+    let regex: NSRegularExpression
+    let behavior: SplitDelimiterBehavior
+    let invert: Bool
 
-    required init(config: Config) {
-        // Ref: https://github.com/huggingface/transformers.js/blob/27920d84831e323275b38f0b5186644b7936e1a2/src/tokenizers.js#L1002
-        re = "[^\\s\(punctuationRegex)]+|[\(punctuationRegex)]"
+    init(_ pattern: String, _ behavior: SplitDelimiterBehavior, invert: Bool = false) {
+        regex = try! NSRegularExpression(pattern: pattern)
+        self.behavior = behavior
+        self.invert = invert
     }
 
+    required init(config: Config) { fatalError("Subclasses have their own pattern.") }
+
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        text.ranges(of: re).map { String(text[$0]) }
+        text.split(at: regex, behavior, invert: invert)
+    }
+}
+
+class BertPreTokenizer: RegexPreTokenizer {
+    required init(config: Config) {
+        // Every punctuation character by itself, and the runs between them and the spaces.
+        super.init("[^\\s\(punctuationRegex)]+|[\(punctuationRegex)]", .removed, invert: true)
     }
 }
 
@@ -139,16 +153,13 @@ class PreTokenizerSequence: PreTokenizer {
     }
 }
 
-class WhitespacePreTokenizer: PreTokenizer {
-    let re: String
+/// Words, and runs of what is neither a word nor a space.
+class WhitespacePreTokenizer: RegexPreTokenizer {
+    required init(config: Config) { super.init(#"\w+|[^\w\s]+"#, .removed, invert: true) }
+}
 
-    required init(config: Config) {
-        re = #"\S+"#
-    }
-
-    func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        text.ranges(of: re).map { String(text[$0]) }
-    }
+class WhitespaceSplitPreTokenizer: RegexPreTokenizer {
+    required init(config: Config) { super.init(#"\s"#, .removed) }
 }
 
 /// PreTokenizer that replaces spaces with the given replacement character, adds a prefix space if requested,
@@ -181,11 +192,14 @@ class MetaspacePreTokenizer: PreTokenizer {
     /// A serialized false permits merges across whitespace runs.
     let shouldSplit: Bool
 
+    private let separator: NSRegularExpression
+
     required init(config: Config) {
         addPrefixSpace = config.addPrefixSpace.boolean(or: false)
         replacement = config.replacement.string(or: " ")
         stringReplacement = config.strRep.string(or: replacement)
         shouldSplit = config.split.boolean(or: true)
+        separator = try! NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: replacement))
 
         // prepend_scheme supersedes add_prefix_space per tokenizers PR #1357.
         // When prepend_scheme is explicit, use it directly.
@@ -201,12 +215,14 @@ class MetaspacePreTokenizer: PreTokenizer {
     /// https://github.com/huggingface/tokenizers/blob/accd0650b802f2180df40ef1def3bce32156688e/tokenizers/src/pre_tokenizers/metaspace.rs#L114
     /// https://github.com/xenova/transformers.js/blob/b07336d8f7ff57453cc164cc68aead2a79cbd57e/src/tokenizers.js#L2153
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        let normalized = text.replacingOccurrences(of: " ", with: stringReplacement)
+        guard !text.isEmpty else { return [] }
+        // Literally: a space and the combining mark after it are one grapheme cluster, which is not " ".
+        let normalized = text.replacingOccurrences(of: " ", with: stringReplacement, options: .literal)
 
         // Prepend the replacement character based on the prepend scheme.
         // prepend_scheme is the sole authority (add_prefix_space is resolved in init).
         var prepend = ""
-        if !normalized.hasPrefix(replacement) {
+        if !normalized.unicodeScalars.starts(with: replacement.unicodeScalars) {
             switch prependScheme {
             case .always:
                 prepend = stringReplacement
@@ -222,7 +238,7 @@ class MetaspacePreTokenizer: PreTokenizer {
         // Split in `MergedWithNext` mode, although usually the input to this function is already pre-tokenized
         // https://github.com/huggingface/tokenizers/blob/accd0650b802f2180df40ef1def3bce32156688e/tokenizers/src/pre_tokenizers/metaspace.rs#L127
         let prepared = prepend + normalized
-        return shouldSplit ? prepared.split(by: replacement, behavior: .mergedWithNext) : [prepared]
+        return shouldSplit ? prepared.split(at: separator, .mergedWithNext) : [prepared]
     }
 }
 
@@ -230,7 +246,9 @@ class ByteLevelPreTokenizer: PreTokenizer {
     let addPrefixSpace: Bool
     let trimOffsets: Bool
     let useRegex: Bool
-    let RE = #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#
+
+    private static let regex = try! NSRegularExpression(
+        pattern: #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#)
 
     required init(config: Config) {
         addPrefixSpace = config.addPrefixSpace.boolean(or: false)
@@ -239,80 +257,39 @@ class ByteLevelPreTokenizer: PreTokenizer {
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        // Split on whitespace and punctuation
-        if !useRegex {
-            if addPrefixSpace, !text.hasPrefix(" ") {
-                return [byteLevelEncode(" " + text)]
-            }
-            return [byteLevelEncode(text)]
-        }
-        let tokens = text.ranges(of: RE).map { String(text[$0]) }
-        var result: [String] = []
-        result.reserveCapacity(tokens.count)
-        for token in tokens {
-            if addPrefixSpace, !token.hasPrefix(" ") {
-                result.append(byteLevelEncode(" " + token))
-            } else {
-                result.append(byteLevelEncode(token))
-            }
-        }
-        return result
-    }
-
-    func preTokenize(texts: [String], options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        if !useRegex {
-            var result: [String] = []
-            result.reserveCapacity(texts.count)
-            for text in texts {
-                if addPrefixSpace, !text.hasPrefix(" ") {
-                    result.append(byteLevelEncode(" " + text))
-                } else {
-                    result.append(byteLevelEncode(text))
-                }
-            }
-            return result
-        }
-        return texts.flatMap { preTokenize(text: $0, options: options) }
+        guard !text.isEmpty else { return [] }
+        // The space goes before the text, not before each of its words.
+        let text = addPrefixSpace && text.unicodeScalars.first != " " ? " " + text : text
+        return useRegex ? text.split(at: Self.regex).map(byteLevelEncode) : [byteLevelEncode(text)]
     }
 }
 
-class PunctuationPreTokenizer: PreTokenizer {
-    let re: String
-
+class PunctuationPreTokenizer: RegexPreTokenizer {
     required init(config: Config) {
-        re = "[^\(punctuationRegex)]+|[\(punctuationRegex)]+"
-    }
-
-    func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        // Ref: https://github.com/xenova/transformers.js/blob/27920d84831e323275b38f0b5186644b7936e1a2/src/tokenizers.js#L1138
-        text.ranges(of: re).map { String(text[$0]) }
+        let behavior = config.behavior.string().flatMap(SplitDelimiterBehavior.init) ?? .isolated
+        super.init("[\(punctuationRegex)]", behavior)
     }
 }
 
-class DigitsPreTokenizer: PreTokenizer {
-    let re: String
-
+class DigitsPreTokenizer: RegexPreTokenizer {
     required init(config: Config) {
-        let individualDigits = config.individualDigits.boolean(or: false)
-        re = "[^\\d]+|\\d\(individualDigits ? "" : "+")"
-    }
-
-    func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        text.ranges(of: re).map { String(text[$0]) }
+        super.init(#"\p{N}"#, config.individualDigits.boolean(or: false) ? .isolated : .contiguous)
     }
 }
 
 class SplitPreTokenizer: PreTokenizer {
-    let pattern: StringSplitPattern?
+    let regex: NSRegularExpression?
+    let behavior: SplitDelimiterBehavior
     let invert: Bool
 
     required init(config: Config) {
-        pattern = StringSplitPattern.from(config: config)
+        regex = tokenizerSplitRegex(config)
+        behavior = config.behavior.string().flatMap(SplitDelimiterBehavior.init) ?? .isolated
         invert = config.invert.boolean(or: false)
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
-        guard let pattern else { return [text] }
-        return pattern.split(text, invert: invert)
+        guard let regex else { return [text] }
+        return text.split(at: regex, behavior, invert: invert)
     }
 }
