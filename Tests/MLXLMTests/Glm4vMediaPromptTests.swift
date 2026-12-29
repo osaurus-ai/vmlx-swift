@@ -136,4 +136,14 @@ struct Glm4vMediaPromptTests {
         #expect(
             prompt.text == "A<|begin_of_video|>" + times.map { picture(24) + $0 }.joined() + "<|end_of_video|>")
     }
+
+    @Test("Without settings for videos, the reference's limits hold") func defaultLimits() throws {
+        let settings = """
+            {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 14,
+             "temporal_patch_size": 2, "size": {"shortest_edge": 12544, "longest_edge": 9633792}}
+            """
+        let config = try JSONDecoder().decode(GlmOcrProcessorConfiguration.self, from: Data(settings.utf8))
+        #expect(config.videoMinPixels == 12_544)
+        #expect(config.videoMaxPixels == 47_040_000)
+    }
 }

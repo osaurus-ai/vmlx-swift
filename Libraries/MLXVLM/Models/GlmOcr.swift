@@ -800,10 +800,25 @@ private enum Vision {
 public struct GlmOcrProcessor: UserInputProcessor {
     private let config: GlmOcrProcessorConfiguration
     private let tokenizer: any Tokenizer
+    private let decimalSeconds: Bool
 
-    public init(_ config: GlmOcrProcessorConfiguration, tokenizer: any Tokenizer) {
+    /// - Parameter decimalSeconds: write the times of a video as GLM-4.6V and GLM-5.3 do, "2.5 seconds", and not as
+    ///   GLM-4.1V and GLM-4.5V do, "2".
+    public init(_ config: GlmOcrProcessorConfiguration, tokenizer: any Tokenizer, decimalSeconds: Bool = false) {
         self.config = config
         self.tokenizer = tokenizer
+        self.decimalSeconds = decimalSeconds
+    }
+
+    /// The size for `frameCount` frames of `image`'s size. The limits are for all frames together, filled up to whole
+    /// temporal patches, so a picture counts `temporalPatchSize` times.
+    private func resizedSize(of image: CIImage, frameCount: Int, minPixels: Int, maxPixels: Int) throws -> CGSize {
+        let (height, width) = try QwenVL.intExtent(image.extent.size)
+        let step = config.temporalPatchSize
+        let (h, w) = try Qwen3VLProcessor.videoTargetSize(
+            frameCount: (frameCount + step - 1) / step * step, height: height, width: width, temporalFactor: step,
+            factor: config.patchSize * config.mergeSize, minPixels: minPixels, maxPixels: maxPixels)
+        return CGSize(width: w, height: h)
     }
 
     func preprocess(image: CIImage, resizedSize: CGSize) -> CIImage {
@@ -818,12 +833,9 @@ public struct GlmOcrProcessor: UserInputProcessor {
     ) {
         let images = images.map { MediaProcessing.apply($0, processing: processing) }
 
-        let (extentH, extentW) = try QwenVL.intExtent(images[0].extent.size)
-        let (resizedHeight, resizedWidth) = try QwenVL.targetSize(
-            height: extentH, width: extentW,
-            factor: config.patchSize * config.mergeSize,
-            minPixels: config.minPixels, maxPixels: config.maxPixels)
-        let resizedSize = CGSize(width: resizedWidth, height: resizedHeight)
+        let resizedSize = try resizedSize(
+            of: images[0], frameCount: config.temporalPatchSize, minPixels: config.minPixels,
+            maxPixels: config.maxPixels)
 
         let processedImages = images.map { image in
             preprocess(image: image, resizedSize: resizedSize).asMLXArray()
@@ -878,28 +890,20 @@ public struct GlmOcrProcessor: UserInputProcessor {
     /// 300 s, which at 2 fps is the 600-frame ceiling applied below.
     private func preprocessVideo(
         _ video: UserInput.Video, processing: UserInput.Processing?
-    ) async throws -> (pixels: MLXArray, frames: [THW], timestamps: [Int]) {
-        var resizedSize: CGSize = .zero
-        let sequence = try await MediaProcessing.asProcessedSequence(
+    ) async throws -> (pixels: MLXArray, frames: [THW], timestamps: [Double]) {
+        // The size of a frame depends on their number, so all are decoded first.
+        let frames = try await MediaProcessing.asProcessedVideoFrames(
             video, targetFPS: { _ in 2.0 }, maxFrames: 600
         ) { frame in
-            let applied = MediaProcessing.apply(frame.frame, processing: processing)
-            if resizedSize == .zero {
-                let (extentH, extentW) = try QwenVL.intExtent(applied.extent.size)
-                let (h, w) = try QwenVL.targetSize(
-                    height: extentH, width: extentW,
-                    factor: config.patchSize * config.mergeSize,
-                    minPixels: config.minPixels, maxPixels: config.maxPixels)
-                resizedSize = CGSize(width: w, height: h)
-            }
-            return VideoFrame(
-                frame: preprocess(image: applied, resizedSize: resizedSize),
-                timeStamp: frame.timeStamp)
-        }
-
-        guard !sequence.frames.isEmpty else {
+            VideoFrame(
+                frame: MediaProcessing.apply(frame.frame, processing: processing), timeStamp: frame.timeStamp)
+        }.frames
+        guard let first = frames.first else {
             throw VLMError.processing("the video decoded to no frames at 2 fps")
         }
+        let resizedSize = try resizedSize(
+            of: first.frame, frameCount: frames.count, minPixels: config.videoMinPixels,
+            maxPixels: config.videoMaxPixels)
 
         // Patchify each temporal patch on its OWN, so every one yields a `t == 1` grid. Patchifying
         // the whole clip at once would produce a single `t == frames` grid, which the rope walk
@@ -907,16 +911,16 @@ public struct GlmOcrProcessor: UserInputProcessor {
         let step = config.temporalPatchSize
         var pixelChunks = [MLXArray]()
         var grids = [THW]()
-        var seconds = [Int]()
-        for start in stride(from: 0, to: sequence.frames.count, by: step) {
-            let chunk = Array(sequence.frames[start ..< min(start + step, sequence.frames.count)])
+        var seconds = [Double]()
+        for start in stride(from: 0, to: frames.count, by: step) {
+            let chunk = frames[start ..< min(start + step, frames.count)]
             let (pixels, grid) = try QwenVL.patchify(
-                images: chunk, mergeSize: config.mergeSize, patchSize: config.patchSize,
+                images: chunk.map { preprocess(image: $0.frame, resizedSize: resizedSize).asMLXArray() },
+                mergeSize: config.mergeSize, patchSize: config.patchSize,
                 temporalPatchSize: config.temporalPatchSize)
             pixelChunks.append(pixels)
             grids.append(grid)
-            let stamp = sequence.timestamps[min(start, sequence.timestamps.count - 1)]
-            seconds.append(Int(CMTimeGetSeconds(stamp).rounded(.down)))
+            seconds.append(frames[start].timeStamp.seconds)
         }
         return (concatenated(pixelChunks), grids, seconds)
     }
@@ -928,8 +932,8 @@ public struct GlmOcrProcessor: UserInputProcessor {
     // from this code regardless of any claim that copying is permitted.
     /// The text that follows each video frame's image block.
     ///
-    /// GLM-4V writes the bare integer second; GLM-5.3, whose `replace_video_token` is otherwise
-    /// byte-identical, writes `"%.1f seconds"`. The difference is one token run and no shape check
+    /// GLM-4V writes the bare integer second; GLM-4.6V and GLM-5.3, whose `replace_video_token` is
+    /// otherwise byte-identical, write `"%.1f seconds"`. The difference is one token run and no shape check
     /// would ever catch it, so `Glm4vVideoTimestampTests` pins this one. The GLM-5.3 format is
     /// pinned alongside its own implementation, together with the assertion that the two must
     /// never converge.
@@ -937,28 +941,27 @@ public struct GlmOcrProcessor: UserInputProcessor {
         "\(Int(seconds.rounded(.down)))"
     }
 
-    /// Rewrite the single video placeholder into the run of timestamped image blocks GLM-4V expects.
+    /// Rewrite the single video placeholder into the run of timestamped image blocks GLM-4V expects,
+    /// between the start and the end of the video.
     private func replaceVideoPlaceholder(
-        in promptTokens: [Int], frames: [THW], timestamps: [Int]
+        in promptTokens: [Int], frames: [THW], timestamps: [Double]
     ) throws -> [Int] {
-        let placeholder = tokenizer.encode(text: "<|begin_of_video|><|video|><|end_of_video|>")
+        let (begin, end) = ("<|begin_of_video|>", "<|end_of_video|>")
+        let placeholder = tokenizer.encode(text: begin + "<|video|>" + end)
         guard let range = promptTokens.ranges(of: placeholder).first else {
             throw VLMError.processing(
                 "no video placeholder in the rendered prompt; the chat template did not mark the "
                 + "video, so there is nowhere to put its frames")
         }
         let mergeLength = config.mergeSize * config.mergeSize
-        var replacement = [Int]()
-        for (grid, second) in zip(frames, timestamps) {
-            let count = grid.product / mergeLength
-            replacement.append(
-                contentsOf: tokenizer.encode(
-                    text: "<|begin_of_image|>"
-                        + Array(repeating: "<|image|>", count: count).joined()
-                        + "<|end_of_image|>" + Self.frameTimestampMarkup(Double(second))))
+        let blocks = zip(frames, timestamps).map { grid, seconds in
+            "<|begin_of_image|>" + String(repeating: "<|image|>", count: grid.product / mergeLength)
+                + "<|end_of_image|>"
+                + (decimalSeconds
+                    ? Glm5NextProcessor.frameTimestampMarkup(seconds) : Self.frameTimestampMarkup(seconds))
         }
         var result = Array(promptTokens[promptTokens.startIndex ..< range.lowerBound])
-        result.append(contentsOf: replacement)
+        result.append(contentsOf: tokenizer.encode(text: begin + blocks.joined() + end))
         result.append(contentsOf: promptTokens[range.upperBound...])
         return result
     }
@@ -983,7 +986,9 @@ public struct GlmOcrProcessor: UserInputProcessor {
         // IMAGE BLOCKS, one per temporal patch, each followed by that frame's timestamp in whole
         // seconds:
         //
+        //     <|begin_of_video|>
         //     <|begin_of_image|>{image tokens}<|end_of_image|>{seconds}   × frames
+        //     <|end_of_video|>
         //
         // so by the time the language model sees the prompt there are no video tokens left, every
         // frame is an image grid of shape (1, h, w), and the existing M-RoPE walk and feature merge
@@ -1411,8 +1416,17 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
     public let temporalPatchSize: Int
     public let size: Size
 
+    /// The settings from `video_preprocessor_config.json`, which the loader adds.
+    private struct Video: Codable, Sendable {
+        let size: Size?
+    }
+    private let video: Video?
+
     public var minPixels: Int { size.shortestEdge }
     public var maxPixels: Int { size.longestEdge }
+    /// Without a file for videos, the reference's defaults.
+    public var videoMinPixels: Int { video?.size?.shortestEdge ?? 112 * 112 }
+    public var videoMaxPixels: Int { video?.size?.longestEdge ?? 28 * 28 * 2 * 30000 }
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
         (imageMean[0], imageMean[1], imageMean[2])
@@ -1428,6 +1442,7 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
         case patchSize = "patch_size"
         case temporalPatchSize = "temporal_patch_size"
         case size
+        case video = "video_preprocessor_config"
     }
 }
 
