@@ -190,9 +190,9 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     /// Matching is done on the placeholder's token id rather than on text, so
     /// a placeholder adjacent to other characters cannot be missed.
     private func expandPlaceholders(
-        in promptTokens: [Int], frames: [THW], placeholder: String,
+        in promptTokens: [Int], frames: [THW], placeholder: String, boundaries: CanonicalChatCacheBoundaries,
         with tokens: (_ index: Int, _ placeholderId: Int) -> [Int]
-    ) throws -> [Int] {
+    ) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         let encoded = tokenizer.encode(text: placeholder, addSpecialTokens: false)
         guard encoded.count == 1, let placeholderId = encoded.first else {
             throw VLMError.processing(
@@ -207,18 +207,9 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                     + "number of frames (\(frames.count))")
         }
 
-        var result: [Int] = []
-        result.reserveCapacity(promptTokens.count)
-        var cursor = promptTokens.startIndex
-        for (index, position) in positions.enumerated() {
-            result.append(contentsOf: promptTokens[cursor ..< position])
-            result += tokens(index, placeholderId)
-            cursor = promptTokens.index(after: position)
-        }
-        if cursor < promptTokens.endIndex {
-            result.append(contentsOf: promptTokens[cursor...])
-        }
-        return result
+        return boundaries.replacing(
+            positions.map { $0 ..< $0 + 1 }, in: promptTokens,
+            with: positions.indices.map { tokens($0, placeholderId) })
     }
 
     /// The id of a special token, or nothing when the tokenizer does not have it.
@@ -232,12 +223,19 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
+        var boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: input.tools,
+            additionalContext: input.additionalContext, promptTokens: promptTokens,
+            staticSystemPrefix: input.cacheStableSystemPrefix)
 
         if input.images.isEmpty, input.videos.isEmpty {
             return LMInput(
                 tokens: MLXArray(promptTokens),
                 tokenIds: promptTokens,
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                cachePrefixTokenCounts: boundaries.all,
+                cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
         }
 
         var processedImage: LMInput.ProcessedImage?
@@ -250,8 +248,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                 frames: pixelsAndFrames.map { $0.1 })
             if let frames = processedImage?.frames {
                 let (start, end) = (id("<|image_start|>"), id("<|image_end|>"))
-                promptTokens = try expandPlaceholders(
-                    in: promptTokens, frames: frames, placeholder: "<|patch|>"
+                (promptTokens, boundaries) = try expandPlaceholders(
+                    in: promptTokens, frames: frames, placeholder: "<|patch|>", boundaries: boundaries
                 ) { index, patch in
                     let count = frames[index].product / (config.mergeSize * config.mergeSize)
                     return start + Array(repeating: patch, count: count) + end
@@ -295,8 +293,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             if let frames = processedVideo?.frames {
                 let (start, end) = (id("<|vid_start|>"), id("<|vid_end|>"))
                 let separator = id("<|vid_frame_separator|>")
-                promptTokens = try expandPlaceholders(
-                    in: promptTokens, frames: frames, placeholder: "<|video|>"
+                (promptTokens, boundaries) = try expandPlaceholders(
+                    in: promptTokens, frames: frames, placeholder: "<|video|>", boundaries: boundaries
                 ) { index, patch in
                     let frame = frames[index]
                     let count = frame.h * frame.w / (config.mergeSize * config.mergeSize * pool * pool)
@@ -321,7 +319,10 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             video: processedVideo,
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["<|patch|>", "<|video|>"]),
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
     }
 }
 #endif

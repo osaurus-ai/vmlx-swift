@@ -1172,41 +1172,46 @@ public struct Gemma3Processor: UserInputProcessor {
     /// Each start-of-image token becomes what the reference writes for a picture (transformers, Gemma3Processor): a
     /// blank line, the start token, the image tokens, the end token and a blank line. The reference does so before it
     /// tokenizes, where newlines beside a picture merge with the blank lines into one token.
-    private func expandImages(in promptTokens: [Int]) -> [Int] {
+    private func expandImages(
+        in promptTokens: [Int], boundaries: CanonicalChatCacheBoundaries
+    ) -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         let startOfImage = 255999
         let endOfImage = MediaTokenIds.resolve(tokenizer: tokenizer, tokens: ["<end_of_image>"]) ?? []
         func newlines(in token: Int) -> String? {
             let text = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
             return !text.isEmpty && text.allSatisfy { $0 == "\n" } ? text : nil
         }
-        var result: [Int] = []
-        var pending = ""  // newlines after a picture, not tokenized yet
-        func writePending() {
-            guard !pending.isEmpty else { return }
-            result += tokenizer.encode(text: pending, addSpecialTokens: false)
-            pending = ""
-        }
-        for token in promptTokens {
-            if token == startOfImage {
-                while let last = result.last, let text = newlines(in: last) {
-                    pending += text
-                    result.removeLast()
-                }
-                pending += "\n\n"
-                writePending()
-                result.append(startOfImage)
-                result += Array(repeating: config.imageTokenId, count: config.imageSeqLength)
-                result += endOfImage
-                pending = "\n\n"
-            } else if !pending.isEmpty, let text = newlines(in: token) {
-                pending += text
-            } else {
-                writePending()
-                result.append(token)
+        // Each range is a picture with the newlines beside it, or several pictures with only newlines between them.
+        var ranges: [Range<Int>] = []
+        var replacements: [[Int]] = []
+        var index = 0
+        while let first = promptTokens[index...].firstIndex(of: startOfImage) {
+            var start = first
+            var blank = ""  // newlines not tokenized yet
+            while start > index, let text = newlines(in: promptTokens[start - 1]) {
+                blank = text + blank
+                start -= 1
             }
+            var replacement: [Int] = []
+            var end = first
+            while end < promptTokens.count {
+                if promptTokens[end] == startOfImage {
+                    replacement += tokenizer.encode(text: blank + "\n\n", addSpecialTokens: false) + [startOfImage]
+                    replacement += Array(repeating: config.imageTokenId, count: config.imageSeqLength) + endOfImage
+                    blank = "\n\n"
+                } else if let text = newlines(in: promptTokens[end]) {
+                    blank += text
+                } else {
+                    break
+                }
+                end += 1
+            }
+            replacement += tokenizer.encode(text: blank, addSpecialTokens: false)
+            ranges.append(start ..< end)
+            replacements.append(replacement)
+            index = end
         }
-        writePending()
-        return result
+        return boundaries.replacing(ranges, in: promptTokens, with: replacements)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -1250,6 +1255,10 @@ public struct Gemma3Processor: UserInputProcessor {
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
+        var boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: input.tools,
+            additionalContext: input.additionalContext, promptTokens: promptTokens,
+            staticSystemPrefix: input.cacheStableSystemPrefix)
 
         // Process images if any
         var processedImage: LMInput.ProcessedImage?
@@ -1271,15 +1280,19 @@ public struct Gemma3Processor: UserInputProcessor {
             // `prepareInputsForMultimodal`. Don't reintroduce a literal
             // here — see `Gemma3Configuration.imageTokenId` (decoded from
             // `image_token_id` in `config.json`).
-            promptTokens = expandImages(in: promptTokens)
+            (promptTokens, boundaries) = expandImages(in: promptTokens, boundaries: boundaries)
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray, mask: mask, tokenIds: promptTokens),
             image: processedImage,
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext)
+            mediaTokenIds: [config.imageTokenId],
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary
         )
     }
 }

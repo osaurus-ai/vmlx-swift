@@ -334,9 +334,18 @@ public struct Apertus1p5Processor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
+        let messages = Self.messages(from: input)
         var promptTokens = try tokenizer.applyChatTemplate(
-            messages: Self.messages(from: input), tools: input.tools,
+            messages: messages, tools: input.tools,
             additionalContext: input.additionalContext)
+        // The model writes one code per picture token, but any number of codes per clip. With a clip, no position after
+        // it is known here.
+        var boundaries = input.audios.isEmpty
+            ? canonicalChatCacheBoundaries(
+                tokenizer: tokenizer, messages: messages, tools: input.tools,
+                additionalContext: input.additionalContext, promptTokens: promptTokens,
+                staticSystemPrefix: input.cacheStableSystemPrefix)
+            : CanonicalChatCacheBoundaries(all: [], stable: [])
 
         var processedAudio: LMInput.ProcessedAudio? = nil
         if !input.audios.isEmpty {
@@ -358,10 +367,14 @@ public struct Apertus1p5Processor: UserInputProcessor {
 
         guard !input.images.isEmpty else {
             return LMInput(
-                text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
+                text: .init(
+                    tokens: MLXArray(promptTokens).expandedDimensions(axis: 0), tokenIds: promptTokens),
                 audio: processedAudio,
                 mediaTokenIds: Self.mediaTokenIds(tokenizer),
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                cachePrefixTokenCounts: boundaries.all,
+                cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
         }
 
         var pixels: [MLXArray] = []
@@ -395,16 +408,18 @@ public struct Apertus1p5Processor: UserInputProcessor {
 
         // Replace each `<|image|>` the chat template emitted with the full framed run of its picture.
         let positions = try placeholders(of: Self.imageToken, in: promptTokens, count: expansions.count)
-        for (at, expansion) in zip(positions, expansions).reversed() {
-            promptTokens.replaceSubrange(at ... at, with: expansion)
-        }
+        (promptTokens, boundaries) = boundaries.replacing(
+            positions.map { $0 ..< $0 + 1 }, in: promptTokens, with: expansions)
 
         let tokensArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: tokensArray, mask: ones(like: tokensArray)),
+            text: .init(tokens: tokensArray, mask: ones(like: tokensArray), tokenIds: promptTokens),
             image: .init(pixels: concatenated(pixels, axis: 0), frames: frames), audio: processedAudio,
             mediaTokenIds: Self.mediaTokenIds(tokenizer),
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
     }
 
     /// The whole conversation. Only a chat says which message its media belong to; with a plain text

@@ -1324,30 +1324,31 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
         // Generate structured messages using the message generator
         let messages = Mistral3MessageGenerator().generate(from: input)
 
-        if input.images.isEmpty {
-            // No image - just apply chat template
-            let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messages,
-                tools: input.tools,
-                additionalContext: input.additionalContext
-            )
-            let tokensArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(
-                text: .init(tokens: tokensArray, mask: mask),
-                image: nil,
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
-        }
-
-        let spatialMergeSize = config.spatialMergeSize ?? 2
-        let patchSize = config.imageProcessor.patchSize
-
         // Apply chat template to get tokenized prompt with image placeholder
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages,
             tools: input.tools,
             additionalContext: input.additionalContext
         )
+        var boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: input.tools,
+            additionalContext: input.additionalContext, promptTokens: promptTokens,
+            staticSystemPrefix: input.cacheStableSystemPrefix)
+
+        if input.images.isEmpty {
+            let tokensArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
+            let mask = ones(like: tokensArray)
+            return LMInput(
+                text: .init(tokens: tokensArray, mask: mask, tokenIds: promptTokens),
+                image: nil,
+                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                cachePrefixTokenCounts: boundaries.all,
+                cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
+        }
+
+        let spatialMergeSize = config.spatialMergeSize ?? 2
+        let patchSize = config.imageProcessor.patchSize
 
         // Process images to get dimensions
         let pictures = try input.images.map {
@@ -1368,12 +1369,14 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             throw VLMError.processing(
                 "Mistral3: \(positions.count) \(imageToken) in the rendered prompt for \(pictures.count) image(s)")
         }
-        for (position, tokens) in zip(positions, imageTokens).reversed() {
-            promptTokens.replaceSubrange(position ... position, with: tokens)
-        }
         if positions.isEmpty {
             // Last resort: insert image tokens after BOS (if present) or at start
-            promptTokens.insert(contentsOf: imageTokens.joined(), at: promptTokens.first == 1 ? 1 : 0)
+            let start = promptTokens.first == 1 ? 1 : 0
+            (promptTokens, boundaries) = boundaries.replacing(
+                [start ..< start], in: promptTokens, with: [Array(imageTokens.joined())])
+        } else {
+            (promptTokens, boundaries) = boundaries.replacing(
+                positions.map { $0 ..< $0 + 1 }, in: promptTokens, with: imageTokens)
         }
 
         // Images of different sizes share one array: the smaller ones are filled up on the right and at the bottom, and
@@ -1389,11 +1392,14 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
         let mask = ones(like: promptArray)
 
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray, mask: mask, tokenIds: promptTokens),
             image: .init(pixels: pixels, frames: pictures.flatMap(\.frames)),
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["[IMG]", "[IMG_BREAK]", "[IMG_END]"]),
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext)
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary
         )
     }
 }

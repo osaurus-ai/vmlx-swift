@@ -774,6 +774,10 @@ public struct LFM2VLProcessor: UserInputProcessor {
             tools: input.tools,
             additionalContext: input.additionalContext
         )
+        var boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: input.tools,
+            additionalContext: input.additionalContext, promptTokens: promptTokens,
+            staticSystemPrefix: input.cacheStableSystemPrefix)
 
         // Text-only input
         if input.images.isEmpty {
@@ -788,8 +792,11 @@ public struct LFM2VLProcessor: UserInputProcessor {
             // envelope is self-identifying. Peers already do this — see
             // Gemma4.swift:1676 and Qwen3VL.swift:156/239.
             return LMInput(
-                tokens: MLXArray(promptTokens),
+                tokens: MLXArray(promptTokens), tokenIds: promptTokens,
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                cachePrefixTokenCounts: boundaries.all,
+                cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
                 toolSchemas: input.tools)
         }
 
@@ -830,12 +837,11 @@ public struct LFM2VLProcessor: UserInputProcessor {
             }
             return result + special("<|image_end|>")
         }
-        // ONE placeholder is ONE picture, also where several stand side by side.
-        var remaining = pictures[...]
-        promptTokens = promptTokens.flatMap { token in
-            guard token == imageTokenId else { return [token] }
-            return remaining.popFirst().map(tokens) ?? []
-        }
+        // ONE placeholder is ONE picture, also where several stand side by side. One without a picture is dropped.
+        let placeholders = promptTokens.indices.filter { promptTokens[$0] == imageTokenId }
+        (promptTokens, boundaries) = boundaries.replacing(
+            placeholders.map { $0 ..< $0 + 1 }, in: promptTokens,
+            with: placeholders.indices.map { $0 < pictures.count ? tokens(for: pictures[$0]) : [] })
 
         // Tiles are of different sizes, so the smaller ones are filled up; `frames` tells the model where they end.
         let tiles = pictures.flatMap(\.tiles)
@@ -847,7 +853,7 @@ public struct LFM2VLProcessor: UserInputProcessor {
         let mask = ones(like: promptArray).asType(.int8)
 
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray, mask: mask, tokenIds: promptTokens),
             image: LMInput.ProcessedImage(
                 pixels: pixels,
                 frames: tiles.map(\.shape)
@@ -855,6 +861,9 @@ public struct LFM2VLProcessor: UserInputProcessor {
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["<image>"]),
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
             toolSchemas: input.tools
         )
     }

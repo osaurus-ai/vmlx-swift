@@ -136,6 +136,30 @@ public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
             all: all.compactMap(position), stable: stable.compactMap(position),
             preFinalUserBoundary: preFinalUserBoundary.flatMap(position))
     }
+
+    /// `tokens` with each of `ranges` (ascending, disjoint) replaced, for instance an image placeholder by the tokens
+    /// of the image, and these boundaries at their new places. A boundary inside a replaced range is dropped.
+    public func replacing(
+        _ ranges: [Range<Int>], in tokens: [Int], with replacements: [[Int]]
+    ) -> (tokens: [Int], boundaries: Self) {
+        var result: [Int] = []
+        var end = 0
+        for (range, replacement) in zip(ranges, replacements) {
+            result += tokens[end ..< range.lowerBound] + replacement
+            end = range.upperBound
+        }
+        result += tokens[end...]
+        let boundaries = mapped { boundary in
+            guard boundary > 0, boundary < tokens.count,
+                !ranges.contains(where: { $0.lowerBound < boundary && boundary < $0.upperBound })
+            else { return nil }
+            return zip(ranges, replacements).reduce(boundary) { position, replaced in
+                replaced.0.upperBound <= boundary
+                    ? position + replaced.1.count - replaced.0.count : position
+            }
+        }
+        return (result, boundaries)
+    }
 }
 
 /// Optional stable identity for value-type tokenizer wrappers (such as
