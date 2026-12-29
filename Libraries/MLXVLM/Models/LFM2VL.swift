@@ -187,73 +187,11 @@ private enum Vision {
                 embeddingCount: numPatches, dimensions: embedDim)
         }
 
-        /// Resize positional embeddings using bicubic interpolation
-        static func resizePositionalEmbeddings(
-            positionalEmbeddings: MLXArray,
-            spatialShapes: MLXArray,
-            maxLength: Int
-        ) -> MLXArray {
-            let batchSize = spatialShapes.dim(0)
-            let srcH = positionalEmbeddings.dim(0)
-            let srcW = positionalEmbeddings.dim(1)
-            let embedDim = positionalEmbeddings.dim(-1)
-            let sourceDtype = positionalEmbeddings.dtype
-
-            let resultedPositionalEmbeddings = MLXArray.zeros(
-                [batchSize, maxLength, embedDim], dtype: sourceDtype)
-
-            // Reshape from [H, W, embedDim] to [1, embedDim, H, W] once before loop
-            let reshapedEmbeddings =
-                positionalEmbeddings
-                .transposed(2, 0, 1)
-                .reshaped(1, embedDim, srcH, srcW)
-
-            for i in 0 ..< batchSize {
-                let shape = spatialShapes[i]
-                let targetH = shape[0].item(Int.self)
-                let targetW = shape[1].item(Int.self)
-
-                // Bicubic interpolation
-                let interpolated = bicubicInterpolate(
-                    reshapedEmbeddings,
-                    size: (targetH, targetW)
-                )
-
-                // Reshape to [targetH * targetW, embedDim]
-                let resizedEmbeddings =
-                    interpolated
-                    .reshaped(embedDim, targetH * targetW)
-                    .transposed(1, 0)
-
-                let numPositions = targetH * targetW
-                resultedPositionalEmbeddings[i, 0 ..< numPositions] = resizedEmbeddings
-                // Fill remaining positions with the first embedding
-                if numPositions < maxLength {
-                    for j in numPositions ..< maxLength {
-                        resultedPositionalEmbeddings[i, j] = resizedEmbeddings[0]
-                    }
-                }
-            }
-
-            return resultedPositionalEmbeddings
-        }
-
-        func callAsFunction(_ pixelValues: MLXArray, spatialShapes: MLXArray) -> MLXArray {
-            let targetDtype = patchEmbedding.computeDType
-            let patchEmbeds = patchEmbedding(pixelValues.asType(targetDtype))
-
-            let positionalEmbeddings = positionEmbedding.weight.reshaped(
-                positionEmbeddingSize, positionEmbeddingSize, -1
-            )
-
-            let resizedPositionalEmbeddings = VisionEmbeddings.resizePositionalEmbeddings(
-                positionalEmbeddings: positionalEmbeddings,
-                spatialShapes: spatialShapes,
-                maxLength: pixelValues.dim(1)
-            )
-
-            let embeddings = patchEmbeds + resizedPositionalEmbeddings
-            return embeddings
+        /// `pixelValues`: pictures or tiles of the same size, `height` x `width` patches each.
+        func callAsFunction(_ pixelValues: MLXArray, height: Int, width: Int) -> MLXArray {
+            let patchEmbeds = patchEmbedding(pixelValues.asType(patchEmbedding.computeDType))
+            let grid = positionEmbedding.weight.reshaped(positionEmbeddingSize, positionEmbeddingSize, -1)
+            return patchEmbeds + LFM2VL.resizedPositions(grid, height: height, width: width)
         }
     }
 
@@ -276,9 +214,9 @@ private enum Vision {
         func callAsFunction(
             _ x: MLXArray,
             outputHiddenStates: Bool = false,
-            spatialShapes: MLXArray
+            height: Int, width: Int
         ) -> (encoderOutputs: [MLXArray]?, embeddings: MLXArray, lastHiddenState: MLXArray) {
-            var embeds = embeddings(x, spatialShapes: spatialShapes)
+            var embeds = embeddings(x, height: height, width: width)
             embeds = embeds.asType(embeddings.patchEmbedding.computeDType)
 
             let encoderOutputs = encoder(embeds, outputHiddenStates: outputHiddenStates, mask: nil)
@@ -734,73 +672,93 @@ public struct LFM2VLProcessor: UserInputProcessor {
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
     }
 
-    /// Split an image into patches
+    /// The grid of tiles for a large picture; nil for a picture that stays whole. As the reference, it takes the grid
+    /// closest to the shape of the picture, and of two equally close ones the larger, if the picture fills half of it.
+    private func tileGrid(height: Int, width: Int) -> (rows: Int, columns: Int)? {
+        let unit = Double(config.encoderPatchSize * config.downsampleFactor)
+        func rounded(_ side: Int) -> Double {
+            max(Double(config.encoderPatchSize), (Double(side) / unit).rounded(.toNearestOrEven) * unit)
+        }
+        let limit = Double(config.maxImageTokens) * unit * unit * config.maxPixelsTolerance
+        guard config.doImageSplitting, rounded(height) * rounded(width) > limit else { return nil }
+
+        let shape = Double(width) / Double(height)
+        let tileArea = Double(config.tileSize * config.tileSize)
+        let fewest = max(1, config.minTiles)
+        var best = (rows: 1, columns: 1)
+        var smallest = Double.infinity
+        for count in fewest ... max(fewest, config.maxTiles) {
+            for columns in 1 ... count where count % columns == 0 {
+                let rows = count / columns
+                let distance = abs(shape - Double(columns) / Double(rows))
+                let fills = Double(width) * Double(height) > 0.5 * tileArea * Double(count)
+                if distance < smallest || (distance == smallest && fills) {
+                    smallest = distance
+                    best = (rows, columns)
+                }
+            }
+        }
+        return best.rows * best.columns > 1 ? best : nil
+    }
+
+    /// The size of a picture that stays whole, or of the overview after the tiles: the shape of the picture within the
+    /// limits for its tokens (the reference's `smart_resize`).
+    private func wholeSize(height: Int, width: Int) -> (height: Int, width: Int) {
+        let unit = Double(config.encoderPatchSize * config.downsampleFactor)
+        let fewest = Double(config.minImageTokens) * unit * unit
+        let most = Double(config.maxImageTokens) * unit * unit
+        func fit(_ rule: FloatingPointRoundingRule, _ resize: (Double) -> Double) -> (height: Int, width: Int) {
+            func side(_ length: Int) -> Int { Int(max(unit, (resize(Double(length)) / unit).rounded(rule) * unit)) }
+            return (side(height), side(width))
+        }
+        let size = fit(.toNearestOrEven) { $0 }
+        let area = Double(height) * Double(width)
+        // Divided here and multiplied there, as in the reference: the results differ where a side is an exact multiple.
+        if Double(size.height * size.width) > most { return fit(.down) { $0 / (area / most).squareRoot() } }
+        if Double(size.height * size.width) < fewest { return fit(.up) { $0 * (fewest / area).squareRoot() } }
+        return size
+    }
+
+    /// The tiles of a picture row by row, then the overview; or the whole picture alone, without a grid.
+    typealias TiledPicture = (tiles: [(patches: MLXArray, shape: THW)], grid: (rows: Int, columns: Int)?)
+
+    /// Cuts a picture into tiles and these into patches.
     func splitIntoPatchesAndPreprocess(
         image: CIImage,
         processing: UserInput.Processing?
-    ) throws -> (pixels: MLXArray, spatialShape: (Int, Int), pixelAttentionMask: MLXArray) {
+    ) throws -> TiledPicture {
         // Apply user processing if any
         let image = MediaProcessing.apply(image, processing: processing)
 
-        // Get image dimensions. `QwenVL.intExtent` rejects infinity / NaN /
-        // zero / negative extents (e.g. `CIImage(color:)` without a
-        // `cropped(to:)` rect, which has `extent.size = (.infinity, .infinity)`).
-        // The naïve `Int(image.extent.width)` here would trap with
-        // "Double value cannot be converted to Int because it is either
-        // infinite or NaN" before any guard could fire.
+        // `QwenVL.intExtent` rejects infinite, NaN, zero and negative extents (e.g. `CIImage(color:)` without a
+        // `cropped(to:)` rect), on which `Int(image.extent.width)` would trap.
         let (height, width) = try QwenVL.intExtent(image.extent.size)
 
-        // Calculate tile dimensions
-        let tileSize = config.tileSize
-        let patchSize = config.encoderPatchSize
-
-        // Calculate number of tiles
-        let numTilesH = max(1, min(config.maxTiles, Int(ceil(Double(height) / Double(tileSize)))))
-        let numTilesW = max(1, min(config.maxTiles, Int(ceil(Double(width) / Double(tileSize)))))
-
-        // Calculate actual resize dimensions
-        let resizedHeight = numTilesH * tileSize
-        let resizedWidth = numTilesW * tileSize
-
-        // Resize the image
-        let resizedSize = CGSize(width: resizedWidth, height: resizedHeight)
-        let resizedImage = image.toSRGB().resampled(to: resizedSize, method: .bicubic)
-
-        // Calculate patches per tile
-        let patchesPerTileH = tileSize / patchSize
-        let patchesPerTileW = tileSize / patchSize
-
-        // Total number of patches
-        let totalPatchesH = numTilesH * patchesPerTileH
-        let totalPatchesW = numTilesW * patchesPerTileW
-
-        // Convert to MLXArray and extract patches
-        let normalizedImage = resizedImage.normalized(
-            mean: config.imageMeanTuple, std: config.imageStdTuple)
-        var imageArray = MediaProcessing.asMLXArray(normalizedImage)  // [1, C, H, W]
-
-        // Reshape to extract patches: [1, C, H, W] -> [1, numPatches, patchSize*patchSize*C]
-        imageArray = imageArray.transposed(0, 2, 3, 1)  // [1, H, W, C]
-
-        // Extract patches
-        var patches = [MLXArray]()
-        for ph in 0 ..< totalPatchesH {
-            for pw in 0 ..< totalPatchesW {
-                let startH = ph * patchSize
-                let startW = pw * patchSize
-                let patch = imageArray[
-                    0, startH ..< (startH + patchSize), startW ..< (startW + patchSize), 0...]
-                patches.append(patch.flattened())
-            }
+        /// [channels, height, width]
+        func pixels(height: Int, width: Int) -> MLXArray {
+            preprocess(image: image, targetSize: CGSize(width: width, height: height)).asMLXArray()[0]
+        }
+        func patches(_ pixels: MLXArray) -> (patches: MLXArray, shape: THW) {
+            let size = config.encoderPatchSize
+            let (rows, columns) = (pixels.dim(1) / size, pixels.dim(2) / size)
+            let patches = pixels.reshaped(-1, rows, size, columns, size).transposed(1, 3, 2, 4, 0)
+            return (patches.reshaped(rows * columns, -1), THW(1, rows, columns))
         }
 
-        let pixelValues = stacked(patches, axis: 0).expandedDimensions(axis: 0)  // [1, numPatches, patchDim]
-
-        // Create attention mask (all ones for valid patches)
-        let numPatches = totalPatchesH * totalPatchesW
-        let pixelAttentionMask = MLXArray.ones([1, numPatches]).asType(.int32)
-
-        return (pixelValues, (totalPatchesH, totalPatchesW), pixelAttentionMask)
+        let whole = wholeSize(height: height, width: width)
+        guard let grid = tileGrid(height: height, width: width) else {
+            return ([patches(pixels(height: whole.height, width: whole.width))], nil)
+        }
+        let side = config.tileSize
+        let large = pixels(height: grid.rows * side, width: grid.columns * side)
+        var tiles = (0 ..< grid.rows * grid.columns).map { index in
+            let (top, left) = (index / grid.columns * side, index % grid.columns * side)
+            return patches(large[0..., top ..< top + side, left ..< left + side])
+        }
+        if config.useThumbnail {
+            tiles.append(patches(pixels(height: whole.height, width: whole.width)))
+        }
+        return (tiles, grid)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -835,27 +793,8 @@ public struct LFM2VLProcessor: UserInputProcessor {
                 toolSchemas: input.tools)
         }
 
-        // Process images
-        var allPixelValues = [MLXArray]()
-        var allSpatialShapes = [(Int, Int)]()
-        var allPixelAttentionMasks = [MLXArray]()
-
-        for imageInput in input.images {
-            let image = try imageInput.asCIImage()
-            let (pixels, spatialShape, pixelAttentionMask) = try splitIntoPatchesAndPreprocess(
-                image: image, processing: input.processing)
-            allPixelValues.append(pixels)
-            allSpatialShapes.append(spatialShape)
-            allPixelAttentionMasks.append(pixelAttentionMask)
-        }
-
-        // Calculate how many image tokens we need per image
-        let downsampleFactor = config.downsampleFactor
-        var totalImageTokens = 0
-        for shape in allSpatialShapes {
-            let h = shape.0 / downsampleFactor
-            let w = shape.1 / downsampleFactor
-            totalImageTokens += h * w
+        let pictures = try input.images.map {
+            try splitIntoPatchesAndPreprocess(image: $0.asCIImage(), processing: input.processing)
         }
 
         // Replace image placeholder tokens with the correct count.
@@ -874,44 +813,35 @@ public struct LFM2VLProcessor: UserInputProcessor {
         // id rather than nil for a token the vocabulary lacks, so round-trip the
         // result before trusting it.
         let imageTokenId = Self.resolveImageTokenId(tokenizer: tokenizer)
-        var newPromptTokens = [Int]()
-        var imageIdx = 0
-        var i = 0
-        while i < promptTokens.count {
-            if promptTokens[i] == imageTokenId {
-                // ONE placeholder == ONE image.
-                //
-                // This used to collapse a RUN of consecutive placeholders into a
-                // single expansion, which is wrong the moment a turn carries more
-                // than one image: the template emits one `<image>` per image and
-                // they land adjacent, so the run was expanded for image 0 only
-                // while image 1 still contributed its own features. The merge then
-                // asserted `Image features and image tokens do not match`.
-                //
-                // Caught by attaching two images in the app — SIGTRAP in
-                // `mergeInputIdsWithImageFeatures`. The single-image harness rows
-                // could not see it.
-                if imageIdx < allSpatialShapes.count {
-                    let shape = allSpatialShapes[imageIdx]
-                    let h = shape.0 / downsampleFactor
-                    let w = shape.1 / downsampleFactor
-                    newPromptTokens.append(
-                        contentsOf: repeatElement(imageTokenId, count: h * w))
-                    imageIdx += 1
-                }
-                i += 1
-            } else {
-                newPromptTokens.append(promptTokens[i])
-                i += 1
-            }
+        // The template writes a bare placeholder per picture. Around it go a start and an end token, and before each
+        // tile a token that names its row and column; those the vocabulary lacks are left out.
+        func special(_ token: String) -> [Int] {
+            MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [token]) ?? []
         }
-        promptTokens = newPromptTokens
+        func tokens(for picture: TiledPicture) -> [Int] {
+            var result = special("<|image_start|>")
+            for (index, tile) in picture.tiles.enumerated() {
+                if let grid = picture.grid {
+                    let (row, column) = (index / grid.columns + 1, index % grid.columns + 1)
+                    result += special(row > grid.rows ? "<|img_thumbnail|>" : "<|img_row_\(row)_col_\(column)|>")
+                }
+                let count = tile.shape.product / (config.downsampleFactor * config.downsampleFactor)
+                result += Array(repeating: imageTokenId, count: count)
+            }
+            return result + special("<|image_end|>")
+        }
+        // ONE placeholder is ONE picture, also where several stand side by side.
+        var remaining = pictures[...]
+        promptTokens = promptTokens.flatMap { token in
+            guard token == imageTokenId else { return [token] }
+            return remaining.popFirst().map(tokens) ?? []
+        }
 
-        // Concatenate all image data
-        let pixelValuesConcatenated = concatenated(allPixelValues, axis: 0)
-
-        // Convert spatial shapes to THW format (t=1 for images)
-        let frames = allSpatialShapes.map { THW(1, $0.0, $0.1) }
+        // Tiles are of different sizes, so the smaller ones are filled up; `frames` tells the model where they end.
+        let tiles = pictures.flatMap(\.tiles)
+        let longest = tiles.map { $0.patches.dim(0) }.max() ?? 0
+        let pixels = stacked(
+            tiles.map { padded($0.patches, widths: [[0, longest - $0.patches.dim(0)], [0, 0]]) }, axis: 0)
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         let mask = ones(like: promptArray).asType(.int8)
@@ -919,8 +849,8 @@ public struct LFM2VLProcessor: UserInputProcessor {
         return LMInput(
             text: .init(tokens: promptArray, mask: mask),
             image: LMInput.ProcessedImage(
-                pixels: pixelValuesConcatenated,
-                frames: frames
+                pixels: pixels,
+                frames: tiles.map(\.shape)
             ),
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["<image>"]),
@@ -974,12 +904,50 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
         self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration)
     }
 
-    private func getInputEmbeddings(
-        inputIds: MLXArray,
-        pixelValues: MLXArray?,
-        spatialShapes: MLXArray?,
-        pixelAttentionMask: MLXArray?
-    ) -> MLXArray {
+    /// Resizes a grid of position embeddings (height, width, features) as the reference does: linearly, and averaging
+    /// where the grid shrinks (torch's `interpolate`, bilinear with `antialias`). Returns one row per patch.
+    static func resizedPositions(_ grid: MLXArray, height: Int, width: Int) -> MLXArray {
+        func weights(from source: Int, to target: Int) -> MLXArray {
+            let scale = Double(source) / Double(target)
+            let reach = max(scale, 1)
+            let rows = (0 ..< target).flatMap { position in
+                let center = (Double(position) + 0.5) * scale
+                let row = (0 ..< source).map { max(0, 1 - abs(Double($0) + 0.5 - center) / reach) }
+                let sum = row.reduce(0, +)
+                return row.map { Float($0 / sum) }
+            }
+            return MLXArray(rows, [target, source])
+        }
+        return einsum(
+            "hy,wx,yxd->hwd", weights(from: grid.dim(0), to: height), weights(from: grid.dim(1), to: width),
+            grid.asType(.float32)
+        )
+        .reshaped(height * width, -1).asType(grid.dtype)
+    }
+
+    /// One row per image token. Neighbours of the same size, as the tiles of a picture, go through the vision tower
+    /// together; other sizes go alone, so that no patch attends to padding.
+    private func imageFeatures(pixels: MLXArray, frames: [THW]) -> MLXArray {
+        var features = [MLXArray]()
+        var start = 0
+        while start < frames.count {
+            let (height, width) = (frames[start].h, frames[start].w)
+            let end = frames[start...].firstIndex { $0.h != height || $0.w != width } ?? frames.count
+            let hidden = visionModel(
+                pixels[start ..< end, 0 ..< height * width], outputHiddenStates: true, height: height, width: width
+            ).lastHiddenState
+            var feature = hidden.reshaped(end - start, height, width, -1)
+            if let pixelUnshuffle {
+                feature = pixelUnshuffle(feature)
+            }
+            let embedding = multiModalProjector(feature)
+            features.append(embedding.reshaped(-1, embedding.dim(-1)))
+            start = end
+        }
+        return concatenated(features, axis: 0)
+    }
+
+    private func getInputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray?, frames: [THW]) -> MLXArray {
         // Ensure inputIds has batch dimension
         var batchedInputIds = inputIds
         if inputIds.ndim == 1 {
@@ -993,52 +961,13 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
             inputsEmbeds = inputsEmbeds.expandedDimensions(axis: 0)
         }
 
-        guard let pixelValues, let spatialShapes, let pixelAttentionMask else {
+        guard let pixelValues else {
             return inputsEmbeds
         }
 
-        // Get the output hidden states from the vision model
-        let visionOutput = visionModel(
-            pixelValues, outputHiddenStates: true, spatialShapes: spatialShapes)
-        let hiddenStates = visionOutput.lastHiddenState
-
-        // Get feature lengths from attention mask
-        let imgFeatureLengths = sum(pixelAttentionMask, axis: 1)
-
-        var imageFeatures = [MLXArray]()
-
-        for imgIdx in 0 ..< hiddenStates.dim(0) {
-            var feature = hiddenStates[imgIdx]
-            let featureLength = imgFeatureLengths[imgIdx].item(Int.self)
-
-            // Slice to valid features
-            feature = feature[0 ..< featureLength].expandedDimensions(axis: 0)
-
-            // Get spatial dimensions
-            let featureOrgH = spatialShapes[imgIdx, 0].item(Int.self)
-            let featureOrgW = spatialShapes[imgIdx, 1].item(Int.self)
-
-            // Reshape to spatial dimensions
-            feature = feature.reshaped(1, featureOrgH, featureOrgW, -1)
-
-            // Apply pixel unshuffle if configured
-            if let pixelUnshuffle {
-                feature = pixelUnshuffle(feature)
-            }
-
-            // Project to language model dimension
-            var imgEmbedding = multiModalProjector(feature)
-
-            // Flatten back
-            imgEmbedding = imgEmbedding.reshaped(-1, imgEmbedding.dim(-1))
-            imageFeatures.append(imgEmbedding)
-        }
-
-        let concatenatedImageFeatures = concatenated(imageFeatures, axis: 0)
-
         // Merge image features with text embeddings
         return mergeInputIdsWithImageFeatures(
-            imageFeatures: concatenatedImageFeatures,
+            imageFeatures: imageFeatures(pixels: pixelValues, frames: frames),
             inputsEmbeds: inputsEmbeds,
             inputIds: inputIds,
             imageTokenIndex: config.imageTokenIndex
@@ -1096,52 +1025,15 @@ public class LFM2VL: Module, VLMModel, KVCacheDimensionProvider {
         // Get image data if available
         let pixelValues = input.image?.pixels.asType(dtype)
 
-        var spatialShapes: MLXArray? = nil
-        var pixelAttentionMask: MLXArray? = nil
-
-        if pixelValues != nil, let frames = input.image?.frames, !frames.isEmpty {
-            // Extract spatial shapes from frames (THW format where t=1 for images)
-
-            // Convert frames to spatial shapes array [numImages, 2]
-            let shapeArrays = frames.map { MLXArray([$0.h, $0.w]) }
-            spatialShapes = stacked(shapeArrays, axis: 0)
-
-            // Create attention mask based on actual feature lengths per image
-            var maskArrays = [MLXArray]()
-            for frame in frames {
-                let numPatches = frame.h * frame.w
-                let imageMask = MLXArray.ones([numPatches]).asType(.int32)
-                maskArrays.append(imageMask)
-            }
-            // Stack masks - for now assuming single batch processing
-            if maskArrays.count == 1 {
-                pixelAttentionMask = maskArrays[0].expandedDimensions(axis: 0)
-            } else {
-                // For multiple images, we need to pad to max length
-                let maxLen = maskArrays.map { $0.dim(0) }.max() ?? 0
-                let paddedMasks = maskArrays.map { mask -> MLXArray in
-                    if mask.dim(0) < maxLen {
-                        let padding = MLXArray.zeros([maxLen - mask.dim(0)]).asType(.int32)
-                        return concatenated([mask, padding], axis: 0)
-                    }
-                    return mask
-                }
-                pixelAttentionMask = stacked(paddedMasks, axis: 0)
-            }
-        } else if let pixels = pixelValues {
-            // Fallback: infer spatial shapes from pixel dimensions (assumes square)
-            let numPatches = pixels.dim(1)
-            let side = Int(sqrt(Double(numPatches)))
-            spatialShapes = MLXArray([side, side]).expandedDimensions(axis: 0)
-            pixelAttentionMask = MLXArray.ones([1, numPatches]).asType(.int32)
+        // Height and width of each picture or tile, in patches; without them, all are taken to be square.
+        var frames = input.image?.frames ?? []
+        if let pixelValues, frames.isEmpty {
+            let side = Int(sqrt(Double(pixelValues.dim(1))))
+            frames = Array(repeating: THW(1, side, side), count: pixelValues.dim(0))
         }
 
         let inputEmbeddings = getInputEmbeddings(
-            inputIds: input.text.tokens,
-            pixelValues: pixelValues,
-            spatialShapes: spatialShapes,
-            pixelAttentionMask: pixelAttentionMask
-        )
+            inputIds: input.text.tokens, pixelValues: pixelValues, frames: frames)
 
         let result = languageModel(nil, cache: cache, inputsEmbeds: inputEmbeddings)
 
@@ -1364,17 +1256,22 @@ public struct LFM2VLConfiguration: Codable, Sendable {
     }
 }
 
-/// Configuration for ``LFM2VLProcessor``
+/// Configuration for ``LFM2VLProcessor``. The defaults are those of all published LFM2-VL models.
 public struct LFM2VLProcessorConfiguration: Codable, Sendable {
-    // Fields at top level (matching typical preprocessor_config.json structure)
     private let _imageMean: [CGFloat]?
     private let _imageStd: [CGFloat]?
     private let _tileSize: Int?
     private let _encoderPatchSize: Int?
+    private let _minTiles: Int?
     private let _maxTiles: Int?
+    private let _minImageTokens: Int?
+    private let _maxImageTokens: Int?
+    private let _maxPixelsTolerance: Double?
     private let _downsampleFactor: Int?
+    private let _doImageSplitting: Bool?
+    private let _useThumbnail: Bool?
+    private let _imageProcessorType: String?
 
-    // Default values matching LFM2 VL models
     public var imageMean: [CGFloat] {
         _imageMean ?? [0.5, 0.5, 0.5]
     }
@@ -1383,8 +1280,18 @@ public struct LFM2VLProcessorConfiguration: Codable, Sendable {
     }
     public var tileSize: Int { _tileSize ?? 512 }
     public var encoderPatchSize: Int { _encoderPatchSize ?? 16 }
+    public var minTiles: Int { _minTiles ?? 2 }
     public var maxTiles: Int { _maxTiles ?? 10 }
+    public var minImageTokens: Int { _minImageTokens ?? 64 }
+    public var maxImageTokens: Int { _maxImageTokens ?? 256 }
+    public var maxPixelsTolerance: Double { _maxPixelsTolerance ?? 2 }
     public var downsampleFactor: Int { _downsampleFactor ?? 2 }
+    public var doImageSplitting: Bool { isMLXConversion || _doImageSplitting ?? true }
+    public var useThumbnail: Bool { isMLXConversion || _useThumbnail ?? true }
+
+    /// LiquidAI's MLX bundles say `false` for both settings above, although the original models have them on and were
+    /// trained with tiles. mlx-vlm, the source of these bundles, ignores the two values as well.
+    private var isMLXConversion: Bool { _imageProcessorType == "Lfm2VlNumpyImageProcessor" }
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
         (imageMean[0], imageMean[1], imageMean[2])
@@ -1398,7 +1305,43 @@ public struct LFM2VLProcessorConfiguration: Codable, Sendable {
         case _imageStd = "image_std"
         case _tileSize = "tile_size"
         case _encoderPatchSize = "encoder_patch_size"
+        case _minTiles = "min_tiles"
         case _maxTiles = "max_tiles"
+        case _minImageTokens = "min_image_tokens"
+        case _maxImageTokens = "max_image_tokens"
+        case _maxPixelsTolerance = "max_pixels_tolerance"
         case _downsampleFactor = "downsample_factor"
+        case _doImageSplitting = "do_image_splitting"
+        case _useThumbnail = "use_thumbnail"
+        case _imageProcessorType = "image_processor_type"
+    }
+
+    private enum OuterKeys: String, CodingKey {
+        case imageProcessor = "image_processor"
+    }
+
+    /// `preprocessor_config.json` holds the settings at the top level, `processor_config.json` in `image_processor`.
+    public init(from decoder: any Swift.Decoder) throws {
+        let outer = try decoder.container(keyedBy: OuterKeys.self)
+        let values =
+            outer.contains(.imageProcessor)
+            ? try outer.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageProcessor)
+            : try decoder.container(keyedBy: CodingKeys.self)
+        func value<Value: Decodable>(_ key: CodingKeys) throws -> Value? {
+            try values.decodeIfPresent(Value.self, forKey: key)
+        }
+        _imageMean = try value(._imageMean)
+        _imageStd = try value(._imageStd)
+        _tileSize = try value(._tileSize)
+        _encoderPatchSize = try value(._encoderPatchSize)
+        _minTiles = try value(._minTiles)
+        _maxTiles = try value(._maxTiles)
+        _minImageTokens = try value(._minImageTokens)
+        _maxImageTokens = try value(._maxImageTokens)
+        _maxPixelsTolerance = try value(._maxPixelsTolerance)
+        _downsampleFactor = try value(._downsampleFactor)
+        _doImageSplitting = try value(._doImageSplitting)
+        _useThumbnail = try value(._useThumbnail)
+        _imageProcessorType = try value(._imageProcessorType)
     }
 }
