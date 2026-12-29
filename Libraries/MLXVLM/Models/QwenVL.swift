@@ -33,12 +33,12 @@ public struct QwenVL {
         inputIds: MLXArray, inputEmbeds: MLXArray, imageFeatures: MLXArray,
         imageTokenId: Int, videoTokenId: Int
     ) -> MLXArray {
-        var imageIndices = [Int]()
-        for (i, v) in inputIds.asArray(Int.self).enumerated() {
-            if v == imageTokenId || v == videoTokenId {
-                imageIndices.append(i)
-            }
-        }
+        // The features come as the models encode them, all images and then all videos. The placeholders come as the
+        // chat has them, where a video may stand before an image.
+        let ids = inputIds.asArray(Int.self)
+        let imageIndices =
+            ids.indices.filter { ids[$0] == imageTokenId }
+            + ids.indices.filter { ids[$0] == videoTokenId && videoTokenId != imageTokenId }
 
         // Make sure shapes match before assignment
         var result = inputEmbeds
