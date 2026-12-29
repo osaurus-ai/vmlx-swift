@@ -217,13 +217,34 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
     /// Nil when this instance carries no vision tower — either the bundle has none, or the caller
     /// asked for text only. Callers must already handle "no image embeddings"; that path exists for
     /// text-only prompts to a multimodal model.
-    private func visionFeatures(_ pixels: MLXArray, frames: [THW]) -> MLXArray? {
+    private func visionFeatures(_ pixels: MLXArray, frames: [THW], videos: Int) -> MLXArray? {
         guard let visionTower, let visionAdapter, let visionProjection else { return nil }
-        return visionProjection(visionAdapter(visionTower(pixels, frames: frames)))
+        return visionProjection(visionAdapter(visionTower(pixels, frames: frames, videos: videos)))
+    }
+
+    /// MLX ends the program when a grid cannot be divided or the counts differ, for instance because only one of the
+    /// bundle's two configurations has the compression of videos.
+    private func checkMediaTokens(_ inputIds: MLXArray, frames: [THW], videos: Int) throws {
+        guard let vision = config.visionConfiguration else { return }
+        let pool = MuseGlimmerVisionConfiguration.poolFactor(vision.videoCompressionRatio) ?? 1
+        var features = 0
+        for (index, frame) in frames.enumerated() {
+            let side = vision.mergeSize * (index < frames.count - videos ? 1 : pool)
+            guard frame.h % side == 0, frame.w % side == 0 else {
+                throw VLMError.processing("\(frame.h) x \(frame.w) patches cannot be divided by \(side)")
+            }
+            features += frame.product / (side * side)
+        }
+        let tokens = inputIds.reshaped(-1).asArray(Int.self).count {
+            $0 == config.imageTokenId || $0 == config.videoTokenId
+        }
+        guard tokens == features else {
+            throw VLMError.processing("the prompt has \(tokens) image and video tokens for \(features) features")
+        }
     }
 
     private func inputEmbeddings(
-        inputIds: MLXArray, pixelValues: MLXArray?, frames: [THW]?
+        inputIds: MLXArray, pixelValues: MLXArray?, frames: [THW]?, videos: Int
     ) throws -> MLXArray {
         guard let pixelValues, let frames, !frames.isEmpty else {
             // `input.text.tokens` already arrives as `(1, T)` on this path.
@@ -237,11 +258,12 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
             return languageModel.model.embed(ids)
         }
 
+        try checkMediaTokens(inputIds, frames: frames, videos: videos)
         let inputEmbeds = languageModel.model.embed(inputIds)
         // Images arrived at a model that carries no vision tower. Refuse rather than embed the
         // prompt without them: a silently image-free answer looks like a bad model, not a bad call.
         // Same stance as Gemma4's video guard — "do not silently generate over missing embeddings".
-        guard var features = visionFeatures(pixelValues, frames: frames) else {
+        guard var features = visionFeatures(pixelValues, frames: frames, videos: videos) else {
             throw VLMError.processing(
                 "image input requires the vision tower, and this instance carries none "
                 + "(modalities: \(modalities.modalityDescription)). "
@@ -281,7 +303,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
 
         let embeddings = try inputEmbeddings(
             inputIds: input.text.tokens, pixelValues: allPixels,
-            frames: allFrames.isEmpty ? nil : allFrames)
+            frames: allFrames.isEmpty ? nil : allFrames, videos: input.video?.frames?.count ?? 0)
 
         // Prefill has to be chunked, not fed in one pass.
         //
@@ -511,7 +533,8 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
             embeddings = try inputEmbeddings(
                 inputIds: inputIds,
                 pixelValues: allPixels,
-                frames: allFrames.isEmpty ? nil : allFrames)
+                frames: allFrames.isEmpty ? nil : allFrames,
+                videos: input.video?.frames?.count ?? 0)
             embeddingsBaseOffset = 0
         }
 

@@ -32,6 +32,11 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
     /// min/max pixels.
     public let maxImageTokens: Int
     public let videoFPS: Double
+    public let maxVideoFrames: Int
+    /// The limit for the merged tokens of `temporalPatchSize` frames.
+    public let maxVideoFrameTokens: Int
+    /// How many merged tokens of a video the vision tower makes into one: 1 for Muse Glimmer 1.0, 4 for 1.5.
+    public let videoCompressionRatio: Int
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
         (imageMean[0], imageMean[1], imageMean[2])
@@ -56,6 +61,9 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
 
     enum VideoKeys: String, CodingKey {
         case fps
+        case maxVideoFrames = "num_frames"
+        case maxVideoFrameTokens = "max_video_frame_tokens"
+        case videoCompressionRatio = "video_compression_ratio"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -81,14 +89,11 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
             try image.decodeIfPresent(Int.self, forKey: .temporalPatchSize) ?? 2
         maxImageTokens = try image.decodeIfPresent(Int.self, forKey: .maxImageTokens) ?? 4096
 
-        if outer.contains(.videoProcessor),
-            let video = try? outer.nestedContainer(
-                keyedBy: VideoKeys.self, forKey: .videoProcessor)
-        {
-            videoFPS = try video.decodeIfPresent(Double.self, forKey: .fps) ?? 2.0
-        } else {
-            videoFPS = 2.0
-        }
+        let video = try? outer.nestedContainer(keyedBy: VideoKeys.self, forKey: .videoProcessor)
+        videoFPS = try video?.decodeIfPresent(Double.self, forKey: .fps) ?? 2.0
+        maxVideoFrames = try video?.decodeIfPresent(Int.self, forKey: .maxVideoFrames) ?? 96
+        maxVideoFrameTokens = try video?.decodeIfPresent(Int.self, forKey: .maxVideoFrameTokens) ?? 144
+        videoCompressionRatio = try video?.decodeIfPresent(Int.self, forKey: .videoCompressionRatio) ?? 1
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -102,6 +107,9 @@ public struct MuseGlimmerProcessorConfiguration: Codable, Sendable {
         try image.encode(maxImageTokens, forKey: .maxImageTokens)
         var video = outer.nestedContainer(keyedBy: VideoKeys.self, forKey: .videoProcessor)
         try video.encode(videoFPS, forKey: .fps)
+        try video.encode(maxVideoFrames, forKey: .maxVideoFrames)
+        try video.encode(maxVideoFrameTokens, forKey: .maxVideoFrameTokens)
+        try video.encode(videoCompressionRatio, forKey: .videoCompressionRatio)
     }
 }
 
@@ -122,22 +130,30 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
     }
 
-    /// Resize so the merged-token count fits `max_image_tokens`, keeping both
-    /// sides a multiple of `patchSize * mergeSize`.
-    ///
-    /// `QwenVL.targetSize` speaks in pixels, so the token budget is converted
-    /// into a pixel ceiling first. The floor of one merge block per side keeps
-    /// a very small or very thin image from resizing to a zero-sized grid,
-    /// which would produce an empty patch tensor rather than an error.
-    private func targetSize(height: Int, width: Int) throws -> CGSize {
-        let factor = config.patchSize * config.mergeSize
-        let maxPixels = config.maxImageTokens * config.pixelsPerMergedToken
-        let (h, w) = try QwenVL.targetSize(
-            height: height, width: width,
-            factor: factor,
-            minPixels: factor * factor,
-            maxPixels: maxPixels)
-        return CGSize(width: w, height: h)
+    /// The size the reference picks (transformers, `smart_resize`): of the grids of tokens, each `unit` pixels high and
+    /// wide, beside the size of the picture, the one closest to its shape that fits `limit`. Between two that are
+    /// equally close, as for every square, the reference takes either; here it is the one closest to the size.
+    private func targetSize(height: Int, width: Int, unit: Int, limit: Int) -> CGSize {
+        let shape = Double(height) / Double(width)
+        var rows = Double(height) / Double(unit)
+        var columns = Double(width) / Double(unit)
+        if rows * columns > Double(limit) {
+            rows = (Double(limit) * shape).squareRoot()
+            columns = rows / shape
+        }
+        // For a very thin or small picture no grid beside it is valid.
+        var best = (rows: max(1, rows.rounded(.toNearestOrEven)), columns: max(1, columns.rounded(.toNearestOrEven)))
+        var smallest = (shape: Double.infinity, size: Double.infinity)
+        for r in [floor(rows), ceil(rows)] where r >= 1 {
+            for c in [floor(columns), ceil(columns)] where c >= 1 && r * c <= Double(limit) {
+                let distance = (shape: abs(r / c - shape), size: abs(r - rows) + abs(c - columns))
+                if distance < smallest {
+                    smallest = distance
+                    best = (r, c)
+                }
+            }
+        }
+        return CGSize(width: best.columns * Double(unit), height: best.rows * Double(unit))
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -150,7 +166,9 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     ) {
         let images = images.map { MediaProcessing.apply($0, processing: processing) }
         let (extentH, extentW) = try QwenVL.intExtent(images[0].extent.size)
-        let resizedSize = try targetSize(height: extentH, width: extentW)
+        let resizedSize = targetSize(
+            height: extentH, width: extentW, unit: config.patchSize * config.mergeSize,
+            limit: config.maxImageTokens)
 
         let processed = images.map { preprocess(image: $0, resizedSize: resizedSize).asMLXArray() }
         return try QwenVL.patchify(
@@ -158,7 +176,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             temporalPatchSize: config.temporalPatchSize)
     }
 
-    /// Expand each media placeholder into one placeholder per merged token.
+    /// Replace each media placeholder by the tokens of its picture or video, with one placeholder per vision token:
+    /// this count must equal the rows the tower emits.
     ///
     /// `QwenVL.replacePaddingTokens` cannot be reused here: it searches for
     /// `<|vision_start|>PLACEHOLDER<|vision_end|>` and re-emits that wrapper.
@@ -170,9 +189,9 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
     ///
     /// Matching is done on the placeholder's token id rather than on text, so
     /// a placeholder adjacent to other characters cannot be missed.
-    static func expandPlaceholders(
+    private func expandPlaceholders(
         in promptTokens: [Int], frames: [THW], placeholder: String,
-        mergeSize: Int, tokenizer: any Tokenizer
+        with tokens: (_ index: Int, _ placeholderId: Int) -> [Int]
     ) throws -> [Int] {
         let encoded = tokenizer.encode(text: placeholder, addSpecialTokens: false)
         guard encoded.count == 1, let placeholderId = encoded.first else {
@@ -188,22 +207,23 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                     + "number of frames (\(frames.count))")
         }
 
-        let mergeLength = mergeSize * mergeSize
         var result: [Int] = []
         result.reserveCapacity(promptTokens.count)
         var cursor = promptTokens.startIndex
-        for (position, frame) in zip(positions, frames) {
+        for (index, position) in positions.enumerated() {
             result.append(contentsOf: promptTokens[cursor ..< position])
-            // One placeholder per merged vision token: this count must equal
-            // the rows the tower emits, or the scatter silently misaligns.
-            let count = frame.product / mergeLength
-            result.append(contentsOf: Array(repeating: placeholderId, count: count))
+            result += tokens(index, placeholderId)
             cursor = promptTokens.index(after: position)
         }
         if cursor < promptTokens.endIndex {
             result.append(contentsOf: promptTokens[cursor...])
         }
         return result
+    }
+
+    /// The id of a special token, or nothing when the tokenizer does not have it.
+    private func id(_ token: String) -> [Int] {
+        MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [token]) ?? []
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
@@ -229,43 +249,67 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                 pixels: concatenated(pixelsAndFrames.map { $0.0 }),
                 frames: pixelsAndFrames.map { $0.1 })
             if let frames = processedImage?.frames {
-                promptTokens = try Self.expandPlaceholders(
-                    in: promptTokens, frames: frames, placeholder: "<|patch|>",
-                    mergeSize: config.mergeSize, tokenizer: tokenizer)
+                let (start, end) = (id("<|image_start|>"), id("<|image_end|>"))
+                promptTokens = try expandPlaceholders(
+                    in: promptTokens, frames: frames, placeholder: "<|patch|>"
+                ) { index, patch in
+                    let count = frames[index].product / (config.mergeSize * config.mergeSize)
+                    return start + Array(repeating: patch, count: count) + end
+                }
             }
         }
 
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
-            var sequences = [[MLXArray]]()
+            guard let pool = MuseGlimmerVisionConfiguration.poolFactor(config.videoCompressionRatio) else {
+                throw VLMError.processing(
+                    "video_compression_ratio must be the square of a whole number, not \(config.videoCompressionRatio)")
+            }
+            var sequences = [ProcessedFrames]()
             for video in input.videos {
                 var resizedSize: CGSize = .zero
                 let sequence = try await MediaProcessing.asProcessedSequence(
-                    video, targetFPS: { _ in config.videoFPS }
+                    video, targetFPS: { _ in config.videoFPS }, maxFrames: config.maxVideoFrames
                 ) { frame in
                     let resized = MediaProcessing.apply(frame.frame, processing: input.processing)
                     if resizedSize == .zero {
                         let (h, w) = try QwenVL.intExtent(resized.extent.size)
-                        resizedSize = try targetSize(height: h, width: w)
+                        resizedSize = targetSize(
+                            height: h, width: w, unit: config.patchSize * config.mergeSize * pool,
+                            limit: config.maxVideoFrameTokens)
                     }
                     return VideoFrame(
                         frame: preprocess(image: resized, resizedSize: resizedSize),
                         timeStamp: frame.timeStamp)
                 }
-                sequences.append(sequence.frames)
+                sequences.append(sequence)
             }
             let pixelsAndFrames = try sequences.map {
                 try QwenVL.patchify(
-                    images: $0, mergeSize: config.mergeSize, patchSize: config.patchSize,
+                    images: $0.frames, mergeSize: config.mergeSize, patchSize: config.patchSize,
                     temporalPatchSize: config.temporalPatchSize)
             }
             processedVideo = LMInput.ProcessedVideo(
                 pixels: concatenated(pixelsAndFrames.map { $0.0 }),
                 frames: pixelsAndFrames.map { $0.1 })
             if let frames = processedVideo?.frames {
-                promptTokens = try Self.expandPlaceholders(
-                    in: promptTokens, frames: frames, placeholder: "<|video|>",
-                    mergeSize: config.mergeSize, tokenizer: tokenizer)
+                let (start, end) = (id("<|vid_start|>"), id("<|vid_end|>"))
+                let separator = id("<|vid_frame_separator|>")
+                promptTokens = try expandPlaceholders(
+                    in: promptTokens, frames: frames, placeholder: "<|video|>"
+                ) { index, patch in
+                    let frame = frames[index]
+                    let count = frame.h * frame.w / (config.mergeSize * config.mergeSize * pool * pool)
+                    var tokens = start
+                    for group in 0 ..< frame.t {
+                        let time = sequences[index].timestamps[group * config.temporalPatchSize].seconds
+                        tokens += tokenizer.encode(
+                            text: String(format: "Time: %.1fs", time), addSpecialTokens: false)
+                        tokens += Array(repeating: patch, count: count)
+                        tokens += group < frame.t - 1 ? separator : end
+                    }
+                    return tokens
+                }
             }
         }
 

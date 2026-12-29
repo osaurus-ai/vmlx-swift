@@ -119,7 +119,15 @@ whole checkpoint is quantized will look for scales that do not exist.
 
 Placeholders: `image_token_id` 200092 (`<|patch|>`), `video_token_id` 200091
 (`<|video|>`); features are scattered into the embedding sequence at those
-positions.
+positions. The template writes one of them for each item; the processor writes the
+rest of the prompt:
+
+- image: `<|image_start|>`, its tokens, `<|image_end|>`
+- video: `<|vid_start|>`, then for each pair of frames `Time: 1.0s` and its tokens,
+  `<|vid_frame_separator|>` between the pairs, `<|vid_end|>`
+
+1.5 compresses videos (`video_compression_ratio` 4): after `ln_post` the tower takes
+the mean of each 2×2 patches, so a token covers 56×56 pixels instead of 28×28.
 
 ## Chat template — "Onyx ATEM"
 
