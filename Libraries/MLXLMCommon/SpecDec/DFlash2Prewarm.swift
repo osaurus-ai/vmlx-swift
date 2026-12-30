@@ -197,11 +197,14 @@ public enum DFlash2Warmup {
         LaneQMM.installForDFlash2Drafter(drafter)
         AffinePrefillInt8NAX.prewarmTwoStageKernels(outDType: drafter.nativeComputeDType)
 
+        let policyLadder = (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
+        let resolvedTargetLadder: [Int]? =
+            (policyLadder?.isEmpty == false ? policyLadder : nil)
+            ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil)
         let widths = DFlash2WidthChooser.plan(
             trained: config.blockSize,
             laneFlat: LaneQMM.isLaneFlat(target),
-            targetLadder: (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
-                ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil))
+            targetLadder: resolvedTargetLadder)
         let costs = DFlash2WidthCostTable.shared(
             for: target as AnyObject, widths: widths, tracksClock: tracksClock)
         guard costs.claimWarmupStep("prewarm|\(resolvedDrafterPath)") else { return nil }

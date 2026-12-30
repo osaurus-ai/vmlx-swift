@@ -1056,6 +1056,24 @@ public func loadWeights(
                 add(String(key.dropFirst("language_model.model.".count)))
             } else if key.hasPrefix("language_model.") {
                 add(String(key.dropFirst("language_model.".count)))
+            } else if key.hasPrefix("llm.model.") {
+                let tail = String(key.dropFirst("llm.".count))
+                add("language_model.\(tail)")
+                add(tail)
+                add(String(key.dropFirst("llm.model.".count)))
+            } else if key.hasPrefix("llm.") {
+                let tail = String(key.dropFirst("llm.".count))
+                add("language_model.\(tail)")
+                add(tail)
+            } else if key.hasPrefix("vpm.") {
+                let tail = String(key.dropFirst("vpm.".count))
+                add("vision_tower.\(tail)")
+            } else if key.hasPrefix("merger.") {
+                add("vision_tower.\(key)")
+            } else if key.hasPrefix("apm.") {
+                add("audio_tower.\(key)")
+            } else if key.hasPrefix("audio_projection_layer.") {
+                add("audio_tower.\(key)")
             } else if key.hasPrefix("model.") {
                 add("language_model.\(key)")
             } else {
@@ -1136,6 +1154,37 @@ public func loadWeights(
                 let tail = String(key.dropFirst("model.visual.".count))
                 if remappedPerLayer["visual.\(tail)"] == nil {
                     remappedPerLayer["visual.\(tail)"] = value
+                }
+            } else if key.hasPrefix("llm.model.") {
+                let tail = String(key.dropFirst("llm.".count))
+                let bare = String(key.dropFirst("llm.model.".count))
+                if remappedPerLayer["language_model.\(tail)"] == nil {
+                    remappedPerLayer["language_model.\(tail)"] = value
+                }
+                if remappedPerLayer[tail] == nil { remappedPerLayer[tail] = value }
+                if remappedPerLayer[bare] == nil { remappedPerLayer[bare] = value }
+            } else if key.hasPrefix("llm.") {
+                let tail = String(key.dropFirst("llm.".count))
+                if remappedPerLayer["language_model.\(tail)"] == nil {
+                    remappedPerLayer["language_model.\(tail)"] = value
+                }
+                if remappedPerLayer[tail] == nil { remappedPerLayer[tail] = value }
+            } else if key.hasPrefix("vpm.") {
+                let tail = String(key.dropFirst("vpm.".count))
+                if remappedPerLayer["vision_tower.\(tail)"] == nil {
+                    remappedPerLayer["vision_tower.\(tail)"] = value
+                }
+            } else if key.hasPrefix("merger.") {
+                if remappedPerLayer["vision_tower.\(key)"] == nil {
+                    remappedPerLayer["vision_tower.\(key)"] = value
+                }
+            } else if key.hasPrefix("apm.") {
+                if remappedPerLayer["audio_tower.\(key)"] == nil {
+                    remappedPerLayer["audio_tower.\(key)"] = value
+                }
+            } else if key.hasPrefix("audio_projection_layer.") {
+                if remappedPerLayer["audio_tower.\(key)"] == nil {
+                    remappedPerLayer["audio_tower.\(key)"] = value
                 }
             }
         }
@@ -2027,6 +2076,15 @@ private func readValidInDims(at modelDirectory: URL) -> Set<Int> {
             let temporal = (vision["temporal_patch_size"] as? Int) ?? 1
             dims.insert(channels * temporal * patch * patch)
         }
+    }
+    // Audio-tower widths (e.g. MiniCPM-o 5.5 Whisper-Medium `d_model=1024`,
+    // `encoder_ffn_dim=4096` where 8-bit/g64 packs identically to 4-bit/g128).
+    if let audio = top["audio_config"] as? [String: Any] {
+        add(audio["d_model"])
+        add(audio["encoder_ffn_dim"])
+        add(audio["hidden_size"])
+        add(audio["intermediate_size"])
+        add(audio["num_mel_bins"])
     }
     // Nemotron Omni / 3.5 VL bundles keep the vision geometry in a sibling
     // `config_omni.json` (config.json is the LLM config). Same reason as the

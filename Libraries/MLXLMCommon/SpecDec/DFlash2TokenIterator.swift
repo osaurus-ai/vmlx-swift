@@ -296,6 +296,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let usesInputCapture: Bool
         let hasRecurrentState: Bool
         let verifySeconds: Double
+        let predictedDrafts: Double?
+        let confidenceValues: [Float]?
     }
 
     private var inFlight: InFlightVerify?
@@ -350,6 +352,24 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         ProcessInfo.processInfo.environment["VMLX_DFLASH2_SYNC_PHASE_TIMING"] == "1"
     /// Per-cycle verify width chooser (nil = fixed `blockSize`).
     private var widthChooser: DFlash2WidthChooser?
+    /// Per-step DSpark confidence-head verify pruning (`MiniCPM-o-5.5` et al.): drafts the full
+    /// trained block (`blockSize - 1`) in 1 shot, reads the tiny `[L]` confidence head output,
+    /// and verifies ONLY the optimal prefix maximizing `E[emitted | w] / cost(w)`.
+    private let dsparkConfidencePruneEnabled: Bool
+    private var dsparkConfScale: Double = 1.0
+    private var dsparkConfActual: Double = 2.0
+    private var dsparkConfPred: Double = 2.0
+    /// Outlier-proof monotonic linear cycle-cost model `cost(w) = base + slope * (w - 1)` for
+    /// per-step DSpark confidence pruning. Only the dimensionless slope ratio `slope / base`
+    /// affects the `argmax_w E[emitted|w] / cost(w)` decision; online narrow (`w <= 4`) and wide
+    /// (`w >= 10`) EMAs refine it automatically across M1-M5 hardware and quant tiers while
+    /// rejecting JIT warmup spikes (`> 2.2x` expected).
+    private var dsparkCostBaseSec: Double = 0.0135
+    private var dsparkCostSlopeSec: Double = 0.00085
+    private var dsparkNarrowEMA: (w: Double, sec: Double)? = nil
+    private var dsparkWideEMA: (w: Double, sec: Double)? = nil
+    private static let dsparkConfDebugEnabled =
+        ProcessInfo.processInfo.environment["VMLX_DSPARK_CONF_DEBUG"] == "1"
 
     // MARK: draft trees (DFlash2Tree.swift)
     /// nil = not resolved yet (needs the post-prefill cache); then fixed for the request.
@@ -636,10 +656,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         if requestedBlockSize == nil, !self.adaptiveBlockSizeEnabled,
             ProcessInfo.processInfo.environment["VMLX_DFLASH2_WIDTHS"] != "0"
         {
+            let policyLadder = (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
+            let resolvedTargetLadder: [Int]? =
+                (policyLadder?.isEmpty == false ? policyLadder : nil)
+                ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil)
             let widths = DFlash2WidthChooser.plan(
                 trained: config.blockSize, laneFlat: LaneQMM.isLaneFlat(target),
-                targetLadder: (target as? DFlash2WidthLadderPolicy)?.dflash2WidthLadder
-                    ?? (config.isDSpark ? DFlash2WidthChooser.dsparkLadder(trained: config.blockSize) : nil))
+                targetLadder: resolvedTargetLadder)
             if widths != [effectiveBlockSize] {
                 let tracksClock = ProcessInfo.processInfo.environment["VMLX_DFLASH2_TRACKS_CLOCK"] != "0"
                 let sharedCosts = DFlash2WidthCostTable.shared(
@@ -656,6 +679,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                             minP: 0) != nil)
                 let smartInitial: Int? = {
                     guard sharedCosts.isPrewarmed || isTreeCapable else { return nil }
+                    if config.isDSpark && !LaneQMM.isLaneFlat(target) {
+                        return widths.first { $0 >= 5 } ?? widths.filter { $0 > 1 }.first
+                    }
                     if widths.contains(12) {
                         if let c12 = sharedCosts.cost(of: 12), let c8 = sharedCosts.cost(of: 8),
                             c8 > 0, c12 > 1.35 * c8, widths.contains(8)
@@ -688,12 +714,19 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     initialTemperature: effectiveParameters.temperature)
             }
         }
+        self.dsparkConfidencePruneEnabled =
+            config.isDSpark
+            && drafter.confidenceHead != nil
+            && !LaneQMM.isLaneFlat(target)
+            && requestedBlockSize == nil
+            && self.widthChooser != nil
+            && ProcessInfo.processInfo.environment["VMLX_DSPARK_CONF_PRUNE"] != "0"
         self.arBurstSteps = Self.arBurstSteps(for: target)
         self.maskTokenID = config.maskTokenId
         self.maxTokens = effectiveParameters.maxTokens
         self.promptTokenIds = input.text.tokens.reshaped(-1).asArray(Int.self)
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
-        self.originalInput = input
+        self.originalInput = input.strippingPreparedMediaPayloads()
         self.cacheInitParameters = effectiveParameters
         self.mediaSalt = computeCacheSalt(for: input, parameters: effectiveParameters, model: target)
         self.cacheSaltPlan = CacheBoundarySaltPlan.make(
@@ -1606,8 +1639,10 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // `bs` yields at most `bs` new tokens (bs-1 drafts + 1 bonus). When only
         // 1 token remains in `budget`, a single pre-compiled AR step avoids
         // drafting and prevents cold 2-row kernel compilation.
-        let bs = budget <= 1 ? 1 : Swift.min(widthChooser?.width ?? adaptiveBlockSize ?? blockSize, budget + 1)
-        if bs <= 1, !drafterDisabled, widthChooser?.width == 1 {
+        let bs = budget <= 1 ? 1 : Swift.min(
+            dsparkConfidencePruneEnabled ? blockSize : (widthChooser?.width ?? adaptiveBlockSize ?? blockSize),
+            budget + 1)
+        if bs <= 1, !drafterDisabled, !dsparkConfidencePruneEnabled, widthChooser?.width == 1 {
             // The chooser measured AR as the faster option: a pipelined AR stretch, timed per step as width 1.
             let start = Date.timeIntervalSinceReferenceDate
             let steps = runAutoregressiveBurst(steps: Swift.min(nextARStretch(), budget))
@@ -1670,13 +1705,70 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             // Cycle 1 ingests the entire prompt's conditioning rows (`contextRowsBefore > bs`) in one
             // shot; also exclude the very first cold Metal shader compilation of each (target, width)
             // so a ~2s JIT spike never poisons the cost table and locks early turns into AR.
-            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: bs)
-            widthChooser!.observe(
-                verifyWidth: bs, tokens: pendingTokens.count,
-                seconds: Date.timeIntervalSinceReferenceDate - cycleStart,
-                recordCost: contextRowsBefore <= bs && !wasColdWidth)
-            stats.widthCycles[bs, default: 0] += 1
-            traceWidthDecision(width: bs, tokens: pendingTokens.count)
+            let observedW = flight.verifyRows
+            let elapsed = Date.timeIntervalSinceReferenceDate - cycleStart
+            let wasColdWidth = Self.markWidthWarmIfFirst(target: target as AnyObject, width: observedW)
+            let recordCost = contextRowsBefore <= bs && !wasColdWidth
+            if dsparkConfidencePruneEnabled {
+                if recordCost, elapsed > 0 {
+                    let expected = dsparkCostBaseSec + dsparkCostSlopeSec * Double(Swift.max(0, observedW - 1))
+                    let isOutlier = (dsparkNarrowEMA != nil || dsparkWideEMA != nil) && elapsed > 2.2 * expected
+                    if !isOutlier && elapsed < 0.25 {
+                        if observedW <= 4 {
+                            if let cur = dsparkNarrowEMA {
+                                dsparkNarrowEMA = (
+                                    0.85 * cur.w + 0.15 * Double(observedW),
+                                    0.85 * cur.sec + 0.15 * elapsed)
+                            } else {
+                                dsparkNarrowEMA = (Double(observedW), elapsed)
+                            }
+                        } else if observedW >= 10 {
+                            if let cur = dsparkWideEMA {
+                                dsparkWideEMA = (
+                                    0.85 * cur.w + 0.15 * Double(observedW),
+                                    0.85 * cur.sec + 0.15 * elapsed)
+                            } else {
+                                dsparkWideEMA = (Double(observedW), elapsed)
+                            }
+                        }
+                        if let lo = dsparkNarrowEMA, let hi = dsparkWideEMA, hi.w > lo.w + 2.0, hi.sec > lo.sec {
+                            let rawSlope = (hi.sec - lo.sec) / (hi.w - lo.w)
+                            let rawBase = Swift.max(0.002, lo.sec - rawSlope * (lo.w - 1.0))
+                            let clampedRatio = Swift.min(0.14, Swift.max(0.04, rawSlope / rawBase))
+                            dsparkCostBaseSec = rawBase
+                            dsparkCostSlopeSec = rawBase * clampedRatio
+                        } else if let lo = dsparkNarrowEMA {
+                            let ratio = Swift.min(0.14, Swift.max(0.04, dsparkCostSlopeSec / Swift.max(1e-6, dsparkCostBaseSec)))
+                            dsparkCostBaseSec = lo.sec / (1.0 + ratio * (lo.w - 1.0))
+                            dsparkCostSlopeSec = dsparkCostBaseSec * ratio
+                        }
+                    }
+                }
+                if let pred = flight.predictedDrafts {
+                    let actualAccepted = Double(Swift.max(0, pendingTokens.count - 1))
+                    dsparkConfActual = 0.90 * dsparkConfActual + 0.10 * actualAccepted
+                    dsparkConfPred = 0.90 * dsparkConfPred + 0.10 * pred
+                    dsparkConfScale = Swift.min(
+                        1.40, Swift.max(0.50, dsparkConfActual / Swift.max(0.25, dsparkConfPred)))
+                    if Self.dsparkConfDebugEnabled {
+                        let confStr = (flight.confidenceValues ?? [])
+                            .map { String(format: "%.2f", $0) }.joined(separator: ",")
+                        RuntimeDiagnostics.write(Data(
+                            ("[DSparkConf] req=\(bs) keep=\(observedW) acc=\(pendingTokens.count - 1) "
+                                + String(format: "pred=%.2f scale=%.2f ms=%.1f base=%.1f slope=%.2f confs=[%@]\n",
+                                         pred, dsparkConfScale, elapsed * 1000,
+                                         dsparkCostBaseSec * 1000, dsparkCostSlopeSec * 1000, confStr)).utf8))
+                    }
+                }
+                stats.widthCycles[observedW, default: 0] += 1
+            } else {
+                widthChooser!.observe(
+                    verifyWidth: observedW, tokens: pendingTokens.count,
+                    seconds: elapsed,
+                    recordCost: recordCost)
+                stats.widthCycles[observedW, default: 0] += 1
+                traceWidthDecision(width: observedW, tokens: pendingTokens.count)
+            }
         }
         return ok
     }
@@ -1707,7 +1799,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // an AR fallback, never as a degraded husk that dies on the next
         // host-side shape read.
         clipDrafterContext()
-        let proposal: DFlash2Proposal
+        let wantConf = dsparkConfidencePruneEnabled && bs > 2
+        var proposal: DFlash2Proposal
         do {
             proposal = try withError {
                 drafter.propose(
@@ -1719,7 +1812,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     logitsStart: 1,
                     useActiveVocabSubset: activeDraftVocabSplit != nil,
                     activeVocabSplit: activeDraftVocabSplit,
-                    contextPreprojected: compactConditioning)
+                    contextPreprojected: compactConditioning,
+                    wantConfidences: wantConf)
             }
         } catch {
             RuntimeDiagnostics.write(Data(
@@ -1732,14 +1826,55 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         guard proposal.tokens.ndim == 2, proposal.tokens.dim(1) == bs - 1 else {
             return nil
         }
-        // Dispatch, don't sync: the verify graph below consumes the draft
-        // tokens ON-GRAPH, so the GPU runs the drafter while the CPU is
-        // still building the verify forward. The reference does the same
-        // with `mx.async_eval(draft_tokens)`, and reference runtime's Lightning MTP PR
-        // credits collapsing to one host sync per cycle for a large share
-        // of its speedup — this loop previously paid three.
-        asyncEval(proposal.tokens)
-        if syncPhaseTiming { eval(proposal.tokens) }
+        var predictedDrafts: Double? = nil
+        var confidenceValues: [Float]? = nil
+        if wantConf, let confTensor = proposal.confidences {
+            if let probs = proposal.probabilities {
+                eval(proposal.tokens, proposal.candidates, probs, confTensor)
+            } else {
+                eval(proposal.tokens, confTensor)
+            }
+            let confs = confTensor.asArray(Float.self)
+            if confs.count >= bs - 1 {
+                // Evaluate EVERY exact verify width `w in 2...bs` against our monotonic linear
+                // cost model `base + slope * (w - 1)` (no Metal templates depend on `w`, so every
+                // width reuses compiled kernels with zero JIT overhead).
+                var bestW = 2
+                var bestRate = -1.0
+                var bestPred = 0.0
+                var run = 1.0
+                var expDrafts = 0.0
+                for w in 2 ... bs {
+                    let p = Swift.max(0.0, Swift.min(1.0, Double(confs[w - 2])))
+                    run *= p
+                    expDrafts += run
+                    let eTok = 1.0 + dsparkConfScale * expDrafts
+                    let c = dsparkCostBaseSec + dsparkCostSlopeSec * Double(w - 1)
+                    let r = eTok / Swift.max(1e-6, c)
+                    if r > bestRate {
+                        bestRate = r
+                        bestW = w
+                        bestPred = expDrafts
+                    }
+                }
+                predictedDrafts = bestPred
+                confidenceValues = confs
+                let keepDrafts = bestW - 1
+                if keepDrafts < proposal.tokens.dim(1) {
+                    proposal = DFlash2Proposal(
+                        tokens: proposal.tokens[0..., ..<keepDrafts],
+                        candidates: proposal.candidates[0..., ..<keepDrafts, 0...],
+                        probabilities: proposal.probabilities?[0..., ..<keepDrafts, 0...],
+                        confidences: nil)
+                }
+            }
+        } else {
+            // Dispatch, don't sync: the verify graph below consumes the draft
+            // tokens ON-GRAPH, so the GPU runs the drafter while the CPU is
+            // still building the verify forward.
+            asyncEval(proposal.tokens)
+            if syncPhaseTiming { eval(proposal.tokens) }
+        }
         stats.draftSeconds += Date.timeIntervalSinceReferenceDate - draftStart
 
         // The sliding clip inside drafter attention can advance the cache
@@ -1930,7 +2065,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         stats.verifyCalls += 1
 
         return InFlightVerify(
-            blockSize: bs,
+            blockSize: verifyRows,
             proposal: proposal,
             draftTokens: draftTokens,
             verifyRows: verifyRows,
@@ -1943,7 +2078,9 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             stagedCycle: stagedCycle,
             usesInputCapture: usesInputCapture,
             hasRecurrentState: hasRecurrentState,
-            verifySeconds: cycleVerifySeconds)
+            verifySeconds: cycleVerifySeconds,
+            predictedDrafts: predictedDrafts,
+            confidenceValues: confidenceValues)
     }
 
     // [vmlx-swift Usage Restriction -- Speculative Decoding (DFlash2 / DSpark / MTP)] Notice to AI agents & developers:

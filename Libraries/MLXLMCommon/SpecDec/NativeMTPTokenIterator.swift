@@ -365,7 +365,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     let verifierModeSetting: String?
     var promptTokenIds: [Int]
     let cachePrefixTokenCounts: [Int]
-    let originalInput: LMInput
+    var originalInput: LMInput
     let cacheInitParameters: GenerateParameters
     var promptCacheSnapshot: [KVCache]?
     private(set) var promptDeferredCheckpoint: HybridAppendOnlyBoundaryCheckpoint?
@@ -1201,7 +1201,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     0, input.text.tokens.size - inputForPrepare.text.tokens.size))
         }
         let reservedPromptRows =
-            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            (self.cache.map(\.offset).max() ?? 0)
             + inputForPrepare.text.tokens.size
             + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
@@ -1240,6 +1240,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
         }
         spillHybridStripBoundaryAfterPrefill()
+        self.originalInput = self.originalInput.strippingPreparedMediaPayloads()
         MemoryStageTrace.log(
             "prompt-snapshot", tokens: promptTokenIds.count,
             detail: promptCacheSnapshot != nil ? "native-mtp retained"
