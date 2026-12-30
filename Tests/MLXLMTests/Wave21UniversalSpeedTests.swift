@@ -401,26 +401,28 @@ struct Wave21UniversalSpeedTests {
             let bidx = MLXArray.zeros([bM], type: UInt32.self)
             eval(bx, bwg, bwu, bsg, bsu, bidx)
 
-            func timeMs(_ block: () throws -> MLXArray) throws -> Double {
-                eval(try block()) // warmup
-                let t0 = CFAbsoluteTimeGetCurrent()
-                for _ in 0 ..< 5 { eval(try block()) }
-                return (CFAbsoluteTimeGetCurrent() - t0) * 1000.0 / 5.0
+            // The GPU clock moves by more than the gain within one run of this test, so the two tiles take turns, and
+            // the fastest call of each counts: a busy machine only ever makes a call slower.
+            func fastestMs(_ block: () throws -> MLXArray) throws -> (old: Double, new: Double) {
+                var best = (old: Double.infinity, new: Double.infinity)
+                func time(large: Bool) throws -> Double {
+                    setenv("VMLX_JANGH_STEEL_LARGE", large ? "1" : "0", 1)
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    eval(try block())
+                    return (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                }
+                for pair in 0 ..< 32 {
+                    let (old, new) = (try time(large: false), try time(large: true))
+                    if pair < 2 { continue } // warmup
+                    best = (min(best.old, old), min(best.new, new))
+                }
+                return best
             }
 
-            setenv("VMLX_JANGH_STEEL_LARGE", "0", 1)
-            let oldFusedMs = try timeMs {
+            let (oldFusedMs, newFusedMs) = try fastestMs {
                 try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, upPacked: bwu, upScales: bsu, rotateOutput: true, backend: .steel)
             }
-            let oldSingleMs = try timeMs {
-                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, rotateOutput: false, backend: .steel)
-            }
-
-            setenv("VMLX_JANGH_STEEL_LARGE", "1", 1)
-            let newFusedMs = try timeMs {
-                try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, upPacked: bwu, upScales: bsu, rotateOutput: true, backend: .steel)
-            }
-            let newSingleMs = try timeMs {
+            let (oldSingleMs, newSingleMs) = try fastestMs {
                 try kernel.projectSorted(bx, packed: bwg, scales: bsg, indices: bidx, rotateOutput: false, backend: .steel)
             }
             print(String(format: "M1-M4 Metal3 JANGH Steel A/B [512x5120->4096]: fused+H32 %.2f ms -> %.2f ms (%.2fx) | single %.2f ms -> %.2f ms (%.2fx)",
