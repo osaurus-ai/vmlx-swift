@@ -132,7 +132,7 @@ struct VLMediaTokenDeclarationReachabilityTests {
         let undeclared = sources.filter { !Self.undeclaredMediaInputs(in: $0.text).isEmpty }
         #expect(
             undeclared.map(\.name).sorted()
-                == ["Gemma3.swift", "GlmOcr.swift", "Idefics3.swift", "Paligemma.swift"])
+                == ["GlmOcr.swift", "Idefics3.swift", "Paligemma.swift"])
     }
 
     /// A family that emits more than one KIND of placeholder must declare all
