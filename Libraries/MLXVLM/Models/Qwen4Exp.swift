@@ -5593,7 +5593,7 @@ private final class Qwen4ExpAttention: Module {
 
     /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
     /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
-    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// The packed 8-bit kernel rounds attention and sigmoid separately before multiplying: `output` is then `[1, 1, Hq * D]`
     /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
     private func attendDecodeRow(
         query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
