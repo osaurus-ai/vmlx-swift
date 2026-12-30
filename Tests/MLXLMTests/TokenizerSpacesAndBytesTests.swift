@@ -31,7 +31,7 @@ struct TokenizerSpacesAndBytesTests {
 
     @Test("A normalizer replaces code points, and its content is no template", arguments: rows(normalizers))
     func normalizer(_ row: Row) throws {
-        let normalizer = try #require(NormalizerFactory.fromConfig(config: Config(row.values[0] as! [NSString: Any])))
+        let normalizer = try #require(try NormalizerFactory.fromConfig(config: Config(row.values[0] as! [NSString: Any])))
         let text = normalizer(text: Self.native(row.values[1]))
         #expect(Self.codePoints(text) == Self.codePoints(row.values[2] as! String), "\(text)")
     }
