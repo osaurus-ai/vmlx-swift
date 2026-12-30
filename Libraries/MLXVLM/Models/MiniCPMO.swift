@@ -119,6 +119,13 @@ public struct MiniCPMOProcessorConfiguration: Codable, Sendable {
 /// and without tripping Jinja's raw-video guard; `MiniCPMOProcessor` then expands each token
 /// into the exact MiniCPM-o 5.5 marker + `<unk>` layout while remapping prefix cache boundaries.
 public struct MiniCPMOMessageGenerator: MessageGenerator {
+    public static let imagePadToken = "<|image_pad|>"
+    public static let videoPadToken = "<|video_pad|>"
+    public static let audioPadToken = "<|audio_pad|>"
+    public static let unkToken = "<unk>"
+    public static let audioStartToken = "<|audio_start|>"
+    public static let audioEndToken = "<|audio_end|>"
+
     public init() {}
 
     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
@@ -132,13 +139,13 @@ public struct MiniCPMOMessageGenerator: MessageGenerator {
         parts.reserveCapacity(
             message.images.count + message.videos.count + message.audios.count + 1)
         for _ in message.images {
-            parts.append(["type": "text", "text": MiniCPMOProcessor.imagePadToken])
+            parts.append(["type": "text", "text": Self.imagePadToken])
         }
         for _ in message.videos {
-            parts.append(["type": "text", "text": MiniCPMOProcessor.videoPadToken])
+            parts.append(["type": "text", "text": Self.videoPadToken])
         }
         for _ in message.audios {
-            parts.append(["type": "text", "text": MiniCPMOProcessor.audioPadToken])
+            parts.append(["type": "text", "text": Self.audioPadToken])
         }
         if !message.content.isEmpty {
             parts.append(["type": "text", "text": message.content])
@@ -166,12 +173,12 @@ public struct MiniCPMOProcessor: UserInputProcessor {
     private let config: MiniCPMOProcessorConfiguration
     private let tokenizer: any Tokenizer
 
-    public static let imagePadToken = "<|image_pad|>"
-    public static let videoPadToken = "<|video_pad|>"
-    public static let audioPadToken = "<|audio_pad|>"
-    public static let unkToken = "<unk>"
-    public static let audioStartToken = "<|audio_start|>"
-    public static let audioEndToken = "<|audio_end|>"
+    public static let imagePadToken = MiniCPMOMessageGenerator.imagePadToken
+    public static let videoPadToken = MiniCPMOMessageGenerator.videoPadToken
+    public static let audioPadToken = MiniCPMOMessageGenerator.audioPadToken
+    public static let unkToken = MiniCPMOMessageGenerator.unkToken
+    public static let audioStartToken = MiniCPMOMessageGenerator.audioStartToken
+    public static let audioEndToken = MiniCPMOMessageGenerator.audioEndToken
 
     public init(_ config: MiniCPMOProcessorConfiguration, tokenizer: any Tokenizer) {
         self.config = config

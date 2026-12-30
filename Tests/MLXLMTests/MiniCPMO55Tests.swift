@@ -488,6 +488,7 @@ struct MiniCPMO55Tests {
         #expect(resolvedNoPerLayer?.groupSize == 64)
     }
 
+    #if canImport(CoreImage) && canImport(AVFoundation)
     @Test func miniCPMOProcessorAndAudioTowerMatchOnRealWavLength() async throws {
         let wavURL = URL(fileURLWithPath: "/tmp/minicpmo55-proof-media/code_phrase.wav")
         let modelDir = URL(fileURLWithPath: "/Volumes/EricMLWork/models/OsaurusAI/MiniCPM-o-5.5-JANGH2")
@@ -543,4 +544,5 @@ struct MiniCPMO55Tests {
         try withError { eval(realFeats) }
         #expect(realFeats.dim(0) == audioPositions.count)
     }
+    #endif
 }
