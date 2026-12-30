@@ -2409,6 +2409,8 @@ public actor BatchEngine {
         // misses. RotatingKVCache is still skipped because its sliding-window
         // semantics are incompatible with partial restore.
         var inputForPrepare = slot.originalInput
+        // The cache tier of a state that was loaded, whether or not it is kept.
+        var loadedRestoreDetail: String?
         // Aligned prefill: the same plan with or without a coordinator (see TokenIterator).
         slot.alignedPrefillPlan = AlignedPrefill.plan(
             model: context.model, cache: slot.cache, promptTokenIds: slot.cachePromptTokenIds,
@@ -2508,11 +2510,7 @@ public actor BatchEngine {
                                     ssm, into: slot.cache, boundary: matchedTokens)
                             }
                             restored = true
-                            slot.continuation.yield(.prefillProgress(PrefillProgress(
-                                stage: .cacheRestore,
-                                completedUnitCount: min(restoredTokens, totalPromptUnits),
-                                totalUnitCount: totalPromptUnits,
-                                detail: detail.rawValue)))
+                            loadedRestoreDetail = detail.rawValue
                             Self.logger.info(
                                 "Cache \(detail.rawValue) hit for slot \(slot.id): restored \(restoredTokens) tokens, prefilling \(remaining.count) remaining"
                             )
@@ -2591,11 +2589,7 @@ public actor BatchEngine {
                             // (The eval itself runs above, inside the
                             // MLXCacheIOLock region.)
                             restored = true
-                            slot.continuation.yield(.prefillProgress(PrefillProgress(
-                                stage: .cacheRestore,
-                                completedUnitCount: min(diskRestored, totalPromptUnits),
-                                totalUnitCount: totalPromptUnits,
-                                detail: detail.rawValue)))
+                            loadedRestoreDetail = detail.rawValue
                             Self.logger.info(
                                 "Cache \(detail.rawValue) hit for slot \(slot.id): restored \(diskRestored) tokens from disk, prefilling \(remaining.count) remaining"
                             )
@@ -2837,6 +2831,16 @@ public actor BatchEngine {
                     }
                 }
             }
+        }
+
+        // Reported only now: a loaded state may have been thrown away or shortened above.
+        let reusedPromptUnits = max(0, totalPromptUnits - inputForPrepare.text.tokens.size)
+        if let loadedRestoreDetail, reusedPromptUnits > 0 {
+            slot.continuation.yield(.prefillProgress(PrefillProgress(
+                stage: .cacheRestore,
+                completedUnitCount: reusedPromptUnits,
+                totalUnitCount: totalPromptUnits,
+                detail: loadedRestoreDetail)))
         }
 
         slot.prefillCacheLookupDone = true
