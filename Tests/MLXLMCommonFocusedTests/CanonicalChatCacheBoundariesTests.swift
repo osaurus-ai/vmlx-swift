@@ -503,6 +503,90 @@ struct CanonicalChatCacheBoundariesTests {
             == [1, 10, 20, 30])
     }
 
+    /// Gemma 3 and Mistral 7B have no system turn: the template writes the instructions into the first user turn, so
+    /// without a user message it writes the start token alone.
+    private struct InstructionsInUserTurnTokenizer: GenerationPromptControllableTokenizer {
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.unicodeScalars.map { Int($0.value) + 1000 } }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            try applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: additionalContext, addGenerationPrompt: true)
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?,
+            addGenerationPrompt: Bool
+        ) throws -> [Int] {
+            func content(_ message: [String: any Sendable]) -> [Int] {
+                encode(text: message["content"] as? String ?? "", addSpecialTokens: false)
+            }
+            var result = [1]
+            let instructions = messages.prefix { $0["role"] as? String == "system" }
+            for (index, message) in messages.dropFirst(instructions.count).enumerated() {
+                result.append(message["role"] as? String == "user" ? 30 : 40)
+                if index == 0 { instructions.forEach { result += content($0) + [2] } }
+                result += content(message) + [31]
+            }
+            return result + (addGenerationPrompt ? [40] : [])
+        }
+    }
+
+    @Test("instructions that a template writes into the first user turn are a stable prefix",
+          arguments: [["You are the archive."], ["0"], ["You are the archive.", "Answer briefly."]])
+    func instructionsInTheUserTurnAreStable(instructions: [String]) throws {
+        let tokenizer = InstructionsInUserTurnTokenizer()
+        let system: [[String: any Sendable]] = instructions.map { ["role": "system", "content": $0] }
+        func chat(_ question: String) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
+            let messages = system + [["role": "user", "content": question]]
+            let tokens = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+            return (
+                tokens,
+                canonicalChatCacheBoundaries(
+                    tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil,
+                    promptTokens: tokens)
+            )
+        }
+
+        // The start token, the user turn's token, and each instruction with its separator.
+        let expected = 2 + instructions.reduce(0) { $0 + $1.count + 1 }
+        let first = try chat("What does rule 3 say?")
+        let second = try chat("Name a crate.")
+
+        #expect(first.boundaries.stable == [expected])
+        #expect(second.boundaries.stable == [expected])
+        #expect(first.tokens.prefix(expected) == second.tokens.prefix(expected))
+        #expect(first.boundaries.all.contains(expected))
+    }
+
+    @Test("instructions with a turn of their own keep the boundary at their end", arguments: ["archive", "0"])
+    func instructionsWithTheirOwnTurnKeepTheirBoundary(instructions: String) throws {
+        let tokenizer = ContentBoundaryTokenizer()
+        let messages: [[String: any Sendable]] = [
+            ["role": "system", "content": instructions], ["role": "user", "content": "question"],
+        ]
+        let alone = try tokenizer.applyChatTemplate(
+            messages: [messages[0]], tools: nil, additionalContext: nil, addGenerationPrompt: false)
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+
+        let boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt)
+
+        #expect(boundaries.stable == [alone.count])
+    }
+
     @Test("static system hint preserves an earlier reusable boundary inside a mutable system message")
     func staticSystemHintAddsEarlierBoundaryInsideMutableSystemMessage() throws {
         let tokenizer = ContentBoundaryTokenizer()
