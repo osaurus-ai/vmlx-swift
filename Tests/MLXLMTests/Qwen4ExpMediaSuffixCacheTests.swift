@@ -139,4 +139,45 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
             assertEqualLogits(model(token, cache: kept), model(token, cache: alone))
         }
     }
+
+    /// Plain decoding reads a segment without an image as text: its rotary positions come from the cache offset. The
+    /// image path takes them from a table that rounds differently. Both engines must build the same state, bit by bit.
+    func testDFlash2ReadsTheTextAroundAnImageAsPlainDecodingDoes() throws {
+        let segments: [(name: String, ids: [Int32], images: Int)] = [
+            ("text before the image", (0 ..< 24).map { 5 + $0 }, 0),
+            ("image", [1, 124, 125, 125, 125, 125, 2], 1),
+            ("text after the image", (0 ..< 10).map { 40 + $0 }, 0),
+        ]
+        let (model, _) = try mediaPrefix()
+        let plain = model.newCache(parameters: nil)
+        var expected: [[MLXArray]] = []
+        var ends: [Int] = []
+        for segment in segments {
+            _ = try model.prepare(input(segment.ids, imageCount: segment.images), cache: plain, windowSize: 512)
+            expected.append(plain.map { $0.copy() }.flatMap(\.state))
+            MLX.eval(expected.last!)
+            ends.append((ends.last ?? 0) + segment.ids.count)
+        }
+
+        let drafted = model.newCache(parameters: nil)
+        var states: [[MLXArray]] = []
+        _ = try model.dflash2MediaPrefill(
+            input(segments.flatMap(\.ids), imageCount: 1), cache: drafted, captureLayerIDs: [0], stepSize: 512,
+            restoredPrefix: 0, cuts: Array(ends.dropLast()),
+            onCut: { _ in
+                states.append(drafted.map { $0.copy() }.flatMap(\.state))
+                MLX.eval(states.last!)
+            }, onChunk: { _ in })
+        states.append(drafted.flatMap(\.state))
+
+        XCTAssertEqual(states.count, segments.count)
+        for (index, segment) in segments.enumerated() {
+            XCTAssertEqual(states[index].count, expected[index].count, segment.name)
+            for (tensor, pair) in zip(states[index], expected[index]).enumerated() {
+                XCTAssertEqual(pair.0.shape, pair.1.shape, "\(segment.name), tensor \(tensor)")
+                XCTAssertTrue(
+                    arrayEqual(pair.0, pair.1).item(Bool.self), "\(segment.name), tensor \(tensor) differs")
+            }
+        }
+    }
 }
