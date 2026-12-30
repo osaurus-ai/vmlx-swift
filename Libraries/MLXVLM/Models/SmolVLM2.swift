@@ -57,12 +57,14 @@ public struct SmolVLMProcessorConfiguration: Codable, Sendable {
     public let maxImageSize: Size
     public let videoSampling: VideoSampling
     private let _imageSequenceLength: Int?
-    // TODO: this does not come in preprocessor_config.json, verify where transformers gets it from
+    // Comes from processor_config.json; `loadProcessorConfig` adds it.
     public var imageSequenceLength: Int { _imageSequenceLength ?? 64 }
+    private let _doImageSplitting: Bool?
+    public var doImageSplitting: Bool { _doImageSplitting ?? true }
 
     init(
         imageMean: [CGFloat], imageStd: [CGFloat], size: Size, maxImageSize: Size,
-        videoSampling: VideoSampling, imageSequenceLength: Int?
+        videoSampling: VideoSampling, imageSequenceLength: Int?, doImageSplitting: Bool? = nil
     ) {
         self.imageMean = imageMean
         self.imageStd = imageStd
@@ -70,6 +72,7 @@ public struct SmolVLMProcessorConfiguration: Codable, Sendable {
         self.maxImageSize = maxImageSize
         self.videoSampling = videoSampling
         self._imageSequenceLength = imageSequenceLength
+        self._doImageSplitting = doImageSplitting
     }
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
@@ -86,6 +89,7 @@ public struct SmolVLMProcessorConfiguration: Codable, Sendable {
         case maxImageSize = "max_image_size"
         case videoSampling = "video_sampling"
         case _imageSequenceLength = "image_seq_len"
+        case _doImageSplitting = "do_image_splitting"
     }
 }
 
@@ -168,8 +172,9 @@ public struct SmolVLMProcessor: UserInputProcessor {
             }
             textSplitImages += "\n"
         }
+        // A picture that is not split has no line of its own (`_prompt_single_image`).
         textSplitImages +=
-            ("\n"
+            ((rows > 0 ? "\n" : "")
                 + fakeToken
                 + globalImageToken
                 + String(repeating: imageToken, count: seqLen)
@@ -177,75 +182,107 @@ public struct SmolVLMProcessor: UserInputProcessor {
         return textSplitImages
     }
 
-    /// Compute the resize size with `longestEdge` for the given size
-    /// If `multiple` is not nil, ensures each side is a multiple of that value
-    func aspectRatioSize(for size: CGSize, longestEdge: CGFloat, multiple: CGFloat? = nil) -> CGSize
-    {
-        let targetSize = MediaProcessing.bestFit(
-            size, in: CGSize(width: longestEdge, height: longestEdge))
-        guard let multiple = multiple else { return targetSize }
-        let aspectRatio = targetSize.width / targetSize.height
-        if size.width >= size.height {
-            let width = ceil(targetSize.width / multiple) * multiple
-            var height = width / aspectRatio
-            height = ceil(height / multiple) * multiple
-            return CGSize(width: width, height: height)
-        } else {
-            let height = ceil(targetSize.height / multiple) * multiple
-            var width = height * aspectRatio
-            width = ceil(width / multiple) * multiple
-            return CGSize(width: width, height: height)
+    /// The tiles of a picture as `Idefics3ImageProcessor` counts them, in whole pixels: the long side is scaled to
+    /// `size.longest_edge`, then each side is rounded up to whole tiles. (0, 0) if the picture is not split.
+    func tileGrid(height: Int, width: Int) -> (rows: Int, cols: Int) {
+        guard config.doImageSplitting else { return (0, 0) }
+        let edge = config.maxImageSize.longestEdge
+
+        /// Scales the long side to `length` and the other one with it, rounded down.
+        func scaled(_ size: (height: Int, width: Int), to length: Int) -> (height: Int, width: Int) {
+            let aspectRatio = Double(size.width) / Double(size.height)
+            return size.width >= size.height
+                ? (Int(Double(length) / aspectRatio), length) : (length, Int(Double(length) * aspectRatio))
         }
+        func tiles(_ length: Int) -> Int { (length + edge - 1) / edge }
+
+        // The reference makes the short side even, and at least one pixel.
+        var size = scaled((height, width), to: config.size.longestEdge)
+        if width >= height {
+            size.height = max(size.height + size.height % 2, 1)
+        } else {
+            size.width = max(size.width + size.width % 2, 1)
+        }
+        size = scaled(size, to: tiles(max(size.height, size.width)) * edge)
+
+        let (rows, cols) = (tiles(size.height), tiles(size.width))
+        return rows * cols == 1 ? (0, 0) : (rows, cols)
     }
 
-    /// Compute the resize size with `longestEdge` for the given size
-    /// If `multiple` is not nil, ensures each side is a multiple of that value
-    func aspectRatioSize(for size: CGSize, longestEdge: Int, multiple: Int? = nil) -> CGSize {
-        return aspectRatioSize(
-            for: size, longestEdge: CGFloat(longestEdge), multiple: multiple.flatMap(CGFloat.init))
-    }
-
-    /// Tile image if it's larger than the maxProcessingImageSize, so the model gets to see more of it
+    /// Splits the picture into tiles, so that the model sees more of it.
     /// TODO: disable in video mode
     func tiles(from originalImage: CIImage) throws -> (tiles: [CIImage], rows: Int, cols: Int) {
-        // Validate the original extent up front. A procedurally-generated
-        // CIImage (e.g. `CIImage(color:)` without `cropped(to:)`) has
-        // `extent.size = (.infinity, .infinity)`. `aspectRatioSize` does
-        // `size.width / size.height` and `.bestFit(...)` math that
-        // propagates NaN through to the resampleLanczos output, then the
-        // `Int(ceil(...))` calls below trap with "Double value cannot
-        // be converted to Int because it is either infinite or NaN."
-        // `QwenVL.intExtent` rejects with VLMError.imageProcessingFailure.
-        _ = try QwenVL.intExtent(originalImage.extent.size)
+        // A procedurally generated CIImage (e.g. `CIImage(color:)` without `cropped(to:)`) has an infinite
+        // extent, which would trap in the conversion to Int. This throws VLMError.imageProcessingFailure.
+        let (height, width) = try QwenVL.intExtent(originalImage.extent.size)
+        let (rows, cols) = tileGrid(height: height, width: width)
+        guard rows > 0 else { return ([], 0, 0) }
 
-        // The original code resizes to maxProcessingImageSize, then resizes again ensuring multiples of fixedImageSize
-        // We do both resizes in one go
-        let processingSize = aspectRatioSize(
-            for: originalImage.extent.size, longestEdge: maxProcessingImageSize,
-            multiple: fixedImageSize)
-        let image = MediaProcessing.resampleLanczos(originalImage, to: processingSize)
-
-        var tiles: [CIImage] = []
-
-        // Crop nRows x nCols tiles
-        let nRows = Int(ceil(image.extent.size.height / CGFloat(fixedImageSize)))
-        let nCols = Int(ceil(image.extent.size.width / CGFloat(fixedImageSize)))
+        // The reference resizes twice, to the longest edge and to whole tiles. This does both in one go.
+        let edge = fixedImageSize
+        let image = MediaProcessing.resampleLanczos(
+            originalImage, to: CGSize(width: CGFloat(cols) * edge, height: CGFloat(rows) * edge))
 
         // Warning: in CIImage, y=0 is the bottom side. We reverse the rows to match the transformers processor
-        let tileEdge = Int(fixedImageSize)
-        for row in (0 ..< nRows).reversed() {
-            for col in 0 ..< nCols {
-                let x0 = col * tileEdge
-                let y0 = row * tileEdge
-                let x1 = min(x0 + tileEdge, Int(image.extent.size.width))
-                let y1 = min(y0 + tileEdge, Int(image.extent.size.height))
-
-                let tile = image.cropped(to: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
-                tiles.append(tile)
+        let tiles = (0 ..< rows).reversed().flatMap { row in
+            (0 ..< cols).map { col in
+                image.cropped(to: CGRect(x: CGFloat(col) * edge, y: CGFloat(row) * edge, width: edge, height: edge))
             }
         }
+        return (tiles, rows, cols)
+    }
 
-        return (tiles, nRows, nCols)
+    /// The input for a chat with any number of pictures. The chat template has written one `<image>` for each; it
+    /// becomes the tokens of the picture's tiles and of the overview. They are the same alone as in the text around
+    /// them, because they begin and end with a special token.
+    func input(
+        promptTokens: [Int], images: [CIImage], additionalContext: [String: any Sendable]?
+    ) throws -> LMInput {
+        var tokens = promptTokens
+        var pixels: [MLXArray] = []
+
+        if !images.isEmpty {
+            let imageTokenId = tokenizer.convertTokenToId(imageToken)
+            let positions = promptTokens.indices.filter { promptTokens[$0] == imageTokenId }
+            guard positions.count == images.count else {
+                throw VLMError.processing(
+                    "The prompt has \(positions.count) \(imageToken) placeholders for \(images.count) pictures")
+            }
+
+            tokens = []
+            var start = 0
+            for (position, original) in zip(positions, images) {
+                let image = original.toSRGB()
+                let (tiles, rows, cols) = try tiles(from: image)
+
+                // The overview is resampled from the original, not from the processing size as in the reference.
+                // It shouldn't make much difference.
+                let overview = image.resampled(
+                    to: CGSize(width: fixedImageSize, height: fixedImageSize), method: .lanczos)
+                pixels += (tiles + [overview]).map {
+                    $0.normalized(mean: config.imageMeanTuple, std: config.imageStdTuple).asMLXArray()
+                }
+
+                tokens += promptTokens[start ..< position]
+                tokens += tokenizer.encode(
+                    text: getImagePromptString(
+                        rows: rows, cols: cols, seqLen: imageSequenceLength, fakeToken: fakeImageToken,
+                        imageToken: imageToken, globalImageToken: globalImageToken),
+                    addSpecialTokens: false)
+                start = position + 1
+            }
+            tokens += promptTokens[start...]
+        }
+
+        let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
+        // In transformers we have a batch dim plus the number of images per batch, and they get collapsed inside the model.
+        // Here we provide the compact version.
+        return LMInput(
+            text: .init(tokens: tokensArray, mask: ones(like: tokensArray)),
+            image: pixels.isEmpty ? nil : .init(pixels: concatenated(pixels, axis: 0).transposed(0, 2, 3, 1)),
+            mediaTokenIds: pixels.isEmpty
+                ? nil : MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [imageToken, fakeImageToken]),
+            cacheScopeSalt: cacheScopeSalt(from: additionalContext))
     }
 
     func formatTimestamp(_ time: CMTime) -> String {
@@ -260,70 +297,13 @@ public struct SmolVLMProcessor: UserInputProcessor {
     public func prepare(input: UserInput) async throws -> LMInput {
         let messages = Qwen2VLMessageGenerator().generate(from: input)  // TODO: Create SmolVLM2MessageGenerator
 
-        if input.images.isEmpty && input.videos.isEmpty {
-            // No image scenario
+        if input.videos.isEmpty {
             let promptTokens = try tokenizer.applyChatTemplate(
                 messages: messages, tools: input.tools,
                 additionalContext: input.additionalContext)
-            let tokensArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(
-                text: .init(tokens: tokensArray, mask: mask),
-                image: nil,
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
-        } else if input.images.count > 0 && input.videos.isEmpty {
-            // Single image scenario
-            guard input.images.count == 1 else {
-                throw VLMError.singleImageAllowed
-            }
-
-            // Unfortunately we don't have a "render" option in Tokenizers yet, so decoding
-            let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messages, tools: input.tools,
+            return try self.input(
+                promptTokens: promptTokens, images: input.images.map { try $0.asCIImage() },
                 additionalContext: input.additionalContext)
-            let decoded = tokenizer.decode(tokenIds: promptTokens, skipSpecialTokens: false)
-
-            let image = try input.images[0].asCIImage().toSRGB()
-            let (tiles, imageRows, imageCols) = try tiles(from: image)
-
-            // Append the resized global image
-            // Note we are resampling from the original (potentially larger), not the processing size. It shouldn't make much difference.
-            let images =
-                tiles + [
-                    image.resampled(
-                        to: CGSize(width: fixedImageSize, height: fixedImageSize), method: .lanczos)
-                ]
-
-            let pixelsForImages = images.map {
-                $0.normalized(mean: config.imageMeanTuple, std: config.imageStdTuple).asMLXArray()
-            }
-
-            // In transformers we have a batch dim plus the number of images per batch, and they get collapsed inside the model.
-            // Here we provide the compact version.
-            let pixels = concatenated(pixelsForImages, axis: 0).transposed(0, 2, 3, 1)
-
-            let imagePromptString = getImagePromptString(
-                rows: imageRows,
-                cols: imageCols,
-                seqLen: imageSequenceLength,
-                fakeToken: fakeImageToken,
-                imageToken: imageToken,
-                globalImageToken: globalImageToken
-            )
-
-            let prompt = decoded.replacingOccurrences(of: imageToken, with: imagePromptString)
-            let finalPromptTokens = tokenizer.encode(text: prompt)
-
-            let promptArray = MLXArray(finalPromptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: promptArray)
-
-            return LMInput(
-                text: .init(tokens: promptArray, mask: mask),
-                image: .init(pixels: pixels),
-                mediaTokenIds: MediaTokenIds.resolve(
-                    tokenizer: tokenizer, tokens: ["<image>", "<fake_token_around_image>"]),
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext)
-            )
         } else {
             // Single video scenario
             guard input.images.count == 0 else {
