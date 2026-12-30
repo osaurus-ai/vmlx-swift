@@ -217,7 +217,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             return LMInput(
                 tokens: MLXArray(promptTokens),
                 tokenIds: promptTokens,
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                toolSchemas: input.tools)
         }
 
         var processedImage: LMInput.ProcessedImage?
@@ -277,7 +278,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             video: processedVideo,
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["<|patch|>", "<|video|>"]),
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            toolSchemas: input.tools)
     }
 }
 #endif

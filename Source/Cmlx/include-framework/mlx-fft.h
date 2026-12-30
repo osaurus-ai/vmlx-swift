@@ -10,6 +10,7 @@
 #include <Cmlx/mlx-array.h>
 #include <Cmlx/mlx-device.h>
 #include <Cmlx/mlx-api.h>
+#include <Cmlx/mlx-ops.h>
 #include <Cmlx/mlx-utils.h>
 
 namespace mlx::core::fft {
@@ -19,6 +20,12 @@ enum class FFTNorm {
   Ortho,
   Forward,
 };
+
+inline FFTNorm swap_norm(FFTNorm norm) {
+  return norm == FFTNorm::Backward ? FFTNorm::Forward
+      : norm == FFTNorm::Forward   ? FFTNorm::Backward
+                                   : FFTNorm::Ortho;
+}
 
 /** Compute the n-dimensional Fourier Transform. */
 MLX_API array fftn(
@@ -213,6 +220,39 @@ inline array irfft2(
     FFTNorm norm = FFTNorm::Backward,
     StreamOrDevice s = {}) {
   return irfftn(a, axes, norm, s);
+}
+
+/** Compute the one-dimensional Hermitian Fourier Transform. */
+inline array hfft(
+    const array& a,
+    int n,
+    int axis,
+    FFTNorm norm = FFTNorm::Backward,
+    StreamOrDevice s = {}) {
+  return irfft(conjugate(a, s), n, axis, swap_norm(norm), s);
+}
+inline array hfft(
+    const array& a,
+    int axis = -1,
+    FFTNorm norm = FFTNorm::Backward,
+    StreamOrDevice s = {}) {
+  return irfft(conjugate(a, s), axis, swap_norm(norm), s);
+}
+/** Compute the one-dimensional inverse of `hfft`. */
+inline array ihfft(
+    const array& a,
+    int n,
+    int axis,
+    FFTNorm norm = FFTNorm::Backward,
+    StreamOrDevice s = {}) {
+  return conjugate(rfft(a, n, axis, swap_norm(norm), s), s);
+}
+inline array ihfft(
+    const array& a,
+    int axis = -1,
+    FFTNorm norm = FFTNorm::Backward,
+    StreamOrDevice s = {}) {
+  return conjugate(rfft(a, axis, swap_norm(norm), s), s);
 }
 
 /** Compute the discrete Fourier Transform sample frequencies. */

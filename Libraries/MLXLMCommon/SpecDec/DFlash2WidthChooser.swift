@@ -155,6 +155,19 @@ final class DFlash2WidthCostTable: @unchecked Sendable {
             }
         }
         guard width > 1 else { return nil }
+        // If `width` is bracketed by a narrower measured width (including AR = 1) and a wider
+        // measured width in this bucket, linearly interpolate so narrow rungs on MoE targets are
+        // never priced as expensive as the widest rung before they are measured.
+        let lowerKey = cost.keys.filter { $0.bucket == bucket && $0.width < width }
+            .max(by: { $0.width < $1.width })
+        let upperKey = cost.keys.filter { $0.bucket == bucket && $0.width > width }
+            .min(by: { $0.width < $1.width })
+        if let lo = lowerKey, let hi = upperKey,
+            let cLo = cost[lo], let cHi = cost[hi], hi.width > lo.width
+        {
+            let t = Double(width - lo.width) / Double(hi.width - lo.width)
+            return (cLo + t * (cHi - cLo)) * s
+        }
         let sameBucket = cost.keys.filter { $0.bucket == bucket && $0.width > 1 }
             .sorted { abs($0.width - width) < abs($1.width - width) }
         return sameBucket.first.flatMap { cost[$0] }.map { $0 * s }
@@ -500,6 +513,35 @@ struct DFlash2WidthChooser {
         return widths.filter { $0 > w }
             .compactMap { costs.cost(of: $0, bucket: costBucket) }
             .reduce(own, Swift.min)
+    }
+
+    /// Smooth interpolated cycle cost (seconds) for any verify width `w >= 1` in the current
+    /// context bucket, using live measured costs when available so per-step confidence pruning
+    /// automatically adapts across M1-M5 hardware and quant tiers without hardcoded timings.
+    func interpolatedCycleCost(of w: Int) -> Double {
+        if let direct = costs.cost(of: w, bucket: costBucket), direct > 0 {
+            if boundsCostsByWiderRungs, w > 1 {
+                return widths.filter { $0 > w }
+                    .compactMap { costs.cost(of: $0, bucket: costBucket) }
+                    .reduce(direct, Swift.min)
+            }
+            return direct
+        }
+        if let est = costs.estimatedCost(of: w, bucket: costBucket), est > 0 {
+            return est
+        }
+        let ar = costs.cost(of: 1, bucket: costBucket) ?? costs.cost(of: 1, bucket: 0) ?? 0.011
+        let maxW = maxSpeculativeWidth
+        let cMax = costs.cost(of: maxW, bucket: costBucket) ?? (ar * 2.15)
+        guard maxW > 1 else { return ar }
+        let t = Double(Swift.max(0, w - 1)) / Double(maxW - 1)
+        return Swift.max(ar * 1.05, ar + t * Swift.max(0, cMax - ar))
+    }
+
+    /// Record a measured per-cycle cost for an externally chosen width (e.g. DSpark confidence pruning).
+    mutating func observeMeasuredWidthCost(verifyWidth: Int, seconds: Double, recordCost: Bool = true) {
+        guard recordCost, seconds > 0, verifyWidth >= 1 else { return }
+        costs.observe(width: verifyWidth, seconds: seconds, bucket: costBucket)
     }
 
     /// The width that must be timed before rates can be compared, if any.

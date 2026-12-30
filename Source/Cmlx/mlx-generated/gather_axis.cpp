@@ -7,11 +7,40 @@ const char* gather_axis() {
 // Auto generated source for mlx/backend/metal/kernels/indexing/gather_axis.h
 
 ///////////////////////////////////////////////////////////////////////////////
+// Contents from "mlx/backend/metal/kernels/indexing/indexing.h"
+///////////////////////////////////////////////////////////////////////////////
+
+#line 1 "mlx/backend/metal/kernels/indexing/indexing.h"
+// Copyright © 2023-2024 Apple Inc.
+
+
+#include <metal_stdlib>
+
+template <typename IdxT, int NIDX>
+struct Indices {
+  const array<const device IdxT*, NIDX> buffers;
+  const constant int* shapes;
+  const constant int64_t* strides;
+  const constant bool* row_contiguous;
+  const int ndim;
+};
+
+template <typename IdxT>
+METAL_FUNC size_t offset_neg_idx(IdxT idx, int size) {
+  if (is_unsigned_v<IdxT>) {
+    return idx;
+  } else {
+    return (idx < 0) ? idx + size : idx;
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // Contents from "mlx/backend/metal/kernels/indexing/gather_axis.h"
 ///////////////////////////////////////////////////////////////////////////////
 
 #line 1 "mlx/backend/metal/kernels/indexing/gather_axis.h"
 // Copyright © 2025 Apple Inc.
+
 
 
 template <typename T, typename IdxT, typename LocT, bool SrcC, bool IdxC>
@@ -39,10 +68,7 @@ template <typename T, typename IdxT, typename LocT, bool SrcC, bool IdxC>
     idx_loc += elem_to_loc<LocT>(elem_idx + index.x, shape, idx_strides, ndim);
   }
 
-  auto idx_val = indices[idx_loc];
-  if (is_signed_v<IdxT>) {
-    idx_val = (idx_val < 0) ? idx_val + axis_size : idx_val;
-  }
+  auto idx_val = offset_neg_idx(indices[idx_loc], axis_size);
 
   LocT src_idx = idx_val * static_cast<LocT>(src_ax_stride);
   if (SrcC) {
