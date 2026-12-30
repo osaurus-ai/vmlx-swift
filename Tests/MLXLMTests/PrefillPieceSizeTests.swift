@@ -39,4 +39,31 @@ struct PrefillPieceSizeTests {
             #expect(model.pieces == Array(repeating: piece, count: 599 / piece))
         }
     }
+
+    @Test("a small model keeps large pieces, however much memory is in use", arguments: [40, 48])
+    func aSmallModel(layers: Int) {
+        let model = ClaimedSizeModel(layers: layers, gibibytes: 13)
+        func piece(model: Module?) -> Int {
+            AdaptivePrefillChunker(
+                requestedStep: 512, cache: (0 ..< layers).map { _ in KVCacheSimple() }, model: model,
+                activeBytes: 32 << 30
+            ).nextChunkSize(pastTokens: 0)
+        }
+        #expect(piece(model: model) == 512)
+        // Without a model the memory in use is all there is to go by.
+        #expect(piece(model: nil) < 512)
+    }
+
+    @Test("a vision model's embedding is cut by the same rule")
+    func anEmbedding() async throws {
+        try await MLXMetalTestLock.withLock {
+            let model = ClaimedSizeModel(layers: 48, gibibytes: 20)
+            var pieces: [Int] = []
+            try chunkedPrefillEmbedding(
+                inputEmbedding: MLXArray.zeros([1, 600, 2]), cache: model.newCache(parameters: nil), model: model,
+                prefillStepSize: 512
+            ) { pieces.append($0.dim(1)) }
+            #expect(pieces == [128, 128, 128, 128, 88])
+        }
+    }
 }

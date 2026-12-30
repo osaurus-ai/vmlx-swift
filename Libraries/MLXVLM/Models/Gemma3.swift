@@ -1127,6 +1127,7 @@ public class Gemma3: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
         let result = try chunkedPrefillEmbedding(
             inputEmbedding: inputEmbeddings,
             cache: convertedCache,
+            model: self,
             prefillStepSize: windowSize ?? 512
         ) { chunk in
             languageModel(

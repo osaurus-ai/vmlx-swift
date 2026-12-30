@@ -71,7 +71,7 @@ extension LLMModel {
             // Metal command buffer triggers macOS's `Impacting Interactivity` kill.
             // Clear Metal cache between chunks to reduce memory pressure,
             // matching Python mlx-lm behavior. Critical for MoE models.
-            var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache, model: self)
             var currentStep = chunker.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
             while flatTokens.size > currentStep {

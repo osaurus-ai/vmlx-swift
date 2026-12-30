@@ -1264,6 +1264,7 @@ public final class HyV4FlashModel: Module, LLMModel, ModalityBearing, Safetensor
                 requestedStep: requestedStep,
                 layerCount: args.numHiddenLayers,
                 fullAttentionLayerCount: dsaLayerCount,
+                weightBytes: self.modelWeightAccounting().logicalWeightBytes,
                 enabled: !LaneQMM.available(),
                 targetChunkSeconds: LaneQMM.available() ? 3.5 : 1.5)
             let flatTokens = input.text.tokens.reshaped([-1])
