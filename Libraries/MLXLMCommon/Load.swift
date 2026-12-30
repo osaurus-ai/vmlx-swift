@@ -95,6 +95,25 @@ public struct TruncatedSafetensorsError: LocalizedError {
     public var errorDescription: String? { description }
 }
 
+/// The layers of the model for which `loaded` has no weight at all, although it has one for a later layer of the same
+/// list. A missing end is no such gap: some bundles leave out the last layers, which their model does not use.
+func layersMissing(from loaded: some Sequence<String>, in model: some Sequence<String>) -> [String] {
+    func layers(_ keys: some Sequence<String>) -> [String: Set<Int>] {
+        var result: [String: Set<Int>] = [:]
+        for key in keys {
+            let parts = key.split(separator: ".")
+            guard let at = parts.firstIndex(where: { Int($0) != nil }), let index = Int(parts[at]) else { continue }
+            result[parts[..<at].joined(separator: "."), default: []].insert(index)
+        }
+        return result
+    }
+    let found = layers(loaded)
+    return layers(model).sorted { $0.key < $1.key }.flatMap { list, indices -> [String] in
+        guard let present = found[list], let last = present.max() else { return [] }
+        return indices.subtracting(present).filter { $0 < last }.sorted().map { "\(list).\($0)" }
+    }
+}
+
 func safetensorsMissingByteCount(_ url: URL) -> Int64? {
     scanSafetensorsShardHeader(url).missingBytes
 }
@@ -1420,6 +1439,13 @@ public func loadWeights(
     // in the weight files, but QuantizedLinear's optional .biases property gets initialized
     // by the quantize step. Strict .all verification would fail on the missing keys.
     do {
+        let missing = layersMissing(from: weights.keys, in: model.parameters().flattened().map(\.0))
+        if !missing.isEmpty {
+            throw TruncatedSafetensorsError(
+                description: "\(modelDirectory.path) has no weights for \(missing.joined(separator: ", ")). They would "
+                    + "stay random and the model would answer nonsense. Was the bundle converted from an incomplete "
+                    + "download?")
+        }
         let parameters = ModuleParameters.unflattened(weights)
         try model.update(parameters: parameters, verify: [.noUnusedKeys])
     }

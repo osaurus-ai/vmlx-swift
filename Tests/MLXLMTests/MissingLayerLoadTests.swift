@@ -45,4 +45,19 @@ struct MissingLayerLoadTests {
         let message = try await loadError(without: [1, 2])
         #expect(message?.contains("model.layers.1, model.layers.2") == true, "\(message ?? "loaded")")
     }
+
+    @Test func onlyAGapInAListCounts() {
+        let model = (0 ..< 4).flatMap { ["model.layers.\($0).norm.weight", "model.layers.\($0).mlp.up.weight"] }
+            + (0 ..< 3).map { "vision.layers.\($0).norm.weight" } + ["model.norm.weight"]
+        func missing(_ gone: String...) -> [String] {
+            layersMissing(from: model.filter { key in !gone.contains { key.hasPrefix($0) } }, in: model)
+        }
+        #expect(missing() == [])
+        #expect(missing("model.layers.0.", "model.layers.2.") == ["model.layers.0", "model.layers.2"])
+        // A single weight may be absent for good reasons, such as the biases of a quantization without them.
+        #expect(missing("model.layers.1.norm") == [])
+        // Bundles leave out layers that the model does not use: the last one of a vision tower, or a whole part.
+        #expect(missing("vision.layers.2.") == [])
+        #expect(missing("vision.") == [])
+    }
 }
