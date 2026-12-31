@@ -475,9 +475,7 @@ public struct MiniCPMOProcessor: UserInputProcessor {
                 return mapped
             }
             promptTokens = expandedTokens
-            cacheBoundaries = CanonicalChatCacheBoundaries(
-                all: cacheBoundaries.all.compactMap(remap),
-                stable: cacheBoundaries.stable.compactMap(remap))
+            cacheBoundaries = cacheBoundaries.mapped(remap)
 
             if !orderedVisualCrops.isEmpty {
                 processedImage = .init(
@@ -517,6 +515,7 @@ public struct MiniCPMOProcessor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: cacheBoundaries.all,
             cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+            cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary,
             toolSchemas: input.tools)
     }
 }
