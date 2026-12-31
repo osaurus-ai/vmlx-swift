@@ -410,21 +410,25 @@ public extension LMInput {
     /// Build a fresh-prefill input for an exact cache boundary. Opaque media
     /// tensors belong to their complete placeholder span: omit them before
     /// that span, keep them after it, and decline a boundary inside it.
+    /// Between two images it keeps the ones before it if `items` lists them
+    /// (`PrefillMediaSplit`, the rule by which the prompt itself is cut).
     /// Model-side token pruning and undeclared media IDs cannot be partitioned.
-    func inputForCacheBoundary(tokens: [Int], fullPromptTokenIds: [Int]) -> LMInput? {
+    func inputForCacheBoundary(tokens: [Int], fullPromptTokenIds: [Int], items: [MediaItemSpan]) -> LMInput? {
         guard !tokens.isEmpty else { return nil }
-        var keepMedia = false
+        var media: LMInput?
         if hasMediaContent {
             guard !requiresPostPrepareCacheKey,
                   tokens.count <= fullPromptTokenIds.count,
                   tokens.elementsEqual(fullPromptTokenIds.prefix(tokens.count)),
-                  let mediaTokenIds, !mediaTokenIds.isEmpty
+                  let mediaTokenIds, !mediaTokenIds.isEmpty,
+                  let split = PrefillMediaSplit(
+                    ids: fullPromptTokenIds, start: 0, boundary: tokens.count, mediaTokenIds: mediaTokenIds, items: items)
             else { return nil }
-            let media = Set(mediaTokenIds)
-            let inHead = tokens.contains(where: media.contains)
-            let inTail = fullPromptTokenIds.dropFirst(tokens.count).contains(where: media.contains)
-            guard inHead != inTail else { return nil }
-            keepMedia = inHead
+            switch split {
+            case .allInHead: media = self
+            case .allInTail: break
+            case .items(let head, _): media = mediaSubsetInput(self, items: head, text: text)
+            }
         }
         var boundaryMask: MLXArray?
         if let mask = text.mask {
@@ -435,14 +439,14 @@ public extension LMInput {
         return LMInput(
             text: Text(tokens: MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count),
                        mask: boundaryMask, tokenIds: tokens),
-            image: keepMedia ? image : nil,
-            video: keepMedia ? video : nil,
-            audio: keepMedia ? audio : nil,
+            image: media?.image,
+            video: media?.video,
+            audio: media?.audio,
             mediaTokenIds: mediaTokenIds, cacheScopeSalt: cacheScopeSalt,
             cachePromptIntent: cachePromptIntent, cacheRestorePolicy: cacheRestorePolicy,
             toolSchemas: toolSchemas,
             canonicalRequiredToolContext: canonicalRequiredToolContext,
-            hadMediaContent: keepMedia)
+            hadMediaContent: media != nil)
     }
 
     /// Whether a hybrid-cache snapshot taken at `boundary` can safely carry

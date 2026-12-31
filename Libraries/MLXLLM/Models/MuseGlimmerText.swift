@@ -1438,7 +1438,6 @@ extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel
     ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
-    public var dflash2PrefillSeparatesFinalToken: Bool { false }
 
     public var recommendedPrefillStepSize: Int? {
         LaneQMM.available() ? 2048 : 512

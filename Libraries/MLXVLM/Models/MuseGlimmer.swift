@@ -385,9 +385,6 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
     MediaItemPrefixCacheModel, ToolCallTurnBoundaryModel
 {
     public var supportsCapturingPrefixCommitRecording: Bool { true }
-    public var dflash2PrefillSeparatesFinalToken: Bool {
-        languageModel.dflash2PrefillSeparatesFinalToken
-    }
     public var laneQMMTiled: Bool { languageModel.laneQMMTiled }
     public var laneQMMUntiledMinRows: Int { languageModel.laneQMMUntiledMinRows }
     public var laneQMMPackedScales: Bool { languageModel.laneQMMPackedScales }
@@ -481,8 +478,8 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
         captureLayerIDs: Set<Int>,
         stepSize: Int,
         restoredPrefix: Int,
-        boundary: Int?,
-        onBoundary: () -> Void,
+        cuts: [Int],
+        onCut: (Int) -> Void,
         onChunk: ([Int: MLXArray]) -> Void
     ) throws -> MLXArray {
         let dtype = visionTower?.lnPre.weight?.dtype ?? .float16
@@ -526,15 +523,12 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
                 config.textConfiguration.slidingWindow))
         var offset = start
         var lastHidden: MLXArray?
-        var boundaryFired = false
         var chunksRun = 0
 
         while offset < total {
             try Task.checkCancellation()
-            var end = Swift.min(offset + step, total)
-            if let boundary, !boundaryFired, offset < boundary, end > boundary {
-                end = boundary
-            } else if total - end == 1 {
+            var end = dflash2ChunkEnd(from: offset, step: step, total: total, cuts: cuts)
+            if total - end == 1, !cuts.contains(end) {
                 end = total
             }
             let localStart = offset - embeddingsBaseOffset
@@ -548,9 +542,8 @@ extension MuseGlimmer: HiddenStateCaptureModel, DFlash2FastPrefillModel, TokenEm
             offset = end
             chunksRun += 1
             PrefillProgressReporter.reportCompletedUnits(offset)
-            if let boundary, !boundaryFired, offset >= boundary {
-                boundaryFired = true
-                onBoundary()
+            if cuts.contains(offset) {
+                onCut(offset)
             }
             if chunksRun % 16 == 0, offset < total {
                 Memory.clearCache()

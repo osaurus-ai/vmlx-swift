@@ -418,7 +418,6 @@ final class K2HorizonModelTests: XCTestCase {
             try Device.withDefaultDevice(.cpu) {
                 let target = try deterministicModel()
                 XCTAssertTrue(target.requiresSequentialDFlash2Verification)
-                XCTAssertFalse(target.dflash2PrefillSeparatesFinalToken)
                 let cache = target.newCache(parameters: nil)
                 let reference = target.newCache(parameters: nil)
                 let prefix = MLXArray([Int32(1), 5, 7], [1, 3])

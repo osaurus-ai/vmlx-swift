@@ -8670,7 +8670,7 @@ extension Qwen35: DFlash2MediaPrefillModel {
 
     public func dflash2MediaPrefill(
         _ input: LMInput, cache: [KVCache], captureLayerIDs: Set<Int>, stepSize: Int,
-        restoredPrefix: Int, boundary: Int?, onBoundary: () -> Void,
+        restoredPrefix: Int, cuts: [Int], onCut: (Int) -> Void,
         onChunk: ([Int: MLXArray]) -> Void
     ) throws -> MLXArray {
         let inputIds = input.text.tokens
@@ -8757,8 +8757,7 @@ extension Qwen35: DFlash2MediaPrefillModel {
                 let chunkStart = CFAbsoluteTimeGetCurrent()
                 let step = chunker.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
-                var end = Swift.min(total, offset + step)
-                if let boundary, offset < boundary, end > boundary { end = boundary }
+                let end = dflash2ChunkEnd(from: offset, step: step, total: total, cuts: cuts)
                 let (hidden, captured) = languageModel.model.callAsFunctionCapturing(
                     inputIds[0..., offset ..< end],
                     inputsEmbeds: embeddings[0..., offset ..< end, 0...],
@@ -8766,10 +8765,10 @@ extension Qwen35: DFlash2MediaPrefillModel {
                     positionIds: positions[0..., 0..., offset ..< end],
                     captureLayerIDs: captureLayerIDs)
                 onChunk(captured)
-                if end == boundary {
+                if cuts.contains(end) {
                     MLX.eval(cache)
                     try error.check()
-                    onBoundary()
+                    onCut(end)
                 }
                 if end == total {
                     lastLogits = languageModel.headLogits(hidden[0..., (end - offset - 1)..., 0...])

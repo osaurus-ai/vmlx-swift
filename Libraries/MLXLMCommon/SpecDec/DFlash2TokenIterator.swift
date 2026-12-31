@@ -977,33 +977,33 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let captureAt: Int? = self.hybridStripBoundary.flatMap { stripAt in
             stripAt > restoredCount ? stripAt - restoredCount : nil
         }
-        // Capture reusable cross-turn prefix junctions on hybrid models too (stable system+tools
-        // roots plus the latest prior-history boundary before the final user turn) so new chats
-        // sharing the system prefix, edited user turns, and agents with dynamic trailing reminders
-        // restore instead of cold-prefilling the entire conversation.
-        let extraHybridCaptureAbsolutes: [Int] = {
-            guard storesPromptBoundary, let stripAt = self.hybridStripBoundary else { return [] }
-            var set = Set<Int>()
-            for b in input.cacheStablePrefixTokenCounts where b > restoredCount && b < stripAt {
-                set.insert(b)
-            }
-            if let preFinalUser = input.cachePreFinalUserBoundary,
-               preFinalUser > restoredCount && preFinalUser < stripAt
-            {
-                set.insert(preFinalUser)
-            } else if let preLastUser = input.cachePrefixTokenCounts
-                .filter({ $0 > restoredCount && $0 < stripAt })
-                .max()
-            {
-                set.insert(preLastUser)
-            }
-            return set.sorted()
-        }()
-        let allCaptureRelatives: [Int] = {
-            var rels = extraHybridCaptureAbsolutes.map { $0 - restoredCount }
-            if let captureAt { rels.append(captureAt) }
-            return Array(Set(rels)).sorted()
-        }()
+        // Cut the prompt where `TokenIterator` cuts it: a prompt cut elsewhere is another computation, and greedy
+        // text would then depend on whether a drafter is loaded.
+        let wantedCuts = TokenIterator.prefillCutBoundaries(
+            promptTokenCount: self.promptTokenIds.count,
+            restored: restoredCount,
+            stablePrefixTokenCounts: input.cacheStablePrefixTokenCounts,
+            preFinalUser: input.cachePreFinalUserBoundary,
+            strip: self.hybridStripBoundary,
+            seedsOneShort: cacheRequiresDiskBackedCoordinatorRestore(self.cache),
+            isDurable: { [promptTokenIds, cacheSaltPlan] count in
+                cacheCoordinator?.hasDurableDiskEntry(
+                    tokens: Array(promptTokenIds.prefix(count)),
+                    mediaSalt: cacheSaltPlan.salt(forBoundary: count)) ?? false
+            })
+        // An image or video is never divided by a cut (`PrefillMediaSplit`).
+        let prefillCuts = input.hasMediaContent
+            ? PrefillMediaSplit.allowedCuts(
+                wantedCuts, tokenIds: self.promptTokenIds, restored: restoredCount,
+                mediaTokenIds: input.mediaTokenIds ?? [], items: cacheSaltPlan.itemSpans)
+            : wantedCuts
+        // The cuts before the canonical boundary are kept for the store: a new chat with the same system prompt or
+        // an edited last message restores them instead of prefilling the whole conversation.
+        let extraHybridCaptureAbsolutes = self.hybridStripBoundary.map { stripAt in
+            prefillCuts.filter { $0 < stripAt }
+        } ?? []
+        let allCaptureRelatives = extraHybridCaptureAbsolutes.map { $0 - restoredCount }
+            + [captureAt].compactMap { $0 }
 
         let totalPromptCount = self.promptTokenIds.count
         if restoredCount > 0 {
@@ -1035,9 +1035,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             var conditioning = restoredConditioningContext
             var retained = conditioning?.hidden
             var completedMediaRows = 0
-            var boundarySnapshot: [KVCache]?
-            var boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
-            var boundaryContext: DFlash2PrefixContext?
+            var capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+            var capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
             let ordered = self.orderedLayerIDs
             let restored = self.promptTokenIds.count - tokensToPrefill.count
             let cacheRef = self.cache
@@ -1047,18 +1046,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 input, cache: self.cache, captureLayerIDs: self.captureLayerIDs,
                 stepSize: effectiveParameters.prefillStepSize,
                 restoredPrefix: restored,
-                boundary: captureAt.map { $0 + restored },
-                onBoundary: {
-                    let absBoundary = captureAt.map { $0 + restored } ?? (cacheRef.first?.offset ?? 0)
+                cuts: prefillCuts,
+                onCut: { cut in
+                    let relative = cut - restored
+                    guard allCaptureRelatives.contains(relative) else { return }
                     if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
-                        cache: cacheRef, tokenCount: absBoundary)
+                        cache: cacheRef, tokenCount: cut)
                     {
-                        boundaryDeferred = deferred
-                        boundarySnapshot = nil
+                        capturedDeferred[relative] = (deferred, conditioning)
                     } else {
-                        boundarySnapshot = cacheRef.map { $0.copy() }
+                        capturedBoundaries[relative] = (cacheRef.map { $0.copy() }, conditioning)
                     }
-                    boundaryContext = conditioning
                 }
             ) { captured in
                 let rawChunk = extractContextFeature(captured: captured, targetLayerIDs: ordered)
@@ -1080,10 +1078,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             guard let retained else { throw DFlash2RuntimeError.emptyPrompt }
             MLX.eval(lastLogits, retained)
             prefill = PrefillResult(
-                lastLogits: lastLogits, hidden: retained, boundarySnapshot: boundarySnapshot,
-                boundaryDeferred: boundaryDeferred,
-                boundaryContext: boundaryContext, capturedBoundaries: [:],
-                capturedDeferred: [:])
+                lastLogits: lastLogits, hidden: retained, capturedBoundaries: capturedBoundaries,
+                capturedDeferred: capturedDeferred)
         } else {
             let compact = self.compactConditioning
             let ctxDType = self.contextDType
@@ -1095,6 +1091,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 orderedLayerIDs: self.orderedLayerIDs,
                 hiddenLimit: hiddenLimit,
                 stepSize: effectiveParameters.prefillStepSize,
+                cuts: prefillCuts.map { $0 - restoredCount },
                 captureBoundaries: allCaptureRelatives,
                 progressHandler: reportPrefill,
                 initialContext: restoredConditioningContext,
@@ -1119,10 +1116,6 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             self.hybridStripSnapshot = captured.0
             self.hybridStripDeferredCheckpoint = nil
             self.hybridStripConditioningContext = captured.1
-        } else {
-            self.hybridStripDeferredCheckpoint = prefill.boundaryDeferred
-            self.hybridStripSnapshot = prefill.boundarySnapshot
-            self.hybridStripConditioningContext = prefill.boundaryContext
         }
         var extraSnaps: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
         var extraDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
@@ -1350,12 +1343,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private struct PrefillResult {
         let lastLogits: MLXArray
         let hidden: MLXArray
-        /// Cache state exactly at the primary capture boundary (media path), or `nil`
-        /// when no capture was requested or the boundary was never crossed.
-        let boundarySnapshot: [KVCache]?
-        let boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
-        let boundaryContext: DFlash2PrefixContext?
-        /// All relative capture offsets captured during text prefill, keyed by relative offset.
+        /// The states captured during prefill, keyed by the offset within the prefilled tokens.
         let capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)]
         let capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)]
     }
@@ -1374,6 +1362,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         orderedLayerIDs: [Int],
         hiddenLimit: Int?,
         stepSize: Int,
+        cuts: [Int] = [],
         captureBoundaries: [Int] = [],
         progressHandler: ((Int) -> Void)? = nil,
         initialContext: DFlash2PrefixContext? = nil,
@@ -1386,6 +1375,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         return try withError { error -> PrefillResult in
             let sortedBoundaries = Array(Set(captureBoundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
             let boundarySet = Set(sortedBoundaries)
+            let sortedCuts = boundarySet.union(cuts.filter { $0 > 0 && $0 < tokens.count }).sorted()
             let step = Swift.max(1, stepSize)
             var chunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
             var logits: MLXArray?
@@ -1409,16 +1399,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 let chunkStart = CFAbsoluteTimeGetCurrent()
                 let remaining = tokens.count - start
                 let effectiveStep = chunker.nextChunkSize(pastTokens: initialOffset + start)
-                // Leave the final token to its own chunk so the last logits
-                // row is the one the first sample comes from, matching the
-                // reference's `min(step_size, remaining - 1)`.
-                var take = target.dflash2PrefillSeparatesFinalToken
-                    ? (remaining == 1 ? 1 : Swift.min(effectiveStep, remaining - 1))
-                    : Swift.min(effectiveStep, remaining)
-                // Force a chunk edge at the earliest upcoming capture boundary so each snapshot
-                // is the state after EXACTLY that many tokens — a snapshot taken mid-chunk would
+                // The last chunk includes the final token, as in plain decoding: read on its own it is computed
+                // differently (another attention and matmul path), and the first logits could then differ.
+                var take = Swift.min(effectiveStep, remaining)
+                // Force a chunk edge at the earliest upcoming cut. For a capture boundary that also makes
+                // the snapshot the state after EXACTLY that many tokens — a snapshot taken mid-chunk would
                 // describe a prefix no key ever matches.
-                if let nextBoundary = sortedBoundaries.first(where: { $0 > start && $0 < start + take }) {
+                if let nextBoundary = sortedCuts.first(where: { $0 > start && $0 < start + take }) {
                     take = nextBoundary - start
                 }
                 let end = start + take
@@ -1437,10 +1424,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                         guard end < tokens.count else { return nil }
                         let remNext = tokens.count - end
                         let stepNext = chunker.nextChunkSize(pastTokens: initialOffset + end)
-                        var takeNext = target.dflash2PrefillSeparatesFinalToken
-                            ? (remNext == 1 ? 1 : Swift.min(stepNext, remNext - 1))
-                            : Swift.min(stepNext, remNext)
-                        if let nb = sortedBoundaries.first(where: { $0 > end && $0 < end + takeNext }) {
+                        var takeNext = Swift.min(stepNext, remNext)
+                        if let nb = sortedCuts.first(where: { $0 > end && $0 < end + takeNext }) {
                             takeNext = nb - end
                         }
                         return end ..< (end + takeNext)
@@ -1540,13 +1525,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             MLX.eval(lastLogits, retained)
             try error.check()
             progressHandler?(tokens.count)
-            let primary = sortedBoundaries.last.flatMap { capturedBoundaries[$0] }
-            let primaryDeferred = sortedBoundaries.last.flatMap { capturedDeferred[$0] }
             return PrefillResult(
                 lastLogits: lastLogits, hidden: retained,
-                boundarySnapshot: primary?.0,
-                boundaryDeferred: primaryDeferred?.0,
-                boundaryContext: primaryDeferred?.1 ?? primary?.1,
                 capturedBoundaries: capturedBoundaries,
                 capturedDeferred: capturedDeferred)
         }
@@ -3087,12 +3067,19 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         return counts
     }
 
+    /// The stable prefixes as `TokenIterator.prefillCutBoundaries` stores them: one token short for a cache that
+    /// cannot be trimmed, since a restore must leave a token to forward.
+    private var stableStoreBoundaries: Set<Int> {
+        let oneShort = cacheRequiresDiskBackedCoordinatorRestore(cache)
+        return Set(originalInput.cacheStablePrefixTokenCounts.map { oneShort && $0 > 1 ? $0 - 1 : $0 })
+    }
+
     private mutating func spillHybridStripBoundaryAfterPrefill() {
         guard originalInput.cachePromptIntent != .auxiliary,
               !originalInput.requiresPostPrepareCacheKey,
               let coordinator = cacheCoordinator
         else { return }
-        let stableSet = Set(originalInput.cacheStablePrefixTokenCounts)
+        let stableSet = stableStoreBoundaries
         for boundary in additionalDeferredCheckpoints.keys.sorted() {
             guard let (checkpoint, ctx) = additionalDeferredCheckpoints[boundary],
                   let snapshot = checkpoint.materialize(from: cache, owned: false)
@@ -3216,7 +3203,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         // junctions (stable system+tools roots and the pre-last-user history
         // boundary) are persisted alongside it when not already spilled early.
         if let stripAt = hybridStripBoundary {
-            let stableSet = Set(originalInput.cacheStablePrefixTokenCounts)
+            let stableSet = stableStoreBoundaries
             for boundary in additionalDeferredCheckpoints.keys.sorted() {
                 guard let (checkpoint, ctx) = additionalDeferredCheckpoints[boundary],
                     let snapshot = checkpoint.materialize(from: cache, owned: false),
