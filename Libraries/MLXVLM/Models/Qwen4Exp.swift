@@ -6688,9 +6688,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     // those earlier states. Keep the same validated disk restore as ordinary
     // chat instead of re-prefilling the entire history for tool_choice=required.
     public var exactPrefixRestoreIsSuffixIndependent: Bool { true }
-    // This does not permit cross-media key reuse: Qwen's M-RoPE still requires
-    // the full media salt, including when a tool-selection suffix is appended.
-    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { false }
+    // The forward is causal, and a token's position depends only on the media before it. The cache carries the position
+    // offset of exactly that media, and `prepare` continues from it.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
 
     /// The one real initialiser. Private: a plan comes only from `resolveConstruction`.
     private init(
@@ -8446,6 +8446,14 @@ final class Qwen4ExpMHCSubstageBridge {
 /// Qwen4Exp keeps the media M-RoPE offset IN the cache (`mediaPositionOffset`) and every native
 /// forward applies it (`ropeDelta(for:)`), so copies and disk restores carry it too.
 extension Qwen4Exp: NativeMTPMediaCapable {}
+
+extension Qwen4Exp: MediaItemPrefixCacheModel {
+    public func mediaItemSpans(in input: LMInput, tokenIds: [Int]) -> [MediaItemSpan]? {
+        Qwen3VLLanguage.mediaItemSpans(
+            in: input, tokenIds: tokenIds, spatialMergeSize: config.base.visionConfiguration?.spatialMergeSize ?? 1,
+            imageTokenId: config.base.imageTokenIndex, videoTokenId: config.base.videoTokenIndex)
+    }
+}
 
 extension Qwen4Exp: NativeMTPFlatVerifyPolicy {
     public var hasFlatNativeMTPVerifyCost: Bool { usesFastChainTreeMTPVerify }

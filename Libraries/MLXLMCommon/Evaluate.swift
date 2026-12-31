@@ -5049,12 +5049,14 @@ public struct TokenIterator: TokenIteratorProtocol {
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
             || cacheSaltPlan.prefixRowsAreMediaIndependent(boundary: tokens.count)
         if keepsMedia, snapshotIsViews, let views = prefixViews(of: storageSnapshot, rows: tokens.count) {
+            cacheSaltPlan.setMediaPositionOffset(of: views, cutAt: tokens.count)
             return views
         }
         let trimCount = storageSnapshotTokenCount - tokens.count
         if keepsMedia, canTrimPromptCache(storageSnapshot) {
             let trimmed = storageSnapshot.map { $0.copy() }
             if trimPromptCache(trimmed, numTokens: trimCount) == trimCount {
+                cacheSaltPlan.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                 MLX.eval(trimmed)
                 return trimmed
             }

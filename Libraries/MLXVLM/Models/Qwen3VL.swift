@@ -1779,8 +1779,54 @@ enum Qwen3VLLanguage {
 // from this code regardless of any claim that copying is permitted.
 extension Qwen3VLLanguage {
 
+    /// Each image owns `t*h*w / merge²` image-pad placeholders and `t*h*w` pixel rows; each video
+    /// owns that many video-pad placeholders (its frame runs may be separated by timestamp text) and
+    /// rows. Placeholders are assigned to items in order; any count mismatch returns nil.
+    static func mediaItemSpans(
+        in input: LMInput, tokenIds: [Int], spatialMergeSize: Int, imageTokenId: Int, videoTokenId: Int
+    ) -> [MediaItemSpan]? {
+        guard input.video?.embeddingTokenCount == nil else { return nil }
+        let merge = max(1, spatialMergeSize)
+        let perToken = merge * merge
+        func spans(_ kind: MediaItemSpan.Kind, tokenId: Int, frames: [THW]?) -> [MediaItemSpan]? {
+            let positions = tokenIds.indices.filter { tokenIds[$0] == tokenId }
+            guard let frames, !frames.isEmpty else { return positions.isEmpty ? [] : nil }
+            var out: [MediaItemSpan] = []
+            var next = 0
+            var row = 0
+            for (index, frame) in frames.enumerated() {
+                let count = frame.product / perToken
+                guard count > 0, frame.product % perToken == 0, next + count <= positions.count
+                else { return nil }
+                let (height, width) = (frame.h / merge, frame.w / merge)
+                out.append(MediaItemSpan(
+                    kind: kind,
+                    tokenRange: positions[next] ..< (positions[next + count - 1] + 1),
+                    pixelRows: row ..< (row + frame.product),
+                    frameIndex: index,
+                    // Per pair of frames, as in `getRopeIndex`.
+                    rotaryOffset: frame.t * (max(1, height, width) - height * width)))
+                next += count
+                row += frame.product
+            }
+            return next == positions.count ? out : nil
+        }
+        guard let images = spans(.image, tokenId: imageTokenId, frames: input.image?.frames),
+            let videos = spans(.video, tokenId: videoTokenId, frames: input.video?.frames),
+            input.image.map({ $0.pixels.dim(0) == images.last?.pixelRows.upperBound }) ?? true,
+            input.video.map({ $0.pixels.dim(0) == videos.last?.pixelRows.upperBound }) ?? true
+        else { return nil }
+        let all = (images + videos).sorted { $0.tokenRange.lowerBound < $1.tokenRange.lowerBound }
+        for (a, b) in zip(all, all.dropFirst()) where a.tokenRange.upperBound > b.tokenRange.lowerBound {
+            return nil
+        }
+        return all.isEmpty ? nil : all
+    }
+
     /// Positions of text, pictures and videos. The prompt holds each pair of frames of a video on its own, with its time
     /// before it, so each pair gets the positions of a picture. The order of time is in the text between them.
+    /// Pictures and videos are found by their own tokens, so a piece of a prompt may also end right behind
+    /// `visionStartTokenId`.
     static func getRopeIndex(
         inputIds: MLXArray,
         imageGridTHW: [THW]?,
@@ -1820,15 +1866,6 @@ extension Qwen3VLLanguage {
                 mask[batchIdx, 0...] .== 1, batchInputIds, zeros(like: batchInputIds))
 
             // Count images and videos in this sequence
-            let visionStartMask = (batchInputIds .== MLXArray(visionStartTokenId))
-            let visionStartWeighted = `where`(
-                visionStartMask, MLXArray(0 ..< seqLength), zeros(like: batchInputIds))
-            let visionStartIdx = argMax(visionStartWeighted).item(Int.self)
-
-            guard visionStartIdx < seqLength - 1 else {
-                continue  // No vision tokens
-            }
-
             let imageNums = ((batchInputIds .== MLXArray(imageTokenId)).asType(.int32).sum()).item(
                 Int.self)
             let videoNums = ((batchInputIds .== MLXArray(videoTokenId)).asType(.int32).sum()).item(

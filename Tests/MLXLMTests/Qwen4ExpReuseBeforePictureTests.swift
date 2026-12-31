@@ -197,6 +197,50 @@ struct Qwen4ExpReuseBeforePictureTests {
         #expect(outcome.difference < 0.01)
     }
 
+    @Test("Each picture and video has its tokens, its pixels and its position offset")
+    func items() throws {
+        try MLXMetalTestLock.withLock {
+            let model = try Self.model()
+            let picture = Self.tokens(.picture(1))
+            // Two pairs of frames; the time is written before each.
+            let video = [1, 124] + Array(repeating: Self.videoToken, count: 4) + [30, 124]
+                + Array(repeating: Self.videoToken, count: 4) + [2]
+            let ids = [5, 6] + picture + [7] + video + picture + [8]
+            let videoGrid = THW(2, 4, 4)
+            func input(pictures: Int) -> LMInput {
+                LMInput(
+                    text: .init(tokens: MLXArray(ids.map(Int32.init))[.newAxis], tokenIds: ids),
+                    image: .init(
+                        pixels: MLXArray.zeros([pictures * Self.grid.product, 1176]),
+                        frames: Array(repeating: Self.grid, count: pictures)),
+                    video: .init(pixels: MLXArray.zeros([videoGrid.product, 1176]), frames: [videoGrid]),
+                    mediaTokenIds: [Self.imageToken, Self.videoToken])
+            }
+            let itemModel = try #require(model as Any as? any MediaItemPrefixCacheModel)
+            #expect(itemModel.mediaItemSpans(in: input(pictures: 1), tokenIds: ids) == nil)
+            let spans = try #require(itemModel.mediaItemSpans(in: input(pictures: 2), tokenIds: ids))
+            #expect(spans.map(\.kind) == [.image, .video, .image])
+            #expect(spans.map(\.pixelRows) == [0 ..< 32, 0 ..< 32, 32 ..< 64])
+            #expect(spans.map(\.frameIndex) == [0, 0, 1])
+
+            var images = 0
+            var videos = 0
+            for (index, span) in spans.enumerated() {
+                let media = span.kind == .image ? Self.imageToken : Self.videoToken
+                #expect(ids[span.tokenRange.lowerBound] == media)
+                #expect(ids[span.tokenRange.upperBound - 1] == media)
+                #expect(ids[span.tokenRange].filter { $0 == media }.count == 8)
+                if span.kind == .image { images += 1 } else { videos += 1 }
+                let prefix = MLXArray(ids[..<span.tokenRange.upperBound].map(Int32.init))[.newAxis]
+                let (_, offset) = Qwen3VLLanguage.getRopeIndex(
+                    inputIds: prefix, imageGridTHW: Array(repeating: Self.grid, count: images),
+                    videoGridTHW: Array(repeating: videoGrid, count: videos), spatialMergeSize: 2,
+                    imageTokenId: Self.imageToken, videoTokenId: Self.videoToken, visionStartTokenId: 124)
+                #expect(spans[...index].reduce(0) { $0 + $1.rotaryOffset } == offset.item(Int.self))
+            }
+        }
+    }
+
     /// The prompt may be cut anywhere outside a picture, so also right after the token that announces the next one.
     @Test("A piece that ends before the next picture keeps its positions")
     func pieceEndsBeforeAPicture() throws {

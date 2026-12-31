@@ -127,12 +127,18 @@ public struct MediaItemSpan: Sendable, Equatable {
     public let tokenRange: Range<Int>
     public let pixelRows: Range<Int>
     public let frameIndex: Int
+    /// The rotary positions the item takes, minus its placeholders: how far it moves the positions of everything behind
+    /// it. 0 for a model that counts one position per token.
+    public let rotaryOffset: Int
 
-    public init(kind: Kind, tokenRange: Range<Int>, pixelRows: Range<Int>, frameIndex: Int) {
+    public init(
+        kind: Kind, tokenRange: Range<Int>, pixelRows: Range<Int>, frameIndex: Int, rotaryOffset: Int = 0
+    ) {
         self.kind = kind
         self.tokenRange = tokenRange
         self.pixelRows = pixelRows
         self.frameIndex = frameIndex
+        self.rotaryOffset = rotaryOffset
     }
 }
 
@@ -363,6 +369,17 @@ extension CacheBoundarySaltPlan {
     /// finished cache instead of replaying the prefix through the model.
     public func prefixRowsAreMediaIndependent(boundary: Int) -> Bool {
         mediaIndependentTokenCount > 0 && boundary <= mediaIndependentTokenCount
+    }
+
+    /// To be called for a cache that was cut from a longer one of this request to its first `boundary` tokens. Its
+    /// rotary offset still counts every image and video of the longer one. This sets it to those before `boundary`, so
+    /// that a request with other media, or with none, can continue from the cache.
+    func setMediaPositionOffset(of cache: [KVCache], cutAt boundary: Int) {
+        guard resumeBeforeMediaIsSafe(matchedTokens: boundary) else { return }
+        let offset = itemSpans.prefix { $0.tokenRange.upperBound <= boundary }.reduce(0) { $0 + $1.rotaryOffset }
+        for case let layer as QSAKVCache in cache where (layer.mediaPositionOffset ?? 0) != 0 {
+            layer.mediaPositionOffset = offset
+        }
     }
 }
 

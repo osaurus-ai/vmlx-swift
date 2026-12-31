@@ -2430,6 +2430,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         if keepsMedia, canTrimPromptCache(promptSnapshot) {
             let trimmed = promptSnapshot.map { $0.copy() }
             if trimPromptCache(trimmed, numTokens: trimCount) == trimCount {
+                cacheSaltPlan?.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                 MLX.eval(trimmed)
                 return trimmed
             }
