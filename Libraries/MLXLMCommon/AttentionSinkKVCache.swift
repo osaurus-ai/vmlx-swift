@@ -50,7 +50,7 @@ public final class AttentionSinkKVCache: KVCacheSimple, NonQuantizableKVCache, D
         guard metadata == metaState, offset > 0, state.count == 2,
             state.allSatisfy({ $0.ndim == 4 && $0.dim(0) == 1
                 && $0.dim(1) == headCount && $0.dim(2) == offset
-                && $0.dim(3) == headDimension && $0.dtype == .bfloat16 })
+                && $0.dim(3) == headDimension && ($0.dtype == .bfloat16 || $0.dtype == .float16) })
         else { return false }
         self.state = state
         return self.offset == offset
