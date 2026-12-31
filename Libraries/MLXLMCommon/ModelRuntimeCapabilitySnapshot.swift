@@ -338,8 +338,9 @@ public struct ModelRuntimeCapabilitySnapshot: Codable, Sendable, Equatable {
         self.supportsText = Self.textSupport(capabilities)
         self.supportsVision = Self.visionSupport(
             capabilities: capabilities,
-            mtpStatus: configuration.mtpStatus)
-        self.supportsVideo = Self.videoSupport(capabilities)
+            mtpStatus: configuration.mtpStatus,
+            modelType: modelType)
+        self.supportsVideo = Self.videoSupport(capabilities, modelType: modelType)
         self.supportsAudio = Self.audioSupport(capabilities, modelType: modelType)
         self.supportsTools = Self.toolSupport(
             capabilities: capabilities,
@@ -382,8 +383,9 @@ public struct ModelRuntimeCapabilitySnapshot: Codable, Sendable, Equatable {
         self.supportsText = Self.textSupport(capabilities)
         self.supportsVision = Self.visionSupport(
             capabilities: capabilities,
-            mtpStatus: resolvedConfiguration.mtpStatus)
-        self.supportsVideo = Self.videoSupport(capabilities)
+            mtpStatus: resolvedConfiguration.mtpStatus,
+            modelType: modelType)
+        self.supportsVideo = Self.videoSupport(capabilities, modelType: modelType)
         self.supportsAudio = Self.audioSupport(capabilities, modelType: modelType)
         self.supportsTools = Self.toolSupport(
             capabilities: capabilities,
@@ -667,12 +669,16 @@ extension ModelRuntimeCapabilitySnapshot {
 
     fileprivate static func visionSupport(
         capabilities: JangCapabilities?,
-        mtpStatus: MTPBundleStatus?
+        mtpStatus: MTPBundleStatus?,
+        modelType: String?
     ) -> ModelRuntimeCapabilitySupport {
         if let explicit = ModelRuntimeCapabilitySupport.from(capabilities?.supportsVision) {
             return explicit
         }
         if mtpStatus?.bundleHasVision == true {
+            return .supported
+        }
+        if let modelType = modelType?.lowercased(), modelType == "minicpmo" {
             return .supported
         }
         return supportFromModality(
@@ -681,11 +687,15 @@ extension ModelRuntimeCapabilitySnapshot {
             unsupportedTokens: ["text"])
     }
 
-    fileprivate static func videoSupport(_ capabilities: JangCapabilities?)
-        -> ModelRuntimeCapabilitySupport
-    {
+    fileprivate static func videoSupport(
+        _ capabilities: JangCapabilities?,
+        modelType: String?
+    ) -> ModelRuntimeCapabilitySupport {
         if let explicit = ModelRuntimeCapabilitySupport.from(capabilities?.supportsVideo) {
             return explicit
+        }
+        if let modelType = modelType?.lowercased(), modelType == "minicpmo" {
+            return .supported
         }
         return supportFromModality(
             capabilities?.modality,
@@ -703,7 +713,7 @@ extension ModelRuntimeCapabilitySnapshot {
             return explicit
         }
         if let modelType = modelType?.lowercased(),
-            ["nemotron_dense_audex", "nemotron_h_audex", "lfm3_audio", "lfm3_omni"]
+            ["nemotron_dense_audex", "nemotron_h_audex", "lfm3_audio", "lfm3_omni", "minicpmo"]
                 .contains(modelType)
         {
             return .supported

@@ -2028,7 +2028,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Original prepared input, retained for correctness-first re-derive of
     /// cache-prefix boundaries that cannot be produced by trimming.
-    let originalInput: LMInput
+    var originalInput: LMInput
 
     /// Parameters used to allocate compatible cache layers for boundary
     /// re-derive. This preserves rotating/sliding cache choices while the
@@ -2835,7 +2835,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
         AlignedPrefill.install(self.alignedPrefillPlan, into: self.cache)
         let reservedPromptRows =
-            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            (self.cache.map(\.offset).max() ?? 0)
             + inputForPrepare.text.tokens.size
             + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
@@ -2894,6 +2894,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
         }
         spillHybridStripBoundaryAfterPrefill()
+        if self.originalInput.hasMediaContent, cacheRequiresDiskBackedCoordinatorRestore(self.cache) {
+            self.originalInput = self.originalInput.strippingPreparedMediaPayloads()
+        }
         MemoryStageTrace.log(
             "prompt-snapshot", tokens: promptTokenCount,
             detail: promptCacheSnapshot == nil ? "none" : "retained")
@@ -2975,7 +2978,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
             if cacheWillQuantize { return "KV quantization is active" }
             if state != nil { return "model forward state" }
-            if (input.image != nil || input.video != nil) && !target.dsparkSupportsPostMediaPrefill {
+            if (input.image != nil || input.video != nil || input.audio != nil)
+                && !target.dsparkSupportsPostMediaPrefill
+            {
                 return "media inputs"
             }
             if let why = target.dsparkCacheUnsupportedReason(cache) { return why }

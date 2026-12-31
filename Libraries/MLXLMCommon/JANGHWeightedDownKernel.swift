@@ -48,14 +48,20 @@ final class JANGHWeightedDownKernel {
             + "\(book.alpha.bitPattern)|\(book.beta.bitPattern)"
         identity = SHA256.hash(data: Data(description.utf8)).map { String(format: "%02x", $0) }
             .joined()
-        let downLUT: String? = (bits == 2 && JANGHDecodeQDot.q2ByteLUTEnabled) ? "JANGH_Q2_LUT_D" : nil
-        let header = downLUT.map {
-            JANGHDecodeQDot.q2ByteLUTHeader(name: $0, alpha: Float(book.alpha), beta: Float(book.beta))
-        } ?? ""
+        let downLUT2: String? = (bits == 2 && JANGHDecodeQDot.q2ByteLUTEnabled) ? "JANGH_Q2_LUT_D" : nil
+        let downLUT3: String? = (bits == 3 && JANGHDecodeQDot.q2ByteLUTEnabled) ? "JANGH_Q3_LUT_D" : nil
+        let header: String
+        if let lut2 = downLUT2 {
+            header = JANGHDecodeQDot.q2ByteLUTHeader(name: lut2, alpha: Float(book.alpha), beta: Float(book.beta))
+        } else if let lut3 = downLUT3 {
+            header = JANGHDecodeQDot.q3PairLUTHeader(name: lut3, alpha: Float(book.alpha), beta: Float(book.beta))
+        } else {
+            header = ""
+        }
         let dot = JANGHDecodeQDot.source(
             bits: bits, packed: "packed", rowBase: "base", columnBase: "block + lane * 16u",
             values: "values", accumulator: "accum[r]", alpha: Float(book.alpha), beta: Float(book.beta),
-            q2LUTName: downLUT)
+            q2LUTName: downLUT2, q3LUTName: downLUT3)
         let loadF32Vec = """
                     const device float4* hv4 = reinterpret_cast<const device float4*>(hidden + dispatch * H + block + lane * 16u);
                     float4 v0 = hv4[0], v1 = hv4[1], v2 = hv4[2], v3 = hv4[3];
@@ -289,7 +295,7 @@ final class JANGHWeightedDownKernel {
     /// covers top-16 (`Hy4.1` -> 8 SGs x 2 routes/SG), top-6 (`1214` DSV4.1, 1 route/sg),
     /// top-5/10 (`ERNIE`/MiniMax), top-4/8 (`Qwen4`), and top-3 (`DSpark`).
     private static func parallelPSG(routes: Int) -> Int? {
-        if routes >= 16 && routes.isMultiple(of: 8) { return 8 }
+        if routes.isMultiple(of: 8) { return 8 }
         if routes.isMultiple(of: 6) { return 6 }
         if routes.isMultiple(of: 5) { return 5 }
         if routes.isMultiple(of: 4) { return 4 }

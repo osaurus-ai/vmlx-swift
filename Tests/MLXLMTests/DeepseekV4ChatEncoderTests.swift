@@ -394,6 +394,77 @@ struct DeepseekV4ChatEncoderTests {
         #expect(prompt.contains(DeepseekV4Tokens.user + "Internal instruction"))
     }
 
+    @Test("developer before user with thinking on and no tools does not crash (APPLE-MACOS-5NQ)")
+    func developerBeforeUserWithThinkingOnNoToolsDoesNotCrash() throws {
+        // Previously dropThinkingMessages dropped the leading developer message
+        // while `contextLen = rendered.count - processedMessages.count` evaluated
+        // to `1 - 2 = -1`, trapping on `messages[-1]` inside `renderMessage`.
+        for family in [DeepseekV4ChatFamily.deepseekV4, .deepseekV41] {
+            let encoder = DeepseekV4ChatEncoder(family: family)
+            let prompt = encoder.encode(
+                messages: [
+                    Msg(role: .developer, content: "Follow instructions carefully."),
+                    Msg(role: .user, content: "Hello"),
+                ],
+                thinkingMode: .thinking,
+                dropEarlierReasoning: true
+            )
+            #expect(prompt.contains(DeepseekV4Tokens.user + "Hello"))
+            #expect(!prompt.contains("Follow instructions carefully."))
+            #expect(prompt.hasSuffix(DeepseekV4Tokens.assistant + DeepseekV4Tokens.thinkStart))
+
+            // Same through the OpenAI adapter used by TokenizerBridge.
+            let openAIPrompt = try DeepseekV4ChatEncoder.renderOpenAIChat(
+                messages: [
+                    ["role": "developer", "content": "Follow instructions carefully."],
+                    ["role": "user", "content": "Hello"],
+                ],
+                tools: nil,
+                additionalContext: ["enable_thinking": true],
+                addGenerationPrompt: true,
+                family: family
+            )
+            #expect(openAIPrompt == prompt)
+        }
+    }
+
+    @Test("dropThinkingMessages preserves exact surviving context length when context and messages both drop developers")
+    func survivingContextLengthTracksDroppedDevelopersAccurately() {
+        let encoder = DeepseekV4ChatEncoder(family: .deepseekV41)
+        let context: [Msg] = [
+            Msg(role: .system, content: "Sys."),
+            Msg(role: .developer, content: "Old dev note"),
+            Msg(role: .user, content: "Turn 1"),
+            Msg(role: .assistant, content: "Answer 1", reasoningContent: "Hidden thought 1"),
+        ]
+        let newMessages: [Msg] = [
+            Msg(role: .developer, content: "New dev note"),
+            Msg(role: .user, content: "Turn 2"),
+        ]
+        let suffix = encoder.encode(
+            messages: newMessages,
+            thinkingMode: .thinking,
+            dropEarlierReasoning: true,
+            context: context,
+            addBOS: true
+        )
+        // Must render only the surviving new turn ("Turn 2"), never re-render
+        // "Answer 1" from context and never trap with a negative index.
+        #expect(!suffix.contains("Answer 1"))
+        #expect(!suffix.contains("Old dev note"))
+        #expect(!suffix.contains("New dev note"))
+        #expect(suffix.contains(DeepseekV4Tokens.user + "Turn 2"))
+        #expect(suffix.hasSuffix(DeepseekV4Tokens.assistant + DeepseekV4Tokens.thinkStart))
+
+        // Standalone developer message (no following user): kept as lastUserIdx == 0.
+        let soloDev = encoder.encode(
+            messages: [Msg(role: .developer, content: "Solo dev prompt")],
+            thinkingMode: .thinking,
+            dropEarlierReasoning: true
+        )
+        #expect(soloDev.contains(DeepseekV4Tokens.user + "Solo dev prompt"))
+    }
+
     @Test("latest_reminder role emits its own marker token")
     func latestReminderRole() {
         let encoder = DeepseekV4ChatEncoder()

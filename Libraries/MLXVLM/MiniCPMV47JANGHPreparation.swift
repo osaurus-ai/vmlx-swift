@@ -24,13 +24,25 @@ struct MiniCPMV47JANGHPreparation {
     let banks: JANGHModelPreparation
 
     /// Declared by the explicit contract (`mode: jangtq2`), never by a folder name.
+    /// Supports both MiniCPM-V 4.7 (`model_type == "minicpmv4_7"`, nested `text_config`, `language_model.` prefix)
+    /// and MiniCPM-o 5.5 (`model_type == "minicpmo"`, top-level text fields, `llm.` prefix).
     static func loadIfDeclared(directory: URL, configurationData: Data) throws -> Self? {
         guard
             let root = try? JSONSerialization.jsonObject(with: configurationData) as? [String: Any],
-            root["model_type"] as? String == "minicpmv4_7",
-            let text = root["text_config"] as? [String: Any],
-            (text["num_experts"] as? Int ?? 0) > 0
+            let modelType = root["model_type"] as? String,
+            modelType == "minicpmv4_7" || modelType == "minicpmo"
         else { return nil }
+        let text: [String: Any]
+        let modulePrefix: String
+        if modelType == "minicpmo" {
+            text = (root["text_config"] as? [String: Any]) ?? root
+            modulePrefix = "llm."
+        } else {
+            guard let nested = root["text_config"] as? [String: Any] else { return nil }
+            text = nested
+            modulePrefix = "language_model."
+        }
+        guard (text["num_experts"] as? Int ?? 0) > 0 else { return nil }
         let sidecarURL = directory.appendingPathComponent("jang_config.json")
         let sidecar =
             FileManager.default.fileExists(atPath: sidecarURL.path)
@@ -41,16 +53,16 @@ struct MiniCPMV47JANGHPreparation {
             let experts = text["num_experts"] as? Int, let layers = text["num_hidden_layers"] as? Int,
             let topK = text["num_experts_per_tok"] as? Int,
             hidden > 0, inter > 0, experts > 0, layers > 0, topK > 0, topK <= experts
-        else { throw Qwen35JANGHError.invalid("minicpmv4_7 JANGH: missing MoE text_config dimensions") }
+        else { throw Qwen35JANGHError.invalid("\(modelType) JANGH: missing MoE text dimensions") }
         let step = text["decoder_sparse_step"] as? Int ?? 1
         let sparse = Set((0 ..< layers).filter { step <= 1 || ($0 + 1) % step == 0 })
         return Self(
             banks: try JANGHModelPreparation(
                 directory: directory, configuration: configurationData, sidecar: sidecar,
                 layout: .init(
-                    modelType: "minicpmv4_7", hiddenSize: hidden, intermediateSize: inter,
+                    modelType: modelType, hiddenSize: hidden, intermediateSize: inter,
                     expertCount: experts, sparseLayers: sparse, routesPerToken: topK,
-                    modulePrefix: "language_model.")))
+                    modulePrefix: modulePrefix)))
     }
 
     /// Build the Qwen3.5-MoE with MiniCPM's vision tower (see `minicpmv4_7` in VLMModelFactory) from the ordinary

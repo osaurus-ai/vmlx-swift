@@ -548,6 +548,172 @@ enum JANGHDedupVerify {
         lock.unlock()
         return built
     }
+
+    private static func downKernelQ3(downBook: JANGHFormatContract.Codebook) -> MLXFast.MLXFastKernel {
+        let key = "dn3|\(downBook.alpha.bitPattern)|\(downBook.beta.bitPattern)"
+        lock.lock()
+        if let cached = downCache[key] { lock.unlock(); return cached }
+        lock.unlock()
+
+        let header = JANGHDecodeQDot.q3PairLUTHeader(
+            name: "JANGH_DV_LUT_D3", alpha: Float(downBook.alpha), beta: Float(downBook.beta))
+        // Zero-barrier 4 SGs x 4 rows/SG = 16 rows/TG, reads packed 3-bit down weights ONCE across
+        // cnt (1..4) slots using the 64-entry constant float2 6-bit pair LUT.
+        let source = """
+            const uint tile = threadgroup_position_in_grid.z;
+            if (tile >= tile_total[0]) return;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row0 = threadgroup_position_in_grid.y * 16u + sg * 4u;
+            if (row0 >= uint(N)) return;
+            const uint expert = tile_expert[tile];
+            const uint r0 = tile_start[tile];
+            const uint cnt = tile_count[tile];
+            const uint words = (uint(H) * 3u) >> 5u;
+
+            uint slots[4];
+            float sw[4];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+              const uint s = (c < cnt) ? sorted_slots[r0 + c] : 0u;
+              slots[c] = s;
+              sw[c] = (c < cnt) ? scores[s] : 0.0f;
+            }
+
+            if (cnt == 1u) {
+              float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              const device float4* hb = reinterpret_cast<const device float4*>(hidden + size_t(slots[0]) * uint(H));
+              for (uint block = 0u; block < uint(H); block += 512u) {
+                const uint col_off = block + lane * 16u;
+                const uint qbase = (col_off * 3u) >> 5u;
+                const uint qstart = (col_off * 3u) & 31u;
+                const device float4* hv = hb + (col_off >> 2u);
+                const float4 v0 = hv[0], v1 = hv[1], v2 = hv[2], v3 = hv[3];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                  if (row0 + r < uint(N)) {
+                    const device uint* qp = packed + (size_t(expert) * uint(N) + row0 + r) * words + qbase;
+                    const uint qw0 = qp[0], qw1 = qp[1];
+                    const uint a0 = (qstart == 0u) ? qw0 : ((qw0 >> 16u) | (qw1 << 16u));
+                    const uint a1 = (qstart == 0u) ? qw1 : (qw1 >> 16u);
+                    const float4 d0 = float4(JANGH_DV_LUT_D3[a0 & 63u], JANGH_DV_LUT_D3[(a0 >> 6u) & 63u]);
+                    const float4 d1 = float4(JANGH_DV_LUT_D3[(a0 >> 12u) & 63u], JANGH_DV_LUT_D3[(a0 >> 18u) & 63u]);
+                    const float4 d2 = float4(JANGH_DV_LUT_D3[(a0 >> 24u) & 63u], JANGH_DV_LUT_D3[(a0 >> 30u) | ((a1 & 15u) << 2u)]);
+                    const float4 d3 = float4(JANGH_DV_LUT_D3[(a1 >> 4u) & 63u], JANGH_DV_LUT_D3[(a1 >> 10u) & 63u]);
+                    acc[r] += dot(v0, d0) + dot(v1, d1) + dot(v2, d2) + dot(v3, d3);
+                  }
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (uint r = 0u; r < 4u; ++r) {
+                const float d = simd_sum(acc[r]);
+                if (lane == 0u && row0 + r < uint(N)) {
+                  const float sc = float(scales[size_t(expert) * uint(N) + row0 + r]) * sw[0];
+                  slot_out[size_t(slots[0]) * uint(N) + row0 + r] = d * sc;
+                }
+              }
+              return;
+            }
+
+            if (cnt == 2u) {
+              float acc0[4] = {0, 0, 0, 0}, acc1[4] = {0, 0, 0, 0};
+              const device float4* hb0 = reinterpret_cast<const device float4*>(hidden + size_t(slots[0]) * uint(H));
+              const device float4* hb1 = reinterpret_cast<const device float4*>(hidden + size_t(slots[1]) * uint(H));
+              for (uint block = 0u; block < uint(H); block += 512u) {
+                const uint col_off = block + lane * 16u;
+                const uint qbase = (col_off * 3u) >> 5u;
+                const uint qstart = (col_off * 3u) & 31u;
+                const uint h4 = col_off >> 2u;
+                const float4 a0v = hb0[h4], a1v = hb0[h4 + 1u], a2v = hb0[h4 + 2u], a3v = hb0[h4 + 3u];
+                const float4 b0v = hb1[h4], b1v = hb1[h4 + 1u], b2v = hb1[h4 + 2u], b3v = hb1[h4 + 3u];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                  if (row0 + r < uint(N)) {
+                    const device uint* qp = packed + (size_t(expert) * uint(N) + row0 + r) * words + qbase;
+                    const uint qw0 = qp[0], qw1 = qp[1];
+                    const uint a0 = (qstart == 0u) ? qw0 : ((qw0 >> 16u) | (qw1 << 16u));
+                    const uint a1 = (qstart == 0u) ? qw1 : (qw1 >> 16u);
+                    const float4 d0 = float4(JANGH_DV_LUT_D3[a0 & 63u], JANGH_DV_LUT_D3[(a0 >> 6u) & 63u]);
+                    const float4 d1 = float4(JANGH_DV_LUT_D3[(a0 >> 12u) & 63u], JANGH_DV_LUT_D3[(a0 >> 18u) & 63u]);
+                    const float4 d2 = float4(JANGH_DV_LUT_D3[(a0 >> 24u) & 63u], JANGH_DV_LUT_D3[(a0 >> 30u) | ((a1 & 15u) << 2u)]);
+                    const float4 d3 = float4(JANGH_DV_LUT_D3[(a1 >> 4u) & 63u], JANGH_DV_LUT_D3[(a1 >> 10u) & 63u]);
+                    acc0[r] += dot(a0v, d0) + dot(a1v, d1) + dot(a2v, d2) + dot(a3v, d3);
+                    acc1[r] += dot(b0v, d0) + dot(b1v, d1) + dot(b2v, d2) + dot(b3v, d3);
+                  }
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (uint r = 0u; r < 4u; ++r) {
+                const float d0 = simd_sum(acc0[r]);
+                const float d1 = simd_sum(acc1[r]);
+                if (lane == 0u && row0 + r < uint(N)) {
+                  const float wsc = float(scales[size_t(expert) * uint(N) + row0 + r]);
+                  slot_out[size_t(slots[0]) * uint(N) + row0 + r] = d0 * wsc * sw[0];
+                  slot_out[size_t(slots[1]) * uint(N) + row0 + r] = d1 * wsc * sw[1];
+                }
+              }
+              return;
+            }
+
+            float acc[4][4];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+              #pragma clang loop unroll(full)
+              for (uint r = 0u; r < 4u; ++r) acc[c][r] = 0.0f;
+            }
+            for (uint block = 0u; block < uint(H); block += 512u) {
+              const uint col_off = block + lane * 16u;
+              const uint qbase = (col_off * 3u) >> 5u;
+              const uint qstart = (col_off * 3u) & 31u;
+              const uint h4 = col_off >> 2u;
+              float4 v0[4], v1[4], v2[4], v3[4];
+              for (uint c = 0u; c < cnt; ++c) {
+                const device float4* hv = reinterpret_cast<const device float4*>(hidden + size_t(slots[c]) * uint(H)) + h4;
+                v0[c] = hv[0]; v1[c] = hv[1]; v2[c] = hv[2]; v3[c] = hv[3];
+              }
+              #pragma clang loop unroll(full)
+              for (uint r = 0u; r < 4u; ++r) {
+                if (row0 + r < uint(N)) {
+                  const device uint* qp = packed + (size_t(expert) * uint(N) + row0 + r) * words + qbase;
+                  const uint qw0 = qp[0], qw1 = qp[1];
+                  const uint a0 = (qstart == 0u) ? qw0 : ((qw0 >> 16u) | (qw1 << 16u));
+                  const uint a1 = (qstart == 0u) ? qw1 : (qw1 >> 16u);
+                  const float4 d0 = float4(JANGH_DV_LUT_D3[a0 & 63u], JANGH_DV_LUT_D3[(a0 >> 6u) & 63u]);
+                  const float4 d1 = float4(JANGH_DV_LUT_D3[(a0 >> 12u) & 63u], JANGH_DV_LUT_D3[(a0 >> 18u) & 63u]);
+                  const float4 d2 = float4(JANGH_DV_LUT_D3[(a0 >> 24u) & 63u], JANGH_DV_LUT_D3[(a0 >> 30u) | ((a1 & 15u) << 2u)]);
+                  const float4 d3 = float4(JANGH_DV_LUT_D3[(a1 >> 4u) & 63u], JANGH_DV_LUT_D3[(a1 >> 10u) & 63u]);
+                  for (uint c = 0u; c < cnt; ++c) {
+                    acc[c][r] += dot(v0[c], d0) + dot(v1[c], d1) + dot(v2[c], d2) + dot(v3[c], d3);
+                  }
+                }
+              }
+            }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+              const float wsc = (row0 + r < uint(N)) ? float(scales[size_t(expert) * uint(N) + row0 + r]) : 0.0f;
+              for (uint c = 0u; c < cnt; ++c) {
+                const float d = simd_sum(acc[c][r]);
+                if (lane == 0u && row0 + r < uint(N)) {
+                  slot_out[size_t(slots[c]) * uint(N) + row0 + r] = d * wsc * sw[c];
+                }
+              }
+            }
+            """
+        let built = MLXFast.metalKernel(
+            name: "vmlx_jangh_dedup_dn_q3_" + String(key.hashValue & 0x7FFF_FFFF, radix: 16),
+            inputNames: [
+                "hidden", "packed", "scales", "scores",
+                "tile_expert", "tile_start", "tile_count", "tile_total", "sorted_slots",
+            ],
+            outputNames: ["slot_out"],
+            source: source,
+            header: header,
+            ensureRowContiguous: false)
+        lock.lock()
+        downCache[key] = built
+        lock.unlock()
+        return built
+    }
     #endif
 
     static func run(
@@ -555,12 +721,15 @@ enum JANGHDedupVerify {
         gatePacked: MLXArray, gateScales: MLXArray, gateBook: JANGHFormatContract.Codebook,
         upPacked: MLXArray, upScales: MLXArray, upBook: JANGHFormatContract.Codebook,
         downPacked: MLXArray, downScales: MLXArray, downBook: JANGHFormatContract.Codebook,
+        downBits: Int = 2,
         indices: MLXArray, scores: MLXArray,
         limit: Float?, activation: JANGTActivation,
-        outputDType: DType
+        outputDType: DType,
+        ignoreEnvDisable: Bool = false
     ) -> MLXArray? {
         #if canImport(Metal)
-        guard enabled,
+        guard (ignoreEnvDisable || enabled),
+            (downBits == 2 || downBits == 3),
             Device.defaultDevice().deviceType == .gpu,
             preparedInput.ndim == 2, preparedInput.dtype == .float32,
             indices.ndim == 2, scores.shape == indices.shape,
@@ -573,8 +742,13 @@ enum JANGHDedupVerify {
         let k = preparedInput.dim(1)
         let n = gatePacked.dim(1)
         let experts = gatePacked.dim(0)
+        // Require `totalSlots >= experts` (density >= 1.0, e.g. Hy4.1 E=64 topK=16 T>=4) so
+        // expert deduplication savings comfortably exceed the extra plan + FP32 slot_out + reduce
+        // passes. Sparse 256-expert MoEs (e.g. MiniCPM-o-5.5 topK=8, T<=16 -> density <= 0.5)
+        // run 1.5-2.5 ms faster on `JANGHWeightedDownKernel.parallelKernel`.
         guard (2...16).contains(tokens), totalSlots <= 256,
             experts >= 32, experts <= 512,
+            totalSlots >= experts,
             k % 512 == 0, n % 32 == 0, n % 512 == 0,
             downPacked.dim(1) == k
         else { return nil }
@@ -606,7 +780,7 @@ enum JANGHDedupVerify {
             outputShapes: [[totalSlots, n]],
             outputDTypes: [.float32])[0]
 
-        let dnK = downKernel(downBook: downBook)
+        let dnK = downBits == 3 ? downKernelQ3(downBook: downBook) : downKernel(downBook: downBook)
         let slotOut = dnK(
             [
                 hidden, downPacked, downScales, flatScores,

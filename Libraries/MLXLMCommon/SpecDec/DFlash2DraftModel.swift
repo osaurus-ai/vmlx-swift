@@ -803,6 +803,20 @@ public struct DFlash2Proposal {
     /// `(B, L, top_k)` draft probabilities over `candidates`, or `nil`
     /// under greedy decoding where no q is needed.
     public let probabilities: MLXArray?
+    /// `(L)` float32 per-position acceptance probabilities from a DSpark confidence head, or `nil`.
+    public let confidences: MLXArray?
+
+    public init(
+        tokens: MLXArray,
+        candidates: MLXArray,
+        probabilities: MLXArray?,
+        confidences: MLXArray? = nil
+    ) {
+        self.tokens = tokens
+        self.candidates = candidates
+        self.probabilities = probabilities
+        self.confidences = confidences
+    }
 }
 
 /// Traces one coherent path through the per-position candidate sets.
@@ -1439,7 +1453,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         useActiveVocabSubset: Bool = false,
         activeVocabSplit requestedSplit: (prefixCount: Int, suffixStart: Int)? = nil,
         contextPreprojected: Bool = false,
-        logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil
+        logitTransform: ((MLXArray, (prefixCount: Int, suffixStart: Int)?) -> MLXArray)? = nil,
+        wantConfidences: Bool = false
     ) -> DFlash2Proposal {
         if let markovHead {
             return proposeDSpark(
@@ -1447,7 +1462,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
                 temperature: temperature, markovHead: markovHead,
                 useActiveVocabSubset: useActiveVocabSubset,
                 activeVocabSplit: requestedSplit,
-                contextPreprojected: contextPreprojected)
+                contextPreprojected: contextPreprojected,
+                wantConfidences: wantConfidences)
         }
         let hidden = hiddenStates(
             inputs: inputs, targetHidden: targetHidden, cache: cache,
@@ -1502,7 +1518,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         embedder: any TokenEmbedderModel, temperature: Float, markovHead: DSparkMarkovHead,
         useActiveVocabSubset: Bool = false,
         activeVocabSplit requestedSplit: (prefixCount: Int, suffixStart: Int)? = nil,
-        contextPreprojected: Bool = false
+        contextPreprojected: Bool = false,
+        wantConfidences: Bool = false
     ) -> DFlash2Proposal {
         let draftCount = inputs.dim(1) - 1
         guard draftCount > 0 else {
@@ -1513,6 +1530,21 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             embedder: embedder, logitsStart: 0, contextPreprojected: contextPreprojected)
         guard hidden.ndim == 3 else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
+        }
+        func computeConfidences(anchor: MLXArray, draftedTokens: MLXArray) -> MLXArray? {
+            guard wantConfidences, let confidenceHead, draftedTokens.dim(0) == 1 else { return nil }
+            let n = draftedTokens.dim(1)
+            guard n > 0 else { return nil }
+            let prevIds: MLXArray
+            if n == 1 {
+                prevIds = anchor.reshaped(1).asType(.int32)
+            } else {
+                prevIds = concatenated(
+                    [anchor.reshaped(1).asType(.int32), draftedTokens[0, ..<(n - 1)].asType(.int32)],
+                    axis: 0)
+            }
+            let latents = markovHead.w1(prevIds)  // [n, rank]
+            return confidenceHead.probabilities(hidden: hidden[0], prevLatents: latents)
         }
         var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
         var logits: MLXArray
@@ -1564,22 +1596,36 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
                     uniforms: uniforms),
                     let probs
                 {
+                    let toks = path.reshaped(1, draftCount)
                     return DFlash2Proposal(
-                        tokens: path.reshaped(1, draftCount),
+                        tokens: toks,
                         candidates: cand3,
-                        probabilities: probs.reshaped(1, draftCount, topK))
+                        probabilities: probs.reshaped(1, draftCount, topK),
+                        confidences: computeConfidences(anchor: previous, draftedTokens: toks))
                 }
             } else if temperature <= 0, logits.dim(0) == 1,
                 Device.defaultDevice().deviceType == .gpu
             {
+                let norms = markovHead.w2Norms()
+                let seeds = norms != nil ? argMax(logits[0], axis: -1).asType(.int32) : nil
                 var fusedTokens: [MLXArray] = []
                 fusedTokens.reserveCapacity(draftCount)
                 var cur = previous
                 var allFused = true
                 for step in 0 ..< draftCount {
-                    if let next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
-                        baseRow: logits[0, step], w1: w1W, w2: w2W, previousId: cur)
+                    let row = logits[0, step]
+                    let next: MLXArray?
+                    if let norms, let seeds,
+                        let pruned = DFlash2Kernels.dsparkFullVocabPrunedArgmaxStep(
+                            baseRow: row, w1: w1W, w2: w2W, w2Norms: norms,
+                            previousId: cur, seedId: seeds[step ..< (step + 1)])
                     {
+                        next = pruned
+                    } else {
+                        next = DFlash2Kernels.dsparkFullVocabArgmaxStep(
+                            baseRow: row, w1: w1W, w2: w2W, previousId: cur)
+                    }
+                    if let next {
                         cur = next
                         fusedTokens.append(next)
                     } else {
@@ -1592,7 +1638,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
                     return DFlash2Proposal(
                         tokens: toks,
                         candidates: toks.expandedDimensions(axis: -1),
-                        probabilities: nil)
+                        probabilities: nil,
+                        confidences: computeConfidences(anchor: previous, draftedTokens: toks))
                 }
             }
         }
@@ -1636,10 +1683,12 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             }
             tokens.append(previous)
         }
+        let stackedToks = stacked(tokens, axis: 1)
         return DFlash2Proposal(
-            tokens: stacked(tokens, axis: 1),
+            tokens: stackedToks,
             candidates: stacked(candidateRows, axis: 1),
-            probabilities: probabilityRows.isEmpty ? nil : stacked(probabilityRows, axis: 1))
+            probabilities: probabilityRows.isEmpty ? nil : stacked(probabilityRows, axis: 1),
+            confidences: computeConfidences(anchor: inputs[0..., 0], draftedTokens: stackedToks))
     }
 }
 
@@ -1657,11 +1706,24 @@ final class DSparkMarkovHead: Module {
 
     @ModuleInfo(key: "markov_w1") var w1: Embedding
     @ModuleInfo(key: "markov_w2") var w2: Linear
+    private var cachedW2Norms: MLXArray?
 
     init(vocabularySize: Int, rank: Int) {
         self._w1.wrappedValue = Embedding(embeddingCount: vocabularySize, dimensions: rank)
         self._w2.wrappedValue = Linear(rank, vocabularySize, bias: false)
         super.init()
+    }
+
+    /// Precomputed per-row L2 norms of `markov_w2` with conservative rounding margin for exact
+    /// Cauchy-Schwarz branch-and-bound greedy Markov argmax (~1 MB for 248K vocab, lazy).
+    func w2Norms() -> MLXArray? {
+        guard !(w2 is QuantizedLinear), w2.bias == nil else { return nil }
+        if let cached = cachedW2Norms { return cached }
+        let w = w2.weight.asType(.float32)
+        let norms = (sqrt((w * w).sum(axis: -1)) * Float(1.001) + Float(1e-3)).asType(.float32)
+        MLX.eval(norms)
+        cachedW2Norms = norms
+        return norms
     }
 
     /// `previous`: `[B]` token ids → `[B, vocab]` bias.
@@ -1697,13 +1759,25 @@ final class DSparkMarkovHead: Module {
     }
 }
 
-/// DSpark's trained per-position confidence head (`proj: hidden + rank → 1`). Loaded so the checkpoint binds strictly;
-/// the lane's width chooser decides the verify width, so it is not consulted.
+/// DSpark's trained per-position confidence head (`proj: hidden + rank → 1`).
 final class DSparkConfidenceHead: Module {
     @ModuleInfo(key: "proj") var proj: Linear
 
     init(inputDimensions: Int) {
         self._proj.wrappedValue = Linear(inputDimensions, 1, bias: true)
         super.init()
+    }
+
+    /// Per-position acceptance probabilities `[L]` float32 for `hidden: [L, H]` and `prevLatents: [L, R]`.
+    func probabilities(hidden: MLXArray, prevLatents: MLXArray) -> MLXArray {
+        let h = hidden.asType(.float32)
+        let l = prevLatents.asType(.float32)
+        let feat = concatenated([h, l], axis: -1)
+        let w = proj.weight.asType(.float32)
+        var logits = matmul(feat, w.transposed()).reshaped(-1)
+        if let b = proj.bias {
+            logits = logits + b.asType(.float32).reshaped(-1)
+        }
+        return sigmoid(logits)
     }
 }

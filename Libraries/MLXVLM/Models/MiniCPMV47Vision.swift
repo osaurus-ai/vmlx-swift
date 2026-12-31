@@ -124,11 +124,12 @@ public struct MiniCPMV47CanvasConfiguration: Codable, Sendable, Equatable {
     }
 
     /// All five marker ids, or nil when the bundle did not resolve them (then images cannot be laid out).
+    /// MiniCPM-o 5.5 omits `newline_id` from `config.json` (its BPE newline `Ċ` is token 198).
     public var markerIds: (imageStart: Int, imageEnd: Int, sliceStart: Int, sliceEnd: Int, newline: Int)? {
-        guard let imageStartId, let imageEndId, let sliceStartId, let sliceEndId, let newlineId else {
+        guard let imageStartId, let imageEndId, let sliceStartId, let sliceEndId else {
             return nil
         }
-        return (imageStartId, imageEndId, sliceStartId, sliceEndId, newlineId)
+        return (imageStartId, imageEndId, sliceStartId, sliceEndId, newlineId ?? 198)
     }
 }
 
@@ -645,14 +646,51 @@ enum MiniCPMV47Canvas {
         return [t, h, w]
     }
 
+    /// Returns token indices of `padTokenId` that appear strictly inside any `[startId ... endId]`
+    /// delimiter span. Used by MiniCPM-o 5.5, where both visual crops (`<image>`/`<slice>`) and
+    /// audio chunks (`<|audio_start|>`) share `<unk>` as their placeholder token.
+    static func delimitedPlaceholderPositions(
+        in ids: [Int],
+        padTokenId: Int,
+        startIds: Set<Int>,
+        endIds: Set<Int>
+    ) -> [Int] {
+        var positions: [Int] = []
+        var inside = false
+        for (index, token) in ids.enumerated() {
+            if startIds.contains(token) {
+                inside = true
+            } else if endIds.contains(token) {
+                inside = false
+            } else if inside && token == padTokenId {
+                positions.append(index)
+            }
+        }
+        return positions
+    }
+
     /// Port of `MiniCPMV4_7Model.get_rope_index` for one unpadded sequence. Returns `[3][S]` positions and the
     /// decode delta `max + 1 - S`.
     static func ropeIndex(
         inputIds: [Int], imageGrids: [THW], videoGrids: [THW], imageTokenId: Int, videoTokenId: Int,
-        markers: (imageStart: Int, imageEnd: Int, sliceStart: Int, sliceEnd: Int, newline: Int), mergeFactor: Int
+        markers: (imageStart: Int, imageEnd: Int, sliceStart: Int, sliceEnd: Int, newline: Int),
+        mergeFactor: Int,
+        useDelimitedVisualMask: Bool = false
     ) -> (positions: [[Int32]], delta: Int32) {
         let seqLen = inputIds.count
-        let tokenTypes = inputIds.map { $0 == imageTokenId ? 1 : ($0 == videoTokenId ? 2 : 0) }
+        let tokenTypes: [Int]
+        if useDelimitedVisualMask {
+            var types = [Int](repeating: 0, count: seqLen)
+            let visualPositions = delimitedPlaceholderPositions(
+                in: inputIds,
+                padTokenId: imageTokenId,
+                startIds: [markers.imageStart, markers.sliceStart],
+                endIds: [markers.imageEnd, markers.sliceEnd])
+            for idx in visualPositions { types[idx] = 1 }
+            tokenTypes = types
+        } else {
+            tokenTypes = inputIds.map { $0 == imageTokenId ? 1 : ($0 == videoTokenId ? 2 : 0) }
+        }
         var pos: [[Int32]] = (0 ..< 3).map { _ in (0 ..< seqLen).map { Int32($0) } }
         var gridCursor = [1: 0, 2: 0]
         func nextGrid(_ modality: Int) -> (Int, Int) {
@@ -788,7 +826,8 @@ enum MiniCPMV47Canvas {
     /// `[3, B, S]` int32 positions and `[B]` deltas for a batch of rows, each laid out independently.
     static func ropeIndex(
         inputIds: MLXArray, imageGrids: [THW]?, videoGrids: [THW]?, imageTokenId: Int, videoTokenId: Int,
-        canvas: MiniCPMV47CanvasConfiguration
+        canvas: MiniCPMV47CanvasConfiguration,
+        useDelimitedVisualMask: Bool = false
     ) -> (MLXArray, MLXArray) {
         let batch = inputIds.dim(0)
         let seqLen = inputIds.dim(1)
@@ -811,7 +850,8 @@ enum MiniCPMV47Canvas {
             let (pos, delta) = ropeIndex(
                 inputIds: ids, imageGrids: imageGrids ?? [], videoGrids: videoGrids ?? [],
                 imageTokenId: imageTokenId, videoTokenId: videoTokenId, markers: markers,
-                mergeFactor: canvas.mergeFactor)
+                mergeFactor: canvas.mergeFactor,
+                useDelimitedVisualMask: useDelimitedVisualMask)
             perBatch.append(pos)
             deltas.append(delta)
         }

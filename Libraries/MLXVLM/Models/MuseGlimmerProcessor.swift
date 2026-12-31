@@ -235,7 +235,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
                 cachePrefixTokenCounts: boundaries.all,
                 cacheStablePrefixTokenCounts: boundaries.stable,
-                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
+                toolSchemas: input.tools)
         }
 
         var processedImage: LMInput.ProcessedImage?
@@ -322,7 +323,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: boundaries.all,
             cacheStablePrefixTokenCounts: boundaries.stable,
-            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
+            toolSchemas: input.tools)
     }
 }
 #endif

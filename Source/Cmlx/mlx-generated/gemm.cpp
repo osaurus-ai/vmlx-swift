@@ -1142,7 +1142,8 @@ struct BlockMMA {
 
         STEEL_PRAGMA_UNROLL
         for (short k = 0; k < kelems; k++) {
-          if ((j * TN_stride + k) < dst_tile_dims.x) {
+          if ((j * TN_stride + k) < dst_tile_dims.x &&
+              (i * TM_stride) < dst_tile_dims.y) {
             c_elems[k] = C[offset_c + k * fdc];
           }
         }

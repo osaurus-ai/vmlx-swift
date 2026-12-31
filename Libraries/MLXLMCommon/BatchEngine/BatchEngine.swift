@@ -2041,6 +2041,12 @@ public actor BatchEngine {
         if MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore() {
             cacheCoordinator?.nativeMTPHeadRows.pruneToLatest()
         }
+        // When SSD-backed SSM persistence is active, trim RAM-hydrated SSM snapshots
+        // down to the latest active entry once idle so multi-turn hybrid conversations
+        // cannot accumulate stale SSM buffers in physical memory.
+        if cacheCoordinator?.ssmStateCache.diskStore != nil {
+            cacheCoordinator?.ssmStateCache.trimToLatest()
+        }
         SchedulingMemoryFloor.relaxIfNeeded()
         Memory.clearCache()
         stepsSinceMemoryPurge = 0
@@ -2837,7 +2843,8 @@ public actor BatchEngine {
         slot.pendingPrefillInput = inputForPrepare
         slot.canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
             && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
-        let reserveUntil = slot.cachePromptTokenIds.count
+        let reserveUntil =
+            slot.cachePromptTokenIds.count + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in slot.cache {
             (layer as? AppendOnlyRowsCache)?.reserveRows(until: reserveUntil)
         }

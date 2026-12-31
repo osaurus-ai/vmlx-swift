@@ -3351,59 +3351,63 @@ public func quantizedScaledDotProductAttention(
     groupSize: Int = 64,
     bits: Int = 8,
     mode: QuantizationMode = .affine,
-    windowBits: MLXArray? = nil
+    windowBits: MLXArray? = nil,
+    sinks: MLXArray? = nil
 ) -> MLXArray {
-    let resolvedWindowBits: MLXArray? = {
-        if let windowBits { return windowBits }
-        if case .array = mask, let treeScope = DFlash2TreeScope.current,
-            queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
-        {
-            return treeScope.multiRowWindowBits
-        }
-        return nil
-    }()
-    if QuantizedFlashDecodeAttention.isEligible(
-        queries: queries,
-        quantizedKeys: quantizedKeys,
-        quantizedValues: quantizedValues,
-        mask: mask,
-        groupSize: groupSize,
-        bits: bits,
-        mode: mode,
-        windowBits: resolvedWindowBits)
-    {
-        return QuantizedFlashDecodeAttention.attend(
+    if sinks == nil {
+        let resolvedWindowBits: MLXArray? = {
+            if let windowBits { return windowBits }
+            if case .array = mask, let treeScope = DFlash2TreeScope.current,
+                queries.dim(0) == 1, queries.dim(2) == treeScope.plan.rows, queries.dim(2) <= 16
+            {
+                return treeScope.multiRowWindowBits
+            }
+            return nil
+        }()
+        if QuantizedFlashDecodeAttention.isEligible(
             queries: queries,
             quantizedKeys: quantizedKeys,
             quantizedValues: quantizedValues,
-            scale: scale,
             mask: mask,
             groupSize: groupSize,
             bits: bits,
+            mode: mode,
             windowBits: resolvedWindowBits)
-    }
+        {
+            return QuantizedFlashDecodeAttention.attend(
+                queries: queries,
+                quantizedKeys: quantizedKeys,
+                quantizedValues: quantizedValues,
+                scale: scale,
+                mask: mask,
+                groupSize: groupSize,
+                bits: bits,
+                windowBits: resolvedWindowBits)
+        }
 
-    if QuantizedFlashDecodeAttention.isPrefillEligible(
-        queries: queries,
-        quantizedKeys: quantizedKeys,
-        quantizedValues: quantizedValues,
-        mask: mask)
-    {
-        return QuantizedFlashDecodeAttention.attendPrefill(
+        if QuantizedFlashDecodeAttention.isPrefillEligible(
             queries: queries,
             quantizedKeys: quantizedKeys,
             quantizedValues: quantizedValues,
-            scale: scale,
-            mask: mask,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode)
+            mask: mask)
+        {
+            return QuantizedFlashDecodeAttention.attendPrefill(
+                queries: queries,
+                quantizedKeys: quantizedKeys,
+                quantizedValues: quantizedValues,
+                scale: scale,
+                mask: mask,
+                groupSize: groupSize,
+                bits: bits,
+                mode: mode)
+        }
     }
 
-    // For non-affine modes (such as OCP microscaling `.mxfp8` FP8 KV) on short decode/verify
-    // windows (`L <= 16`), dequantizing once into native Metal vector SDPA avoids materializing
-    // `[B, H_q, L, N]` score matrices in two `quantizedMM` calls.
-    if mode != .affine, queries.dim(2) <= 16 {
+    // For learned attention sinks (any quantization mode) or non-affine modes (such as
+    // `.mxfp8` FP8 KV) on short decode/verify windows (`L <= 16`), dequantizing once into
+    // native Metal SDPA avoids materializing `[B, H_q, L, N]` score matrices and supports
+    // native hardware sinks without crashing (Sentry APPLE-MACOS-50Q).
+    if sinks != nil || (mode != .affine && queries.dim(2) <= 16) {
         let elemBytes = queries.dtype == .float32 ? 4 : 2
         let kShape = quantizedKeys.0.shape
         let vShape = quantizedValues.0.shape
@@ -3414,7 +3418,10 @@ public func quantizedScaledDotProductAttention(
         let dK = (kShape.last ?? 0) * max(1, packK)
         let dV = (vShape.last ?? 0) * max(1, packV)
         let approxBytes = queries.dim(0) * nKV * seqLen * (dK + dV) * elemBytes
-        if approxBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes {
+        let canUseNativeSDPA =
+            approxBytes <= QuantizedFlashDecodeAttention.prefillMaxDequantBytes
+            && (sinks == nil || dK == dV)
+        if canUseNativeSDPA {
             let dk = dequantized(
                 quantizedKeys.0, scales: quantizedKeys.1, biases: quantizedKeys.2,
                 groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
@@ -3422,7 +3429,8 @@ public func quantizedScaledDotProductAttention(
                 quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
                 groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
             return MLXFast.scaledDotProductAttention(
-                queries: queries, keys: dk, values: dv, scale: scale, mask: mask)
+                queries: queries, keys: dk, values: dv, scale: scale, mask: mask,
+                sinks: sinks?.asType(queries.dtype))
         }
     }
 
@@ -3488,7 +3496,25 @@ public func quantizedScaledDotProductAttention(
         break
     }
 
-    let attentionWeights = softmax(scores, axis: -1)
+    let attentionWeights: MLXArray
+    if let sinks {
+        // Exact softmax with learned attention sink logit (virtual column with zero value).
+        let kL = scores.dim(-1)
+        var sinkScores = sinks.asType(.float32)
+        if nRepeats > 1 {
+            sinkScores = broadcast(
+                sinkScores.reshaped([1, nKVHeads, nRepeats, 1, 1]),
+                to: [B, nKVHeads, nRepeats, L, 1])
+        } else {
+            sinkScores = broadcast(
+                sinkScores.reshaped([1, nQHeads, 1, 1]),
+                to: [B, nQHeads, L, 1])
+        }
+        let withSink = concatenated([scores.asType(.float32), sinkScores], axis: -1)
+        attentionWeights = softmax(withSink, axis: -1)[.ellipsis, ..<kL].asType(queries.dtype)
+    } else {
+        attentionWeights = softmax(scores, axis: -1)
+    }
 
     // Compute output using quantized matmul
     var output = quantizedMM(
@@ -3497,9 +3523,9 @@ public func quantizedScaledDotProductAttention(
         mode: mode
     )
 
-    // Reshape output for GQA
+    // Reshape output for GQA (preserve actual value head dimension in case dK != dV)
     if nRepeats > 1 {
-        output = output.reshaped([B, nQHeads, L, D])
+        output = output.reshaped([B, nQHeads, L, output.dim(-1)])
     }
 
     return output
