@@ -136,7 +136,8 @@ struct JANGTFastDecodeTests {
                 for (name, want) in g.arrays {
                     #expect(digests[name] == want, "\(g.name): input array \(name) differs from the generator's")
                 }
-                let fm = MiniMaxM3FusedMoE.shared
+                // vMLX recorded these outputs with its own text of the kernels.
+                let fm = MiniMaxM3FusedMoE(asShipped: true)
                 let L = try #require(fm.layer(block))
                 let t = L.trellis
                 #expect(FD.supported(t))

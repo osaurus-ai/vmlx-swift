@@ -31,34 +31,52 @@ final class JANGHRoutedDecodeBlock {
     private let activation: JANGTActivation
     private let rowRotation = JANGHRowRotation()
 
-    init(banks: JANGHMappedBanks, parentModule: String, activationLimit: Float?,
+    convenience init(banks: JANGHMappedBanks, parentModule: String, activationLimit: Float?,
          activation: JANGTActivation = .silu) throws {
+        let g = try banks.projection(parentModule + ".gate_proj")
+        let u = try banks.projection(parentModule + ".up_proj")
+        let d = try banks.projection(parentModule + ".down_proj")
+        try self.init(
+            contract: banks.contract, gate: g, up: u, down: d,
+            parentModule: parentModule, activationLimit: activationLimit,
+            activation: activation)
+    }
+
+    init(
+        contract: JANGHFormatContract,
+        gate: JANGHMappedBanks.Projection,
+        up: JANGHMappedBanks.Projection,
+        down: JANGHMappedBanks.Projection,
+        parentModule: String,
+        activationLimit: Float?,
+        activation: JANGTActivation = .silu
+    ) throws {
         if let activationLimit, !activationLimit.isFinite || activationLimit <= 0 {
             throw JANGHFormatContract.ValidationError.invalid("invalid JANGH activation limit")
         }
-        gate = try banks.projection(parentModule + ".gate_proj")
-        up = try banks.projection(parentModule + ".up_proj")
-        down = try banks.projection(parentModule + ".down_proj")
-        downKernel = try JANGHWeightedDownKernel(contract: banks.contract, module: parentModule + ".down_proj")
+        self.gate = gate
+        self.up = up
+        self.down = down
+        downKernel = try JANGHWeightedDownKernel(contract: contract, module: parentModule + ".down_proj")
         gateUpKernel = try JANGHFusedGateUpKernel(
-            contract: banks.contract, gateModule: parentModule + ".gate_proj",
+            contract: contract, gateModule: parentModule + ".gate_proj",
             upModule: parentModule + ".up_proj", outputRotation: downKernel.inputRotation,
             activation: activation)
         limit = activationLimit
         prefillGateUp = try JANGHPrefillKernel(
-            contract: banks.contract, module: parentModule + ".gate_proj",
+            contract: contract, module: parentModule + ".gate_proj",
             upModule: parentModule + ".up_proj", activation: activation)
         prefillDown = try JANGHPrefillKernel(
-            contract: banks.contract, module: parentModule + ".down_proj")
-        let gateProj = banks.contract.projections[parentModule + ".gate_proj"]!
-        let upProj = banks.contract.projections[parentModule + ".up_proj"]!
-        let downProj = banks.contract.projections[parentModule + ".down_proj"]!
+            contract: contract, module: parentModule + ".down_proj")
+        let gateProj = contract.projections[parentModule + ".gate_proj"]!
+        let upProj = contract.projections[parentModule + ".up_proj"]!
+        let downProj = contract.projections[parentModule + ".down_proj"]!
         inputRotation = gateProj.rotation
         gateBits = gateProj.bits
         upBits = upProj.bits
         downBits = downProj.bits
-        gateCodebook = banks.contract.codebooks[gateProj.bits]
-        downCodebook = banks.contract.codebooks[downProj.bits]
+        gateCodebook = contract.codebooks[gateProj.bits]
+        downCodebook = contract.codebooks[downProj.bits]
         self.activation = activation
     }
 
@@ -90,7 +108,11 @@ final class JANGHRoutedDecodeBlock {
         let srcRows = JANGTRoutedExpertLayer.sourceRows(order, routes: routes)
         let resolvedBackend = JANGHPrefillKernel.resolvedBackend(
             dtype: flat.dtype, requested: backend ?? JANGHPrefillKernel.nativeBackend)
-        let planTileRows = resolvedBackend == .nax ? 64 : 16
+        let mTotal = sortedIDs.size
+        let planTileRows = resolvedBackend == .nax
+            ? 64
+            : JANGHPrefillKernel.steelMoETileRows(
+                m: mTotal, experts: gate.packed.dim(0), n: gate.packed.dim(1), dtype: flat.dtype)
         let plan: JANGTPrefillKernel.ExpertTilePlan? =
             (JANGTPrefillKernel.expertTilesEnabled && gate.packed.dim(0) > 1)
             ? JANGTPrefillKernel.expertTilePlan(
@@ -145,6 +167,11 @@ final class JANGHRoutedDecodeBlock {
                 hidden, packed: down.packed, scales: down.scales, indices: sortedIDs,
                 backend: backend, plan: plan)
         }
+        if let vec4Out = AffineMoEPrefillNAX.weightedUnsort(
+            sortedOutput, inverse: inverse, scores: scores, hidden: width, topK: routes)
+        {
+            return vec4Out.asType(outputDType).reshaped(input.shape)
+        }
         let restored = take(sortedOutput, inverse, axis: 0).reshaped(flat.dim(0), routes, width)
         // Match JANG's prefill contract: contributions are weighted and summed
         // in the projection dtype. Decode's F32 reduction is intentionally distinct.
@@ -165,12 +192,106 @@ final class JANGHRoutedDecodeBlock {
             [.float16, .bfloat16, .float32].contains(outputDType)
         else { throw JANGHFormatContract.ValidationError.invalid("invalid JANGH decode routing") }
         let prepared = try gateUpKernel.prepareInputForFusedDecode(input)
+        if gateBits == 2 && upBits == 2 && (downBits == 2 || downBits == 3),
+            inputRotation == .hadamard32, downKernel.inputRotation == .hadamard32,
+            let gBook = gateCodebook, let dBook = downCodebook,
+            let dedupOut = JANGHDedupVerify.run(
+                preparedInput: prepared,
+                gatePacked: gate.packed, gateScales: gate.scales, gateBook: gBook,
+                upPacked: up.packed, upScales: up.scales, upBook: gBook,
+                downPacked: down.packed, downScales: down.scales, downBook: dBook,
+                downBits: downBits,
+                indices: indices, scores: scores,
+                limit: limit, activation: activation,
+                outputDType: outputDType)
+        {
+            return dedupOut
+        }
         let hidden = try gateUpKernel.activatePreparedInput(
             prepared, gatePacked: gate.packed, gateScales: gate.scales,
-            upPacked: up.packed, upScales: up.scales, indices: indices, limit: limit)
+            upPacked: up.packed, upScales: up.scales, indices: indices, limit: limit,
+            slotFastest: false)
         return try downKernel.projectPreparedHidden(
             hidden, preparedBasis: downKernel.inputRotation,
             packed: down.packed, scales: down.scales,
-            indices: indices, scores: scores, outputDType: outputDType)
+            indices: indices, scores: scores, outputDType: outputDType, slotFastest: false)
+    }
+}
+
+/// Public direct-resident routed JANGH (Hadamard-32 odd-cubic) expert block for architectures
+/// such as `hy_v4_flash` that stream stacked `tq2_packed`/`tq2_scales` tensors directly into
+/// resident MLX buffers. Reuses the exact `JANGHPrefillInt8Kernel` (M5 NAX INT8xINT8),
+/// `JANGHPrefillKernel` (M1-M4 Metal 3 Steel), `JANGHFusedGateUpKernel`, and
+/// `JANGHWeightedDownKernel` (`PSG` route-parallel) kernels with zero code duplication.
+public final class JANGHDirectRoutedBlock: @unchecked Sendable {
+    private let block: JANGHRoutedDecodeBlock
+    public let inputDimensions: Int
+    public let gateBits: Int
+    public let upBits: Int
+    public let downBits: Int
+
+    public init(
+        gatePacked: MLXArray, gateScales: MLXArray, gateBits: Int,
+        upPacked: MLXArray, upScales: MLXArray, upBits: Int,
+        downPacked: MLXArray, downScales: MLXArray, downBits: Int,
+        inputDimensions: Int,
+        hadamard32: Bool = true,
+        activationLimit: Float? = nil,
+        activation: JANGTActivation = .silu
+    ) throws {
+        let rot: JANGHFormatContract.Rotation = hadamard32 ? .hadamard32 : .none
+        var books: [Int: JANGHFormatContract.Codebook] = [:]
+        for b in Set([gateBits, upBits, downBits]) {
+            books[b] = try JANGHFormatContract.canonicalOddCubicCodebook(bits: b)
+        }
+        let parent = "direct.experts"
+        let projs: [String: JANGHFormatContract.Projection] = [
+            parent + ".gate_proj": .init(mode: "jangtq2", bits: gateBits, rotation: rot),
+            parent + ".up_proj": .init(mode: "jangtq2", bits: upBits, rotation: rot),
+            parent + ".down_proj": .init(mode: "jangtq2", bits: downBits, rotation: rot),
+        ]
+        let contract = JANGHFormatContract(codebooks: books, projections: projs)
+        self.block = try JANGHRoutedDecodeBlock(
+            contract: contract,
+            gate: .init(packed: gatePacked, scales: gateScales),
+            up: .init(packed: upPacked, scales: upScales),
+            down: .init(packed: downPacked, scales: downScales),
+            parentModule: parent,
+            activationLimit: activationLimit,
+            activation: activation)
+        self.inputDimensions = inputDimensions
+        self.gateBits = gateBits
+        self.upBits = upBits
+        self.downBits = downBits
+    }
+
+    public func callRouted(
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray,
+        forceDecode: Bool = false
+    ) -> MLXArray {
+        let lead = Array(input.shape.dropLast())
+        let tokens = input.size / inputDimensions
+        let routes = indices.dim(-1)
+        do {
+            let out = try block.routed(
+                input.reshaped(tokens, inputDimensions),
+                indices: indices.reshaped(tokens, routes).asType(.uint32),
+                scores: scores.reshaped(tokens, routes).asType(.float32),
+                outputDType: input.dtype,
+                forceDecode: forceDecode)
+            return out.reshaped(lead + [inputDimensions])
+        } catch {
+            preconditionFailure("JANGHDirectRoutedBlock execution failed: \(error)")
+        }
+    }
+
+    /// Pre-compile routed INT8 NAX JANGH prefill kernels on tiny dummy buffers at model load time.
+    public static func prewarmRouted(
+        bits: Int = 2, width: Int = 1536, activation: JANGTActivation = .silu,
+        rotateOutputH32: Bool = true, outDType: DType = .bfloat16
+    ) {
+        JANGHPrefillInt8Kernel.prewarmRouted(
+            bits: bits, width: width, activation: activation,
+            rotateOutputH32: rotateOutputH32, outDType: outDType)
     }
 }

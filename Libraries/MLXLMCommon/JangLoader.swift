@@ -453,6 +453,14 @@ public enum ParserResolution {
         if let chatTemplate, chatTemplate.contains("<mm:think>"), chatTemplate.contains("</mm:think>") {
             return (ReasoningParser.fromCapabilityName("minimax_m3"), .chatTemplate)
         }
+        // Hunyuan v3 / Hy4-flash templates render reasoning with `:opensource`-suffixed think tags
+        // (`<think:opensource>…</think:opensource>`, either literally or constructed via `HYTK = ':opensource'`).
+        if let chatTemplate,
+           (chatTemplate.contains("<think:opensource>") && chatTemplate.contains("</think:opensource>"))
+            || (chatTemplate.contains(":opensource") && chatTemplate.contains("<think{}>"))
+        {
+            return (ReasoningParser.fromCapabilityName("hy_v3"), .chatTemplate)
+        }
         // Template-native `<think>...</think>` envelope. This is the PRECISE
         // reasoning signal: a reasoning-tuned bundle (e.g. VibeThinker, a
         // qwen2-based thinker) carries the literal tag pair in its chat
@@ -494,6 +502,7 @@ public enum ParserResolution {
     public static func templateReasoningStampName(_ parser: ReasoningParser?) -> String {
         if parser?.preservesXMLFunctionPayloads == true { return "minicpm5" }
         if parser?.startTag == "<mm:think>" { return "minimax_m3" }
+        if parser?.startTag == "<think:opensource>" { return "hy_v3" }
         return "qwen3"
     }
 
@@ -513,8 +522,7 @@ public enum ParserResolution {
     ) -> Bool {
         guard let capabilities,
               let reasoningParser = capabilities.reasoningParser,
-              ReasoningParser.fromCapabilityName(reasoningParser) != nil,
-              capabilities.thinkInTemplate == false
+              let resolved = ReasoningParser.fromCapabilityName(reasoningParser)
         else { return false }
 
         let family = capabilities.family?
@@ -532,6 +540,21 @@ public enum ParserResolution {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
 
+        // Official Hunyuan v3 / Hy4-flash emits `:opensource`-suffixed think markers
+        // (`<think:opensource>…</think:opensource>`), regardless of `think_in_template`.
+        // If a converted bundle stamps a generic plain-`<think>` parser (`qwen3`/`think_xml`),
+        // demote it back to the model-type/template resolver so `<think:opensource>` matches.
+        let isHunyuanFamily = family == "hy_v3" || family.hasPrefix("hy_v3")
+            || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
+            || family == "hy_v4" || family.hasPrefix("hy_v4")
+            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
+            || compactType.hasPrefix("hunyuan")
+        if isHunyuanFamily && resolved.startTag != "<think:opensource>" {
+            return true
+        }
+
+        guard capabilities.thinkInTemplate == false else { return false }
+
         // LFM2/LFM2.5 JANG bundles are Pythonic-tool models. Some early
         // converted bundles stamped `reasoning_parser=qwen3` while also
         // stamping `think_in_template=false`; trusting that routes normal
@@ -547,18 +570,7 @@ public enum ParserResolution {
             return true
         }
 
-        // Official Hunyuan v3 emits `:opensource`-suffixed think markers
-        // (`<think:opensource>…</think:opensource>`), but converted bundles
-        // stamp the generic `reasoning_parser=qwen3` — a plain-`<think>`
-        // parser that can never match the model's actual markers, so the
-        // whole answer leaks as content with protocol tags embedded. Demote
-        // the generic stamp back to the model-type resolver, which returns
-        // the hy_v3-specific parser.
-        return family == "hy_v3" || family.hasPrefix("hy_v3")
-            || compactType.hasPrefix("hyv3") || compactType.hasPrefix("hy3")
-            || family == "hy_v4" || family.hasPrefix("hy_v4")
-            || compactType.hasPrefix("hyv4") || compactType.hasPrefix("hy4")
-            || compactType.hasPrefix("hunyuan")
+        return isHunyuanFamily
     }
 
     private static func declaresLFM25ThinkingTemplate(
@@ -639,6 +651,12 @@ public enum ParserResolution {
         guard let chatTemplate else { return nil }
         if MiniCPM5ToolCallParser.matchesTemplate(chatTemplate) { return .minicpm5 }
         let lower = chatTemplate.lowercased()
+        // Hunyuan v3 / Hy4-flash `:opensource` XML tool envelope (`<tool_calls:opensource>` / `<arg_key:opensource>`).
+        if (lower.contains("<tool_calls:opensource>") && lower.contains("<arg_key:opensource>"))
+            || (lower.contains(":opensource") && lower.contains("<tool_calls{}>") && lower.contains("<arg_key{}>"))
+        {
+            return .hunyuan
+        }
         // XML-function envelope: `<tool_call><function=name><parameter=key>…`
         // (Qwen3-Coder, Qwen3.5/3.6, Nemotron-style). Checked BEFORE the bare-JSON
         // rule because a coder template still contains `<tool_call>` but carries
@@ -705,8 +723,7 @@ public enum ParserResolution {
         guard let cap = capabilities,
             let name = cap.draftStrategy?.lowercased(),
             name != "none",
-            let relativePath = cap.drafterPath,
-            let blockSize = cap.blockSize
+            let relativePath = cap.drafterPath
         else {
             return (nil, .none)
         }
@@ -715,17 +732,35 @@ public enum ParserResolution {
             .resolvingSymlinksInPath()
         switch name {
         case "dflash":
+            guard let blockSize = cap.blockSize else { return (nil, .none) }
             return (
                 .dflash(drafterPath: drafterURL, blockSize: blockSize),
                 .jangStamped
             )
         case "ddtree":
+            guard let blockSize = cap.blockSize else { return (nil, .none) }
             let budget = cap.branchingBudget ?? 32
             return (
                 .ddtree(
                     drafterPath: drafterURL,
                     branchingBudget: budget,
                     blockSize: blockSize),
+                .jangStamped
+            )
+        case "dflash2":
+            return (
+                .dflash2(drafterPath: drafterURL, blockSize: nil),
+                .jangStamped
+            )
+        case "dspark":
+            if DFlash2Loader.looksLikeDFlash2Drafter(at: drafterURL) {
+                return (
+                    .dflash2(drafterPath: drafterURL, blockSize: nil),
+                    .jangStamped
+                )
+            }
+            return (
+                .dspark(drafterPath: drafterURL),
                 .jangStamped
             )
         default:
@@ -1815,6 +1850,8 @@ public struct JangLoader: Sendable {
         "CodeGenTokenizer", "CodeLlamaTokenizer", "FalconTokenizer",
         "GemmaTokenizer", "GPT2Tokenizer", "LlamaTokenizer", "T5Tokenizer",
         "WhisperTokenizer", "CohereTokenizer", "Qwen2Tokenizer",
+        "Qwen3Tokenizer", "Qwen3_5Tokenizer", "Qwen4Tokenizer",
+        "MiniCPMOTokenizer", "MiniCPMVTokenizer",
         "PreTrainedTokenizer",
     ]
 
@@ -1835,6 +1872,10 @@ public struct JangLoader: Sendable {
         // tokenizer.json is the Qwen3.5 byte-level BPE that Qwen2Tokenizer
         // bundles of the same family ship.
         "Qwen3_5Tokenizer": "Qwen2Tokenizer",
+        "Qwen3Tokenizer": "Qwen2Tokenizer",
+        "Qwen4Tokenizer": "Qwen2Tokenizer",
+        "MiniCPMOTokenizer": "Qwen2Tokenizer",
+        "MiniCPMVTokenizer": "Qwen2Tokenizer",
     ]
 
     /// Like `resolveTokenizerDirectory(for:)` but also fixes
@@ -2055,16 +2096,29 @@ public struct JangLoader: Sendable {
 
         let capabilities: JangCapabilities?
         if let cDict = json["capabilities"] as? [String: Any] {
+            let modalitiesDict = cDict["modalities"] as? [String: Any]
+            let visionBlock = json["vision"] as? [String: Any]
+            let audioBlock = json["audio"] as? [String: Any]
             capabilities = JangCapabilities(
                 reasoningParser: cDict["reasoning_parser"] as? String,
                 toolParser: cDict["tool_parser"] as? String,
                 thinkInTemplate: cDict["think_in_template"] as? Bool,
                 supportsTools: cDict["supports_tools"] as? Bool,
                 supportsThinking: cDict["supports_thinking"] as? Bool,
-                supportsText: cDict["supports_text"] as? Bool,
-                supportsVision: cDict["supports_vision"] as? Bool,
-                supportsVideo: cDict["supports_video"] as? Bool,
-                supportsAudio: cDict["supports_audio"] as? Bool,
+                supportsText: (cDict["supports_text"] as? Bool)
+                    ?? (modalitiesDict?["text"] as? Bool),
+                supportsVision: (cDict["supports_vision"] as? Bool)
+                    ?? (cDict["has_vision"] as? Bool)
+                    ?? (modalitiesDict?["vision"] as? Bool)
+                    ?? (visionBlock?["supported"] as? Bool),
+                supportsVideo: (cDict["supports_video"] as? Bool)
+                    ?? (cDict["has_video"] as? Bool)
+                    ?? (modalitiesDict?["video"] as? Bool)
+                    ?? (visionBlock?["video_supported"] as? Bool),
+                supportsAudio: (cDict["supports_audio"] as? Bool)
+                    ?? (cDict["has_audio"] as? Bool)
+                    ?? (modalitiesDict?["audio"] as? Bool)
+                    ?? (audioBlock?["supported"] as? Bool),
                 family: cDict["family"] as? String,
                 modality: cDict["modality"] as? String,
                 cacheType: cDict["cache_type"] as? String,
@@ -3096,12 +3150,12 @@ public struct JangLoader: Sendable {
                 (bits, inferredGroupSize) = exact
             } else if let declared = declaredIfConsistent {
                 (bits, inferredGroupSize) = declared
-            } else if isLanguageHiddenAnchor,
+            } else if !hasOtherTower, isLanguageHiddenAnchor,
                       let hiddenSize = hiddenSizeHint,
                       let exact = inferExactQuantization(expectedInDim: hiddenSize)
             {
                 (bits, inferredGroupSize) = exact
-            } else if isHiddenInputProjection,
+            } else if !hasOtherTower, isHiddenInputProjection,
                       let hiddenSize = hiddenSizeHint,
                       let exact = inferExactQuantization(expectedInDim: hiddenSize)
             {
@@ -3156,7 +3210,7 @@ public struct JangLoader: Sendable {
                     knownGroupSize: moduleGroupSize,
                     bitWidthsUsed: bitWidthsUsed,
                     expectedInDim: valueDim)
-            } else if isAttentionOutputProjection,
+            } else if !hasOtherTower, isAttentionOutputProjection,
                       !attentionOutputDimHints.isEmpty
             {
                 let candidates = attentionOutputDimHints.sorted()

@@ -1292,11 +1292,11 @@ class DeepseekV4MoE: Module, UnaryLayer {
     }
 
     /// Routed + shared experts after the gate. DeepSeek-V4.1 with affine SwitchGLU experts at decode / verify sizes
-    /// (<= 8 rows) runs the two-dispatch fused kernels (`DeepseekV41FusedMoE`, bit-identical to this graph and admitted
-    /// per shape against it; `VMLX_DSV41_FUSED_MOE=0` keeps the graph). JANGT routed experts run their own kernels
+    /// (<= 8 rows) runs the two-dispatch fused kernels (`DeepseekV41FusedMoE`, each row bit-identical to this graph run on
+    /// that row alone, and admitted per shape against it; `VMLX_DSV41_FUSED_MOE=0` keeps the graph). JANGT routed experts run their own kernels
     /// through `routedSum`. Everything else is the graph.
     fileprivate func experts(_ x: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray {
-        func stock() -> MLXArray {
+        func stock(_ x: MLXArray, _ indices: MLXArray, _ scores: MLXArray) -> MLXArray {
             let routed = routedSum(x, indices, scores)
             DeepseekV41PrefillProfile.mark("routed_experts", [routed])
             let shared = sharedExperts(x)
@@ -1311,7 +1311,7 @@ class DeepseekV4MoE: Module, UnaryLayer {
         {
             return fused
         }
-        return stock()
+        return stock(x, indices, scores)
     }
 
     // `UnaryLayer` conformance. Hash layers need the token ids, so anything
@@ -2882,9 +2882,10 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
     /// ~30% (RUNTIME_SERVING.md); 1024 measured best. That cap is for memory, so it also wins over a
     /// wider caller step (a server-wide or tuned 2048 / 4096): both the chunks and the final forward
     /// stay within it. `VMLX_DSV41_DSPARK_PREFILL_STEP` sets the cap; `DSV4_PREFILL_OUTER_CHUNK`
-    /// (diagnostic) still sets the outer chunk directly, as before.
+    /// (diagnostic) still sets the outer chunk directly, as before. `hardwareOuter` replaces the width this
+    /// machine's memory allows (tests).
     static func prefillChunking(
-        requestedStep: Int, attnSubchunk: Int, dsparkHeadResident: Bool,
+        requestedStep: Int, attnSubchunk: Int, dsparkHeadResident: Bool, hardwareOuter: Int? = nil,
         environment env: [String: String] = ProcessInfo.processInfo.environment
     ) -> (step: Int, outer: Int) {
         guard attnSubchunk > 0 else { return (requestedStep, requestedStep) }
@@ -2893,7 +2894,9 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         }
         let mem = ProcessInfo.processInfo.physicalMemory
         let hwOuter: Int
-        if DeepseekV4Math.hasAmpleWorkingSetHeadroom {
+        if let hardwareOuter {
+            hwOuter = hardwareOuter
+        } else if DeepseekV4Math.hasAmpleWorkingSetHeadroom {
             hwOuter = 8192
         } else if mem >= 120 * 1024 * 1024 * 1024 {
             hwOuter = 4096

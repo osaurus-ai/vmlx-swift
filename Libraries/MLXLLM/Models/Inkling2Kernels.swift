@@ -2294,11 +2294,15 @@ enum Inkling2Kernels {
     ) -> MLXArray? {
         #if canImport(Metal)
         guard ProcessInfo.processInfo.environment["VMLX_INKLING2_AFF8_MV"] != "0",
-            Device.defaultDevice().deviceType == .gpu
+            Device.defaultDevice().deviceType == .gpu,
+            x.isValid, x.ndim >= 1,
+            weight.isValid, weight.ndim >= 2,
+            scales.isValid, biases.isValid
         else { return nil }
         let lead = Array(x.shape.dropLast())
         let K = x.dim(-1)
         let N = weight.dim(0)
+        guard K > 0, N > 0 else { return nil }
         let outN = (outCols > 0 && outCols <= N) ? outCols : N
         let T = x.size / K
         let od = outDType ?? x.dtype

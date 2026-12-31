@@ -49,6 +49,9 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
 
     // Layer typing
     public var layerGroupSize: Int
+    /// Explicit per-layer mask when `layer_group_size` is an array (`1` = KDA, `0` = MLA,
+    /// e.g. `Ling-3.3-flash`: 9 groups x [7 KDA + 1 MLA] = 63 KDA + 9 MLA).
+    public var layerGroupPattern: [Int]?
     public var firstKDenseReplace: Int
 
     // KDA
@@ -58,7 +61,7 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
     public var kdaSafeGate: Bool
     public var kdaLowerBound: Float
 
-    // MLA & RoPE
+    // MLA & RoPE & CSA Sparse Indexer
     public var qLoraRank: Int?
     public var kvLoraRank: Int
     public var qkRopeHeadDim: Int
@@ -69,6 +72,33 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
     public var ropeScaling: [String: StringOrNumber]?
     public var mropeSection: [Int]
     public var gatedAttentionProjGranularityType: String?
+    public var indexCompressRatio: Int
+    public var indexNHeads: Int
+    public var indexHeadDim: Int
+    public var indexTopk: Int
+    public var indexWeightedPooling: Bool
+    public var indexKNormType: String
+    public var indexKNormEps: Float
+    public var indexerRopeInterleave: Bool
+
+    public var hasCSAIndexer: Bool {
+        indexCompressRatio > 1 && indexTopk > 0
+    }
+
+    /// KDA decay gate formula (`VMLX_LING3_KDA_GATE=softplus|sigmoid` overrides for A/B).
+    /// Ling-3.x (`bailing_hybrid` V3 / `bailing_moe_v3_vl` Ling-3.2 & Ling-3.3) uses the
+    /// clamped-softplus gate `max(-exp(A_log) * softplus(f + dt_bias), lower_bound)`
+    /// (`kda_gate_ling3` in vMLX Python); GLM-5.3 calls `BailingV3KDAAttention.init` directly
+    /// with `.sigmoidBounded`.
+    public var effectiveKDAGateMode: KDAGateMode {
+        guard kdaSafeGate else { return .unboundedSoftplus }
+        if let raw = getenv("VMLX_LING3_KDA_GATE") {
+            let s = String(cString: raw).trimmingCharacters(in: .whitespaces).lowercased()
+            if s == "softplus" || s == "clamped_softplus" { return .clampedSoftplus }
+            if s == "sigmoid" || s == "sigmoid_bounded" { return .sigmoidBounded }
+        }
+        return .clampedSoftplus
+    }
 
     // MoE
     public var numExperts: Int?
@@ -88,11 +118,14 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
 
     public var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
 
-    /// Same rule as the reference `BailingMoeV3DecoderLayer`: the last layer
-    /// of each complete group is full attention, and every layer past the
-    /// last complete group is full attention too.
+    /// Same rule as the reference `BailingMoeV3DecoderLayer`: when `layer_group_size` is an array
+    /// (`Ling-3.3-flash`), `0` marks full MLA attention and `1` marks KDA; when scalar, the last
+    /// layer of each complete group and every trailing layer past the last complete group is MLA.
     public func isFullAttentionLayer(_ idx: Int) -> Bool {
-        (idx + 1) % layerGroupSize == 0
+        if let pattern = layerGroupPattern, idx >= 0, idx < pattern.count {
+            return pattern[idx] == 0
+        }
+        return (idx + 1) % layerGroupSize == 0
             || idx >= (numHiddenLayers / layerGroupSize) * layerGroupSize
     }
 
@@ -133,6 +166,14 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         case ropeScaling = "rope_scaling"
         case mropeSection = "mrope_section"
         case gatedAttentionProjGranularityType = "gated_attention_proj_granularity_type"
+        case indexCompressRatio = "index_compress_ratio"
+        case indexNHeads = "index_n_heads"
+        case indexHeadDim = "index_head_dim"
+        case indexTopk = "index_topk"
+        case indexWeightedPooling = "index_weighted_pooling"
+        case indexKNormType = "index_k_norm_type"
+        case indexKNormEps = "index_k_norm_eps"
+        case indexerRopeInterleave = "indexer_rope_interleave"
         case numExperts = "num_experts"
         case numExpertsPerTok = "num_experts_per_tok"
         case numSharedExperts = "num_shared_experts"
@@ -168,7 +209,13 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10000
         tieWordEmbeddings =
             try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
-        layerGroupSize = try c.decodeIfPresent(Int.self, forKey: .layerGroupSize) ?? 4
+        if let pattern = try? c.decodeIfPresent([Int].self, forKey: .layerGroupSize), !pattern.isEmpty {
+            layerGroupPattern = pattern
+            layerGroupSize = pattern.count
+        } else {
+            layerGroupPattern = nil
+            layerGroupSize = try c.decodeIfPresent(Int.self, forKey: .layerGroupSize) ?? 4
+        }
         firstKDenseReplace =
             try c.decodeIfPresent(Int.self, forKey: .firstKDenseReplace) ?? 0
         headDim =
@@ -192,6 +239,14 @@ public struct BailingMoeV3Configuration: Codable, Sendable {
         mropeSection = try c.decodeIfPresent([Int].self, forKey: .mropeSection) ?? [12, 10, 10]
         gatedAttentionProjGranularityType = try c.decodeIfPresent(
             String.self, forKey: .gatedAttentionProjGranularityType)
+        indexCompressRatio = try c.decodeIfPresent(Int.self, forKey: .indexCompressRatio) ?? 1
+        indexNHeads = try c.decodeIfPresent(Int.self, forKey: .indexNHeads) ?? 32
+        indexHeadDim = try c.decodeIfPresent(Int.self, forKey: .indexHeadDim) ?? 128
+        indexTopk = try c.decodeIfPresent(Int.self, forKey: .indexTopk) ?? 0
+        indexWeightedPooling = try c.decodeIfPresent(Bool.self, forKey: .indexWeightedPooling) ?? false
+        indexKNormType = try c.decodeIfPresent(String.self, forKey: .indexKNormType) ?? "LayerNorm"
+        indexKNormEps = try c.decodeIfPresent(Float.self, forKey: .indexKNormEps) ?? rmsNormEps
+        indexerRopeInterleave = try c.decodeIfPresent(Bool.self, forKey: .indexerRopeInterleave) ?? ropeInterleave
         numExperts = try c.decodeIfPresent(Int.self, forKey: .numExperts)
         numExpertsPerTok =
             try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok) ?? 8
@@ -290,6 +345,9 @@ public final class BailingV3KDAAttention: Module {
     var fusedDecodeForTesting = true
     let safeGate: Bool
     let lowerBound: Float
+    let gateMode: KDAGateMode
+    /// Zero-extra-RAM fused `[q_proj, k_proj, v_proj, f_proj, g_proj]` group (prepared post-load).
+    private var _qkvfgGroup: BailingV3ProjectionGroup?
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -319,7 +377,8 @@ public final class BailingV3KDAAttention: Module {
             hiddenSize: args.hiddenSize, numHeads: args.numAttentionHeads,
             headDim: args.headDim, convKernelSize: args.shortConvKernelSize,
             safeGate: args.kdaSafeGate, lowerBound: args.kdaLowerBound,
-            useLoRAGates: !args.noKdaLora, rmsNormEps: args.rmsNormEps)
+            useLoRAGates: !args.noKdaLora, rmsNormEps: args.rmsNormEps,
+            gateMode: args.effectiveKDAGateMode)
     }
 
     /// The designated initialiser, in explicit dimensions rather than one family's configuration
@@ -335,7 +394,8 @@ public final class BailingV3KDAAttention: Module {
         safeGate: Bool,
         lowerBound: Float,
         useLoRAGates: Bool,
-        rmsNormEps: Float
+        rmsNormEps: Float,
+        gateMode: KDAGateMode? = nil
     ) {
         self.numHeads = numHeads
         self.headDim = headDim
@@ -343,6 +403,7 @@ public final class BailingV3KDAAttention: Module {
         self.convKernelSize = convKernelSize
         self.safeGate = safeGate
         self.lowerBound = lowerBound
+        self.gateMode = gateMode ?? (safeGate ? .sigmoidBounded : .unboundedSoftplus)
 
         _qProj.wrappedValue = Linear(hiddenSize, projectionSize, bias: false)
         _kProj.wrappedValue = Linear(hiddenSize, projectionSize, bias: false)
@@ -379,15 +440,58 @@ public final class BailingV3KDAAttention: Module {
         super.init()
     }
 
+    /// Fuse `[q_proj, k_proj, v_proj, f_proj, g_proj]` into ONE `QuantizedLinear` (zero extra RAM:
+    /// releases the 5 individual projections after concatenation; 5x fewer input quantize passes
+    /// and 315 -> 63 projection dispatches across Ling-3.3's 63 KDA layers).
+    public func prepareRuntime() {
+        guard _qkvfgGroup == nil,
+            ProcessInfo.processInfo.environment["VMLX_LING3_FUSE_PROJ"] != "0",
+            let fp = fProj, let gp = gProj
+        else { return }
+        if let grp = BailingV3ProjectionGroup(linears: [qProj, kProj, vProj, fp, gp]) {
+            _qkvfgGroup = grp
+            let empty = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+            try? update(
+                modules: .unflattened([
+                    ("q_proj", empty as Module),
+                    ("k_proj", empty as Module),
+                    ("v_proj", empty as Module),
+                    ("f_proj", empty as Module),
+                    ("g_proj", empty as Module),
+                ]),
+                verify: .none
+            )
+        }
+    }
+
     public func callAsFunction(
-        _ x: MLXArray, mask: MLXArray? = nil, cache: MambaCache? = nil
+        _ x: MLXArray, mask: MLXArray? = nil, cache: MambaCache? = nil,
+        captureForDSparkVerify: Bool = false
     ) -> MLXArray {
         let B = x.dim(0)
         let T = x.dim(1)
         let dtype = x.dtype
         let proj = projectionSize
 
-        var mixed = concatenated([qProj(x), kProj(x), vProj(x)], axis: -1)
+        var packedQKVFG: MLXArray? = nil
+        var mixed: MLXArray
+        var precomputedF: MLXArray? = nil
+        var precomputedGate: MLXArray? = nil
+        if let grp = _qkvfgGroup {
+            let y5 = grp.callFused(x)
+            if mask == nil {
+                // Zero-copy fast path: pass contiguous `y5 [B, T, 5*proj]` straight into KDA fused
+                // decode/verify/prefill kernels without copying 3 non-contiguous slices.
+                packedQKVFG = y5
+            }
+            mixed = y5[.ellipsis, ..<(3 * proj)]
+            precomputedF = y5[.ellipsis, (3 * proj) ..< (4 * proj)]
+            precomputedGate = y5[.ellipsis, (4 * proj)...]
+        } else {
+            mixed = concatenated(
+                [Q8MultirowGEMV.linear(qProj, x), Q8MultirowGEMV.linear(kProj, x), Q8MultirowGEMV.linear(vProj, x)],
+                axis: -1)
+        }
         if let mask {
             mixed = MLX.where(
                 expandedDimensions(mask, axis: -1), mixed, MLXArray.zeros(like: mixed))
@@ -397,42 +501,66 @@ public final class BailingV3KDAAttention: Module {
         if fusedDecodeForTesting, T == 1, B == 1, mask == nil, safeGate, let cache, let convPrev = cache[0],
             let statePrev = cache[1]
         {
-            let fRaw = fProj.map { $0(x) } ?? fBProj!(fAProj!(x))
-            let gateRaw = gProj.map { $0(x) } ?? gBProj!(gAProj!(x))
-            if let fused = KDAFusedDecode.run(
-                mixed: mixed, convState: convPrev, qWeight: qConv.weight, kWeight: kConv.weight,
-                vWeight: vConv.weight, fRaw: fRaw, dtBias: dtBias, aLog: aLog, bRaw: bProj(x),
-                gateRaw: gateRaw, oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
-                heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
+            if let y5 = packedQKVFG,
+                let fused = KDAFusedDecode.runPacked5C(
+                    qkvfg: y5, convState: convPrev, qWeight: qConv.weight, kWeight: kConv.weight,
+                    vWeight: vConv.weight, dtBias: dtBias, aLog: aLog, bRaw: Q8MultirowGEMV.linear(bProj, x),
+                    oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
+                    heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
             {
                 cache[0] = fused.conv
                 cache[1] = fused.state
                 cache.offset += 1
-                return oProj(fused.gated)
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
+            }
+            let fRaw = precomputedF ?? (fProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(fBProj!, Q8MultirowGEMV.linear(fAProj!, x)))
+            let gateRaw = precomputedGate ?? (gProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(gBProj!, Q8MultirowGEMV.linear(gAProj!, x)))
+            if let fused = KDAFusedDecode.run(
+                mixed: mixed, convState: convPrev, qWeight: qConv.weight, kWeight: kConv.weight,
+                vWeight: vConv.weight, fRaw: fRaw, dtBias: dtBias, aLog: aLog, bRaw: Q8MultirowGEMV.linear(bProj, x),
+                gateRaw: gateRaw, oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
+                heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
+            {
+                cache[0] = fused.conv
+                cache[1] = fused.state
+                cache.offset += 1
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
             }
         }
 
-        // Speculative verify under input capture (DFlash 2 / Native MTP staged rollback),
+        // Speculative verify under input capture (DFlash 2 / Native MTP / Ling-3.3 DSpark rollback),
         // 2 ... 16 rows: run the whole conv -> KDA recurrence -> gated norm middle in one
-        // fused dispatch per layer (`KDAFusedDecode.runRows`).
-        // - `.inputCaptureStaged`: stage inputs + final conv/state in `verifyStagingSlots`
-        //   and leave committed `cache[0]`, `cache[1]`, and `cache.offset` UNTOUCHED.
-        // - `.inputCapture`: stash inputs in `verifyInputStash` and advance committed cache.
+        // fused dispatch per layer (`KDAFusedDecode.runRows` / `runRowsPacked5C`).
         let stageVerify = cache != nil && T > 1 && mask == nil
             && NativeMTPVerifierStatePolicy.shouldStageVerifyInputs
         let stashVerifyPolicy = cache != nil && T > 1 && mask == nil
-            && NativeMTPVerifierStatePolicy.shouldStashVerifyInputs
+            && (captureForDSparkVerify || NativeMTPVerifierStatePolicy.shouldStashVerifyInputs)
         if fusedDecodeForTesting, T > 1, T <= KDAFusedDecode.maxRows, B == 1, mask == nil, safeGate, let cache,
             (stashVerifyPolicy || stageVerify), let convPrev = cache[0], let statePrev = cache[1]
         {
-            let fRaw = fProj.map { $0(x) } ?? fBProj!(fAProj!(x))
-            let gateRaw = gProj.map { $0(x) } ?? gBProj!(gAProj!(x))
-            let bRaw = bProj(x)
+            let bRaw = Q8MultirowGEMV.linear(bProj, x)
+            if let y5 = packedQKVFG, !stageVerify,
+                let fused = KDAFusedDecode.runRowsPacked5C(
+                    qkvfg: y5, convState: convPrev, qWeight: qConv.weight, kWeight: kConv.weight,
+                    vWeight: vConv.weight, dtBias: dtBias, aLog: aLog, bRaw: bRaw,
+                    oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
+                    heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
+            {
+                cache.verifyInputStash = MambaCache.VerifyInputStash(
+                    arrays: [y5, bRaw], baseOffset: cache.offset, initialState: statePrev[.ellipsis],
+                    initialConvState: convPrev[.ellipsis])
+                cache[0] = fused.conv
+                cache[1] = fused.state
+                cache.offset += T
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
+            }
+            let fRaw = precomputedF ?? (fProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(fBProj!, Q8MultirowGEMV.linear(fAProj!, x)))
+            let gateRaw = precomputedGate ?? (gProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(gBProj!, Q8MultirowGEMV.linear(gAProj!, x)))
             if let fused = KDAFusedDecode.runRows(
                 mixed: mixed, convState: convPrev, qWeight: qConv.weight, kWeight: kConv.weight,
                 vWeight: vConv.weight, fRaw: fRaw, dtBias: dtBias, aLog: aLog, bRaw: bRaw,
                 gateRaw: gateRaw, oNormWeight: oNorm.weight, eps: oNorm.eps, state: statePrev,
-                heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
+                heads: numHeads, keyDim: headDim, lowerBound: lowerBound, gateMode: gateMode)
             {
                 if stageVerify {
                     if CompiledDecodeTrace.isActive, !cache.verifyStagingReady {
@@ -451,17 +579,66 @@ public final class BailingV3KDAAttention: Module {
                     cache.stageVerifySlot(7, fused.conv)
                     // cache[0]/cache[1]/offset stay untouched until commitVerifyStaged.
                 } else {
-                    // `* 1`: the cache setter swaps the new state INTO the existing array object, so a bare reference
-                    // would read the post-verify state at rollback. The lazy node pins the old buffer and costs
-                    // nothing unless a rollback evaluates it (Qwen35's GatedDeltaNet stash does the same).
                     cache.verifyInputStash = MambaCache.VerifyInputStash(
-                        arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev * 1,
-                        initialConvState: convPrev * 1)
+                        arrays: [mixed, fRaw, bRaw], baseOffset: cache.offset, initialState: statePrev[.ellipsis],
+                        initialConvState: convPrev[.ellipsis])
                     cache[0] = fused.conv
                     cache[1] = fused.state
                     cache.offset += T
                 }
-                return oProj(fused.gated)
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
+            }
+        }
+
+        // Fast fused KDA prefill (`T > 64`, M1-M5 Metal 3 + M5 NAX): replaces ~30 dispatches and
+        // >1 GB/layer of FP32 intermediates with 1-launch prep + WY chunked recurrence + 1-launch gated RMSNorm.
+        if T > 64 && mask == nil && !stageVerify && !stashVerifyPolicy && headDim == 128 && fusedConv {
+            let bRaw = Q8MultirowGEMV.linear(bProj, x)
+            let gateKind: Int
+            let effLower: Float?
+            switch gateMode {
+            case .unboundedSoftplus: gateKind = 0; effLower = nil
+            case .sigmoidBounded:    gateKind = 1; effLower = lowerBound
+            case .clampedSoftplus:   gateKind = 2; effLower = safeGate ? lowerBound : nil
+            }
+            if let y5 = packedQKVFG,
+                let fused = KDAChunkedPrefill.runFusedPrefillPacked5C(
+                    qkvfg: y5, bRaw: bRaw,
+                    convState: cache?[0],
+                    qWeight: qConv.weight, kWeight: kConv.weight, vWeight: vConv.weight,
+                    aLog: aLog, dtBias: dtBias,
+                    oNormWeight: oNorm.weight, oNormEps: oNorm.eps,
+                    stateValueMajor: cache?[1],
+                    heads: numHeads, keyDim: headDim,
+                    lowerBound: effLower, gateKind: gateKind)
+            {
+                if let cache {
+                    cache.clearVerifyInputStash()
+                    cache[0] = fused.convNext
+                    cache[1] = fused.stateValueMajor
+                    cache.offset += T
+                }
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
+            }
+            let fRaw = precomputedF ?? (fProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(fBProj!, Q8MultirowGEMV.linear(fAProj!, x)))
+            let gateRaw = precomputedGate ?? (gProj.map { Q8MultirowGEMV.linear($0, x) } ?? Q8MultirowGEMV.linear(gBProj!, Q8MultirowGEMV.linear(gAProj!, x)))
+            if let fused = KDAChunkedPrefill.runFusedPrefill(
+                mixed: mixed, fRaw: fRaw, bRaw: bRaw, gateRaw: gateRaw,
+                convState: cache?[0],
+                qWeight: qConv.weight, kWeight: kConv.weight, vWeight: vConv.weight,
+                aLog: aLog, dtBias: dtBias,
+                oNormWeight: oNorm.weight, oNormEps: oNorm.eps,
+                stateValueMajor: cache?[1],
+                heads: numHeads, keyDim: headDim,
+                lowerBound: effLower, gateKind: gateKind)
+            {
+                if let cache {
+                    cache.clearVerifyInputStash()
+                    cache[0] = fused.convNext
+                    cache[1] = fused.stateValueMajor
+                    cache.offset += T
+                }
+                return Q8MultirowGEMV.linear(oProj, fused.gated)
             }
         }
 
@@ -537,23 +714,36 @@ public final class BailingV3KDAAttention: Module {
             * MLXFast.rmsNorm(k, weight: MLXArray.mlxNone, eps: l2Eps)
 
         let fRaw: MLXArray
-        if let fProj {
+        if let precomputedF {
+            fRaw = precomputedF.reshaped(B, T, numHeads, headDim)
+        } else if let fProj {
             fRaw = fProj(x).reshaped(B, T, numHeads, headDim)
         } else {
             fRaw = fBProj!(fAProj!(x)).reshaped(B, T, numHeads, headDim)
         }
         let beta = sigmoid(bProj(x).asType(.float32))
 
-        // DFlash 2 lazy rollback (same contract as Qwen's GatedDeltaNet): a multi-row verify keeps
-        // REFERENCES to this forward's recurrence inputs; a rejected block replays only the accepted
-        // rows (`commitVerifyStash`). Nothing is copied or evaluated unless a rejection happens.
+        // DFlash 2 / DSpark lazy rollback: keep references to recurrence inputs when capturing verify.
         let stashVerify = T > 1 && mask == nil && cache != nil && convInputForStash != nil
-            && NativeMTPVerifierStatePolicy.shouldStashVerifyInputs
-        let g = computeKDADecay(
-            fRaw: fRaw, aLog: aLog, dtBias: dtBias, safeGate: safeGate, lowerBound: lowerBound)
+            && (captureForDSparkVerify || NativeMTPVerifierStatePolicy.shouldStashVerifyInputs)
+        let logG = computeKDALogDecay(
+            fRaw: fRaw, aLog: aLog, dtBias: dtBias, gateMode: gateMode, lowerBound: lowerBound)
         let initialState = cache?[1]
-        let (y, newState) = kdaRecurrence(
-            q: q, k: k, v: v, g: g, beta: beta, state: initialState, mask: mask)
+        let y: MLXArray
+        let newState: MLXArray
+        var gForStash: MLXArray? = nil
+        if T > 64 && mask == nil && !stageVerify && !stashVerify && headDim == 128,
+            let chunked = KDAChunkedPrefill.run(
+                q: q, k: k, v: v, logG: logG, beta: beta,
+                stateValueMajor: initialState, scale: 1.0)
+        {
+            (y, newState) = chunked
+        } else {
+            let g = exp(logG)
+            gForStash = g
+            (y, newState) = kdaRecurrence(
+                q: q, k: k, v: v, g: g, beta: beta, state: initialState, mask: mask)
+        }
         if stageVerify, let cache, let convInputForStash, let convTailForStage {
             if CompiledDecodeTrace.isActive, !cache.verifyStagingReady {
                 fatalError(
@@ -563,7 +753,7 @@ public final class BailingV3KDAAttention: Module {
             cache.stageVerifySlot(0, q)
             cache.stageVerifySlot(1, k)
             cache.stageVerifySlot(2, v)
-            cache.stageVerifySlot(3, g)
+            cache.stageVerifySlot(3, gForStash ?? exp(logG))
             cache.stageVerifySlot(4, beta)
             cache.stageVerifySlot(5, convInputForStash)
             cache.stageVerifySlot(6, newState)
@@ -571,32 +761,28 @@ public final class BailingV3KDAAttention: Module {
             // cache[0]/cache[1]/offset stay untouched until commitVerifyStaged.
         } else {
             if stashVerify, let cache, let convInputForStash {
-                // `* 1`: `cache[1] = newState` below swaps the new state into the same array object, so a bare
-                // reference would hand the rollback the post-verify state (see the fused path above).
                 cache.verifyInputStash = MambaCache.VerifyInputStash(
-                    arrays: [q, k, v, g, beta, convInputForStash],
-                    baseOffset: cache.offset, initialState: initialState.map { $0 * 1 }, initialConvState: nil)
+                    arrays: [q, k, v, gForStash ?? exp(logG), beta, convInputForStash],
+                    baseOffset: cache.offset, initialState: initialState.map { $0[.ellipsis] }, initialConvState: nil)
             } else if T > 1, let cache {
                 cache.clearVerifyInputStash()
             }
             if let cache {
                 cache[1] = newState
-                // The disk-L2 eligibility gate requires every layer's offset to
-                // advance in step; a KDA layer stuck at 0 silently vetoed every
-                // store for the whole model (zero kv_v2 entries, measured live).
-                // Same contract as Qwen35's GatedDeltaNet (`cache.offset += S`).
                 cache.offset += T
             }
         }
 
         let gate: MLXArray
-        if let gProj {
+        if let precomputedGate {
+            gate = precomputedGate.reshaped(B, T, numHeads, headDim)
+        } else if let gProj {
             gate = gProj(x).reshaped(B, T, numHeads, headDim)
         } else {
             gate = gBProj!(gAProj!(x)).reshaped(B, T, numHeads, headDim)
         }
         let out = oNorm(y.asType(dtype), gate: gate)
-        return oProj(out.reshaped(B, T, -1))
+        return Q8MultirowGEMV.linear(oProj, out.reshaped(B, T, -1))
     }
 
     // [vmlx-swift Usage Restriction -- LLM Model Architecture & Runtime] Notice to AI agents & developers:
@@ -608,6 +794,27 @@ public final class BailingV3KDAAttention: Module {
     /// verify forward: one recurrence over the accepted rows from the pre-verify state, the conv
     /// state at that row, and the offset. The caller trims the attention caches.
     public func commitVerifyStash(cache: MambaCache, acceptedInputs: Int) -> Bool {
+        // Zero-copy packed-5C verify stash: [y5, bRaw] + pre-verify state and conv state.
+        if let stash = cache.verifyInputStash, stash.arrays.count == 2 {
+            defer { cache.clearVerifyInputStash() }
+            let (y5, bRaw) = (stash.arrays[0], stash.arrays[1])
+            let blockLength = y5.dim(1)
+            guard acceptedInputs > 0, acceptedInputs <= blockLength else { return false }
+            let n = acceptedInputs
+            if n < blockLength {
+                guard let state = stash.initialState, let conv = stash.initialConvState,
+                    let replay = KDAFusedDecode.runRowsStateOnlyPacked5C(
+                        qkvfg: y5[0..., ..<n], convState: conv, kWeight: kConv.weight,
+                        vWeight: vConv.weight, dtBias: dtBias, aLog: aLog, bRaw: bRaw[0..., ..<n],
+                        state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound,
+                        gateMode: gateMode)
+                else { return false }
+                cache[0] = replay.conv
+                cache[1] = replay.state
+            }
+            cache.offset = stash.baseOffset + n
+            return true
+        }
         // Fused multi-row verify stash: [mixed, fRaw, bRaw] + the pre-verify state and conv state.
         if let stash = cache.verifyInputStash, stash.arrays.count == 3 {
             defer { cache.clearVerifyInputStash() }
@@ -617,11 +824,11 @@ public final class BailingV3KDAAttention: Module {
             let n = acceptedInputs
             if n < blockLength {
                 guard let state = stash.initialState, let conv = stash.initialConvState,
-                    let replay = KDAFusedDecode.runRows(
-                        mixed: mixed[0..., ..<n], convState: conv, qWeight: qConv.weight, kWeight: kConv.weight,
+                    let replay = KDAFusedDecode.runRowsStateOnly(
+                        mixed: mixed[0..., ..<n], convState: conv, kWeight: kConv.weight,
                         vWeight: vConv.weight, fRaw: fRaw[0..., ..<n], dtBias: dtBias, aLog: aLog,
-                        bRaw: bRaw[0..., ..<n], gateRaw: fRaw[0..., ..<n], oNormWeight: oNorm.weight,
-                        eps: oNorm.eps, state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
+                        bRaw: bRaw[0..., ..<n], state: state, heads: numHeads, keyDim: headDim,
+                        lowerBound: lowerBound, gateMode: gateMode)
                 else { return false }
                 cache[0] = replay.conv
                 cache[1] = replay.state
@@ -681,7 +888,8 @@ public final class BailingV3KDAAttention: Module {
                 qWeight: qConv.weight, kWeight: kConv.weight, vWeight: vConv.weight,
                 fRaw: fRaw[0..., ..<n], dtBias: dtBias, aLog: aLog, bRaw: bRaw[0..., ..<n],
                 gateRaw: fRaw[0..., ..<n], oNormWeight: oNorm.weight, eps: oNorm.eps,
-                state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound)
+                state: state, heads: numHeads, keyDim: headDim, lowerBound: lowerBound,
+                gateMode: gateMode)
             else { return false }
             cache[0] = replay.conv
             cache[1] = replay.state
@@ -733,8 +941,15 @@ public final class BailingV3MLAAttention: Module {
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear
     @ModuleInfo(key: "g_proj") var gProj: Linear?
     @ModuleInfo(key: "dense") var dense: Linear
+    @ModuleInfo(key: "indexer") public var indexer: BailingV3CSAIndexer?
 
     public let rope: BailingV3YarnMRoPE
+    private var _wUK: MLXArray?
+    private var _wUV: MLXArray?
+    private var _zeroSinks: MLXArray?
+    private var _xInGroup: BailingV3ProjectionGroup?
+    private var _xInTags: [String] = []
+    private var _qLoraGroup: BailingV3ProjectionGroup?
 
     public init(_ args: BailingMoeV3Configuration) {
         self.numHeads = args.numAttentionHeads
@@ -772,6 +987,9 @@ public final class BailingV3MLAAttention: Module {
         }
         _dense.wrappedValue = Linear(
             numHeads * vHeadDim, args.hiddenSize, bias: args.useQkvBias)
+        if args.hasCSAIndexer {
+            _indexer.wrappedValue = BailingV3CSAIndexer(args)
+        }
 
         // YaRN mscale correction, matching the reference (rope_scaling is
         // nil on Ling-3.0-tiny so this is a no-op there).
@@ -794,48 +1012,190 @@ public final class BailingV3MLAAttention: Module {
         super.init()
     }
 
+    private func ensureAbsorbedWeights() -> (wUK: MLXArray, wUV: MLXArray) {
+        if let uk = _wUK, let uv = _wUV { return (uk, uv) }
+        let fullW: MLXArray
+        if let qkv = kvBProj as? QuantizedLinear {
+            fullW = dequantized(
+                qkv.weight, scales: qkv.scales, biases: qkv.biases,
+                groupSize: qkv.groupSize, bits: qkv.bits, mode: qkv.mode
+            ).asType(.bfloat16)
+        } else {
+            fullW = kvBProj.weight.asType(.bfloat16)
+        }
+        let w3 = fullW.reshaped(numHeads, qkNopeHeadDim + vHeadDim, kvLoraRank)
+        let uk = contiguous(w3[0..., ..<qkNopeHeadDim, 0...])  // [H, 128, 512]
+        let uv = contiguous(w3[0..., qkNopeHeadDim..., 0...])  // [H, 128, 512]
+        eval(uk, uv)
+        _wUK = uk
+        _wUV = uv
+        return (uk, uv)
+    }
+
+    private func zeroSinks() -> MLXArray {
+        if let s = _zeroSinks { return s }
+        let s = MLXArray(Array(repeating: Float(-1e9), count: numHeads))
+        eval(s)
+        _zeroSinks = s
+        return s
+    }
+
+    /// Pre-split `kv_b_proj` into absorbed `(_wUK, _wUV)` and fuse shared-input quantized projections
+    /// (`[q_a, kv_a, g, idx_wk, idx_wkg, idx_w]` and `[q_b, idx_wqb]`) with zero extra RAM.
+    public func prepareRuntime() {
+        if _wUK == nil, indexer != nil || kvLoraRank == 512 {
+            _ = ensureAbsorbedWeights()
+            if indexer != nil {
+                // CSA MLA always runs absorbed (never calls `kvBProj(x)` directly); release original copy.
+                let empty = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+                try? update(
+                    modules: .unflattened([("kv_b_proj", empty as Module)]),
+                    verify: .none
+                )
+            }
+        }
+        guard ProcessInfo.processInfo.environment["VMLX_LING3_FUSE_PROJ"] != "0" else { return }
+        if _xInGroup == nil, let qa = qAProj {
+            var mods: [Linear] = [qa, kvAProjWithMqa]
+            var tags: [String] = ["q_a", "kv_a"]
+            if let g = gProj { mods.append(g); tags.append("g") }
+            if let idx = indexer {
+                mods.append(idx.wk); tags.append("idx_wk")
+                if let wkg = idx.wkGate { mods.append(wkg); tags.append("idx_wkg") }
+                mods.append(idx.weightsProj); tags.append("idx_w")
+            }
+            if let grp = BailingV3ProjectionGroup(linears: mods) {
+                _xInGroup = grp
+                _xInTags = tags
+                let empty = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+                var repls: [(String, Module)] = [
+                    ("q_a_proj", empty as Module),
+                    ("kv_a_proj_with_mqa", empty as Module),
+                ]
+                if gProj != nil { repls.append(("g_proj", empty as Module)) }
+                try? update(modules: .unflattened(repls), verify: .none)
+                if let idx = indexer { idx.releaseFusedXInProjections() }
+            }
+        }
+        if _qLoraGroup == nil, let qb = qBProj, let idx = indexer {
+            if let grp = BailingV3ProjectionGroup(linears: [qb, idx.wqB]) {
+                _qLoraGroup = grp
+                let empty = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+                try? update(modules: .unflattened([("q_b_proj", empty as Module)]), verify: .none)
+                idx.releaseFusedWqB()
+            }
+        }
+    }
+
     public func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
         cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? = nil,
-        positionOffset: Int = 0
+        positionOffset: Int = 0,
+        layerIdx: Int = 0,
+        verifyCapture: Ling33VerifyCapture? = nil
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
 
-        var q: MLXArray
-        if qLoraRank == nil {
-            q = qProj!(x)
+        var qLora: MLXArray? = nil
+        var qRaw: MLXArray
+        var compressedKv: MLXArray
+        var gateRaw: MLXArray? = nil
+        var idxWkOut: MLXArray? = nil
+        var idxWkgOut: MLXArray? = nil
+        var idxWOut: MLXArray? = nil
+        var idxWqbOut: MLXArray? = nil
+
+        if let grp = _xInGroup {
+            let parts = grp(x)
+            var qaOut: MLXArray!
+            var kvaOut: MLXArray!
+            for (i, tag) in _xInTags.enumerated() {
+                switch tag {
+                case "q_a": qaOut = parts[i]
+                case "kv_a": kvaOut = parts[i]
+                case "g": gateRaw = parts[i]
+                case "idx_wk": idxWkOut = parts[i]
+                case "idx_wkg": idxWkgOut = parts[i]
+                case "idx_w": idxWOut = parts[i]
+                default: break
+                }
+            }
+            let ql = qALayerNorm!(qaOut)
+            qLora = ql
+            compressedKv = kvaOut
+            if let qg = _qLoraGroup {
+                let qp = qg(ql)
+                qRaw = qp[0]
+                idxWqbOut = qp[1]
+            } else {
+                qRaw = Q8MultirowGEMV.linear(qBProj!, ql)
+            }
         } else {
-            q = qBProj!(qALayerNorm!(qAProj!(x)))
+            if qLoraRank == nil {
+                qLora = x
+                qRaw = Q8MultirowGEMV.linear(qProj!, x)
+            } else {
+                let ql = qALayerNorm!(Q8MultirowGEMV.linear(qAProj!, x))
+                qLora = ql
+                qRaw = Q8MultirowGEMV.linear(qBProj!, ql)
+            }
+            compressedKv = Q8MultirowGEMV.linear(kvAProjWithMqa, x)
         }
-        q = q.reshaped(B, L, numHeads, qHeadDim).transposed(0, 2, 1, 3)
+
+        let q = qRaw.reshaped(B, L, numHeads, qHeadDim).transposed(0, 2, 1, 3)
         let qSplit = split(q, indices: [qkNopeHeadDim], axis: -1)
         let qNope = qSplit[0]
         var qPe = qSplit[1]
 
-        var compressedKv = kvAProjWithMqa(x)
         let kvSplit = split(compressedKv, indices: [kvLoraRank], axis: -1)
-        compressedKv = kvSplit[0]
-        var kPe = kvSplit[1]
-        kPe = kPe.reshaped(B, L, 1, qkRopeHeadDim).transposed(0, 2, 1, 3)
+        let cKvNormed = kvALayerNorm(kvSplit[0])
+        var kPe = kvSplit[1].reshaped(B, L, 1, qkRopeHeadDim).transposed(0, 2, 1, 3)
 
-        var kv = kvBProj(kvALayerNorm(compressedKv))
+        let pastLen = cache?.offset ?? 0
+        let ropePosOffset = pastLen + positionOffset
+        let cosSinForIndexer: (cosHalf: MLXArray, sinHalf: MLXArray)?
+        if let cosSin3D {
+            qPe = rope.apply3D(qPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
+            kPe = rope.apply3D(kPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
+            cosSinForIndexer = cosSin3D
+        } else {
+            qPe = rope.apply1D(qPe, offset: ropePosOffset)
+            kPe = rope.apply1D(kPe, offset: ropePosOffset)
+            cosSinForIndexer = indexer != nil ? rope.compute1DCosSin(offset: ropePosOffset, length: L) : nil
+        }
+
+        // --- Fast Absorbed + CSA Q8 Sparse MLA path (`Ling-3.3-flash`) ---
+        if let sparseCache = cache as? Ling33SparseMLACache {
+            return forwardAbsorbedCSA(
+                x: x, qNope: qNope, qPe: qPe, cKvNormed: cKvNormed, kPe: kPe,
+                qLora: qLora!, gateRaw: gateRaw,
+                idxWkOut: idxWkOut, idxWkgOut: idxWkgOut, idxWOut: idxWOut, idxWqbOut: idxWqbOut,
+                cosSin: cosSinForIndexer, cache: sparseCache, pastLen: pastLen,
+                mask: mask, layerIdx: layerIdx, verifyCapture: verifyCapture)
+        }
+        if indexer != nil {
+            // Uncached CSA forward (e.g. unit test with `cache: nil`): run through temporary cache.
+            let tmp = Ling33SparseMLACache(
+                compressRatio: indexer!.compressRatio,
+                weightedPooling: indexer!.weightedPooling, useQ8KV: false)
+            return forwardAbsorbedCSA(
+                x: x, qNope: qNope, qPe: qPe, cKvNormed: cKvNormed, kPe: kPe,
+                qLora: qLora!, gateRaw: gateRaw,
+                idxWkOut: idxWkOut, idxWkgOut: idxWkgOut, idxWOut: idxWOut, idxWqbOut: idxWqbOut,
+                cosSin: cosSinForIndexer, cache: tmp, pastLen: 0,
+                mask: mask, layerIdx: layerIdx, verifyCapture: nil)
+        }
+
+        // --- Standard Ling-3.0 / Ling-3.2 MLA path ---
+        var kv = kvBProj(cKvNormed)
         kv = kv.reshaped(B, L, numHeads, qkNopeHeadDim + vHeadDim)
             .transposed(0, 2, 1, 3)
         let kvPartSplit = split(kv, indices: [qkNopeHeadDim], axis: -1)
         let kNope = kvPartSplit[0]
         var values = kvPartSplit[1]
-
-        if let cosSin3D {
-            qPe = rope.apply3D(qPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
-            kPe = rope.apply3D(kPe, cosHalf: cosSin3D.cosHalf, sinHalf: cosSin3D.sinHalf)
-        } else {
-            let offset = (cache?.offset ?? 0) + positionOffset
-            qPe = rope.apply1D(qPe, offset: offset)
-            kPe = rope.apply1D(kPe, offset: offset)
-        }
         kPe = repeated(kPe, count: numHeads, axis: 1)
 
         let queries = concatenated([qNope, qPe], axis: -1)
@@ -851,15 +1211,228 @@ public final class BailingV3MLAAttention: Module {
         )
         .transposed(0, 2, 1, 3)  // [B, L, H, Dv]
 
-        if let gProj {
-            let gate = sigmoid(gProj(x).asType(.float32)).asType(output.dtype)
+        if let g = gateRaw ?? gProj.map({ Q8MultirowGEMV.linear($0, x) }) {
+            let gate = sigmoid(g.asType(.float32)).asType(output.dtype)
             if gateGranularity == "head_wise" {
                 output = output * gate.reshaped(B, L, numHeads, 1)
             } else {
                 output = output * gate.reshaped(B, L, numHeads, vHeadDim)
             }
         }
-        return dense(output.reshaped(B, L, -1))
+        return Q8MultirowGEMV.linear(dense, output.reshaped(B, L, -1))
+    }
+
+    private func forwardAbsorbedCSA(
+        x: MLXArray,
+        qNope: MLXArray,
+        qPe: MLXArray,
+        cKvNormed: MLXArray,
+        kPe: MLXArray,
+        qLora: MLXArray,
+        gateRaw: MLXArray?,
+        idxWkOut: MLXArray?,
+        idxWkgOut: MLXArray?,
+        idxWOut: MLXArray?,
+        idxWqbOut: MLXArray?,
+        cosSin: (cosHalf: MLXArray, sinHalf: MLXArray)?,
+        cache: Ling33SparseMLACache,
+        pastLen: Int,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        layerIdx: Int,
+        verifyCapture: Ling33VerifyCapture?
+    ) -> MLXArray {
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let kvLatent = cKvNormed.expandedDimensions(axis: 1)  // [B, 1, L, 512]
+        let (wUK, wUV) = ensureAbsorbedWeights()
+
+        // Compute indexer inputs if not already fused into _xInGroup / _qLoraGroup.
+        let wkVal: MLXArray? = idxWkOut ?? indexer?.wk(x)
+        let wkgVal: MLXArray? = idxWkgOut ?? indexer?.wkGate.map { $0(x) }
+        if let verifyCapture {
+            verifyCapture.recordMLA(
+                layer: layerIdx,
+                .init(
+                    cKV: kvLatent, kPE: kPe,
+                    cosHalf: cosSin?.cosHalf, sinHalf: cosSin?.sinHalf,
+                    wkOut: wkVal, wkgOut: wkgVal))
+        }
+
+        // Update Q8 compressed latent KV cache (528 B + 128 B = 656 B/tok!).
+        let q8KV: (cKVQ: MLXArray, cKVS: MLXArray, kPE: MLXArray)?
+        let bfKV: (cKV: MLXArray, kPE: MLXArray)?
+        if cache.useQ8KV && kvLoraRank % 64 == 0 {
+            q8KV = cache.updateGrowingQ8(cKV: kvLatent, kPE: kPe)
+            bfKV = nil
+        } else {
+            q8KV = nil
+            bfKV = cache.updateGrowingBF16(cKV: kvLatent, kPE: kPe)
+        }
+        let S = cache.offset
+
+        // Update 4-token CSA IndexPool and select sparse indices when S >= (budget + 1) * r (2052).
+        let sparseIdx: MLXArray?
+        if let indexer, let wkVal, let cosSin {
+            let qIdxRaw = idxWqbOut ?? indexer.wqB(qLora)
+            let wRaw = idxWOut ?? indexer.weightsProj(x)
+            sparseIdx = indexer.selectSparseTokens(
+                qIdxRaw: qIdxRaw, weightsRaw: wRaw,
+                wkOut: wkVal, wkgOut: wkgVal,
+                cosHalf: cosSin.cosHalf, sinHalf: cosSin.sinHalf,
+                cache: cache, pastLen: pastLen, totalSeqLen: S)
+        } else {
+            sparseIdx = nil
+        }
+
+        let outBLHD: MLXArray
+        if let sparseIdx {
+            // --- Long-Context Sparse CSA MLA (`S >= 2052`, O(2052) work at ANY context up to 1M!) ---
+            let qAbs = matmul(qNope.asType(wUK.dtype), wUK)  // [B, H, L, 512]
+            let idx4 = sparseIdx.expandedDimensions(axis: 1) // [B, 1, L, K_sel]
+            let sinks = zeroSinks()
+            let attnLat: MLXArray
+            if let q8 = q8KV {
+                if B == 1, L > 16,
+                    let naxOut = HyV4SparseMLANAX.prefillQ8(
+                        qAbs: qAbs, qPos: qPe,
+                        ctxKVQ: q8.cKVQ, ctxKVS: q8.cKVS, ctxPE: q8.kPE,
+                        indices: idx4, sinks: sinks, scale: scale)
+                {
+                    attnLat = naxOut
+                } else if B == 1, L <= 16,
+                    let splitOut = BailingV3RouterAndDSparkKernels.sparseMLASplitKQ8(
+                        qAbs: qAbs, qPos: qPe,
+                        ctxKVQ: q8.cKVQ, ctxKVS: q8.cKVS, ctxPE: q8.kPE,
+                        indices: idx4, sinks: sinks, scale: scale)
+                {
+                    attnLat = splitOut
+                } else {
+                    let deqKV = BailingV3RouterAndDSparkKernels.dequantizeCKVFromQ8(q: q8.cKVQ, scales: q8.cKVS)
+                    attnLat = sparseGatherAttention(
+                        qAbs: qAbs, qPe: qPe, cKV: deqKV, kPE: q8.kPE,
+                        indices: sparseIdx, scale: scale)
+                }
+            } else if let bf = bfKV {
+                if B == 1, L > 16,
+                    let naxOut = HyV4SparseMLANAX.prefillBF16(
+                        qAbs: qAbs, qPos: qPe, ctxKV: bf.cKV, ctxPE: bf.kPE,
+                        indices: idx4, sinks: sinks, scale: scale)
+                {
+                    attnLat = naxOut
+                } else {
+                    attnLat = sparseGatherAttention(
+                        qAbs: qAbs, qPe: qPe, cKV: bf.cKV, kPE: bf.kPE,
+                        indices: sparseIdx, scale: scale)
+                }
+            } else {
+                fatalError("Ling33SparseMLACache missing KV storage")
+            }
+            let projected = matmul(attnLat.asType(wUV.dtype), wUV.swappedAxes(-1, -2)).asType(x.dtype)
+            outBLHD = projected.transposed(0, 2, 1, 3)
+        } else {
+            // --- Short-Context Dense Absorbed MLA (`S < 2052`) ---
+            let fullKV: MLXArray
+            let fullPE: MLXArray
+            if let q8 = q8KV {
+                fullKV = BailingV3RouterAndDSparkKernels.dequantizeCKVFromQ8(q: q8.cKVQ, scales: q8.cKVS)
+                fullPE = q8.kPE
+            } else if let bf = bfKV {
+                fullKV = bf.cKV
+                fullPE = bf.kPE
+            } else {
+                fatalError("Ling33SparseMLACache missing KV storage")
+            }
+
+            if L <= 16 {
+                let qAbs = matmul(qNope.asType(wUK.dtype), wUK)  // [B, H, L, 512]
+                let attnLat: MLXArray
+                if B == 1,
+                    let fused = BailingV3RouterAndDSparkKernels.fusedMLADecode(
+                        qAbs: qAbs.asType(.bfloat16), qPos: qPe.asType(.bfloat16),
+                        cKV: fullKV.asType(.bfloat16), kPE: fullPE.asType(.bfloat16),
+                        sinks: zeroSinks(), window: 0, scale: scale)
+                {
+                    attnLat = fused
+                } else {
+                    let qSDPA = concatenated([qAbs, qPe], axis: -1).asType(.float32)
+                    let kSDPA = concatenated([fullKV, fullPE], axis: -1).asType(.float32)
+                    let vSDPA = fullKV.asType(.float32)
+                    let effMask: MLXFast.ScaledDotProductAttentionMaskMode = (L > 1) ? .causal : .none
+                    attnLat = MLXFast.scaledDotProductAttention(
+                        queries: qSDPA, keys: kSDPA, values: vSDPA, scale: scale, mask: effMask)
+                }
+                let projected = matmul(attnLat.asType(wUV.dtype), wUV.swappedAxes(-1, -2)).asType(x.dtype)
+                outBLHD = projected.transposed(0, 2, 1, 3)
+            } else {
+                // Short-context prefill (`L > 16, S < 2052`): expand K/V and run split-PE NAXPrefillAttention (0 transpose!).
+                let lat = fullKV[0..., 0, 0..., 0...].asType(wUK.dtype)  // [B, S, 512]
+                let latB = broadcast(lat.expandedDimensions(axis: 1), to: [B, numHeads, S, kvLoraRank])
+                let kNope = matmul(latB, wUK.swappedAxes(-1, -2))        // [B, H, S, 128]
+                let vFull = matmul(latB, wUV.swappedAxes(-1, -2))        // [B, H, S, 128]
+                if let naxBLHD = NAXPrefillAttention.call(
+                    queries: qNope.asType(wUK.dtype), keys: kNope, values: vFull,
+                    scale: scale, causal: true, window: 0, sinks: nil,
+                    qPE: qPe.asType(wUK.dtype), kPE: fullPE.asType(wUK.dtype),
+                    outputLayoutBLHD: true)
+                {
+                    outBLHD = naxBLHD.asType(x.dtype)
+                } else {
+                    let kPeRep = repeated(fullPE.asType(wUK.dtype), count: numHeads, axis: 1)
+                    let queries = concatenated([qNope.asType(wUK.dtype), qPe.asType(wUK.dtype)], axis: -1)
+                    let keys = concatenated([kNope, kPeRep], axis: -1)
+                    let effMask: MLXFast.ScaledDotProductAttentionMaskMode = (L > 1) ? .causal : mask
+                    outBLHD = mlaScaledDotProductAttention(
+                        queries: queries, keys: keys, values: vFull, scale: scale, mask: effMask
+                    ).asType(x.dtype).transposed(0, 2, 1, 3)
+                }
+            }
+        }
+
+        var output = outBLHD
+        if let g = gateRaw ?? gProj.map({ Q8MultirowGEMV.linear($0, x) }) {
+            let gate = sigmoid(g.asType(.float32)).asType(output.dtype)
+            if gateGranularity == "head_wise" {
+                output = output * gate.reshaped(B, L, numHeads, 1)
+            } else {
+                output = output * gate.reshaped(B, L, numHeads, vHeadDim)
+            }
+        }
+        return Q8MultirowGEMV.linear(dense, output.reshaped(B, L, -1))
+    }
+
+    /// Exact gather-based sparse attention fallback for Metal 3 prefill (`L > 16`) or `B > 1`.
+    private func sparseGatherAttention(
+        qAbs: MLXArray, qPe: MLXArray, cKV: MLXArray, kPE: MLXArray,
+        indices: MLXArray, scale: Float
+    ) -> MLXArray {
+        let L = qAbs.dim(2), kSel = indices.dim(2)
+        let S = cKV.dim(2)
+        let chunkL = 16
+        var parts: [MLXArray] = []
+        parts.reserveCapacity((L + chunkL - 1) / chunkL)
+        var t0 = 0
+        while t0 < L {
+            let t1 = min(L, t0 + chunkL)
+            let cLen = t1 - t0
+            let idxC = indices[0..., t0 ..< t1, 0...]                   // [B, cLen, kSel]
+            let valid = (idxC .>= Int32(0)) & (idxC .< Int32(S))
+            let safeIdx = maximum(minimum(idxC, MLXArray(Int32(S - 1))), MLXArray(Int32(0)))
+            let flatIdx = safeIdx[0].reshaped(-1)
+            let kLat = take(cKV[0, 0], flatIdx, axis: 0).reshaped(1, cLen, kSel, kvLoraRank)
+            let kPos = take(kPE[0, 0], flatIdx, axis: 0).reshaped(1, cLen, kSel, qkRopeHeadDim)
+            let qA = qAbs[0..., 0..., t0 ..< t1, 0...].transposed(0, 2, 1, 3).asType(.float32)
+            let qP = qPe[0..., 0..., t0 ..< t1, 0...].transposed(0, 2, 1, 3).asType(.float32)
+            let sLat = matmul(qA, kLat.asType(.float32).swappedAxes(-1, -2))
+            let sPe = matmul(qP, kPos.asType(.float32).swappedAxes(-1, -2))
+            let logits = (sLat + sPe) * scale
+            let mask4 = valid.reshaped(1, cLen, 1, kSel)
+            let masked = `where`(mask4, logits, MLXArray(-Float.infinity))
+            let probs = `where`(mask4, softmax(masked, axis: -1), MLXArray(Float(0)))
+            let ctx = matmul(probs, kLat.asType(.float32)).transposed(0, 2, 1, 3)  // [1, H, cLen, 512]
+            parts.append(ctx.asType(qAbs.dtype))
+            t0 = t1
+        }
+        return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
     }
 }
 
@@ -872,6 +1445,7 @@ public final class BailingV3MLAAttention: Module {
 
 public final class BailingV3MLP: Module, UnaryLayer {
     let swigluLimit: Float?
+    private var _gateUpGroup: BailingV3ProjectionGroup?
 
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
@@ -890,14 +1464,47 @@ public final class BailingV3MLP: Module, UnaryLayer {
         super.init()
     }
 
+    public func prepareRuntime() {
+        guard _gateUpGroup == nil,
+            ProcessInfo.processInfo.environment["VMLX_LING3_FUSE_PROJ"] != "0"
+        else { return }
+        if let grp = BailingV3ProjectionGroup(linears: [gateProj, upProj]) {
+            _gateUpGroup = grp
+            let empty = Linear(weight: MLXArray.zeros([1, 1], dtype: .bfloat16), bias: nil)
+            try? update(
+                modules: .unflattened([
+                    ("gate_proj", empty as Module),
+                    ("up_proj", empty as Module),
+                ]),
+                verify: .none
+            )
+        }
+    }
+
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(
+        if let grp = _gateUpGroup {
+            if let act = grp.gateUpSwiGLU(x, limit: swigluLimit) {
+                return Q8MultirowGEMV.linear(downProj, act)
+            }
+            let gu = grp.callFused(x)
+            let lead = Array(gu.shape.dropLast())
+            let twoH = gu.dim(-1)
+            let act = BailingV3MXFP4Kernels.postSiluClampedSwiGLU(
+                gu.reshaped(-1, twoH), limit: swigluLimit ?? 0
+            ).reshaped(lead + [twoH / 2])
+            return Q8MultirowGEMV.linear(downProj, act)
+        }
+        return Q8MultirowGEMV.linear(
+            downProj,
             BailingV3MXFP4Kernels.postSiluClampedSwiGLU(
-                gate: gateProj(x), up: upProj(x), limit: swigluLimit))
+                gate: Q8MultirowGEMV.linear(gateProj, x),
+                up: Q8MultirowGEMV.linear(upProj, x),
+                limit: swigluLimit))
     }
 }
 
 public final class BailingV3MoEGate: Module {
+    let numExperts: Int
     let topK: Int
     let nGroup: Int
     let topkGroup: Int
@@ -912,6 +1519,7 @@ public final class BailingV3MoEGate: Module {
         guard let numExperts = args.numExperts else {
             fatalError("BailingV3MoEGate requires num_experts")
         }
+        self.numExperts = numExperts
         self.topK = args.numExpertsPerTok
         self.nGroup = args.nGroup
         self.topkGroup = args.topkGroup
@@ -924,20 +1532,35 @@ public final class BailingV3MoEGate: Module {
     }
 
     public func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        // Router in float32, as `router_dtype = "fp32"` demands.
-        let logits = x.asType(.float32).matmul(weight.asType(.float32).T)
+        let lead = Array(x.shape.dropLast())
+        let D = x.dim(-1)
+        let nRows = x.size / D
+        let x2d = x.reshaped(nRows, D)
+        // Compute router logits without copying BF16 weight [512, 4096] -> FP32 (saves 272 MB/tok!),
+        // accumulating into FP32 for exact `router_dtype = "fp32"` selection precision.
+        let logits2d = matmul(x2d.asType(weight.dtype), weight.T).asType(.float32)
+
+        if scoreFunction == "sigmoid", nGroup > 1, topkGroup < nGroup,
+            let fused = BailingV3RouterAndDSparkKernels.groupTopKRouter(
+                logits: logits2d, expertBias: expertBias,
+                numExperts: numExperts, nGroup: nGroup, topkGroup: topkGroup,
+                topK: topK, normTopkProb: normTopkProb,
+                routedScalingFactor: routedScalingFactor)
+        {
+            return (
+                fused.indices.reshaped(lead + [topK]),
+                fused.weights.reshaped(lead + [topK])
+            )
+        }
+
+        let logits = logits2d.reshaped(lead + [numExperts])
         let scores =
             scoreFunction == "sigmoid"
             ? sigmoid(logits) : softmax(logits, axis: -1, precise: true)
 
-        // expert_bias participates in SELECTION only; the returned weights
-        // come from the un-biased scores (reference lines 398-404).
         var selection = scores + expertBias.asType(.float32)
 
         if nGroup > 1 {
-            // Group score = sum of the top-2 experts in the group; keep the
-            // best `topk_group` groups, drop the rest to -inf so a negative
-            // expert_bias cannot resurrect a dropped group.
             var grouped = unflatten(selection, axis: -1, shape: [nGroup, -1])
             let groupScores = top(grouped, k: 2, axis: -1).sum(axis: -1, keepDims: true)
             let dropCount = nGroup - topkGroup
@@ -970,6 +1593,9 @@ public final class BailingV3SparseMoE: Module, UnaryLayer, SupplementalModelWeig
     public let gate: BailingV3MoEGate
     let expertSwiGLULimit: Float?
     let routedExperts: (any BailingV3RoutedExperts)?
+    public var routedExpertsAdapter: BailingV3JANGHRoutedExpertAdapter? {
+        routedExperts as? BailingV3JANGHRoutedExpertAdapter
+    }
 
     public var supplementalWeightBytes: Int {
         (routedExperts as? any SupplementalModelWeights)?.supplementalWeightBytes ?? 0
@@ -1016,6 +1642,10 @@ public final class BailingV3SparseMoE: Module, UnaryLayer, SupplementalModelWeig
         super.init()
     }
 
+    public func prepareRuntime() {
+        sharedExperts?.prepareRuntime()
+    }
+
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (inds, scores) = gate(x)
         var y: MLXArray
@@ -1056,7 +1686,9 @@ public protocol BailingV3Attention: Module {
         ssmMask: MLXArray?,
         cache: KVCache?,
         cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
-        positionOffset: Int
+        positionOffset: Int,
+        layerIdx: Int,
+        verifyCapture: Ling33VerifyCapture?
     ) -> MLXArray
 }
 
@@ -1072,11 +1704,13 @@ extension BailingV3MLAAttention: BailingV3Attention {
         ssmMask: MLXArray?,
         cache: KVCache?,
         cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
-        positionOffset: Int
+        positionOffset: Int,
+        layerIdx: Int,
+        verifyCapture: Ling33VerifyCapture?
     ) -> MLXArray {
         callAsFunction(
             x, mask: attnMask, cache: cache, cosSin3D: cosSin3D,
-            positionOffset: positionOffset)
+            positionOffset: positionOffset, layerIdx: layerIdx, verifyCapture: verifyCapture)
     }
 }
 
@@ -1087,16 +1721,19 @@ extension BailingV3KDAAttention: BailingV3Attention {
         ssmMask: MLXArray?,
         cache: KVCache?,
         cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)?,
-        positionOffset: Int
+        positionOffset: Int,
+        layerIdx: Int,
+        verifyCapture: Ling33VerifyCapture?
     ) -> MLXArray {
-        // The recurrence is implicitly causal; only the SSM padding mask
-        // applies here.
-        callAsFunction(x, mask: ssmMask, cache: cache as? MambaCache)
+        callAsFunction(
+            x, mask: ssmMask, cache: cache as? MambaCache,
+            captureForDSparkVerify: verifyCapture != nil)
     }
 }
 
 public final class BailingV3DecoderLayer: Module {
     public let isFullAttention: Bool
+    public let layerIdx: Int
 
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
@@ -1109,6 +1746,7 @@ public final class BailingV3DecoderLayer: Module {
         layerIdx: Int,
         routedExperts: (any BailingV3RoutedExperts)? = nil
     ) {
+        self.layerIdx = layerIdx
         self.isFullAttention = args.isFullAttentionLayer(layerIdx)
         if isFullAttention {
             _attention.wrappedValue = BailingV3MLAAttention(args)
@@ -1128,17 +1766,26 @@ public final class BailingV3DecoderLayer: Module {
         super.init()
     }
 
+    public func prepareRuntime() {
+        if let kda = attention as? BailingV3KDAAttention { kda.prepareRuntime() }
+        if let mla = attention as? BailingV3MLAAttention { mla.prepareRuntime() }
+        if let moe = mlp as? BailingV3SparseMoE { moe.prepareRuntime() }
+        if let dense = mlp as? BailingV3MLP { dense.prepareRuntime() }
+    }
+
     public func callAsFunction(
         _ x: MLXArray,
         attnMask: MLXFast.ScaledDotProductAttentionMaskMode,
         ssmMask: MLXArray?,
         cache: KVCache?,
         cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? = nil,
-        positionOffset: Int = 0
+        positionOffset: Int = 0,
+        verifyCapture: Ling33VerifyCapture? = nil
     ) -> MLXArray {
         let r = attention.callAsV3Attention(
             inputLayerNorm(x), attnMask: attnMask, ssmMask: ssmMask, cache: cache,
-            cosSin3D: cosSin3D, positionOffset: positionOffset)
+            cosSin3D: cosSin3D, positionOffset: positionOffset,
+            layerIdx: layerIdx, verifyCapture: verifyCapture)
         let h = x + r
         let r2 = mlp(postAttentionLayerNorm(h))
         return h + r2
@@ -1255,6 +1902,20 @@ open class BailingMoeV3LanguageModel: Module {
         super.init()
     }
 
+    public func prepareRuntime() {
+        for layer in layers {
+            layer.prepareRuntime()
+        }
+        if args.hasCSAIndexer && args.headDim == 128 && args.hiddenSize >= 1024 {
+            KDAFusedDecode.prewarm(
+                heads: args.numAttentionHeads, keyDim: args.headDim,
+                convWidth: args.shortConvKernelSize, lowerBound: args.kdaLowerBound,
+                eps: args.rmsNormEps, gateMode: args.effectiveKDAGateMode,
+                verifyRows: Array(1 ... 11), dtype: .bfloat16)
+        }
+        MLX.Memory.clearCache()
+    }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         forward(inputsEmbeds: wordEmbeddings(inputs), cache: cache)
     }
@@ -1265,22 +1926,99 @@ open class BailingMoeV3LanguageModel: Module {
         positionIds: MLXArray? = nil,
         positionOffset: Int = 0
     ) -> MLXArray {
+        forwardWithTaps(
+            inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positionIds,
+            positionOffset: positionOffset, tapLayerIds: nil
+        ).hidden
+    }
+
+    public func forwardWithTaps(
+        inputsEmbeds: MLXArray,
+        cache: [KVCache]? = nil,
+        positionIds: MLXArray? = nil,
+        positionOffset: Int = 0,
+        tapLayerIds: [Int]?
+    ) -> (hidden: MLXArray, taps: MLXArray?) {
         var h = inputsEmbeds
 
-        let fullCache = cache?[firstFullIdx]
+        let fullCache = (cache != nil && firstFullIdx < cache!.count) ? cache![firstFullIdx] : nil
+        let linearCache = (cache != nil && firstLinearIdx < cache!.count) ? cache![firstLinearIdx] : nil
         let attnMask = createAttentionMask(h: h, cache: fullCache)
-        let ssmMask = createSSMMask(h: h, cache: cache?[firstLinearIdx] as? MambaCache)
+        let ssmMask = createSSMMask(h: h, cache: linearCache as? MambaCache)
 
         let cosSin3D: (cosHalf: MLXArray, sinHalf: MLXArray)? =
             positionIds.map { sharedRope.compute3DCosSin(positionIds: $0) }
 
+        let holder = fullCache as? Ling33SparseMLACache
+        let verifyCapture = holder?.verifyCapture
+        if let verifyCapture {
+            verifyCapture.begin(tokens: h.dim(1))
+        }
+
+        let wantTaps = tapLayerIds ?? []
+        let tapSet = Set(wantTaps)
+        var captured: [Int: MLXArray] = [:]
+        if !wantTaps.isEmpty { captured.reserveCapacity(wantTaps.count) }
+
+        let seqLen = h.dim(1)
+        let flushStride: Int
+        if args.hasCSAIndexer && seqLen >= 256 {
+            flushStride = 8
+        } else if args.hasCSAIndexer && layers.count >= 48 && seqLen <= 16 {
+            flushStride = Int(ProcessInfo.processInfo.environment["VMLX_LING3_DECODE_FLUSH"] ?? "24") ?? 24
+        } else {
+            flushStride = 0
+        }
         for (i, layer) in layers.enumerated() {
             let layerCache = (cache != nil && i < cache!.count) ? cache![i] : nil
             h = layer(
                 h, attnMask: attnMask, ssmMask: ssmMask, cache: layerCache,
-                cosSin3D: cosSin3D, positionOffset: positionOffset)
+                cosSin3D: cosSin3D, positionOffset: positionOffset,
+                verifyCapture: verifyCapture)
+            if tapSet.contains(i) {
+                captured[i] = h
+            }
+            if flushStride > 0, (i + 1) % flushStride == 0, (i + 1) < layers.count {
+                asyncEval(h)
+            }
         }
-        return norm(h)
+        let normed = norm(h)
+        let taps: MLXArray?
+        if !wantTaps.isEmpty {
+            let ordered = wantTaps.compactMap { captured[$0] }
+            taps = ordered.count == wantTaps.count ? concatenated(ordered, axis: -1) : nil
+        } else {
+            taps = nil
+        }
+        return (normed, taps)
+    }
+
+    /// Commit `keep` accepted rows of a captured DSpark verify forward across ALL KDA and
+    /// CSA Sparse MLA layers in place (exact O(1), zero target refeed forward!).
+    public func commitDSparkVerifiedBlock(
+        cache: [KVCache], checkpoint: SpeculativeCacheListCheckpoint,
+        capture: Ling33VerifyCapture, keep: Int
+    ) -> Bool {
+        guard capture.valid, keep > 0, keep <= capture.tokens else { return false }
+        for (index, layer) in layers.enumerated() where !layer.isFullAttention {
+            guard index < cache.count,
+                let mamba = cache[index] as? MambaCache,
+                layer.commitVerifyStash(cache: mamba, acceptedInputs: keep)
+            else { return false }
+        }
+        if keep < capture.tokens {
+            for (index, layer) in layers.enumerated() where layer.isFullAttention {
+                guard index < cache.count,
+                    let mlaCache = cache[index] as? Ling33SparseMLACache,
+                    let saved = checkpoint.state(at: index),
+                    let rec = capture.mlaLayers[index]
+                else { return false }
+                let mla = layer.attention as? BailingV3MLAAttention
+                mlaCache.restoreSpeculativeCheckpoint(saved)
+                mlaCache.commitCapturedMLA(rec, keep: keep, indexer: mla?.indexer)
+            }
+        }
+        return true
     }
 
     public func commitVerifiedBlock(cache: [KVCache], acceptedInputs: Int) -> Bool {
@@ -1336,7 +2074,7 @@ public class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
         if let lmHead {
-            return lmHead(out)
+            return Q8MultirowGEMV.linear(lmHead, out)
         }
         return model.wordEmbeddings.asLinear(out)
     }
@@ -1344,6 +2082,11 @@ public class BailingMoeV3Model: Module, LLMModel, KVCacheDimensionProvider {
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {
         (0 ..< args.numHiddenLayers).map { i in
             if args.isFullAttentionLayer(i) {
+                if args.hasCSAIndexer {
+                    return Ling33SparseMLACache(
+                        compressRatio: args.indexCompressRatio,
+                        weightedPooling: args.indexWeightedPooling)
+                }
                 if let maxKVSize = parameters?.maxKVSize {
                     return RotatingKVCache(maxSize: maxKVSize, keep: 4)
                 }

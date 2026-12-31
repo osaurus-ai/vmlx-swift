@@ -351,11 +351,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             // Feeding it to the shared processor both executes examples and
             // contaminates its buffer before the real content-channel call.
             return false
-        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling:
-            // These contracts place complete reasoning inside
-            // <think>...</think> before any tool call. Tool-shaped examples or
-            // malformed protocol text inside reasoning_content are therefore
-            // reasoning, never executable transport.
+        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling, .hunyuan, .atem:
+            // These contracts place complete reasoning inside their dedicated
+            // thinking channel (`<think>...</think>`, `<think:opensource>`,
+            // or Muse Glimmer's `to=self<|message|>...<|eom|>`) before any
+            // tool call. Tool-shaped examples or malformed protocol text inside
+            // reasoning_content are therefore reasoning, never executable transport.
             return false
         default:
             return true
@@ -641,6 +642,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
         // Muse Glimmer 1.0 / 1.5 emits Onyx ATEM tool calls.
         if normalized.hasPrefix("muse_glimmer") || compact.hasPrefix("museglimmer") {
             return .atem
+        }
+
+        // MiniCPM-o 5.5 (`minicpmo`) uses the Qwen3.5 XML-function tool envelope:
+        // `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`.
+        if compact == "minicpmo" || normalized.hasPrefix("minicpmo_") {
+            return .xmlFunction
         }
 
         return nil

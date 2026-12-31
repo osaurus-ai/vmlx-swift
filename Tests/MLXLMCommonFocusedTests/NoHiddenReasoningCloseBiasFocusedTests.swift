@@ -514,7 +514,7 @@ struct NoHiddenReasoningCloseBiasFocusedTests {
             encoding: .utf8)
         guard let start = evaluate.range(of: "private func cacheSnapshotForBoundary("),
               let end = evaluate.range(
-                of: "\n    }\n}\n\n/// Generator of tokens using speculative decoding.",
+                of: "\n    }\n}\n",  // the end of the helper, which is TokenIterator's last member
                 range: start.upperBound..<evaluate.endIndex)
         else {
             Issue.record("Could not locate TokenIterator cacheSnapshotForBoundary helper")
@@ -2182,9 +2182,10 @@ struct Gemma4VLMFocusedSourceContractsTests {
         #expect(source.contains("MLX.equal(input.text.tokens, MLXArray(Int32(config.audioTokenId)))"))
         #expect(source.contains("let llmTokens = MLX.where("))
         #expect(source.contains("MLXArray(Int32(config.textConfig.padTokenId))"))
-        #expect(source.contains("languageModel(llmTokens, inputEmbedding: emb, cache: paddedCache)"))
-        #expect(!source.contains("prefixShape: input.text.tokens.shape"))
-        #expect(!source.contains("languageModel(input.text.tokens, inputEmbedding: emb, cache: paddedCache)"))
+        let code = source.filter { !$0.isWhitespace }
+        #expect(code.contains("languageModel(llmTokens,inputEmbedding:emb,cache:paddedCache"))
+        #expect(!code.contains("prefixShape:input.text.tokens.shape"))
+        #expect(!code.contains("languageModel(input.text.tokens,inputEmbedding:emb,cache:paddedCache"))
         #expect(source.contains("Gemma4 raw audio for this bundle declares feature_extractor_type "))
         #expect(!source.contains("Gemma4 unified image inputs are not production-supported yet"))
         #expect(!source.contains("Use text-only for this bundle until the unified media encoder is implemented and proven."))

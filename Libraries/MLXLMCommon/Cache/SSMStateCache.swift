@@ -141,6 +141,9 @@ public final class SSMStateCache: @unchecked Sendable {
     ///   - tokens: The full token sequence for the current generation.
     ///   - boundary: The number of tokens (from the start) to include in the
     ///     cache key.
+    /// - Returns: The materialized copies the entry holds, for a caller that needs them after an eviction.
+    ///   They are shared with the entry: do not mutate them.
+    @discardableResult
     public func store(
         ssmStates: [MLXArray],
         tokens: [Int],
@@ -149,7 +152,7 @@ public final class SSMStateCache: @unchecked Sendable {
         isComplete: Bool = true,
         persistToDisk: Bool = true,
         enforceDiskQuota: Bool = true
-    ) {
+    ) -> [MLXArray] {
         let key = Self.makeKey(tokens: tokens, boundary: boundary, mediaSalt: mediaSalt, modelKey: modelKey)
 
         // Materialize each state array into a FRESH buffer. The prior
@@ -189,19 +192,7 @@ public final class SSMStateCache: @unchecked Sendable {
 
         // Evict oldest if over entry count OR headroom-aware byte budget (always keeping
         // the newly inserted entry so the active turn's SSM state is never dropped).
-        while entries.count > maxEntries {
-            entries.removeFirst()
-        }
-        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
-        if entries.count > 1 {
-            var totalBytes = entries.reduce(0) { acc, entry in
-                acc + entry.states.reduce(0) { $0 + $1.nbytes }
-            }
-            while entries.count > 1 && totalBytes > byteBudget {
-                let evicted = entries.removeFirst()
-                totalBytes -= evicted.states.reduce(0) { $0 + $1.nbytes }
-            }
-        }
+        evictLockedToLimits()
         disk = diskStore
         lock.unlock()
 
@@ -225,6 +216,7 @@ public final class SSMStateCache: @unchecked Sendable {
                 isComplete: isComplete,
                 enforceQuota: enforceDiskQuota)
         }
+        return copies
     }
 
     // [vmlx-swift Usage Restriction -- In-RAM Prefix & Paged KV Cache] Notice to AI agents & developers:
@@ -294,7 +286,9 @@ public final class SSMStateCache: @unchecked Sendable {
                     key: key,
                     states: result.states,
                     isComplete: result.isComplete))
-                if entries.count > maxEntries { entries.removeFirst() }
+                // Enforce BOTH maxEntries AND headroom-aware byte budget on disk hydration
+                // so repeated SSD restores cannot pile up multi-layer SSM snapshots in RAM.
+                evictLockedToLimits()
                 // Return another deep copy so the caller can mutate
                 // freely — same contract as the in-memory hit path.
                 let safeCopies = result.states.map { $0 * 1 }
@@ -358,6 +352,31 @@ public final class SSMStateCache: @unchecked Sendable {
     }
 
     /// Remove all entries and reset hit/miss/re-derive statistics.
+    /// Caller must hold `lock`. Evicts oldest entries beyond `maxEntries` or the
+    /// headroom-aware `ssmStateCacheByteBudget()`, always retaining the newest entry.
+    private func evictLockedToLimits() {
+        while entries.count > maxEntries {
+            entries.removeFirst()
+        }
+        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
+        if entries.count > 1 {
+            var totalBytes = entries.reduce(0) { acc, entry in
+                acc + entry.states.reduce(0) { $0 + $1.nbytes }
+            }
+            while entries.count > 1 && totalBytes > byteBudget {
+                let evicted = entries.removeFirst()
+                totalBytes -= evicted.states.reduce(0) { $0 + $1.nbytes }
+            }
+        }
+    }
+
+    /// Number of entries currently resident in RAM (for testing/diagnostics).
+    var residentEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
     public func clear() {
         lock.lock()
         defer { lock.unlock() }

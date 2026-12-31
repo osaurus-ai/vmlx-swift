@@ -275,12 +275,9 @@ struct BatchQuantizeHookTests {
         }
     }
 
-    @Test("maybeCompress is a no-op when kvMode == .affine (Stage 0 scope)")
+    @Test("maybeCompress quantizes a slot's cache when kvMode == .affine")
     func testAffineNoOp() {
         MLXMetalTestLock.withLock {
-            // Stage 0 explicitly does NOT run affine compression under batch —
-            // see BatchQuantize.maybeCompress comments. Affine requests run with
-            // float KV and a warning logged at admission.
             var cache: [KVCache] = (0 ..< 4).map { _ in
                 makePopulatedSimpleCache(tokens: 20)
             }
@@ -291,7 +288,11 @@ struct BatchQuantizeHookTests {
             )
             BatchQuantize.maybeCompress(cache: &cache, parameters: params)
 
-            #expect(cache.allSatisfy { $0 is KVCacheSimple }, "Stage 0 affine mode must remain uncompressed under batch")
+            for layer in cache {
+                let quantized = layer as? QuantizedKVCache
+                #expect(quantized?.bits == 4 && quantized?.groupSize == 64)
+                #expect(layer.offset == 20)
+            }
         }
     }
 

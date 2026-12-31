@@ -439,7 +439,25 @@ extension LaneQMM {
         {
             return fused
         }
-        if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
+        // On M5+ NAX (`LaneQMM.available()`), 1-pass NAX `guswiglu8` beats scalar `q8MultiRowGateUpSwiGLU`
+        // for `rows >= 5` on untiled BF16-scale Q8 `LaneQuantizedLinear` pairs (and avoids reading
+        // weights twice at `rows = 9..16`). Keep scalar fused SwiGLU for `rows <= 4` and M1-M4 Metal 3.
+        let useQ8MultiRowSwiGLU: Bool = {
+            if available(),
+                let g = gate as? LaneQuantizedLinear, let u = up as? LaneQuantizedLinear,
+                !g.laneTiled, !u.laneTiled, g.bits == 8, u.bits == 8,
+                g.scales.dtype == .bfloat16, u.scales.dtype == .bfloat16,
+                g.laneSBT != nil, u.laneSBT != nil
+            {
+                var rows = 1
+                for d in x.shape.dropLast() { rows *= d }
+                return rows <= 4
+            }
+            return true
+        }()
+        if useQ8MultiRowSwiGLU,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up)
+        {
             return fastQ8
         }
         if let fastQ6 = PrefillQMMNAX.q6MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
@@ -527,7 +545,25 @@ extension LaneQMM {
     public static func fusedDual(
         _ x: MLXArray, first: Linear, second: Linear
     ) -> (MLXArray, MLXArray)? {
-        if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
+        // On M5+ NAX (`LaneQMM.available()`), 1-pass NAX `dual8` beats scalar `q8MultiRowDual`
+        // for `rows >= 5` on untiled BF16-scale Q8 `LaneQuantizedLinear` pairs (2.7x faster on
+        // 30-layer GDN `in_proj_qkv + in_proj_z`). Keep scalar dual for `rows <= 4` and M1-M4 Metal 3.
+        let useQ8MultiRowDual: Bool = {
+            if available(),
+                let a = first as? LaneQuantizedLinear, let b = second as? LaneQuantizedLinear,
+                !a.laneTiled, !b.laneTiled, a.bits == 8, b.bits == 8,
+                a.scales.dtype == .bfloat16, b.scales.dtype == .bfloat16,
+                a.laneSBT != nil, b.laneSBT != nil
+            {
+                var rows = 1
+                for d in x.shape.dropLast() { rows *= d }
+                return rows <= 4
+            }
+            return true
+        }()
+        if useQ8MultiRowDual,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second)
+        {
             return fastQ8
         }
         if let fastQ6 = PrefillQMMNAX.q6MultiRowDual(x, first: first, second: second) {
@@ -1079,7 +1115,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
             : LaneQMM.maxRows
         var y: MLXArray
-        if !Self.propagatePromotedOutput, bits == 8, let bSlice,
+        // On M5+ NAX, 1-pass NAX `LaneQMM` (`main8`, BM=16) beats scalar `q8MultiRowMatmul`
+        // by 1.8-2.7x for `rows = 5..16` on BF16-scale Q8 projections (avoiding two 8-row QMV passes
+        // over 540 MB lm_head / GDN weights). Keep `q8MultiRowMatmul` for `rows <= 4` and M1-M4.
+        let allowQ8MultiRowSlice = !(scales.dtype == .bfloat16 && LaneQMM.available() && rows > 4)
+        if allowQ8MultiRowSlice, !Self.propagatePromotedOutput, bits == 8, let bSlice,
             let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
         {
@@ -1171,7 +1211,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             effectiveMaxRows = LaneQMM.maxRows
         }
         var y: MLXArray
-        if !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
+        // On M5+ NAX, 1-pass NAX `LaneQMM` (`main8`, BM=16) beats scalar `q8MultiRowMatmul`
+        // by 1.8-2.7x for `rows = 5..16` on BF16-scale Q8 projections (avoiding two 8-row QMV passes
+        // over 540 MB lm_head / GDN / Attn weights). Keep `q8MultiRowMatmul` for `rows <= 4` and M1-M4.
+        let allowQ8MultiRow = !(scales.dtype == .bfloat16 && LaneQMM.available() && rows > 4)
+        if allowQ8MultiRow, !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
             let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
         {

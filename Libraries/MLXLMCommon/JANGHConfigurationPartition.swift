@@ -134,7 +134,7 @@ struct JANGHConfigurationPartition: Sendable {
                         throw Failure.invalid("invalid LFM routed summary")
                     }
                 }
-            } else if modelType == "qwen3_5" || modelType == "minicpmv4_7" || modelType == "qwen3_5_moe", let authoritative = header {
+            } else if modelType == "qwen3_5" || modelType == "minicpmv4_7" || modelType == "minicpmo" || modelType == "qwen3_5_moe", let authoritative = header {
                 // This converter's sidecar carries chat/runtime metadata and a
                 // scalar summary, not another per-module quantization owner.
                 let decision = other["decision"] as? [String: Any]
@@ -151,7 +151,8 @@ struct JANGHConfigurationPartition: Sendable {
                     && other["weight_format"] == nil
                 let version = other["format_version"]
                 let versionedSidecar = other["format"] as? String == "jangtq2"
-                    && (version as? Int == 2 || version as? String == "2.0")
+                    && (version as? Int == 2 || version as? String == "2.0"
+                        || (modelType == "minicpmo" && (version as? String)?.hasPrefix("2.") == true))
                 // D3 deliberately puts the executable v2 header/plan only in config.json.
                 // Its headless decision stamp is metadata, not a second format owner.
                 guard versionedSidecar || decisionMetadataOnly else {
@@ -182,6 +183,22 @@ struct JANGHConfigurationPartition: Sendable {
                             summary["block_size"] is Int,
                             summary["bit_widths_used"] is [Int]
                         else { throw Failure.invalid("Qwen MoE sidecar must be calibration metadata") }
+                    } else if modelType == "minicpmo" {
+                        // MiniCPM-o 5.5 JANGH2 sidecar carries scalar shard/bpw summary metadata.
+                        let fields: Set<String> = [
+                            "bits", "group_size", "bit_widths_used", "method", "layout",
+                            "whole_model_bpw", "total_shard_bytes", "num_shards",
+                            "page_alignment_bytes",
+                        ]
+                        guard Set(summary.keys).isSubset(of: fields),
+                            summary["bits"] is Int, summary["group_size"] is Int,
+                            summary["bit_widths_used"] is [Int],
+                            summary["method"] == nil || summary["method"] is String,
+                            summary["layout"] == nil || summary["layout"] is String
+                        else {
+                            throw Failure.invalid(
+                                "minicpmo sidecar quantization must be summary metadata")
+                        }
                     } else {
                         // `method` / `layout` are descriptive strings (MiniCPM-V 4.7), never a per-module plan.
                         guard
@@ -323,10 +340,13 @@ struct JANGHConfigurationPartition: Sendable {
                 else { throw Failure.invalid("unsupported nemotron_h custom module path \(name)") }
                 continue
             }
-            // MiniCPM-V 4.7 (Qwen3.5-MoE text under a VLM wrapper) keeps its routed banks at
-            // `language_model.model.layers.L.mlp.switch_mlp.*`; admitted for that model type only.
+            // MiniCPM-V 4.7 / MiniCPM-o 5.5 (Qwen3.5-MoE text under a VLM/omni wrapper) keep their
+            // routed banks at `language_model.model.layers.L.mlp.switch_mlp.*` or `llm.model.layers.L.mlp.switch_mlp.*`.
             if (modelType == "minicpmv4_7" || modelType == "qwen3_5_moe"),
                 components.first == "language_model" {
+                components.removeFirst()
+            } else if modelType == "minicpmo",
+                components.first == "llm" || components.first == "language_model" {
                 components.removeFirst()
             }
             guard components.count == 6, components[0] == "model",
@@ -416,6 +436,7 @@ struct JANGHConfigurationPartition: Sendable {
     private static func unwrappedModule(_ name: String) -> String {
         var result = name
         if result.hasPrefix("language_model.") { result.removeFirst("language_model.".count) }
+        else if result.hasPrefix("llm.") { result.removeFirst("llm.".count) }
         if result.hasPrefix("model.") { result.removeFirst("model.".count) }
         return result
     }

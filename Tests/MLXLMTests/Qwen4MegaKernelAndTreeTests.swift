@@ -1251,9 +1251,13 @@ struct Qwen4MegaKernelAndTreeTests {
             let verifyX = MLXArray.zeros([1, 4, 128], dtype: .bfloat16)
             let batchB4X = MLXArray.zeros([4, 1, 128], dtype: .bfloat16)
             let batchB2X = MLXArray.zeros([2, 1, 128], dtype: .bfloat16)
-            #expect(moe.requiresDecodeEquivalentRows(verifyX) == true)
-            #expect(moe.requiresDecodeEquivalentRows(batchB4X) == false)
-            #expect(moe.requiresDecodeEquivalentRows(batchB2X) == false)
+            for (x, expected) in [(verifyX, true), (batchB4X, false), (batchB2X, false)] {
+                let shape = Array(x.shape.prefix(2))
+                FlashVerificationScope.withVerification(inputShape: shape) {
+                    #expect(moe.requiresDecodeEquivalentRows(x) == expected, "verify \(shape)")
+                }
+                #expect(!moe.requiresDecodeEquivalentRows(x), "outside verification \(shape)")
+            }
         }
     }
 

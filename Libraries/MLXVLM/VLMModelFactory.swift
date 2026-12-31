@@ -163,6 +163,17 @@ public enum VLMTypeRegistry {
             }
             return try Qwen35(configuration, requesting: requesting)
         },
+        // MiniCPM-o 5.5: Qwen3.5-MoE-35B-A3B backbone (`llm.*`), MiniCPM-V 4.7 SigLIP + window-merger
+        // + resampler vision tower (`vpm.*`, `merger.*`), and Whisper-Medium audio tower (`apm.*`,
+        // `audio_projection_layer.*`). Supports text, vision, video (frame expansion), audio input,
+        // and bundled DSpark (`dspark/`).
+        "minicpmo": { data, requesting in
+            let configuration = try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data)
+            if configuration.textConfiguration.numExperts > 0 {
+                return try Qwen35MoE(configuration, requesting: requesting)
+            }
+            return try Qwen35(configuration, requesting: requesting)
+        },
         "qwen4_exp": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "qwen4_moe": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
@@ -286,6 +297,7 @@ public enum VLMProcessorTypeRegistry {
             "NemotronH_Nano_Omni_Reasoning_V3": "NemotronHOmniProcessor",
             "nemotron_h_omni": "NemotronHOmniProcessor",
             "minicpmv4_7": "MiniCPMV47Processor",
+            "minicpmo": "MiniCPMOProcessor",
             "lfm3_vl": "Lfm3VlProcessor",
             // LFM3-Audio's preprocessor_config.json (read first) has no processor_class.
             "lfm3_audio": "Lfm3AudioProcessor",
@@ -319,6 +331,8 @@ public enum VLMProcessorTypeRegistry {
             Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
         "MiniCPMV47Processor": create(
             MiniCPMV47ProcessorConfiguration.self, MiniCPMV47Processor.init),
+        "MiniCPMOProcessor": create(
+            MiniCPMOProcessorConfiguration.self, MiniCPMOProcessor.init),
         "Idefics3Processor": create(
             Idefics3ProcessorConfiguration.self, Idefics3Processor.init),
         "Gemma3Processor": create(
@@ -1058,6 +1072,9 @@ public final class VLMModelFactory: ModelFactory {
             jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil
                 && museGlimmerJANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
+        if let bailingVL = model as? BailingMoeV3VL {
+            bailingVL.prepareRuntimeAndPrewarm()
+        }
         loadTiming.mark("weights")
 
         let tokenizer = try await tokenizerTask
@@ -1114,6 +1131,18 @@ public final class VLMModelFactory: ModelFactory {
         // fallback resolved to a different directory than the caller
         // requested, surface that in the `tokenizerSource` so any re-load
         // via this config uses the same tokenizer.
+        if baseConfig.modelType == Qwen35Configuration.miniCPMOModelType {
+            // MiniCPM-o 5.5 emits `<|tts_eos|>` / `<|turn_eos|>` at the end of audio-conditioned
+            // turns right before `<|im_end|>`. Treating these omni end-of-turn markers as EOS
+            // prevents protocol-marker leakage into user-visible text replies.
+            let omniStopTokens = ["<|tts_eos|>", "<|turn_eos|>"]
+            mutableConfiguration.extraEOSTokens.formUnion(omniStopTokens)
+            for token in omniStopTokens {
+                if let id = tokenizer.convertTokenToId(token) {
+                    mutableConfiguration.eosTokenIds.insert(id)
+                }
+            }
+        }
         let tokenizerSource: TokenizerSource? =
             tokenizerDirectory == modelDirectory
             ? nil

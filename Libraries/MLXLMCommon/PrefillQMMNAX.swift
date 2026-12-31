@@ -2598,9 +2598,14 @@ public enum PrefillQMMNAX {
         let k = q.weight.dim(1) * 4
         let n = q.weight.dim(0)
         guard k % 256 == 0 else { return false }
-        let maxM = (k < 1024 || n <= 2048)
-            ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
-            : Swift.min(8, q8MultiRowMaxRows)
+        let maxM: Int
+        if q.scales.dtype == .bfloat16 {
+            maxM = LaneQMM.available() ? 4 : 16
+        } else {
+            maxM = (k < 1024 || n <= 2048)
+                ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
+                : Swift.min(8, q8MultiRowMaxRows)
+        }
         return rows <= maxM
         #else
         return false
@@ -2626,21 +2631,47 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        let maxM = (k < 1024 || n <= 2048)
-            ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
-            : Swift.min(8, q8MultiRowMaxRows)
+        let maxM: Int
+        if scales.dtype == .bfloat16 {
+            // On M5+ NAX (`LaneQMM.available()`), 1-launch Cmlx `qmm_t_nax` beats scalar
+            // `q8MultiRowMatmul` starting at `M >= 5` (measured -2 to -4 ms/verify on MiniCPM-o-5.5),
+            // while `q8MultiRowMatmul` wins +30% on `M = 1..4`. On M1-M4 Metal 3 keep `maxM = 16`.
+            maxM = LaneQMM.available() ? 4 : 16
+        } else {
+            maxM = (k < 1024 || n <= 2048)
+                ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
+                : Swift.min(8, q8MultiRowMaxRows)
+        }
         guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 7) / 8) * 128
-        let y = q8MultiRowMatmulKernel(
-            [x2, weight, scales, biases],
+        if m <= 8 {
+            let y = q8MultiRowMatmulKernel(
+                [x2, weight, scales, biases],
+                template: [("K", k), ("N", n), ("GS", groupSize)],
+                grid: (gridX, 1, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[m, n]],
+                outputDTypes: [.bfloat16])[0]
+            return y.reshaped(lead + [n])
+        }
+        // Tile M=9..16 into two <=8-row launches so registers stay unspilled while beating stock MLX.
+        let y0 = q8MultiRowMatmulKernel(
+            [contiguous(x2[..<8, 0...]), weight, scales, biases],
             template: [("K", k), ("N", n), ("GS", groupSize)],
             grid: (gridX, 1, 1),
             threadGroup: (128, 1, 1),
-            outputShapes: [[m, n]],
+            outputShapes: [[8, n]],
             outputDTypes: [.bfloat16])[0]
-        return y.reshaped(lead + [n])
+        let y1 = q8MultiRowMatmulKernel(
+            [contiguous(x2[8..., 0...]), weight, scales, biases],
+            template: [("K", k), ("N", n), ("GS", groupSize)],
+            grid: (gridX, 1, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[m - 8, n]],
+            outputDTypes: [.bfloat16])[0]
+        return concatenated([y0, y1], axis: 0).reshaped(lead + [n])
         #else
         return nil
         #endif
@@ -2676,7 +2707,9 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        let maxM = Swift.min(8, Swift.max(q8MultiRowMaxRows, q8DualMaxRows))
+        let maxM = (a.scales.dtype == .bfloat16 && LaneQMM.available())
+            ? 4
+            : Swift.min(8, Swift.max(q8MultiRowMaxRows, q8DualMaxRows))
         guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
@@ -2726,9 +2759,10 @@ public enum PrefillQMMNAX {
         let maxM = Swift.min(16, Swift.max(q8MultiRowMaxRows, q8GateUpMaxRows))
         guard m >= minM, m <= maxM else { return nil }
         // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats scalar multi-row GEMV
-        // by 2–4x on wide dense MLPs (`N >= 4096`, `M >= 5`). Keep scalar fused SwiGLU for
-        // M1–M4 Metal 3, mixed `float16` scales, small shared experts (`N < 4096`), and `M <= 4`.
-        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
+        // by 2–4x on wide dense MLPs (`N >= 4096`, `M >= 5`) and avoids 2-pass `gridY == 2`
+        // weight rereads on small shared experts (`M >= 9`). Keep 1-pass scalar fused SwiGLU
+        // for M1–M4 Metal 3, mixed `float16` scales, small shared experts (`M <= 8`), and `M <= 4`.
+        if LaneQMM.available(), g.scales.dtype == .bfloat16, (n >= 4096 ? m >= 5 : m >= 9) { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128
@@ -2867,9 +2901,9 @@ public enum PrefillQMMNAX {
         let minM = q6FusedSingleRowEnabled ? 1 : 2
         let maxM = 16
         guard m >= minM, m <= maxM else { return nil }
-        // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats `q6MultiRowGateUpSwiGLU`
-        // by 1.5–4.0x on wide dense MLPs (`N >= 4096`, `M >= 5`; e.g. 0.61 ms vs 2.41 ms at M=16).
-        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
+        // On wide dense MLPs (`N >= 4096`, `M >= 5`), tiled Cmlx `qmm_t` / `qmm_t_nax`
+        // beats `q6MultiRowGateUpSwiGLU` by 1.5–4.0x across both M5 NAX and M1–M4 Metal 3.
+        if n >= 4096, m >= 5 { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128
@@ -3145,7 +3179,7 @@ public enum PrefillQMMNAX {
         let rows = x.size / inputDim
         let nTok = indices.size
         guard rows >= 2, routes > 0, nTok == rows * routes,
-            nTok >= 2, nTok <= 256, nTok < minMoETokens
+            nTok >= 2, nTok <= 256, nTok <= minMoETokens
         else { return nil }
 
         let x2 = x.reshaped(rows, inputDim)
@@ -3403,14 +3437,17 @@ public enum PrefillQMMNAX {
         {
             return metal3Fast
         }
-        // Mixed-precision (`bf16 x f16-scales`) fast paths for smaller M or non-NAX Metal 3.
-        guard x.dtype == .bfloat16, scales.dtype == .float16 else { return nil }
-        if bits == 8,
+        // Q8 multi-row GEMV natively supports both float16 and bfloat16 scales/biases (zero cast)
+        // on M1-M5; dispatch before the float16-only mixed-precision guard so BF16-scale JANG
+        // bundles (e.g. Hy4.1 JANG_4M / JANGH2) hit fast Q8 multi-row during speculative verify.
+        if x.dtype == .bfloat16, bits == 8,
             let fastQ8 = q8MultiRowMatmul(
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
         {
             return fastQ8
         }
+        // Mixed-precision (`bf16 x f16-scales`) fast paths for smaller M or non-NAX Metal 3.
+        guard x.dtype == .bfloat16, scales.dtype == .float16 else { return nil }
         if bits == 6,
             let fastQ6 = q6MultiRowMatmul(
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)

@@ -119,8 +119,8 @@ final class NativeMTPExactDiskRetryTests: XCTestCase {
             var cold = try NativeMTPTokenIterator(
                 input: input, model: real, parameters: parameters, depth: 1,
                 cacheCoordinator: coldReader)
-            let snapshot = try XCTUnwrap(warm.promptCacheSnapshot)
-            let coldSnapshot = try XCTUnwrap(cold.promptCacheSnapshot)
+            let snapshot = try XCTUnwrap(promptSnapshot(warm))
+            let coldSnapshot = try XCTUnwrap(promptSnapshot(cold))
             XCTAssertEqual(Set(cacheBoundaryLeafOffsets(snapshot)), Set([n]))
             XCTAssertEqual(Set(cacheBoundaryLeafOffsets(coldSnapshot)), Set([n]))
             assertState(snapshot, equals: coldSnapshot)
@@ -148,6 +148,13 @@ final class NativeMTPExactDiskRetryTests: XCTestCase {
             XCTAssertNil(warm.generationFailure)
             XCTAssertNil(cold.generationFailure)
         }
+    }
+
+    /// The prompt's cache as the iterator would store it: a whole snapshot, or (since #906) a checkpoint of the recurrent
+    /// layers that takes the attention layers' prefix from the live cache.
+    private func promptSnapshot(_ iterator: NativeMTPTokenIterator) -> [KVCache]? {
+        iterator.promptCacheSnapshot
+            ?? iterator.promptDeferredCheckpoint?.materialize(from: iterator.cache)
     }
 
     private func assertState(

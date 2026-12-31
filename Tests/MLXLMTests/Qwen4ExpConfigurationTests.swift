@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 import Testing
 
@@ -121,9 +122,12 @@ struct Qwen4ExpConfigurationTests {
 
         let values = (0 ..< (4 * 64)).map { Float(($0 % 37) - 18) / 19 }
         let input = MLXArray(values).reshaped(1, 4, 64).asType(.bfloat16)
-        #expect(block.requiresDecodeEquivalentRows(input))
-
-        let batched = block(input)
+        // Only native-MTP target verification takes the row-exact route, not an ordinary short forward.
+        #expect(!block.requiresDecodeEquivalentRows(input))
+        let batched = FlashVerificationScope.withVerification(inputShape: [1, 4]) {
+            #expect(block.requiresDecodeEquivalentRows(input))
+            return block(input)
+        }
         let rows = MLX.split(input, parts: 4, axis: 1)
         let independent = MLX.concatenated(rows.map { block($0) }, axis: 1)
         let error = max(

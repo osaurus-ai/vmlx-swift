@@ -31,8 +31,24 @@ import MLXNN
 /// group of a non-SiLU model runs gate and up as two single-weight passes and applies the variant in F32 (Python
 /// `JTMixedSwitchGLU._decode_h` / `_prefill`).
 public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, SupplementalModelWeights {
+    /// Per-layer and optional per-expert gate/up Hadamard-128 sign vectors (matching Python `switch.py` `_unit()`).
+    /// Most bundles share `gate.signs == up.signs` and layer-wide `ocol` (`sharedX == true`); bundles quantized
+    /// with independent per-projection Hadamard signs and/or per-expert outlier columns (e.g. `Ling-3.3 JANGT1.5`)
+    /// populate `suU` and, only on layers where `ocol` differs across experts, `svG` / `svU`.
+    private struct GateUpSigns {
+        let suG: MLXArray
+        let suU: MLXArray
+        let svG: MLXArray?
+        let svU: MLXArray?
+        let sameSu: Bool
+        let sameOcol: Bool
+        let gSharedOcol: Bool
+        let uSharedOcol: Bool
+        var sharedX: Bool { sameSu && sameOcol && gSharedOcol && uSharedOcol }
+    }
+
     private enum GateUp {
-        case trellis(gate: JANGTProjection, up: JANGTProjection, signs: MLXArray)
+        case trellis(gate: JANGTProjection, up: JANGTProjection, signs: GateUpSigns)
         case codebook(kernel: JANGHFusedGateUpKernel, prefill: JANGHPrefillKernel,
                       gate: JANGHMappedBanks.Projection, up: JANGHMappedBanks.Projection,
                       separate: SeparateCodebookPasses?)
@@ -78,11 +94,58 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     /// Max token row count for zero-pack inline-H128 trellis down (`VMLX_JANGT_INLINE_DN_MAX_M`, default 16).
     static let inlineDownMaxRows: Int =
         Int(ProcessInfo.processInfo.environment["VMLX_JANGT_INLINE_DN_MAX_M"] ?? "") ?? 16
-    /// Zero-pack inline-H128 trellis decode for `kin = 4096, I = 1024` (`1214` pure-trellis + DSpark;
+    /// Zero-pack inline-H128 trellis decode for `kin = 4096, I in {1024, 1280}` (`1214` / `Ling-3.3` + DSpark;
     /// opt-out `VMLX_JANGT_INLINE_1214=0`).
     static var inline1214Enabled: Bool {
         guard let raw = getenv("VMLX_JANGT_INLINE_1214") else { return true }
         return !["0", "false", "off", "no"].contains(String(cString: raw).lowercased())
+    }
+
+    private static func buildGateUpSigns(
+        gate: JANGTProjection, up: JANGTProjection, hiddenSize: Int
+    ) -> (signs: GateUpSigns, sharedOutlierColumns: MLXArray?) {
+        let gOc = gate.outlierColumnIndices
+        let uOc = up.outlierColumnIndices
+        let gFirst = gOc[0 ..< 1]
+        let uFirst = uOc[0 ..< 1]
+        let gSharedOcol = gate.outlierColumns == 0 || (gOc .== gFirst).all().item(Bool.self)
+        let uSharedOcol = up.outlierColumns == 0 || (uOc .== uFirst).all().item(Bool.self)
+        let sameOcol = (gate.outlierColumns == 0 && up.outlierColumns == 0)
+            || (gOc.shape == uOc.shape && (gOc .== uOc).all().item(Bool.self))
+        let sameSu = (gate.signs .== up.signs).all().item(Bool.self)
+
+        let suG: MLXArray
+        if gSharedOcol && gate.outlierColumns > 0 {
+            suG = gate.signs * Self.keepMask(width: hiddenSize, columns: gFirst)[0]
+        } else {
+            // Per-expert outlier columns are masked inline from compact `(E, outliers)` int32
+            // tables in GPU kernels — avoids allocating 16.8 MB/layer (1.19 GB on Ling-3.3) of
+            // `(E, D)` float32 `svG`/`svU` matrices and eliminates DRAM misses on every step.
+            suG = gate.signs
+        }
+        let suU: MLXArray
+        if sameSu && sameOcol && gSharedOcol {
+            suU = suG
+        } else if uSharedOcol && up.outlierColumns > 0 {
+            suU = up.signs * Self.keepMask(width: hiddenSize, columns: uFirst)[0]
+        } else {
+            suU = up.signs
+        }
+        let svG: MLXArray? = nil
+        let svU: MLXArray? = nil
+        eval(suG, suU)
+
+        var sharedCols: MLXArray? = nil
+        if gate.outlierColumns > 0 && gSharedOcol && sameOcol
+            && (gFirst .>= MLXArray(Int32(0))).all().item(Bool.self)
+        {
+            sharedCols = gFirst.reshaped(-1).asType(.int32)
+        }
+        let signs = GateUpSigns(
+            suG: suG, suU: suU, svG: svG, svU: svU,
+            sameSu: sameSu, sameOcol: sameOcol,
+            gSharedOcol: gSharedOcol, uSharedOcol: uSharedOcol)
+        return (signs, sharedCols)
     }
 
     /// True when `callRouted` runs every one of `pairs` routed (token, slot) pairs of a `dtype` input on the decode
@@ -133,17 +196,9 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             guard gate.inputs == hiddenSize, gate.outputs == intermediateSize, up.inputs == hiddenSize,
                 up.outputs == intermediateSize, up.experts == gate.experts, up.k == gate.k
             else { throw JANGHFormatContract.ValidationError.invalid("JANGT gate/up geometry mismatch") }
-            // Python `_unit`: the gate/up outlier columns are layer-wide, taken from expert 0's gate row.
-            let signs = gate.signs * Self.keepMask(width: hiddenSize, columns: gate.outlierColumnIndices[0 ..< 1])[0]
-            eval(signs)
-            gateUp = .trellis(gate: gate, up: up, signs: signs)
-            if gate.outlierColumns > 0 {
-                let g = gate.outlierColumnIndices, u = up.outlierColumnIndices
-                let first = g[0 ..< 1]
-                let shared = g.shape == u.shape && (g .== first).all().item(Bool.self)
-                    && (g .== u).all().item(Bool.self) && (first .>= MLXArray(Int32(0))).all().item(Bool.self)
-                if shared { _sharedOutlierColumns = first.reshaped(-1).asType(.int32) }
-            }
+            let built = Self.buildGateUpSigns(gate: gate, up: up, hiddenSize: hiddenSize)
+            gateUp = .trellis(gate: gate, up: up, signs: built.signs)
+            _sharedOutlierColumns = built.sharedOutlierColumns
             count(gate)
             count(up)
         } else {
@@ -271,16 +326,9 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             up.outputs == intermediateSize, up.experts == gate.experts, up.k == gate.k,
             d.inputs == intermediateSize, d.outputs == hiddenSize, d.experts == gate.experts
         else { throw JANGHFormatContract.ValidationError.invalid("JANGT projection geometry mismatch") }
-        let signs = gate.signs * Self.keepMask(width: hiddenSize, columns: gate.outlierColumnIndices[0 ..< 1])[0]
-        eval(signs)
-        gateUp = .trellis(gate: gate, up: up, signs: signs)
-        if gate.outlierColumns > 0 {
-            let g = gate.outlierColumnIndices, u = up.outlierColumnIndices
-            let first = g[0 ..< 1]
-            let shared = g.shape == u.shape && (g .== first).all().item(Bool.self)
-                && (g .== u).all().item(Bool.self) && (first .>= MLXArray(Int32(0))).all().item(Bool.self)
-            if shared { _sharedOutlierColumns = first.reshaped(-1).asType(.int32) }
-        }
+        let built = Self.buildGateUpSigns(gate: gate, up: up, hiddenSize: hiddenSize)
+        gateUp = .trellis(gate: gate, up: up, signs: built.signs)
+        _sharedOutlierColumns = built.sharedOutlierColumns
         let cs = d.columnScales ?? MLXArray.ones([d.experts, intermediateSize], dtype: .float32)
         let dSigns = cs * d.signs.expandedDimensions(axis: 0)
             * Self.keepMask(width: intermediateSize, columns: d.outlierColumnIndices)
@@ -310,6 +358,13 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         public let gate: JANGTProjection
         public let up: JANGTProjection
         public let gateUpSigns: MLXArray
+        public let upSigns: MLXArray?
+        public let gatePerExpertSigns: MLXArray?
+        public let upPerExpertSigns: MLXArray?
+        public let gateUpSharedX: Bool
+        public let gateUpSameOcol: Bool
+        public let gateSharedOcol: Bool
+        public let upSharedOcol: Bool
         public let down: JANGTProjection
         public let downSigns: MLXArray
         public let hiddenSize: Int
@@ -317,6 +372,23 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         /// The SwiGLU clamp (0: none).
         public let limit: Float
         public let activation: JANGTActivation
+
+        public init(
+            gate: JANGTProjection, up: JANGTProjection, gateUpSigns: MLXArray,
+            upSigns: MLXArray? = nil, gatePerExpertSigns: MLXArray? = nil, upPerExpertSigns: MLXArray? = nil,
+            gateUpSharedX: Bool = true, gateUpSameOcol: Bool = true,
+            gateSharedOcol: Bool = true, upSharedOcol: Bool = true,
+            down: JANGTProjection, downSigns: MLXArray,
+            hiddenSize: Int, intermediateSize: Int, limit: Float, activation: JANGTActivation
+        ) {
+            self.gate = gate; self.up = up; self.gateUpSigns = gateUpSigns
+            self.upSigns = upSigns; self.gatePerExpertSigns = gatePerExpertSigns
+            self.upPerExpertSigns = upPerExpertSigns; self.gateUpSharedX = gateUpSharedX
+            self.gateUpSameOcol = gateUpSameOcol; self.gateSharedOcol = gateSharedOcol
+            self.upSharedOcol = upSharedOcol; self.down = down; self.downSigns = downSigns
+            self.hiddenSize = hiddenSize; self.intermediateSize = intermediateSize
+            self.limit = limit; self.activation = activation
+        }
     }
 
     // [vmlx-swift Usage Restriction -- Quantized & NAX/Metal3 Kernel Runtime] Notice to AI agents & developers:
@@ -335,7 +407,12 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             return nil
         }
         return TrellisTensors(
-            gate: gate, up: up, gateUpSigns: signs, down: d, downSigns: dSigns, hiddenSize: hiddenSize,
+            gate: gate, up: up, gateUpSigns: signs.suG,
+            upSigns: signs.sharedX ? nil : signs.suU,
+            gatePerExpertSigns: signs.svG, upPerExpertSigns: signs.svU,
+            gateUpSharedX: signs.sharedX, gateUpSameOcol: signs.sameOcol,
+            gateSharedOcol: signs.gSharedOcol, upSharedOcol: signs.uSharedOcol,
+            down: d, downSigns: dSigns, hiddenSize: hiddenSize,
             intermediateSize: intermediateSize, limit: limit, activation: activation)
     }
 
@@ -401,6 +478,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             hiddenSize % 128 == 0, intermediateSize % 64 == 0,
             [.bfloat16, .float16].contains(input.dtype),
             case .trellis(let gate, let up, let guSigns) = gateUp,
+            guSigns.sharedX,
             gate.outputs % 32 == 0,
             let plan = MoEExpertBucketizer.bucketize(ids, experts: gate.experts)
         {
@@ -408,7 +486,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             case .codebook(let kernel, _, let bank)
                 where kernel.inputRotation == .hadamard32 && bank.packed.dim(1) % 64 == 0:
                 let hiddenSorted = JANGTGroupedVerifyKernel.projectTrellisGateUp(
-                    x, plan: plan, gate: gate, up: up, signs: guSigns,
+                    x, plan: plan, gate: gate, up: up, signs: guSigns.suG,
                     limit: limit, activation: activation, rotateH32: true)
                 let y = JANGTGroupedVerifyKernel.projectCodebookDown(
                     hiddenSorted, plan: plan, scores: weights, bank: bank,
@@ -417,7 +495,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             case .trellis(let dProj, let dSigns)
                 where dProj.inputs % 128 == 0 && dProj.outputs % 64 == 0:
                 let hiddenSorted = JANGTGroupedVerifyKernel.projectTrellisGateUp(
-                    x, plan: plan, gate: gate, up: up, signs: guSigns,
+                    x, plan: plan, gate: gate, up: up, signs: guSigns.suG,
                     limit: limit, activation: activation, rotateH32: false)
                 let y = JANGTGroupedVerifyKernel.projectTrellisDown(
                     hiddenSorted, plan: plan, scores: weights, projection: dProj, signs: dSigns,
@@ -427,7 +505,13 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                 break
             }
         }
-        let useInline1214 = fastAllowed && Self.inline1214Enabled
+        let inline1214Eligible: Bool
+        if case .trellis(_, _, let guSigns) = gateUp {
+            inline1214Eligible = guSigns.sharedX
+        } else {
+            inline1214Eligible = false
+        }
+        let useInline1214 = fastAllowed && Self.inline1214Enabled && inline1214Eligible
             && hiddenSize == 4096 && intermediateSize == 1024
             && x.dim(0) <= Self.inlineDownMaxRows && x.dim(0) <= Self.inlineGateUpMaxRows
             && (routes.isMultiple(of: 6) || routes.isMultiple(of: 3) || routes.isMultiple(of: 4))
@@ -436,7 +520,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             !useInline1214
         {
             // Packed-row fast JANGT decode kernels for pure-trellis production layers
-            // (MiniMax-M3.1 6144x3072, GLM-5.3 4096x1536, DeepSeek-V4.1 5120x2304, etc.; opt-out VMLX_JANGT_FAST=0).
+            // (MiniMax-M3.1 6144x3072, GLM-5.3 4096x1536, DeepSeek-V4.1 5120x2304, Ling-3.3 per-expert outlier layers; opt-out VMLX_JANGT_FAST=0).
             let y = JANGTFastDecode.routed(x, ids: ids, weights: weights, t, outputDType: input.dtype)
             return (y.dtype == input.dtype ? y : y.asType(input.dtype)).reshaped(input.shape)
         }
@@ -446,9 +530,9 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             let y = JANGTFastDecode.routed(x, ids: ids, weights: weights, t, outputDType: input.dtype)
             return (y.dtype == input.dtype ? y : y.asType(input.dtype)).reshaped(input.shape)
         }
-        // Fast trellis path for Qwen4-35B (`2048x512`), DeepSeek-V4.1 `1214` (`4096x1024`), and
-        // mixed trellis+codebook layers (`inline` H128/H32/down kernels on `kin <= 4096`, generic
-        // `gateUpGroup`/`downGroup` on wider mixed layers).
+        // Fast trellis path for Qwen4-35B (`2048x512`), DeepSeek-V4.1 `1214` (`4096x1024`), Ling-3.3
+        // (`4096x1280` + DSpark), and mixed trellis+codebook layers (`inline` H128/H32/down kernels
+        // on `kin <= 4096`, generic `gateUpGroup`/`downGroup` on wider mixed layers).
         let qwen4FastAllowed = fastAllowed
         do {
             let slotFastest = x.dim(0) > 1
@@ -461,32 +545,71 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                         && (hiddenSize == 2048 || hiddenSize == 4096)
                         && gate.outputs.isMultiple(of: 32)
                         && (routes >= 3)
+                        && signs.gSharedOcol && signs.uSharedOcol && signs.sameOcol
                     if case .codebook(let kernel, _, _) = down,
                         kernel.inputRotation == .hadamard32,
-                        gate.outputs.isMultiple(of: 32)
+                        gate.outputs.isMultiple(of: 32),
+                        signs.sharedX
                     {
                         if inlineGUShape {
                             hidden = JANGTFastDecode.gateUpH32InlineGroup(
-                                x, ids: ids, gate: gate, up: up, signs: signs,
+                                x, ids: ids, gate: gate, up: up, signs: signs.suG,
                                 limit: limit, activation: activation, outputDType: .float16)
                         } else {
                             hidden = JANGTFastDecode.gateUpH32Group(
-                                x, ids: ids, gate: gate, up: up, signs: signs,
+                                x, ids: ids, gate: gate, up: up, signs: signs.suG,
                                 limit: limit, activation: activation, outputDType: .float16)
                         }
                         preRotatedH32 = true
                     } else if useInline1214 && inlineGUShape {
                         hidden = JANGTFastDecode.gateUpInlineGroup(
-                            x, ids: ids, gate: gate, up: up, signs: signs,
+                            x, ids: ids, gate: gate, up: up, signs: signs.suG,
+                            signsU: signs.sharedX ? nil : signs.suU,
                             limit: limit, activation: activation, outputDType: .float16)
                     } else {
                         hidden = JANGTFastDecode.gateUpGroup(
-                            x, ids: ids, gate: gate, up: up, signs: signs,
+                            x, ids: ids, gate: gate, up: up, signs: signs.suG,
+                            signsU: signs.sharedX ? nil : signs.suU,
+                            perExpertSignsG: signs.svG, perExpertSignsU: signs.svU,
+                            gSharedOcol: signs.gSharedOcol, uSharedOcol: signs.uSharedOcol,
+                            sameOcol: signs.sameOcol,
                             limit: limit, activation: activation, outputDType: .float32)
                     }
-                } else {
+                } else if signs.sharedX {
                     hidden = JANGTKernels.gateUp(
-                        xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
+                        xr: JANGTKernels.rotateRows(x, signs: signs.suG), x: x, indices: ids, gate: gate, up: up,
+                        limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
+                } else {
+                    let flatIDs = ids.flattened()
+                    let perSlot = !signs.gSharedOcol || !signs.uSharedOcol
+                    let xForRot = perSlot ? repeated(x, count: routes, axis: 0) : x
+                    let xrG: MLXArray
+                    if let svG = signs.svG {
+                        xrG = JANGTKernels.rotateRows(xForRot, signs: svG, rowExperts: flatIDs)
+                    } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                        xrG = JANGTKernels.rotateRowsOcol(
+                            xForRot, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                            outliers: gate.outlierColumns, rowExperts: flatIDs)
+                    } else {
+                        xrG = perSlot
+                            ? repeated(JANGTKernels.rotateRows(x, signs: signs.suG), count: routes, axis: 0)
+                            : JANGTKernels.rotateRows(x, signs: signs.suG)
+                    }
+                    let xrU: MLXArray
+                    if let svU = signs.svU {
+                        xrU = JANGTKernels.rotateRows(xForRot, signs: svU, rowExperts: flatIDs)
+                    } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                        xrU = JANGTKernels.rotateRowsOcol(
+                            xForRot, signs: signs.suU, ocol: up.outlierColumnIndices,
+                            outliers: up.outlierColumns, rowExperts: flatIDs)
+                    } else {
+                        xrU = perSlot
+                            ? repeated(JANGTKernels.rotateRows(x, signs: signs.suU), count: routes, axis: 0)
+                            : JANGTKernels.rotateRows(x, signs: signs.suU)
+                    }
+                    hidden = JANGTKernels.gateUp(
+                        xr: xrG, xrUp: xrU, perSlotX: perSlot, sepOcol: !signs.sameOcol,
+                        x: x, indices: ids, gate: gate, up: up,
                         limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
                 }
             case .codebook(_, _, let gate, let up, let separate?):
@@ -518,7 +641,7 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
                     } else {
                         let out = JANGTFastDecode.downGroup(
                             hidden, ids: ids, weights: weights, projection: projection, signs: signs,
-                            roundSlotToBFloat16: false, combinedMultiRow: true, outputDType: input.dtype)
+                            roundSlotToBFloat16: false, combinedMultiRow: false, outputDType: input.dtype)
                         y = out.dtype == input.dtype ? out : out.asType(input.dtype)
                     }
                 } else {
@@ -704,17 +827,29 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
     private func expertTilePlan(_ sortedIDs: MLXArray) -> JANGTPrefillKernel.ExpertTilePlan? {
         guard JANGTPrefillKernel.expertTilesEnabled else { return nil }
         var experts: Int?
+        var guTrellis = false, dnTrellis = false
         switch gateUp {
-        case .trellis(let gate, _, _): experts = gate.experts
+        case .trellis(let gate, _, _): experts = gate.experts; guTrellis = true
         case .codebook(_, _, let gate, _, _): experts = gate.packed.dim(0)
         case .external: break
         }
         switch down {
-        case .trellis(let projection, _): experts = projection.experts
+        case .trellis(let projection, _): experts = projection.experts; dnTrellis = true
         case .codebook(_, _, let bank): experts = bank.packed.dim(0)
         case .external: break
         }
-        return experts.map { JANGTPrefillKernel.expertTilePlan(sortedIndices: sortedIDs, experts: $0) }
+        guard let experts else { return nil }
+        let m = sortedIDs.size
+        var tileRows: Int? = nil
+        if JANGTPrefillKernel.usesNAX && guTrellis && dnTrellis && JANGTPrefillInt8Kernel.enabled
+            && getenv("VMLX_JANGT_PREFILL_BM") == nil
+        {
+            let bm32Cutoff = experts >= 512 ? 36 * experts : 20 * experts
+            if experts >= 256 && m <= bm32Cutoff {
+                tileRows = 32
+            }
+        }
+        return JANGTPrefillKernel.expertTilePlan(sortedIndices: sortedIDs, experts: experts, tileRows: tileRows)
     }
 
     /// Prefill gate/up over the expert-sorted pairs: (pairs, I) hidden and whether it is already H32-rotated for a
@@ -734,19 +869,70 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
         switch gateUp {
         case .trellis(let gate, let up, let signs):
             let rotate = rotateForDown && downIsCodebook && intermediateSize % 32 == 0
-            if !separateGateUp, let plan,
-                let i8Hidden = JANGTPrefillInt8Kernel.projectGateUp(
-                    x, signs: signs, sourceRows: tok, gate: gate, up: up,
-                    sortedIDs: sortedIDs, plan: plan,
-                    sharedOutlierColumns: _sharedOutlierColumns,
-                    limit: limit, activation: activation,
-                    rotateH32: rotate, outputDType: dtype)
-            {
+            let i8Result: MLXArray?
+            if !separateGateUp, let plan, signs.sameOcol {
+                if signs.sharedX {
+                    i8Result = JANGTPrefillInt8Kernel.projectGateUp(
+                        x, signs: signs.suG, sourceRows: tok, gate: gate, up: up,
+                        sortedIDs: sortedIDs, plan: plan,
+                        sharedOutlierColumns: _sharedOutlierColumns,
+                        limit: limit, activation: activation,
+                        rotateH32: rotate, outputDType: dtype)
+                } else {
+                    let sgIn = signs.gSharedOcol ? signs.suG : (signs.svG ?? signs.suG)
+                    let suIn = signs.uSharedOcol ? signs.suU : (signs.svU ?? signs.suU)
+                    let perExpOC = gate.outlierColumns > 0 && _sharedOutlierColumns == nil
+                    i8Result = JANGTPrefillInt8Kernel.projectGateUp(
+                        x, signs: sgIn, sourceRows: tok, gate: gate, up: up,
+                        sortedIDs: sortedIDs, plan: plan,
+                        signsU: suIn,
+                        sharedOutlierColumns: _sharedOutlierColumns,
+                        perExpertOutliers: perExpOC,
+                        gSharedOcol: signs.gSharedOcol, uSharedOcol: signs.uSharedOcol,
+                        sameOcol: signs.sameOcol,
+                        limit: limit, activation: activation,
+                        rotateH32: rotate, outputDType: dtype)
+                }
+            } else {
+                i8Result = nil
+            }
+            if let i8Hidden = i8Result {
                 hidden = i8Hidden
                 hiddenRotated = rotate
+            } else if !signs.sharedX {
+                let raw = take(x, tok, axis: 0)
+                let xrG: MLXArray
+                if let svG = signs.svG {
+                    xrG = JANGTKernels.rotateRows(raw, signs: svG, rowExperts: sortedIDs, outputDType: dtype)
+                } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                    xrG = JANGTKernels.rotateRowsOcol(
+                        raw, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                        outliers: gate.outlierColumns, rowExperts: sortedIDs, outputDType: dtype)
+                } else {
+                    xrG = take(JANGTKernels.rotateRows(x, signs: signs.suG, outputDType: dtype), tok, axis: 0)
+                }
+                let xrU: MLXArray
+                if let svU = signs.svU {
+                    xrU = JANGTKernels.rotateRows(raw, signs: svU, rowExperts: sortedIDs, outputDType: dtype)
+                } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                    xrU = JANGTKernels.rotateRowsOcol(
+                        raw, signs: signs.suU, ocol: up.outlierColumnIndices,
+                        outliers: up.outlierColumns, rowExperts: sortedIDs, outputDType: dtype)
+                } else {
+                    xrU = take(JANGTKernels.rotateRows(x, signs: signs.suU, outputDType: dtype), tok, axis: 0)
+                }
+                var g = JANGTPrefillKernel.project(xrG, gate, indices: sortedIDs, plan: plan).asType(.float32)
+                var u = JANGTPrefillKernel.project(xrU, up, indices: sortedIDs, plan: plan).asType(.float32)
+                if let o = JANGTPrefillKernel.outliers(raw, gate, indices: sortedIDs) { g = g + o }
+                if let o = JANGTPrefillKernel.outliers(raw, up, indices: sortedIDs) { u = u + o }
+                if let applyActivation {
+                    hidden = applyActivation(g.asType(dtype), u.asType(dtype))
+                } else {
+                    hidden = activation(gate: g, up: u, limit: limit).asType(dtype)
+                }
             } else {
             // Rotate directly into `dtype` (zero FP32 round-trip buffer) before gathering the k copies of each row.
-            let xr = take(JANGTKernels.rotateRows(x, signs: signs, outputDType: dtype), tok, axis: 0)
+            let xr = take(JANGTKernels.rotateRows(x, signs: signs.suG, outputDType: dtype), tok, axis: 0)
             if separateGateUp {
                 let jtPlan = (gate.outlierColumns == 0 && sortedIDs.size >= 8192) ? nil : plan
                 var g = JANGTPrefillKernel.project(xr, gate, indices: sortedIDs, plan: jtPlan)
@@ -925,9 +1111,10 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             let hidden: MLXArray
             switch gateUp {
             case .trellis(let gate, let up, let signs):
-                let (xq, xr) = JANGTKernels.roundE4M3AndRot128(x, signs: signs)
+                let (xq, xr) = JANGTKernels.roundE4M3AndRot128(x, signs: signs.suG)
+                let xrU: MLXArray? = signs.sharedX ? nil : JANGTKernels.rotateRows(xq, signs: signs.suU)
                 hidden = JANGTKernels.gateUp(
-                    xr: xr, x: xq, indices: ids, gate: gate, up: up,
+                    xr: xr, xrUp: xrU, x: xq, indices: ids, gate: gate, up: up,
                     limit: limit, activation: activation, outputDType: input.dtype,
                     slotFastest: slotFastest)
             case .codebook(let kernel, _, let gate, let up, nil):
@@ -1002,8 +1189,39 @@ public final class JANGTRoutedExpertLayer: Module, WeightedRoutedExpertLayer, Su
             let slotFastest = x.dim(0) > 1
             switch gateUp {
             case .trellis(let gate, let up, let signs):
+                if signs.sharedX {
+                    return JANGTKernels.gateUp(
+                        xr: JANGTKernels.rotateRows(x, signs: signs.suG), x: x, indices: ids, gate: gate, up: up,
+                        limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
+                }
+                let flatIDs = ids.flattened()
+                let perSlot = !signs.gSharedOcol || !signs.uSharedOcol
+                let xForRot = perSlot ? repeated(x, count: routes, axis: 0) : x
+                let xrG: MLXArray
+                if let svG = signs.svG {
+                    xrG = JANGTKernels.rotateRows(xForRot, signs: svG, rowExperts: flatIDs)
+                } else if !signs.gSharedOcol && gate.outlierColumns > 0 {
+                    xrG = JANGTKernels.rotateRowsOcol(
+                        xForRot, signs: signs.suG, ocol: gate.outlierColumnIndices,
+                        outliers: gate.outlierColumns, rowExperts: flatIDs)
+                } else {
+                    xrG = perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suG), count: routes, axis: 0)
+                                  : JANGTKernels.rotateRows(x, signs: signs.suG)
+                }
+                let xrU: MLXArray
+                if let svU = signs.svU {
+                    xrU = JANGTKernels.rotateRows(xForRot, signs: svU, rowExperts: flatIDs)
+                } else if !signs.uSharedOcol && up.outlierColumns > 0 {
+                    xrU = JANGTKernels.rotateRowsOcol(
+                        xForRot, signs: signs.suU, ocol: up.outlierColumnIndices,
+                        outliers: up.outlierColumns, rowExperts: flatIDs)
+                } else {
+                    xrU = perSlot ? repeated(JANGTKernels.rotateRows(x, signs: signs.suU), count: routes, axis: 0)
+                                  : JANGTKernels.rotateRows(x, signs: signs.suU)
+                }
                 return JANGTKernels.gateUp(
-                    xr: JANGTKernels.rotateRows(x, signs: signs), x: x, indices: ids, gate: gate, up: up,
+                    xr: xrG, xrUp: xrU, perSlotX: perSlot, sepOcol: !signs.sameOcol,
+                    x: x, indices: ids, gate: gate, up: up,
                     limit: limit, activation: activation, outputDType: .float32, slotFastest: slotFastest)
             case .codebook(_, _, let gate, let up, let separate?):
                 let g = try separate.gateDecode.project(x, packed: gate.packed, scales: gate.scales, indices: ids)

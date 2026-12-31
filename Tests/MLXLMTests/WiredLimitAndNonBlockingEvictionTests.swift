@@ -167,10 +167,10 @@ struct WiredLimitAndNonBlockingEvictionTests {
         #expect(!MLXAllocatorPolicy.allowsLazyVisionTowerOffload(activeBytes: active128, workingSetBytes: ws128))
         let mtpCap16 = MLXAllocatorPolicy.nativeMTPHeadRowByteBudget(activeBytes: active16Large, workingSetBytes: ws16)
         #expect(mtpCap16 >= 32 * Self.mib && mtpCap16 <= 64 * Self.mib)
-        // Below 1 GiB headroom during a long prefill (e.g. 200 MiB left): pool clear floor drops to 64 MiB.
+        // Below 1 GiB headroom during a long prefill (e.g. 200 MiB left): the pool clear floor is 256 MiB (#907).
         let tightLongPrefillPool = MLXAllocatorPolicy.prefillPoolClearThresholdBytes(
             activeBytes: ws16 - 200 * Self.mib, workingSetBytes: ws16)
-        #expect(tightLongPrefillPool >= 64 * Self.mib && tightLongPrefillPool <= 70 * Self.mib)
+        #expect(tightLongPrefillPool == 256 * Self.mib)
 
         // 16 GB Mac with smaller 4 GiB model (~6.67 GiB headroom): keeps full proposalHead & budget.
         let active16Small = 4 * Self.gib
@@ -238,7 +238,7 @@ struct WiredLimitAndNonBlockingEvictionTests {
         }
     }
 
-    @Test("AdaptivePrefillChunker preserves 256-token chunks up to 32K for hybrid sparse-global models on 16 GB")
+    @Test("AdaptivePrefillChunker preserves 512-token chunks up to 64K for hybrid sparse-global models on 16 GB")
     func adaptiveChunkerHybridSparseGlobalOn16GB() {
         let active16 = Int(9.75 * Double(Self.gib))
         let ws16 = Int(10.67 * Double(Self.gib))
@@ -251,9 +251,10 @@ struct WiredLimitAndNonBlockingEvictionTests {
         let nearWS = max(0, MLXAllocatorPolicy.recommendedWorkingSetBytes - 800 * Self.mib)
         let hybrid16 = AdaptivePrefillChunker(
             requestedStep: 2048, cache: hybridCache, isMetal3: false, activeBytes: nearWS, enabled: true)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 0) == 256)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 16_384) == 256)
-        #expect(hybrid16.contextBoundedStep(pastTokens: 32_768) == 128)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 0) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 16_384) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 32_768) == 512)
+        #expect(hybrid16.contextBoundedStep(pastTokens: 65_536) == 256)
 
         let dense16 = AdaptivePrefillChunker(
             requestedStep: 2048, layerCount: 40, fullAttentionLayerCount: 40,

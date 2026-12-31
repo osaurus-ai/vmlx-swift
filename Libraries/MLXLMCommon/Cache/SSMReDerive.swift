@@ -208,6 +208,10 @@ public func maybeReDeriveSSMState(
 /// rows as inline-capture or detached-async ready until a live integration row
 /// proves this hook is called by the prefill path and preserves output/cache
 /// parity.
+///
+/// Returns the captured states (shared with the cache entry, so not to be mutated), or nil when nothing was captured.
+/// The entry itself may be evicted at any time: a small companion cache holds only one or two.
+@discardableResult
 public func captureCleanSSMStateInline(
     coordinator: CacheCoordinator,
     liveCache: [KVCache],
@@ -215,31 +219,31 @@ public func captureCleanSSMStateInline(
     genPromptLen: Int,
     enableSSMReDerive: Bool,
     mediaSalt: String? = nil
-) {
+) -> [MLXArray]? {
     func log(_ status: String) {
         let line = "[vmlx][cache/ssm-rederive] inline-capture/\(status) hybrid=\(coordinator.isHybrid) genGP=\(genPromptLen) promptLen=\(promptTokenIds.count) enabled=\(enableSSMReDerive)\n"
         RuntimeDiagnostics.write(Data(line.utf8))
     }
 
-    guard enableSSMReDerive else { log("skip/disabled"); return }
-    guard coordinator.canPersistBoundaries else { log("skip/storage-disabled"); return }
-    guard coordinator.isHybrid else { log("skip/not-hybrid"); return }
-    guard genPromptLen > 0 else { log("skip/no-gen-prompt"); return }
+    guard enableSSMReDerive else { log("skip/disabled"); return nil }
+    guard coordinator.canPersistBoundaries else { log("skip/storage-disabled"); return nil }
+    guard coordinator.isHybrid else { log("skip/not-hybrid"); return nil }
+    guard genPromptLen > 0 else { log("skip/no-gen-prompt"); return nil }
     guard promptTokenIds.count > genPromptLen else {
-        log("skip/prompt-shorter-than-gp"); return
+        log("skip/prompt-shorter-than-gp"); return nil
     }
 
     let stripped = Array(promptTokenIds.prefix(promptTokenIds.count - genPromptLen))
-    guard !stripped.isEmpty else { log("skip/empty-stripped"); return }
+    guard !stripped.isEmpty else { log("skip/empty-stripped"); return nil }
 
     let states = extractSSMStates(from: liveCache)
-    guard !states.isEmpty else { log("skip/no-ssm-states"); return }
+    guard !states.isEmpty else { log("skip/no-ssm-states"); return nil }
 
     // Store under the SAME salt the post-answer store path probes with —
     // a nil-salt capture against a salted store key is a silent miss that
     // sends the store straight back to the full-prompt replay this capture
     // exists to avoid.
-    coordinator.ssmStateCache.store(
+    let captured = coordinator.ssmStateCache.store(
         ssmStates: states,
         tokens: stripped,
         boundary: stripped.count,
@@ -248,6 +252,7 @@ public func captureCleanSSMStateInline(
     )
     coordinator.ssmStateCache.markReDeriveFired()
     log("ok/captured stateCount=\(states.count)")
+    return captured
 }
 
 /// Return exact-boundary SSM states from an already-captured prompt/cache

@@ -113,7 +113,7 @@ struct LoadConfigurationTests {
         #expect(source.contains("modelType == \"qwen3_5_moe\""))
         #expect(source.contains("modelType == \"qwen3_5_moe_text\""))
         #expect(source.contains("layerTypes.contains(\"linear_attention\")"))
-        #expect(source.contains("shouldSkip: isJANGTQNative ? isJANGTQParameterKey"))
+        #expect(source.contains("return isJANGTQNative ? isJANGTQParameterKey(key) : false"))
         #expect(source.contains("key.hasSuffix(\".tq_packed\") || key.hasSuffix(\".tq_norms\")"))
         #expect(!source.contains("if !isJANGTQNative {\n        convertToBFloat16(model: model)\n    }"))
     }
@@ -437,7 +437,8 @@ struct LoadConfigurationTests {
         #expect(facts.hasPrestackedAffineRoutedExperts)
         #expect(facts.isPlainDeepseekV4AffineJANG)
         #expect(!facts.requiresResidentSafetensors)
-        #expect(facts.resolveMmapSafetensors(requested: true))
+        // File-backed mmap safetensors ownership is retired globally (`resolveMmapSafetensors` always returns false).
+        #expect(!facts.resolveMmapSafetensors(requested: true))
         #expect(!facts.resolveMmapSafetensors(requested: false))
         #expect(facts.resolveMLXMemoryLimit(requested: .default) == .unlimited)
         #expect(facts.resolveMLXAllocatorCacheLimit(requested: .default) == .unlimited)
@@ -518,7 +519,8 @@ struct LoadConfigurationTests {
         #expect(facts.hasJangTQRuntime)
         #expect(!facts.isPlainDeepseekV4AffineJANG)
         #expect(!facts.requiresResidentSafetensors)
-        #expect(facts.resolveMmapSafetensors(requested: true))
+        // File-backed mmap safetensors ownership is retired globally (`resolveMmapSafetensors` always returns false).
+        #expect(!facts.resolveMmapSafetensors(requested: true))
         #expect(facts.resolveMLXMemoryLimit(requested: .default) == .default)
         #expect(facts.resolveMLXAllocatorCacheLimit(requested: .default) == .default)
     }

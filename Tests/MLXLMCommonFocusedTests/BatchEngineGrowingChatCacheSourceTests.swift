@@ -17,8 +17,8 @@ struct BatchEngineGrowingChatCacheSourceTests {
         let store = try #require(source.components(separatedBy: "mutating func storeCacheAfterGeneration(").last)
         let calls = store.components(separatedBy: "coordinator.storeAfterGeneration(").dropFirst()
         #expect(
-            calls.count == 4,
-            "canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
+            calls.count == 6,
+            "hybrid junction (deferred and materialized), canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
         for call in calls {
             #expect(call.contains("chainId: cacheInitParameters.cacheChainId"))
         }
@@ -270,10 +270,17 @@ struct BatchEngineGrowingChatCacheSourceTests {
         // boundary-offset guard.
         #expect(source.contains("Self.generatedBoundaryTokensAligned("))
         #expect(source.contains("pendingDrainedTokenId:"))
-        // A tool-call turn stores a post-answer boundary only for a model that re-renders it to the generated tokens.
-        #expect(source.contains("&& (!handler.emittedToolCall || iterator.storesToolCallTurnBoundary)"))
+        // A tool-call turn stores a post-answer boundary only for a model that re-renders it to the generated tokens,
+        // or, on an all-trimmable cache with the paged RAM tier, as a paged-only entry that never writes to SSD.
+        #expect(source.contains("&& (!handler.emittedToolCall"))
+        #expect(source.contains("|| iterator.storesToolCallTurnBoundary"))
+        #expect(source.contains("|| iterator.storesPagedToolCallTurnBoundary))"))
         #expect(source.contains("public var storesToolCallTurnBoundary: Bool { false }"))
         #expect(source.contains("public var storesToolCallTurnBoundary: Bool { model is ToolCallTurnBoundaryModel }"))
+        #expect(source.contains("cacheCoordinator?.usesPagedTier == true && canTrimPromptCache(cache)"))
+        #expect(source.contains(
+            "endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary"))
+        #expect(source.contains("isPostAnswer: true, ownsSnapshot: ownsCache, pagedOnly: pagedOnlyToolCallBoundary)"))
         #expect(source.contains("input.cacheHitSuffixContainsMediaPlaceholder(remainingTokens)"))
         #expect(source.contains("let requiresDiskBackedRestore ="))
         #expect(source.contains("cacheRequiresDiskBackedCoordinatorRestore(self.cache)"))
@@ -856,7 +863,12 @@ struct BatchEngineGrowingChatCacheSourceTests {
                 "Libraries/MLXLMCommon/BatchEngine/BatchEngine.swift"),
             encoding: .utf8)
 
-        #expect(engine.contains("Task.detached {\n            var detokenizer"))
+        // Detached at any priority: an inherited task would wait behind the actor's cache store.
+        let code = engine.filter { !$0.isWhitespace }
+        #expect(
+            code.range(
+                of: #"Task\.detached(\([^)]*\))?\{vardetokenizer"#, options: .regularExpression)
+                != nil)
         #expect(engine.contains("continuation.yield(.info(finalInfo))"))
         #expect(engine.contains("await engineRef.recordTurboQuantDiagnostics("))
         let terminalYield = try #require(

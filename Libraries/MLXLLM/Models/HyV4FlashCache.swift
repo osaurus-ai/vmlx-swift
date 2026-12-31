@@ -61,15 +61,23 @@ final class HyV4VerifyCapture {
 public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeCheckpointCache,
     CacheRetainedByteCountProviding
 {
+    public static var q8KVEnabled: Bool {
+        let raw = ProcessInfo.processInfo.environment["VMLX_HY4_Q8_KV"]?.lowercased()
+        return raw != "0" && raw != "false" && raw != "off" && raw != "no"
+    }
+
     public let isDSA: Bool
+    public let useQ8KV: Bool
     public let maxWindow: Int
     public let compressRatio: Int
 
     private static let kvStep = 256
     private static let groupStep = 64
 
-    // Latent MLA storage
+    // Latent MLA storage (BF16 `cKV` when `!useQ8KV`, or packed INT8 group-64 `cKVQ`+`cKVS` on DSA)
     private(set) var cKV: MLXArray?
+    private(set) var cKVQ: MLXArray?
+    private(set) var cKVS: MLXArray?
     private(set) var kPE: MLXArray?
     public private(set) var offset: Int = 0
     /// Circular ring write index for SWA layers (`0..<maxWindow` once filled), avoiding
@@ -96,8 +104,9 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     /// Layer 0 only (transient): active DFly2 verify capture for zero-refeed prefix commit.
     var verifyCapture: HyV4VerifyCapture?
 
-    public init(isDSA: Bool, maxWindow: Int = 512, compressRatio: Int = 4) {
+    public init(isDSA: Bool, maxWindow: Int = 512, compressRatio: Int = 4, useQ8KV: Bool? = nil) {
         self.isDSA = isDSA
+        self.useQ8KV = isDSA && (useQ8KV ?? Self.q8KVEnabled)
         self.maxWindow = max(1, maxWindow)
         self.compressRatio = max(1, compressRatio)
     }
@@ -111,6 +120,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     public func innerState() -> [MLXArray] {
         var out: [MLXArray] = []
         if let cKV { out.append(cKV) }
+        if let cKVQ { out.append(cKVQ) }
+        if let cKVS { out.append(cKVS) }
         if let kPE { out.append(kPE) }
         if isDSA {
             if let groupKeys { out.append(groupKeys) }
@@ -122,6 +133,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     public var retainedCacheByteCount: Int {
         var bytes = 0
         if let cKV { bytes += cKV.nbytes }
+        if let cKVQ { bytes += cKVQ.nbytes }
+        if let cKVS { bytes += cKVS.nbytes }
         if let kPE { bytes += kPE.nbytes }
         if let groupKeys { bytes += groupKeys.nbytes }
         if let tailKeys { bytes += tailKeys.nbytes }
@@ -137,10 +150,50 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
 
     public func update(keys newCKV: MLXArray, values newKPE: MLXArray) -> (MLXArray, MLXArray) {
         if isDSA {
+            if useQ8KV && newCKV.dim(3) >= 64 && newCKV.dim(3) % 64 == 0 {
+                let (q, s, pe) = updateGrowingQ8(cKV: newCKV, kPE: newKPE)
+                return (HyV4FlashKernels.dequantizeCKVFromQ8(q: q, scales: s), pe)
+            }
             return updateGrowing(cKV: newCKV, kPE: newKPE)
         } else {
             return updateRotating(cKV: newCKV, kPE: newKPE)
         }
+    }
+
+    func updateGrowingQ8(cKV newCKV: MLXArray, kPE newKPE: MLXArray) -> (cKVQ: MLXArray, cKVS: MLXArray, kPE: MLXArray) {
+        let (B, H, L, dKV) = (newCKV.dim(0), newCKV.dim(1), newCKV.dim(2), newCKV.dim(3))
+        let dPE = newKPE.dim(3)
+        let nGroups = dKV / 64
+        let (newQ, newS) = HyV4FlashKernels.quantizeCKVToQ8(newCKV)
+        let prev = offset
+        let curCap = self.cKVQ?.dim(2) ?? 0
+        if self.cKVQ == nil || (prev + L) > curCap {
+            let needed = prev + L
+            let target = curCap > 0
+                ? max(needed, MLXAllocatorPolicy.kvGrowthTargetCapacity(currentCap: curCap, step: Self.kvStep))
+                : needed
+            let newCap = ((target + Self.kvStep - 1) / Self.kvStep) * Self.kvStep
+            let nextQ = MLXArray.zeros([B, H, newCap, dKV], dtype: .int8)
+            let nextS = MLXArray.zeros([B, H, newCap, nGroups], dtype: .float16)
+            let nextPE = MLXArray.zeros([B, H, newCap, dPE], dtype: newKPE.dtype)
+            if prev > 0, let curQ = self.cKVQ, let curS = self.cKVS, let curPE = self.kPE {
+                nextQ[.ellipsis, ..<prev, 0...] = curQ[.ellipsis, ..<prev, 0...]
+                nextS[.ellipsis, ..<prev, 0...] = curS[.ellipsis, ..<prev, 0...]
+                nextPE[.ellipsis, ..<prev, 0...] = curPE[.ellipsis, ..<prev, 0...]
+            }
+            self.cKVQ = nextQ
+            self.cKVS = nextS
+            self.kPE = nextPE
+        }
+        self.cKVQ![.ellipsis, prev ..< (prev + L), 0...] = newQ
+        self.cKVS![.ellipsis, prev ..< (prev + L), 0...] = newS
+        self.kPE![.ellipsis, prev ..< (prev + L), 0...] = newKPE
+        offset = prev + L
+        return (
+            self.cKVQ![.ellipsis, ..<offset, 0...],
+            self.cKVS![.ellipsis, ..<offset, 0...],
+            self.kPE![.ellipsis, ..<offset, 0...]
+        )
     }
 
     private func orderedSWAKV() -> (cKV: MLXArray, kPE: MLXArray)? {
@@ -252,7 +305,19 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
         return (self.cKV![.ellipsis, ..<offset, 0...], self.kPE![.ellipsis, ..<offset, 0...])
     }
 
+    func fetchQ8KV() -> (cKVQ: MLXArray, cKVS: MLXArray, kPE: MLXArray)? {
+        guard useQ8KV, let cKVQ, let cKVS, let kPE, offset > 0 else { return nil }
+        return (
+            cKVQ[.ellipsis, ..<offset, 0...],
+            cKVS[.ellipsis, ..<offset, 0...],
+            kPE[.ellipsis, ..<offset, 0...]
+        )
+    }
+
     func fetchKV() -> (cKV: MLXArray, kPE: MLXArray)? {
+        if let q = fetchQ8KV() {
+            return (HyV4FlashKernels.dequantizeCKVFromQ8(q: q.cKVQ, scales: q.cKVS), q.kPE)
+        }
         guard let cKV, let kPE, offset > 0 else { return nil }
         if isDSA {
             return (cKV[.ellipsis, ..<offset, 0...], kPE[.ellipsis, ..<offset, 0...])
@@ -305,8 +370,12 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     }
 
     public func copy() -> any KVCache {
-        let dup = HyV4FlashLayerCache(isDSA: isDSA, maxWindow: maxWindow, compressRatio: compressRatio)
-        if let kv = fetchKV() {
+        let dup = HyV4FlashLayerCache(isDSA: isDSA, maxWindow: maxWindow, compressRatio: compressRatio, useQ8KV: useQ8KV)
+        if useQ8KV, let q = fetchQ8KV() {
+            dup.cKVQ = contiguous(q.cKVQ * 1)
+            dup.cKVS = contiguous(q.cKVS * 1)
+            dup.kPE = contiguous(q.kPE * 1)
+        } else if let kv = fetchKV() {
             dup.cKV = contiguous(kv.cKV * 1)
             dup.kPE = contiguous(kv.kPE * 1)
         }
@@ -330,6 +399,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
 
     private struct Checkpoint {
         let cKV: MLXArray?
+        let cKVQ: MLXArray?
+        let cKVS: MLXArray?
         let kPE: MLXArray?
         let offset: Int
         let swaRingIdx: Int
@@ -349,6 +420,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     public func speculativeCheckpoint() -> Any {
         Checkpoint(
             cKV: cKV.map { $0[.ellipsis] },
+            cKVQ: cKVQ.map { $0[.ellipsis] },
+            cKVS: cKVS.map { $0[.ellipsis] },
             kPE: kPE.map { $0[.ellipsis] },
             offset: offset,
             swaRingIdx: swaRingIdx,
@@ -369,6 +442,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
             preconditionFailure("HyV4FlashLayerCache: foreign speculative checkpoint")
         }
         cKV = c.cKV
+        cKVQ = c.cKVQ
+        cKVS = c.cKVS
         kPE = c.kPE
         offset = c.offset
         swaRingIdx = c.swaRingIdx
@@ -399,9 +474,15 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     ) {
         guard keep > 0 else { return }
         let startOff = offset
-        _ = updateGrowing(
-            cKV: newCKV[0..., 0..., ..<keep, 0...],
-            kPE: newKPE[0..., 0..., ..<keep, 0...])
+        if useQ8KV && newCKV.dim(3) >= 64 && newCKV.dim(3) % 64 == 0 {
+            _ = updateGrowingQ8(
+                cKV: newCKV[0..., 0..., ..<keep, 0...],
+                kPE: newKPE[0..., 0..., ..<keep, 0...])
+        } else {
+            _ = updateGrowing(
+                cKV: newCKV[0..., 0..., ..<keep, 0...],
+                kPE: newKPE[0..., 0..., ..<keep, 0...])
+        }
         if let tokKeys {
             let keptToks = tokKeys[0..., ..<keep, 0...]
             let full: MLXArray
@@ -448,13 +529,26 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
         arr.size == 0 ? nil : arr
     }
 
-    public var diskCacheStateIdentifier: String { "hy_v4_flash.mla.indexpool.v1" }
+    public var diskCacheStateIdentifier: String {
+        useQ8KV ? "hy_v4_flash.mla.indexpool.q8ckv.v2" : "hy_v4_flash.mla.indexpool.v1"
+    }
 
     public var state: [MLXArray] {
         get {
             let eng = engramTail.isEmpty
                 ? MLXArray.zeros([0], dtype: .int64)
                 : MLXArray(engramTail)
+            if isDSA && useQ8KV && cKV == nil && (cKVQ != nil || offset == 0) {
+                let q = fetchQ8KV()
+                return [
+                    Self.serializable(q?.cKVQ),
+                    Self.serializable(q?.cKVS),
+                    Self.serializable(q?.kPE),
+                    Self.serializable(fetchGroupKeys()),
+                    Self.serializable(tailKeys),
+                    eng,
+                ]
+            }
             if isDSA {
                 let kv = fetchKV()
                 return [
@@ -480,6 +574,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
             swaRingWrapped = false
             if newValue.isEmpty {
                 cKV = nil
+                cKVQ = nil
+                cKVS = nil
                 kPE = nil
                 offset = 0
                 groupKeys = nil
@@ -490,8 +586,22 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
                 engramTail = []
                 return
             }
-            if isDSA, newValue.count == 5 {
+            if isDSA && useQ8KV, newValue.count == 6 {
+                cKV = nil
+                cKVQ = Self.nullable(newValue[0])
+                cKVS = Self.nullable(newValue[1])
+                kPE = Self.nullable(newValue[2])
+                offset = cKVQ?.dim(2) ?? 0
+                groupKeys = Self.nullable(newValue[3])
+                groupCount = groupKeys?.dim(1) ?? 0
+                tailKeys = Self.nullable(newValue[4])
+                tailLen = tailKeys?.dim(1) ?? 0
+                tailBasePos = max(0, offset - tailLen)
+                engramTail = newValue[5].size > 0 ? newValue[5].asType(.int64).asArray(Int64.self) : []
+            } else if isDSA, newValue.count == 5 {
                 cKV = Self.nullable(newValue[0])
+                cKVQ = nil
+                cKVS = nil
                 kPE = Self.nullable(newValue[1])
                 offset = cKV?.dim(2) ?? 0
                 groupKeys = Self.nullable(newValue[2])
@@ -502,6 +612,8 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
                 engramTail = newValue[4].size > 0 ? newValue[4].asType(.int64).asArray(Int64.self) : []
             } else if !isDSA, newValue.count == 3 {
                 cKV = Self.nullable(newValue[0])
+                cKVQ = nil
+                cKVS = nil
                 kPE = Self.nullable(newValue[1])
                 offset = cKV?.dim(2) ?? 0
                 swaRingIdx = (cKV?.dim(2) ?? 0) % maxWindow
@@ -514,8 +626,9 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     public var metaState: [String] {
         get {
             if isDSA {
+                let isQ8Active = useQ8KV && cKV == nil && (cKVQ != nil || offset == 0)
                 return [
-                    "dsa",
+                    isQ8Active ? "dsa_q8" : "dsa",
                     String(offset),
                     String(compressRatio),
                     String(groupCount),
@@ -533,7 +646,7 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
         }
         set {
             guard !newValue.isEmpty else { return }
-            if isDSA, newValue.count >= 6, newValue[0] == "dsa" {
+            if isDSA, newValue.count >= 6, (newValue[0] == "dsa" || newValue[0] == "dsa_q8") {
                 offset = Int(newValue[1]) ?? offset
                 groupCount = Int(newValue[3]) ?? groupCount
                 tailLen = Int(newValue[4]) ?? tailLen
@@ -547,7 +660,39 @@ public final class HyV4FlashLayerCache: DiskCacheStateProviding, SpeculativeChec
     public func restoreDiskCacheState(
         _ restoredState: [MLXArray], metadata: [String], offset restoredOffset: Int
     ) -> Bool {
-        if isDSA {
+        if isDSA && useQ8KV && metadata.first == "dsa_q8" {
+            guard restoredState.count == 6, metadata.count >= 6, metadata[0] == "dsa_q8",
+                let mOff = Int(metadata[1]), mOff == restoredOffset,
+                let mRatio = Int(metadata[2]), mRatio == compressRatio,
+                let mGC = Int(metadata[3]),
+                let mTL = Int(metadata[4]),
+                let mTB = Int(metadata[5])
+            else { return false }
+            let cq = Self.nullable(restoredState[0])
+            let cs = Self.nullable(restoredState[1])
+            let kp = Self.nullable(restoredState[2])
+            let gk = Self.nullable(restoredState[3])
+            let tk = Self.nullable(restoredState[4])
+            guard (cq?.dim(2) ?? 0) == mOff, (cs?.dim(2) ?? 0) == mOff, (kp?.dim(2) ?? 0) == mOff,
+                (gk?.dim(1) ?? 0) == mGC, (tk?.dim(1) ?? 0) == mTL
+            else { return false }
+            self.cKV = nil
+            self.cKVQ = cq
+            self.cKVS = cs
+            self.kPE = kp
+            self.offset = mOff
+            self.groupKeys = gk
+            self.groupCount = mGC
+            self.tailKeys = tk
+            self.tailLen = mTL
+            self.tailBasePos = mTB
+            self.lastTopKIndices = nil
+            self.lastPostNormHidden = nil
+            self.verifyCapture = nil
+            self.engramTail = restoredState[5].size > 0
+                ? restoredState[5].asType(.int64).asArray(Int64.self) : []
+            return true
+        } else if isDSA {
             guard restoredState.count == 5, metadata.count >= 6, metadata[0] == "dsa",
                 let mOff = Int(metadata[1]), mOff == restoredOffset,
                 let mRatio = Int(metadata[2]), mRatio == compressRatio,

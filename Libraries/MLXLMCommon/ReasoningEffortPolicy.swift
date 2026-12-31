@@ -373,7 +373,7 @@ public enum Hy3EffortPolicy: ReasoningEffortPolicy {
 public enum Hy4FlashEffortPolicy: ReasoningEffortPolicy {
     public static func applies(to modelType: String?) -> Bool {
         guard let t = modelType?.lowercased() else { return false }
-        return t == "hy_v4_flash" || t == "hy_v4" || t.hasPrefix("hy_v4_") || t.hasPrefix("hy4")
+        return t == "hy_v4_flash" || t == "hy_v4" || t.hasPrefix("hy_v4_") || t.hasPrefix("hy4") || t.hasPrefix("hyv4")
     }
     public static let templateKey = "reasoning_effort"
     public static let efforts = ["high"]

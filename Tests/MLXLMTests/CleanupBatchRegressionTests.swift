@@ -137,6 +137,33 @@ final class CleanupBatchRegressionTests: XCTestCase {
             policy: .strict, hostVMPressureLevel: 4))
     }
 
+    /// `VMLX_EMULATE_VM_PRESSURE_LEVEL` replaces the kernel's reading, so a test or a benchmark does not depend on how full
+    /// the Mac's memory is. A value that is no level is ignored.
+    func testHostVMPressureLevelOverride() {
+        let name = "VMLX_EMULATE_VM_PRESSURE_LEVEL"
+        let saved = getenv(name).map { String(cString: $0) }
+        defer { if let saved { setenv(name, saved, 1) } else { unsetenv(name) } }
+
+        unsetenv(name)
+        let host = CacheStoreBudget.currentHostVMPressureLevel()
+
+        let gib = 1_073_741_824
+        func storeAllowed() -> Bool {
+            CacheStoreBudget.canStore(cacheBytes: gib, activeBytes: 0, budgetBytes: 64 * gib)
+        }
+        for (value, level, allowed) in [("1", 1, true), ("2", 2, false), ("4", 4, false)] as [(String, Int32, Bool)] {
+            setenv(name, value, 1)
+            XCTAssertEqual(CacheStoreBudget.currentHostVMPressureLevel(), level)
+            XCTAssertEqual(storeAllowed(), allowed, "level \(value)")
+        }
+        // The kernel's own level can change between two reads, so only the ignored value is compared, not the store.
+        for value in ["", "0", "-1", "warning"] {
+            setenv(name, value, 1)
+            let read = CacheStoreBudget.currentHostVMPressureLevel()
+            XCTAssertTrue(read == host || [1, 2, 4].contains(read), "\(value) must be ignored, got \(String(describing: read))")
+        }
+    }
+
     // MARK: - #764: Reject malformed DFlash2 no_rope_layers declarations
 
     func testDFlash2RejectsMalformedNoRopeLayersDeclarations() throws {

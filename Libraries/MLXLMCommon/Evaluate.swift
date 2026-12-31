@@ -26,6 +26,16 @@ public enum PrefillLastRowLogitsScope {
     @TaskLocal public static var isActive = false
 }
 
+/// The opposite of ``PrefillLastRowLogitsScope``: for a caller of ``LanguageModel/prepare(_:cache:windowSize:)`` that reads
+/// the logits of every prompt position, such as teacher-forced log-likelihood. Pass a `windowSize` larger than the prompt
+/// as well. While active, ``AdaptivePrefillChunker`` keeps to that window. Otherwise it may cut the prompt to bound the
+/// time of one GPU command, and `prepare` then returns the last position only.
+///
+/// Meant for short prompts: macOS can end a GPU command that blocks the display for about two seconds.
+public enum PrefillEveryRowLogitsScope {
+    @TaskLocal public static var isActive = false
+}
+
 /// A `LogitSampler` is responsible for sampling `logits` produced by
 /// a ``LanguageModel`` to produce a token.
 ///
@@ -2018,7 +2028,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Original prepared input, retained for correctness-first re-derive of
     /// cache-prefix boundaries that cannot be produced by trimming.
-    let originalInput: LMInput
+    var originalInput: LMInput
 
     /// Parameters used to allocate compatible cache layers for boundary
     /// re-derive. This preserves rotating/sliding cache choices while the
@@ -2041,6 +2051,12 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// cache tiers all disabled, or a topology that is neither hybrid nor a
     /// standalone rotating/sliding-window cache).
     var hybridStripBoundary: Int?
+
+    /// Number of prompt prefix tokens restored from cache before prefill ran.
+    /// Warm turns that already restored at or past a stable boundary skip
+    /// post-decode full-prefix re-derive so tight SSD quotas never thrash-replay
+    /// an evicted root after every turn's answer.
+    private var restoredPrefixTokenCount: Int = 0
 
     /// Cache state at ``hybridStripBoundary``, captured *during* prefill.
     ///
@@ -2718,6 +2734,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         // Prefill: either full input (cache miss) or remaining tokens (cache hit).
         let remainingPromptUnits = Swift.max(0, inputForPrepare.text.tokens.size)
         let completedBeforePrefill = Swift.max(0, promptTokenCount - remainingPromptUnits)
+        self.restoredPrefixTokenCount = completedBeforePrefill
         if RuntimeReceipts.isEnabled {
             let rid = RuntimeReceipts.currentRequestID ?? 0
             self.receiptRequestID = rid
@@ -2818,7 +2835,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
         AlignedPrefill.install(self.alignedPrefillPlan, into: self.cache)
         let reservedPromptRows =
-            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            (self.cache.map(\.offset).max() ?? 0)
             + inputForPrepare.text.tokens.size
             + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
@@ -2877,6 +2894,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
         }
         spillHybridStripBoundaryAfterPrefill()
+        if self.originalInput.hasMediaContent, cacheRequiresDiskBackedCoordinatorRestore(self.cache) {
+            self.originalInput = self.originalInput.strippingPreparedMediaPayloads()
+        }
         MemoryStageTrace.log(
             "prompt-snapshot", tokens: promptTokenCount,
             detail: promptCacheSnapshot == nil ? "none" : "retained")
@@ -2958,7 +2978,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
             if cacheWillQuantize { return "KV quantization is active" }
             if state != nil { return "model forward state" }
-            if (input.image != nil || input.video != nil) && !target.dsparkSupportsPostMediaPrefill {
+            if (input.image != nil || input.video != nil || input.audio != nil)
+                && !target.dsparkSupportsPostMediaPrefill
+            {
                 return "media inputs"
             }
             if let why = target.dsparkCacheUnsupportedReason(cache) { return why }
@@ -3325,7 +3347,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - With a captured strip boundary `strip`: the store seeds of the stable boundaries
     ///   inside the head (`boundary - 1` when `seedsOneShort`, as
     ///   `prepareStableBoundarySegments(captureStoreSeedsOnly:)` keeps them, minus those
-    ///   `isDurable` reports, and none when the head runs its own canonical schedule), then
+    ///   `isDurable` reports, and none when the head runs its own canonical schedule), and under
+    ///   the same conditions the start of the last user message (`preFinalUser`), then
     ///   `strip`, then each later stable boundary and the token before it.
     /// - Without one: each stable boundary after `restored` and the token before it (the
     ///   final-suffix partition).
@@ -3333,6 +3356,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         promptTokenCount: Int,
         restored: Int,
         stablePrefixTokenCounts: [Int],
+        preFinalUser: Int? = nil,
         strip: Int?,
         seedsOneShort: Bool,
         headSeeds: Bool = true,
@@ -3351,6 +3375,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             ? Set(stablePrefixTokenCounts
                 .filter { $0 > 0 && $0 <= strip && $0 < promptTokenCount }
                 .map { seedsOneShort && $0 > 1 ? $0 - 1 : $0 })
+                .union([preFinalUser].compactMap { $0 })
                 .filter { $0 > restored && $0 < strip && !isDurable($0) }
             : []
         return seeds.union([strip]).union(finalSuffixPartition(after: strip)).sorted()
@@ -3651,6 +3676,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             MLX.eval(cache)
             try error.check()
         }
+        PrefillProgressReporter.finishPiece(units: input.text.tokens.size)
     }
 
     /// A hybrid-pool cache with no recurrent state (DeepSeek-V4 / V4.1): its
@@ -4806,6 +4832,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                         isReusablePrefixWarmup: isReusablePrefixWarmup,
                         requiresRecurrentSSMCompanion:
                             coordinator.requiresRecurrentSSMCompanion)
+                        && restoredPrefixTokenCount < storeBoundary
                     // Prefer a snapshot taken while prefill was passing through
                     // this boundary. `cacheSnapshotForBoundary` otherwise
                     // replays the prefix through the model for any topology it

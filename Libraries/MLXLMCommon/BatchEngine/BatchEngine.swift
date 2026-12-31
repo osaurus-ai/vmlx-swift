@@ -2041,6 +2041,12 @@ public actor BatchEngine {
         if MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore() {
             cacheCoordinator?.nativeMTPHeadRows.pruneToLatest()
         }
+        // When SSD-backed SSM persistence is active, trim RAM-hydrated SSM snapshots
+        // down to the latest active entry once idle so multi-turn hybrid conversations
+        // cannot accumulate stale SSM buffers in physical memory.
+        if cacheCoordinator?.ssmStateCache.diskStore != nil {
+            cacheCoordinator?.ssmStateCache.trimToLatest()
+        }
         SchedulingMemoryFloor.relaxIfNeeded()
         Memory.clearCache()
         stepsSinceMemoryPurge = 0
@@ -2837,7 +2843,8 @@ public actor BatchEngine {
         slot.pendingPrefillInput = inputForPrepare
         slot.canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
             && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
-        let reserveUntil = slot.cachePromptTokenIds.count
+        let reserveUntil =
+            slot.cachePromptTokenIds.count + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in slot.cache {
             (layer as? AppendOnlyRowsCache)?.reserveRows(until: reserveUntil)
         }
@@ -3028,7 +3035,8 @@ public actor BatchEngine {
         let completedBeforePrefill = max(0, totalPromptUnits - remainingPromptUnits)
 
         // Cut this prefill where the solo iterator cuts it (`TokenIterator.prefillCutBoundaries`):
-        // at the hybrid strip boundary and at the stable system/tool boundaries, and nowhere else.
+        // at the hybrid strip boundary, at the stable system/tool boundaries and before the last user
+        // message, and nowhere else.
         // Recurrent state and chunked attention are path-dependent, so a prompt cut elsewhere is a
         // different computation, and greedy output depended on whether continuous batching was on:
         // this scheduler paused one token short of the strip boundary to capture an N-1 sibling
@@ -3078,6 +3086,7 @@ public actor BatchEngine {
                 promptTokenCount: fullLen,
                 restored: processed,
                 stablePrefixTokenCounts: slot.originalInput.cacheStablePrefixTokenCounts,
+                preFinalUser: slot.originalInput.cachePreFinalUserBoundary,
                 strip: hybridStripBoundary,
                 seedsOneShort: cacheRequiresDiskBackedCoordinatorRestore(slot.cache),
                 headSeeds: storage != nil && !ownsCanonicalSchedule,
@@ -3099,7 +3108,7 @@ public actor BatchEngine {
         func captureState(atCut cut: Int) {
             guard let coordinator = cutCaptureCoordinator else { return }
             let boundary = cutOrigin + cut
-            captureCleanSSMStateInline(
+            slot.prefillBoundaryStates[boundary] = captureCleanSSMStateInline(
                 coordinator: coordinator,
                 liveCache: slot.cache,
                 promptTokenIds: slot.cachePromptTokenIds,
@@ -3293,7 +3302,7 @@ public actor BatchEngine {
                             MLX.eval(slot.cache)
                             try error.check()
                             captureState(atCut: cut)
-                            progressAccumulator.report(completedInPrepare: cut)
+                            PrefillProgressReporter.finishPiece(units: cut - consumed)
                             remaining = split.tail
                             consumed = cut
                         }
@@ -4281,6 +4290,7 @@ public actor BatchEngine {
             liveSlot.appendOnlyPromptCheckpoint = nil
             liveSlot.appendOnlyDiskSeed = nil
             liveSlot.diskSeedSnapshot = nil
+            liveSlot.prefillBoundaryStates = [:]
             liveSlot.prefillReplaySeed?.discard()
             liveSlot.prefillReplaySeed = nil
         }
@@ -4518,20 +4528,21 @@ public actor BatchEngine {
 
                 // Hybrid fast path: only the recurrent layers make the trim
                 // fail — the KV layers trim fine. When the companion state for
-                // this exact boundary is already in the SSM cache (captured
-                // inline during this turn's prefill, or stored by an earlier
-                // turn), rebuild the boundary as trimmed-KV + restored-SSM
-                // instead of falling through to the fresh full prefill below.
+                // this exact boundary is at hand (captured inline during this
+                // turn's prefill, or in the SSM cache from an earlier turn),
+                // rebuild the boundary as trimmed-KV + restored-SSM instead of
+                // falling through to the fresh full prefill below.
                 // That replay is a whole-prompt forward that runs synchronously
                 // in finishSlot — measured ~21s at a 13.8k prompt, a fixed tail
                 // every turn paid AFTER its answer, which presented as "decode
                 // collapsed at depth" until the wall was decomposed.
                 if let coordinator = cacheCoordinator,
                    coordinator.isHybrid,
-                   let states = coordinator.ssmStateCache.fetch(
-                       tokens: tokens,
-                       boundary: tokens.count,
-                       mediaSalt: slot.cacheSalt(forBoundary: tokens.count)),
+                   let states = slot.prefillBoundaryStates[tokens.count].map({ $0.map { $0 * 1 } })
+                       ?? coordinator.ssmStateCache.fetch(
+                           tokens: tokens,
+                           boundary: tokens.count,
+                           mediaSalt: slot.cacheSalt(forBoundary: tokens.count)),
                    !states.isEmpty
                 {
                     let rebuilt = storageTopologySnapshot.map { $0.copy() }
@@ -4809,10 +4820,14 @@ public actor BatchEngine {
                     }
                 }
 
+                // The history before the last user message, where an edited or regenerated message resumes.
+                // The loop above stores only stable boundaries for a path-dependent hybrid. Its snapshot
+                // needs the state prefill captured at this cut; without it nothing is stored or replayed.
                 if let preFinal = slot.originalInput.cachePreFinalUserBoundary,
                    preFinal > 0, preFinal < promptTokens.count,
-                   !usesCanonicalHybridBoundary,
-                   !slot.originalInput.cachePrefixTokenCounts.contains(preFinal),
+                   !(usesCanonicalHybridBoundary
+                       ? slot.originalInput.cacheStablePrefixTokenCounts
+                       : slot.originalInput.cachePrefixTokenCounts).contains(preFinal),
                    !(slot.prefillStoredDiskSeed && preFinal == promptTokens.count - 1)
                 {
                     let preFinalTokens = Array(promptTokens.prefix(preFinal))

@@ -321,7 +321,8 @@ struct Gemma4PLECoherenceTests {
             contentsOf: repo.appendingPathComponent("Libraries/MLXVLM/Models/Gemma4.swift"),
             encoding: .utf8)
 
-        #expect(source.contains("languageModel(llmTokens, inputEmbedding: emb, cache: paddedCache)"))
-        #expect(!source.contains("prefixShape: input.text.tokens.shape"))
+        let code = source.filter { !$0.isWhitespace }
+        #expect(code.contains("languageModel(llmTokens,inputEmbedding:emb,cache:paddedCache"))
+        #expect(!code.contains("prefixShape:input.text.tokens.shape"))
     }
 }

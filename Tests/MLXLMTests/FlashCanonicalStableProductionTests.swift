@@ -247,7 +247,7 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
                 coordinator.setGenPromptSuffixTokens(Array(prompt.suffix(8)))
                 if freshRequired {
                     let prior = real.newCache(parameters: parameters)
-                    _ = try feed(Array(prompt.prefix(52)), model: real, cache: prior)
+                    _ = try Self.feed(Array(prompt.prefix(52)), model: real, cache: prior)
                     coordinator.storeAfterGeneration(promptTokens: Array(prompt.prefix(52)), perLayerData: [],
                         ssmStates: extractSSMStates(from: prior), cache: prior,
                         mediaSalt: computeCacheSalt(for: input, parameters: parameters))
@@ -261,42 +261,35 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
                     XCTAssertFalse(coordinator.hasDurableDiskEntry(tokens: Array(prompt.prefix(36)),
                         mediaSalt: computeCacheSalt(for: input, parameters: parameters)))
                 }
+                // Prefill stops one token before each stable boundary and at the history boundary, and keeps the state there.
+                let cuts = stable.map { $0 - 1 } + [52, prompt.count]
                 let hitsBefore = coordinator.snapshotStats().diskStats?.hits
                 let model = CaptureModel(real)
                 let progress = ProgressRows()
                 var iterator = try TokenIterator(input: input, model: model, parameters: parameters,
                     cacheCoordinator: coordinator, prefillProgressHandler: { progress.add($0) })
-                XCTAssertEqual(model.preparedLengths, [52, 8])
+                XCTAssertEqual(model.preparedLengths, zip(cuts, [0] + cuts).map { $0 - $1 })
                 if freshRequired {
                     XCTAssertEqual(coordinator.snapshotStats().diskStats?.hits, hitsBefore,
                         "Required generation must not fetch the proven available disk prefix")
                 }
-                let baselineProgress = ProgressRows()
-                let baselineCoordinator = CacheCoordinator(config: CacheCoordinatorConfig(
-                    usePagedCache: false, enableDiskCache: true, diskCacheMaxGB: 0.1,
-                    diskCacheDir: directory.appendingPathComponent("baseline"), modelKey: "tiny-canonical-production"))
-                baselineCoordinator.setHybrid(true, requiresRecurrentSSMCompanion: true, requiresSeparateRecurrentPayload: false)
-                baselineCoordinator.setGenPromptSuffixTokens(Array(prompt.suffix(8)))
-                let baselineInput = LMInput(tokens: input.text.tokens, mask: input.text.mask, tokenIds: prompt,
-                    cachePrefixTokenCounts: stable + [52], cacheStablePrefixTokenCounts: [],
-                    cacheRestorePolicy: freshRequired ? .freshRequiredToolSelection : .standard)
-                let baseline = try TokenIterator(input: baselineInput, model: real, parameters: parameters,
-                    cacheCoordinator: baselineCoordinator, prefillProgressHandler: { baselineProgress.add($0) })
-                XCTAssertEqual(progress.values, baselineProgress.values,
-                    "Complete progress sequence must match same geometry with no eligible stable capture")
-                XCTAssertTrue(iterator.cache.map(SubmissionCache.init) == baseline.cache.map(SubmissionCache.init))
+                let reference = real.newCache(parameters: parameters)
+                try Self.feed(prompt, cuts: cuts, model: real, cache: reference)
+                XCTAssertTrue(iterator.cache.map(SubmissionCache.init) == reference.map(SubmissionCache.init),
+                    "Keeping the states must not change the prefill")
                 let live = iterator.cache.map(SubmissionCache.init)
                 iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
-                XCTAssertEqual(Array(model.preparedLengths.dropFirst(2)), smallAndLarge ? [8, 4] : [4],
-                    "Production storage must replay residual4, not full32/36; no injected snapshots")
+                XCTAssertEqual(model.preparedLengths.count, cuts.count,
+                    "The store must use the states prefill kept, not replay the prompt")
                 XCTAssertTrue(iterator.cache.map(SubmissionCache.init) == live)
                 if freshRequired {
                     XCTAssertFalse(coordinator.hasDurableDiskEntry(tokens: Array(prompt.prefix(59)),
                         mediaSalt: computeCacheSalt(for: input, parameters: parameters)),
                         "Whole-prompt N-1 tool seed remains forbidden; only declared stable36 is published")
                 }
-                XCTAssertTrue(progress.completed.contains(16) && progress.completed.contains(32)
-                    && progress.completed.contains(48), "Original progress must remain visible")
+                XCTAssertEqual(progress.completed, progress.completed.sorted(), "Progress must not go back at a cut")
+                XCTAssertEqual(progress.completed.first, 0)
+                XCTAssertEqual(progress.completed.last, prompt.count)
                 for boundary in stable {
                     let seed = boundary - 1
                     guard case .hit(let count, _, let detail, _, _, let arrays) = coordinator.fetch(
@@ -308,7 +301,7 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
                     var restored = real.newCache(parameters: parameters)
                     XCTAssertEqual(restoreFromDiskArrays(try XCTUnwrap(arrays), into: &restored), seed)
                     let cold = real.newCache(parameters: parameters)
-                    _ = try feed(Array(prompt.prefix(seed)), model: real, cache: cold)
+                    try Self.feed(prompt, cuts: cuts.filter { $0 <= seed }, model: real, cache: cold)
                     let canonical = makePromptBoundaryCacheSnapshot(from: cold)
                     XCTAssertTrue(restored.map(SubmissionCache.init) == canonical.map(SubmissionCache.init))
                     let next = MLXArray([Int32(prompt[seed])]).reshaped(1, 1)
@@ -354,10 +347,10 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
                 let capture = try XCTUnwrap(CanonicalStablePrefillCapture(input: input, promptTokens: ids,
                     cache: cache, chunkSize: 16, targets: [36], salt: "request-a"))
                 let wrong = real.newCache(parameters: nil)
-                _ = try feed(Array(ids.prefix(32)), model: real, cache: wrong)
+                _ = try Self.feed(Array(ids.prefix(32)), model: real, cache: wrong)
                 capture.receive(input: input, cache: wrong, chunkSize: 16, completed: 32, beganWithEmptyCache: true)
                 XCTAssertNil(capture.snapshot)
-                _ = try feed(Array(ids.prefix(32)), model: real, cache: cache)
+                _ = try Self.feed(Array(ids.prefix(32)), model: real, cache: cache)
                 XCTAssertNil(CanonicalStablePrefillCapture(input: input, promptTokens: ids,
                     cache: cache, chunkSize: 16, targets: [36], salt: "request-a"))
                 capture.receive(input: input, cache: cache, chunkSize: 16, completed: 32, beganWithEmptyCache: false)
@@ -377,7 +370,7 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
         }
     }
 
-    func testCancelledProductionStoreDoesNotPublishStableSeed() async throws {
+    func testStoppedTurnKeepsTheCapturedStableStateWithoutReplay() async throws {
         try await Task.detached { try Self.cancelledStore() }.value
     }
 
@@ -398,19 +391,33 @@ final class FlashCanonicalStableProductionTests: XCTestCase {
                 let model = CaptureModel(real)
                 var iterator = try TokenIterator(input: input, model: model, parameters: parameters, cacheCoordinator: coordinator)
                 let before = iterator.cache.map(SubmissionCache.init)
+                let cold = real.newCache(parameters: parameters)
+                try feed(ids, cuts: [36], model: real, cache: cold)
                 withUnsafeCurrentTask { $0?.cancel() }
                 XCTAssertTrue(Task.isCancelled)
                 iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
-                XCTAssertFalse(coordinator.hasDurableDiskEntry(tokens: Array(ids.prefix(36)),
+                // A stopped turn keeps the state that prefill already had. It must not forward anything to make one.
+                XCTAssertEqual(model.preparedLengths, [36, 16, 8])
+                let arrays = try XCTUnwrap(coordinator.diskCache?.fetch(tokens: Array(ids.prefix(36)),
                     mediaSalt: computeCacheSalt(for: input, parameters: parameters)))
-                XCTAssertEqual(model.preparedLengths, [52, 8])
+                var restored = real.newCache(parameters: parameters)
+                XCTAssertEqual(restoreFromDiskArrays(arrays, into: &restored), 36)
+                XCTAssertTrue(restored.map(SubmissionCache.init)
+                    == makePromptBoundaryCacheSnapshot(from: cold).map(SubmissionCache.init))
                 XCTAssertTrue(iterator.cache.map(SubmissionCache.init) == before)
             }
         }
     }
 
+    /// A prefill from the start of `ids` that stops at each of `cuts`, as `TokenIterator` does.
+    private static func feed(_ ids: [Int], cuts: [Int], model: any LanguageModel, cache: [KVCache]) throws {
+        for (start, end) in zip([0] + cuts, cuts) {
+            try feed(Array(ids[start..<end]), model: model, cache: cache)
+        }
+    }
+
     @discardableResult
-    private func feed(_ ids: [Int], model: any LanguageModel, cache: [KVCache]) throws -> MLXArray {
+    private static func feed(_ ids: [Int], model: any LanguageModel, cache: [KVCache]) throws -> MLXArray {
         let prepared = try model.prepare(LMInput(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, ids.count)),
             cache: cache, windowSize: 16)
         let logits: MLXArray

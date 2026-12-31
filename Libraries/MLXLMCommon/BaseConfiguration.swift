@@ -234,24 +234,50 @@ public struct BaseConfiguration: Codable, Sendable {
                 let tail = String(layer.dropFirst("vision_tower.".count))
                 addWithAttentionAlias("visual.\(tail)")
                 addWithAttentionAlias("model.visual.\(tail)")
+                if tail.hasPrefix("merger.") {
+                    addWithAttentionAlias(tail)
+                } else {
+                    addWithAttentionAlias("vpm.\(tail)")
+                }
             } else if layer.hasPrefix("model.visual.") {
                 let tail = String(layer.dropFirst("model.visual.".count))
                 addWithAttentionAlias("visual.\(tail)")
                 addWithAttentionAlias("vision_tower.\(tail)")
+            } else if layer.hasPrefix("vpm.") {
+                let tail = String(layer.dropFirst("vpm.".count))
+                addWithAttentionAlias("vision_tower.\(tail)")
+            } else if layer.hasPrefix("merger.") {
+                addWithAttentionAlias("vision_tower.\(layer)")
+            } else if layer.hasPrefix("audio_tower.") {
+                let tail = String(layer.dropFirst("audio_tower.".count))
+                addWithAttentionAlias(tail)
+            } else if layer.hasPrefix("apm.") || layer.hasPrefix("audio_projection_layer.") {
+                addWithAttentionAlias("audio_tower.\(layer)")
             }
             if layer.hasPrefix("language_model.model.") {
                 let modelPath = String(layer.dropFirst("language_model.".count))
                 addWithAttentionAlias(modelPath)
                 addWithAttentionAlias(String(modelPath.dropFirst("model.".count)))
+                addWithAttentionAlias("llm.\(modelPath)")
             } else if layer.hasPrefix("language_model.") {
                 let innerPath = String(layer.dropFirst("language_model.".count))
                 addWithAttentionAlias(innerPath)
+                addWithAttentionAlias("llm.\(innerPath)")
                 if innerPath.hasPrefix("model.") {
                     addWithAttentionAlias(String(innerPath.dropFirst("model.".count)))
                 } else {
                     addWithAttentionAlias("model.\(innerPath)")
                     addWithAttentionAlias("language_model.model.\(innerPath)")
                 }
+            } else if layer.hasPrefix("llm.model.") {
+                let modelPath = String(layer.dropFirst("llm.".count))
+                addWithAttentionAlias("language_model.\(modelPath)")
+                addWithAttentionAlias(modelPath)
+                addWithAttentionAlias(String(modelPath.dropFirst("model.".count)))
+            } else if layer.hasPrefix("llm.") {
+                let innerPath = String(layer.dropFirst("llm.".count))
+                addWithAttentionAlias("language_model.\(innerPath)")
+                addWithAttentionAlias(innerPath)
             } else if layer.hasPrefix("model.") {
                 let barePath = String(layer.dropFirst("model.".count))
                 addWithAttentionAlias(barePath)

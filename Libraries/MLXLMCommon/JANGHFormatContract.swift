@@ -65,6 +65,32 @@ struct JANGHFormatContract: Sendable {
     static let swigluRoles = ["gate_proj", "up_proj", "down_proj"]
     static let relu2Roles = ["fc1", "fc2"]
 
+    /// Canonical JANGH (jangtq2 v2) odd-cubic codebook parameters: `c(q) = u * (alpha + beta * u^2)`.
+    static func canonicalOddCubicCodebook(bits: Int) throws -> Codebook {
+        let params: (Double, Double)
+        switch bits {
+        case 2: params = (0.8929999999999999, 0.05065)
+        case 3: params = (0.47124999999999995, 0.011599999999999997)
+        case 4: params = (0.2405, 0.002100000000000002)
+        default:
+            throw ValidationError.invalid("no canonical JANGH odd-cubic codebook for \(bits)-bit")
+        }
+        let (alpha, beta) = params
+        let center = Double((1 << bits) - 1) / 2.0
+        let levels = (0 ..< (1 << bits)).map { idx -> Double in
+            let u = Double(idx) - center
+            return Double(Float(u * (alpha + beta * u * u)))
+        }
+        return Codebook(alpha: alpha, beta: beta, levels: levels)
+    }
+
+    init(codebooks: [Int: Codebook], projections: [String: Projection]) {
+        self.codebooks = codebooks
+        self.projections = projections
+        self.trellis = [:]
+        self.native = [:]
+    }
+
     /// Whether `parent` (a routed expert stack) is a gate-less relu2 pair.
     func isRelu2Stack(_ parent: String) -> Bool {
         projections[parent + ".fc1"] != nil && projections[parent + ".fc2"] != nil

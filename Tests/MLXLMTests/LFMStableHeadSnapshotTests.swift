@@ -80,6 +80,13 @@ struct LFMStableHeadSnapshotTests {
         return maximum
     }
 
+    /// The cache the iterator kept at `boundary`: a whole snapshot, or (since #906) a checkpoint of the recurrent layers
+    /// that takes the attention layers' prefix from the live cache.
+    private func boundaryCache(_ iterator: TokenIterator, at boundary: Int) -> [KVCache]? {
+        iterator.stableBoundarySnapshots[boundary]
+            ?? iterator.stableBoundaryDeferredCheckpoints[boundary]?.materialize(from: iterator.cache)
+    }
+
     @Test("disk-restored BF16 LFM state matches explicit warm segmentation")
     func warmExplicitOrderAndOldOrder() throws {
         try MLXMetalTestLock.withLock {
@@ -104,8 +111,8 @@ struct LFMStableHeadSnapshotTests {
                 input: input(warmTokens, prefixes: [17, 39, 56], stable: [17, 39]), model: model,
                 parameters: parameters, cacheCoordinator: coordinator)
             #expect(coordinator.snapshotStats().diskStats!.hits > 0)
-            #expect(warm.stableBoundarySnapshots[16] == nil)
-            #expect(warm.stableBoundarySnapshots[38] != nil)
+            #expect(boundaryCache(warm, at: 16) == nil)
+            let warmSeed = try #require(boundaryCache(warm, at: 38))
             let reference = model.newCache(parameters: nil)
             var at = 0
             var newLogits: MLXArray!
@@ -122,7 +129,7 @@ struct LFMStableHeadSnapshotTests {
             let oldLogits = try feed(Array(warmTokens[56...]), model: model, cache: oldOrder)
             let oldStateDiff = compare(warm.cache, oldOrder)
             let oldLogitDiff = diff(newLogits[0, -1], oldLogits[0, -1])
-            let bytes = warm.stableBoundarySnapshots[38]!.flatMap(\.state).reduce(0) { $0 + $1.nbytes }
+            let bytes = warmSeed.flatMap(\.state).reduce(0) { $0 + $1.nbytes }
             print("LFM_HEAD_WARM restored=16 new_state_diff=\(stateDiff) old_state_diff=\(oldStateDiff) old_logit_diff=\(oldLogitDiff) old_token=\(argMax(oldLogits[0, -1]).item(Int.self)) new_token=\(warm.y.tokens.item(Int.self)) new_head_seed_logical_bytes=\(bytes)")
             #expect(oldStateDiff < 0.05)
             #expect(oldLogitDiff < 0.05)
@@ -160,21 +167,19 @@ struct LFMStableHeadSnapshotTests {
             let newStateDiff = compare(iterator.cache, newOrder)
             #expect(newStateDiff == 0, "explicit identical segmentation must have exact cache state")
             #expect(iterator.y.tokens.item(Int.self) == argMax(newLogits[0, -1]).item(Int.self))
-            #expect(iterator.stableBoundarySnapshots[16] != nil)
-            #expect(iterator.stableBoundarySnapshots[36] != nil)
-            #expect(iterator.stableBoundarySnapshots[17] == nil)
-            #expect(iterator.stableBoundarySnapshots[37] == nil)
+            #expect(boundaryCache(iterator, at: 17) == nil)
+            #expect(boundaryCache(iterator, at: 37) == nil)
+            var bytes = 0
             for boundary in [16, 36] {
-                #expect(compare(iterator.stableBoundarySnapshots[boundary]!, snapshots[boundary]!) == 0)
+                let kept = try #require(boundaryCache(iterator, at: boundary))
+                #expect(compare(kept, snapshots[boundary]!) == 0)
+                bytes += kept.flatMap(\.state).reduce(0) { $0 + $1.nbytes }
             }
             let oldOrder = model.newCache(parameters: nil)
             _ = try feed(Array(tokens[..<52]), model: model, cache: oldOrder)
             let oldLogits = try feed(Array(tokens[52...]), model: model, cache: oldOrder)
             let oldStateDiff = compare(iterator.cache, oldOrder)
             let oldLogitDiff = diff(newLogits[0, -1], oldLogits[0, -1])
-            let bytes = iterator.stableBoundarySnapshots.filter { [16, 36].contains($0.key) }.reduce(0) { total, item in
-                total + item.value.flatMap(\.state).reduce(0) { $0 + $1.nbytes }
-            }
             print("LFM_HEAD_COLD new_state_diff=\(newStateDiff) old_state_diff=\(oldStateDiff) old_logit_diff=\(oldLogitDiff) old_token=\(argMax(oldLogits[0, -1]).item(Int.self)) new_token=\(iterator.y.tokens.item(Int.self)) new_head_seed_logical_bytes=\(bytes)")
             #expect(oldStateDiff < 0.05)
             #expect(oldLogitDiff < 0.05)
