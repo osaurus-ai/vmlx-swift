@@ -228,6 +228,16 @@ func candidateShardURLs(in modelDirectory: URL, skipDSV4Sidecar: Bool) -> [URL] 
     for case let url as URL in enumerator {
         guard url.pathExtension == "safetensors" else { continue }
         if url.lastPathComponent == "jangtq_runtime.safetensors" { continue }
+        // Decision head / readout sidecars (`readout.safetensors`, `joint_head.safetensors`, or
+        // files inside `decision/`) are loaded explicitly by the decision runtime, never as
+        // backbone weights (unless explicitly indexed in `model.safetensors.index.json`).
+        if (url.lastPathComponent == "readout.safetensors"
+            || url.lastPathComponent == "joint_head.safetensors"
+            || url.deletingLastPathComponent().lastPathComponent == "decision"),
+            !indexedNames.contains(url.lastPathComponent)
+        {
+            continue
+        }
         // Converter calibration captures are provenance artifacts, not
         // inference weights.  DSV4's AWQ/imatrix converter folds these
         // statistics completely into the indexed model tensors and marks
