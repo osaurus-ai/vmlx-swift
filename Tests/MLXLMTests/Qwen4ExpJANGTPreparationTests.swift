@@ -77,8 +77,27 @@ final class Qwen4ExpJANGTPreparationTests: XCTestCase {
                 XCTAssertTrue(model.excludeFromGenericSafetensorsLoad(key: name), name)
             }
             for name in ["lm_head.weight", "language_model.layers.0.mlp.shared_expert.gate_proj.weight",
-                         "language_model.layers.0.mlp.gate.weight", "mtp.layers.0.mlp.switch_mlp.gate_proj.weight"] {
+                         "language_model.layers.0.mlp.gate.weight"] {
                 XCTAssertFalse(model.excludeFromGenericSafetensorsLoad(key: name), name)
+            }
+        }
+    }
+
+    /// The weights of an MTP head are read only when the model has built one.
+    func testMTPWeightsAreLoadedOnlyWithAnMTPHead() throws {
+        try MLXMetalTestLock.withLock {
+            for headLayers in [0, 1] {
+                var root = f.configuration()
+                var text = try XCTUnwrap(root["text_config"] as? [String: Any])
+                text["mtp_num_hidden_layers"] = headLayers
+                root["text_config"] = text
+                let model = try Qwen4Exp(
+                    try JSONDecoder.json5().decode(
+                        Qwen4ExpConfiguration.self, from: JSONSerialization.data(withJSONObject: root)),
+                    requesting: [.text])
+                XCTAssertEqual(
+                    model.excludeFromGenericSafetensorsLoad(key: "mtp.layers.0.mlp.switch_mlp.gate_proj.weight"),
+                    headLayers == 0, "\(headLayers) MTP layers")
             }
         }
     }

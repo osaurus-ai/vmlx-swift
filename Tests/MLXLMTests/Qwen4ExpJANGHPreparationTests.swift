@@ -109,9 +109,11 @@ final class Qwen4ExpJANGHPreparationTests: XCTestCase {
                 XCTAssertTrue(model.excludeFromGenericSafetensorsLoad(key: name))
             }
             for name in ["lm_head.weight", "language_model.layers.0.mlp.shared_expert.gate_proj.weight",
-                         "language_model.layers.0.mlp.gate.weight", "mtp.layers.0.mlp.switch_mlp.gate_proj.weight"] {
+                         "language_model.layers.0.mlp.gate.weight"] {
                 XCTAssertFalse(model.excludeFromGenericSafetensorsLoad(key: name))
             }
+            XCTAssertTrue(model.excludeFromGenericSafetensorsLoad(key: "mtp.layers.0.mlp.switch_mlp.gate_proj.weight"),
+                          "this configuration has no MTP head")
             XCTAssertTrue(model.excludeFromGenericSafetensorsLoad(key: "language_model.layers.1.ple.ngram_embedding.shards.0.weight"))
         }
     }
