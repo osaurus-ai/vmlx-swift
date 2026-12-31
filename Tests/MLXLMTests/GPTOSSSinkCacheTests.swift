@@ -125,6 +125,8 @@ struct GPTOSSSinkCacheTests {
         try MLXMetalTestLock.withLock {
             let cache = try Self.model().newCache(parameters: nil)
             #expect(cacheCanSafelyTrim(cache, extraTokens: 2))
+            // MiMo V2 Flash and Inkling 2 use this one.
+            #expect(cacheCanSafelyTrim([NonQuantizableKVCacheSimple()], extraTokens: 2))
         }
     }
 

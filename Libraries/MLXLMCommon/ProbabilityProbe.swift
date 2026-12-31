@@ -1494,8 +1494,8 @@ private func cacheLayerCanSafelyTrim(_ layer: any KVCache, extraTokens: Int) -> 
     }
     guard layer.isTrimmable else { return false }
     let t = type(of: layer)
-    if t == KVCacheSimple.self || t == AttentionSinkKVCache.self || t == QuantizedKVCache.self
-        || t == ChunkedKVCache.self
+    if t == KVCacheSimple.self || t == AttentionSinkKVCache.self || t == NonQuantizableKVCacheSimple.self
+        || t == QuantizedKVCache.self || t == ChunkedKVCache.self
     {
         return true
     }
