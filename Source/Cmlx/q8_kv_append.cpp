@@ -23,6 +23,7 @@
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -163,18 +164,21 @@ class Q8KVAppendPrimitive final : public Primitive {
     const auto& s = this->stream();
 
     // Ensure K/V inputs are row-contiguous temporaries if sliced/transposed.
-    std::vector<array> temps;
-    auto ensure_contig = [&](const array& a) -> const array& {
+    // Use fixed stack-allocated optionals (never a resizing std::vector) so
+    // materializing values cannot invalidate a reference to keys (Sentry 514/51C/51D/517).
+    std::optional<array> key_tmp;
+    std::optional<array> val_tmp;
+    auto ensure_contig = [&](const array& a, std::optional<array>& slot) -> const array& {
       if (a.flags().row_contiguous) {
         return a;
       }
       array c(a.shape(), a.dtype(), nullptr, {});
       copy_gpu(a, c, CopyType::General, s);
-      temps.push_back(std::move(c));
-      return temps.back();
+      slot.emplace(std::move(c));
+      return *slot;
     };
-    const array& keys = ensure_contig(keys_in);
-    const array& values = ensure_contig(values_in);
+    const array& keys = ensure_contig(keys_in, key_tmp);
+    const array& values = ensure_contig(values_in, val_tmp);
 
     // Donate the 6 cache buffers in place when refcount == 1 (ZERO copy via CopyType::Vector!),
     // else safe copy when externally snapshotted or non-contiguous.
@@ -207,8 +211,11 @@ class Q8KVAppendPrimitive final : public Primitive {
     }
     auto* kernel = d.get_kernel(kname, lib);
     auto& encoder = metal::get_command_encoder(s);
-    for (auto& t : temps) {
-      encoder.add_temporary(t);
+    if (key_tmp) {
+      encoder.add_temporary(*key_tmp);
+    }
+    if (val_tmp) {
+      encoder.add_temporary(*val_tmp);
     }
     encoder.set_compute_pipeline_state(kernel);
     encoder.set_input_array(keys, 0);

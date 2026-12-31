@@ -59,6 +59,25 @@ public indirect enum DecisionJSON: Sendable {
         return String(decoding: bytes, as: UTF8.self)
     }
     public var describe: String { string ?? json }
+    /// Compact sorted-key JSON matching Python 'json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=True)'.
+    public var compactSortedDescribe: String { string ?? compactSortedJSON }
+    public var compactSortedJSON: String {
+        switch self {
+        case .null: return "null"
+        case .bool(let b): return b ? "true" : "false"
+        case .number(let n): return n
+        case .string(let s):
+            let data = try! JSONSerialization.data(
+                withJSONObject: s, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+            return String(decoding: data, as: UTF8.self)
+        case .array(let values): return "[" + values.map(\.compactSortedJSON).joined(separator: ",") + "]"
+        case .object(let entries):
+            let sorted = entries.sorted { $0.0 < $1.0 }
+            return "{"
+                + sorted.map { DecisionJSON.string($0.0).compactSortedJSON + ":" + $0.1.compactSortedJSON }
+                    .joined(separator: ",") + "}"
+        }
+    }
     public var json: String {
         switch self {
         case .null: return "null"

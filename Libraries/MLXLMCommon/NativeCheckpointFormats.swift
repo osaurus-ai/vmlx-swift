@@ -48,6 +48,9 @@ public enum NativeCheckpointFormats {
     }
 
     public static func loadsUpstreamCheckpoint(at directory: URL) -> Bool {
+        if DecisionBundle.isDecisionModel(at: directory) {
+            return true
+        }
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json"))
         else { return false }
         return loadsUpstreamCheckpoint(configData: data)
