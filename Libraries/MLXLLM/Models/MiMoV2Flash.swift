@@ -41,7 +41,6 @@ func attentionWithCacheUpdateAndSinks(
     }
 
     if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
-        precondition(sinks == nil, "Quantized SDPA does not support attention sinks.")
         let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
             keys: keys, values: values)
         return quantizedScaledDotProductAttention(
@@ -52,7 +51,8 @@ func attentionWithCacheUpdateAndSinks(
             mask: mask,
             groupSize: quantizedKVCache.groupSize,
             bits: quantizedKVCache.bits,
-            mode: quantizedKVCache.mode
+            mode: quantizedKVCache.mode,
+            sinks: sinks
         )
     } else {
         let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
@@ -583,6 +583,14 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
         return configuration.hybridLayerPattern.indices.map { layerIndex in
             if configuration.isSlidingLayer(layerIndex) {
                 return RotatingKVCache(maxSize: configuration.slidingWindowSize)
+            } else if configuration.addFullAttentionSinkBias {
+                if configuration.headDim == configuration.vHeadDim {
+                    return AttentionSinkKVCache(
+                        headCount: configuration.kvHeads,
+                        headDimension: configuration.headDim
+                    )
+                }
+                return NonQuantizableKVCacheSimple()
             } else {
                 return KVCacheSimple()
             }

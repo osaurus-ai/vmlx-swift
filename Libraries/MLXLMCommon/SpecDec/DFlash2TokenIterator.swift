@@ -53,6 +53,7 @@ public enum DFlash2RuntimeError: Error, LocalizedError {
     case targetLacksPrefixCommitRecording
     case drafterTargetMismatch(String)
     case blockSizeTooSmall(Int)
+    case invalidPromptToken(Int)
 
     public var errorDescription: String? {
         switch self {
@@ -68,6 +69,8 @@ public enum DFlash2RuntimeError: Error, LocalizedError {
             "DFlash 2 drafter does not match this model: \(detail)"
         case .blockSizeTooSmall(let value):
             "DFlash 2 block size must be at least 2, got \(value)"
+        case .invalidPromptToken(let value):
+            "DFlash 2 prompt token id \(value) is outside Int32 range"
         }
     }
 }
@@ -724,7 +727,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         self.arBurstSteps = Self.arBurstSteps(for: target)
         self.maskTokenID = config.maskTokenId
         self.maxTokens = effectiveParameters.maxTokens
-        self.promptTokenIds = input.text.tokens.reshaped(-1).asArray(Int.self)
+        if let tokenIds = input.text.tokenIds, !tokenIds.isEmpty {
+            self.promptTokenIds = tokenIds
+        } else if input.text.tokens.isValid {
+            self.promptTokenIds = input.text.tokens.reshaped(-1).asArray(Int.self)
+        } else {
+            throw DFlash2RuntimeError.emptyPrompt
+        }
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.originalInput = input.strippingPreparedMediaPayloads()
         self.cacheInitParameters = effectiveParameters
@@ -1450,8 +1459,13 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     }
                     captured = out.capturedHiddenStates
                 } else {
-                    let chunk = MLXArray(tokens[start ..< end].map { Int32($0) })
-                        .reshaped(1, take)
+                    let chunkIds: [Int32] = try tokens[start ..< end].map { token in
+                        guard let id = Int32(exactly: token) else {
+                            throw DFlash2RuntimeError.invalidPromptToken(token)
+                        }
+                        return id
+                    }
+                    let chunk = MLXArray(chunkIds).reshaped(1, take)
                     let out = PrefillLastRowLogitsScope.$isActive.withValue(true) {
                         target.callAsFunction(
                             chunk, cache: cache, captureLayerIDs: needCapture ? captureLayerIDs : [],

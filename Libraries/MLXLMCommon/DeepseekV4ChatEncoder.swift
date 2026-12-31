@@ -275,8 +275,11 @@ public struct DeepseekV4ChatEncoder: Sendable {
         let rendered: [Message]
         let contextLen: Int
         if thinkingMode == .thinking && effectiveDrop {
-            rendered = Self.dropThinkingMessages(full, family: family)
-            contextLen = rendered.count - processedMessages.count
+            (rendered, contextLen) = Self.dropThinkingMessagesWithContextCount(
+                full,
+                contextCount: processedContext.count,
+                family: family
+            )
         } else {
             rendered = full
             contextLen = processedContext.count
@@ -1283,20 +1286,41 @@ public struct DeepseekV4ChatEncoder: Sendable {
         _ messages: [Message],
         family: DeepseekV4ChatFamily = .deepseekV4
     ) -> [Message] {
+        dropThinkingMessagesWithContextCount(messages, contextCount: 0, family: family).messages
+    }
+
+    /// Variant of ``dropThinkingMessages(_:family:)`` that also returns how
+    /// many messages from `0 ..< contextCount` survived the drop. Computing
+    /// `contextLen` from `rendered.count - processedMessages.count` goes
+    /// negative when `developer` messages in `processedMessages` are dropped
+    /// before the last user turn (Sentry APPLE-MACOS-5NQ).
+    static func dropThinkingMessagesWithContextCount(
+        _ messages: [Message],
+        contextCount: Int,
+        family: DeepseekV4ChatFamily = .deepseekV4
+    ) -> (messages: [Message], contextLen: Int) {
         let lastUserIdx = findLastUserIndex(messages, family: family)
         let keepRoles: Set<MessageRole> = [.user, .system, .tool, .latestReminder]
         var result: [Message] = []
+        result.reserveCapacity(messages.count)
+        var survivingContext = 0
         for (idx, msg) in messages.enumerated() {
             if keepRoles.contains(msg.role) || idx >= lastUserIdx {
                 result.append(msg)
+                if idx < contextCount {
+                    survivingContext += 1
+                }
             } else if msg.role == .assistant {
                 var copy = msg
                 copy.reasoningContent = nil
                 result.append(copy)
+                if idx < contextCount {
+                    survivingContext += 1
+                }
             }
             // developer before last user: drop entirely.
         }
-        return result
+        return (result, survivingContext)
     }
 
     /// Merge `role:"tool"` messages into the preceding user message via
