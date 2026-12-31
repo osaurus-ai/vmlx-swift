@@ -166,6 +166,10 @@ struct LastUserMessageBoundaryTests {
         try await check { MiniCPMV47Processor(MiniCPMV47ProcessorConfiguration(), tokenizer: $0) }
     }
 
+    @Test("MiniCPM-o 5.5 processor") func miniCPMo() async throws {
+        try await check { MiniCPMOProcessor(MiniCPMOProcessorConfiguration(), tokenizer: $0) }
+    }
+
     @Test("Gemma 4 processor") func gemma() async throws {
         let config: Gemma4ProcessorConfiguration = try decoded(
             """
@@ -238,6 +242,19 @@ struct LastUserMessageBoundaryTests {
             special: ["<|image_pad|>": 31, "<image>": 32, "</image>": 33, "<slice>": 34, "</slice>": 35])
         try await check(tokenizer, images: images) {
             MiniCPMV47Processor(MiniCPMV47ProcessorConfiguration(), tokenizer: $0)
+        }
+    }
+
+    @Test("MiniCPM-o 5.5 processor, images", arguments: Images.allCases)
+    func miniCPMoImages(images: Images) async throws {
+        let tokenizer = ChatTokenizer(
+            image: [31],
+            special: [
+                "<|image_pad|>": 31, "<image>": 32, "</image>": 33, "<slice>": 34, "</slice>": 35, "<|video_pad|>": 36,
+                "<|audio_pad|>": 37, "<unk>": 38, "<|audio_start|>": 39, "<|audio_end|>": 40,
+            ])
+        try await check(tokenizer, images: images) {
+            MiniCPMOProcessor(MiniCPMOProcessorConfiguration(), tokenizer: $0)
         }
     }
 
