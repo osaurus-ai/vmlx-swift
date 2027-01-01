@@ -16,6 +16,8 @@ struct Qwen4ExpReuseBeforePictureTests {
     enum Turn: Equatable, Sendable {
         case text(Int)
         case picture(Int)
+        /// The model's own answer to the turns before it.
+        case answer([Int])
     }
 
     /// What the first chat holds after the system prompt, what the second one holds, and how much of it is stored.
@@ -37,6 +39,7 @@ struct Qwen4ExpReuseBeforePictureTests {
         switch turn {
         case .text(let seed): [1] + (0 ..< 9).map { 3 + (seed * 5 + $0 * 7) % 30 } + [2]
         case .picture: [1, 124] + Array(repeating: imageToken, count: 8) + [123, 7, 9, 2]
+        case .answer(let ids): suffix + ids
         }
     }
 
@@ -60,7 +63,10 @@ struct Qwen4ExpReuseBeforePictureTests {
         ]
     }()
 
-    private static func model() throws -> Qwen4Exp {
+    /// More tokens than the budget, and attention reads only the blocks of 4 that its indexer chooses.
+    private static let budgets = [128, 16]
+
+    private static func model(budget: Int = 128) throws -> Qwen4Exp {
         let config = try JSONDecoder().decode(
             Qwen4ExpConfiguration.self,
             from: Data(
@@ -75,7 +81,7 @@ struct Qwen4ExpReuseBeforePictureTests {
                     "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32,
                     "layer_types": ["linear_attention", "full_attention"], "full_attention_interval": 2,
                     "hc_count": 4, "hc_lowrank": 8, "ple_layer_ids": [], "indexer_n_heads": 2, "indexer_kv_heads": 1,
-                    "indexer_head_dim": 8, "indexer_budget": 128, "indexer_compress_ratio": 4,
+                    "indexer_head_dim": 8, "indexer_budget": \(budget), "indexer_compress_ratio": 4,
                     "mrope_section": [1, 1, 0]},
                  "vision_config": {
                     "model_type": "qwen3_vl", "depth": 2, "hidden_size": 64, "intermediate_size": 128,
@@ -114,35 +120,42 @@ struct Qwen4ExpReuseBeforePictureTests {
         return coordinator
     }
 
-    /// Answers `turns` with `engine`, which stores the chat.
+    /// Answers `turns` with `engine`, which stores the chat, and with it the answer if that ends with the token `stop`.
+    @discardableResult
     private static func answer(
-        _ turns: [Turn], _ engine: Engine, _ model: Qwen4Exp, _ coordinator: CacheCoordinator
-    ) async throws {
+        _ turns: [Turn], _ engine: Engine, _ model: Qwen4Exp, _ coordinator: CacheCoordinator, stop: Int? = nil
+    ) async throws -> [Int] {
+        var generated: [Int] = []
         var parameters = GenerateParameters(maxTokens: 3, temperature: 0, prefillStepSize: 512)
         switch engine {
         case .solo:
             var iterator = try TokenIterator(
                 input: chat(turns), model: model, parameters: parameters, cacheCoordinator: coordinator)
-            while iterator.next() != nil {}
-            iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+            while let token = iterator.next(), token != stop { generated.append(token) }
+            iterator.storeCacheAfterGeneration(
+                generatedTokenIds: stop == nil ? [] : generated, includeGeneratedBoundary: stop != nil)
         case .nativeMTP:
             parameters.draftStrategy = .nativeMTP(depth: 1)
             parameters.nativeMTPDepthPolicy = .fixed
             var iterator = try NativeMTPTokenIterator(
                 input: chat(turns), model: model, parameters: parameters, depth: 1, cacheCoordinator: coordinator)
-            while iterator.next() != nil {}
-            iterator.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+            while let token = iterator.next(), token != stop { generated.append(token) }
+            iterator.storeCacheAfterGeneration(
+                generatedTokenIds: stop == nil ? [] : generated, includeGeneratedBoundary: stop != nil)
         case .batched:
             let processor = TestInputProcessor()
+            var configuration = processor.configuration
+            if let stop { configuration.eosTokenIds = [stop] }
             let context = ModelContext(
-                configuration: processor.configuration, model: model, processor: processor,
+                configuration: configuration, model: model, processor: processor,
                 tokenizer: processor.tokenizer)
             let batch = BatchEngine(context: context, maxBatchSize: 2, cacheCoordinator: coordinator)
             let (_, stream) = await batch.submit(input: chat(turns), parameters: parameters)
-            for await _ in stream {}
+            for await event in stream { if case .token(let token) = event { generated.append(token) } }
             await batch.shutdown()
         }
         #expect(coordinator.waitForPendingDiskWrites())
+        return generated
     }
 
     private final class Progress: @unchecked Sendable {
@@ -177,22 +190,59 @@ struct Qwen4ExpReuseBeforePictureTests {
         var difference = Float.nan
     }
 
-    @Test("The second chat reads only what is new, and scores as a complete run", arguments: pairs, Engine.allCases)
-    func secondChat(pair: Pair, engine: Engine) async throws {
+    private struct Setting: Sendable, CustomTestStringConvertible {
+        var engine: Engine
+        var budget: Int
+        var testDescription: String { "\(engine.rawValue), budget \(budget)" }
+        static let all = Engine.allCases.flatMap { engine in budgets.map { Setting(engine: engine, budget: $0) } }
+    }
+
+    @Test("The second chat reads only what is new, and scores as a complete run", arguments: pairs, Setting.all)
+    private func secondChat(pair: Pair, setting: Setting) async throws {
         let outcome: Outcome = try await MLXMetalTestLock.withLock {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("qwen4-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: root) }
-            let model = try Self.model()
+            let model = try Self.model(budget: setting.budget)
             let stored = Self.coordinator(root.appendingPathComponent("stored"))
-            try await Self.answer(pair.first, engine, model, stored)
+            try await Self.answer(pair.first, setting.engine, model, stored)
             let second = try Self.read(pair.second, model, stored)
             let complete = try Self.read(pair.second, model, Self.coordinator(root.appendingPathComponent("empty")))
             return Outcome(
                 reused: second.reused, offset: second.offset, expectedOffset: complete.offset,
                 difference: abs(second.scores - complete.scores).max().item(Float.self))
         }
-        print("QWEN4_REUSE \(engine.rawValue), \(pair.testDescription): \(outcome)")
+        print("QWEN4_REUSE \(setting.testDescription), \(pair.testDescription): \(outcome)")
         #expect(outcome.reused == pair.reused)
+        #expect(outcome.offset == outcome.expectedOffset)
+        #expect(outcome.difference < 0.01)
+    }
+
+    @Test(
+        "A picture after the model's own answer reads only what is new, and scores as a complete run",
+        arguments: Setting.all)
+    private func pictureAfterAnswer(setting: Setting) async throws {
+        let (outcome, first, answer): (Outcome, Int, [Int]) = try await MLXMetalTestLock.withLock {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("qwen4-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let model = try Self.model(budget: setting.budget)
+            let stored = Self.coordinator(root.appendingPathComponent("stored"))
+            let unstopped = try await Self.answer(
+                [.text(1)], .solo, model, Self.coordinator(root.appendingPathComponent("unused")))
+            let stop = try #require(unstopped.last)
+            let answer = try await Self.answer([.text(1)], setting.engine, model, stored, stop: stop)
+            let turns: [Turn] = [.text(1), .answer(answer + [stop]), .picture(1)]
+            let second = try Self.read(turns, model, stored)
+            let complete = try Self.read(turns, model, Self.coordinator(root.appendingPathComponent("empty")))
+            return (
+                Outcome(
+                    reused: second.reused, offset: second.offset, expectedOffset: complete.offset,
+                    difference: abs(second.scores - complete.scores).max().item(Float.self)),
+                Self.chat([.text(1)]).text.tokens.size, answer
+            )
+        }
+        print("QWEN4_REUSE \(setting.testDescription), a picture after the answer \(answer) to \(first) tokens: \(outcome)")
+        #expect(answer.count == 2 && !answer.contains { (124 ... 126).contains($0) })
+        #expect(outcome.reused >= first + 2)
         #expect(outcome.offset == outcome.expectedOffset)
         #expect(outcome.difference < 0.01)
     }
