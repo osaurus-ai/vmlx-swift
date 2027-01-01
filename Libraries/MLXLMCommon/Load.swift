@@ -1531,6 +1531,12 @@ public func loadWeights(
                 if key.hasSuffix(".A_log") || key.hasSuffix(".dt_bias") || key.hasSuffix(".expert_bias") {
                     return true
                 }
+                // The same bias under its usual name, and under DeepSeek V4's. Trained values can lie
+                // far from zero and close together: 35 to 55 in Nemotron 3.5, hundredths apart. BF16
+                // has steps of 0.25 there.
+                if key.hasSuffix(".e_score_correction_bias") || key.hasSuffix(".mlp.gate.bias") {
+                    return true
+                }
                 return isJANGTQNative ? isJANGTQParameterKey(key) : false
             })
     }
