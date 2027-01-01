@@ -257,6 +257,26 @@ public struct SmolVLMProcessor: UserInputProcessor {
         return String(format: "%d:%02d:%02d", hours, minutes, seconds)
     }
 
+    /// Writes `marker` before the text of the message with the video, or of the last question if no message names it.
+    func mark(_ messages: [MLXLMCommon.Message], with marker: String) -> [MLXLMCommon.Message] {
+        func parts(_ message: MLXLMCommon.Message) -> [[String: any Sendable]]? {
+            message["content"] as? [[String: any Sendable]]
+        }
+        func isVideo(_ part: [String: any Sendable]) -> Bool { part["type"] as? String == "video" }
+
+        var messages = messages
+        guard let index = messages.firstIndex(where: { parts($0)?.contains(where: isVideo) == true })
+            ?? messages.lastIndex(where: { $0["role"] as? String == "user" })
+        else { return messages }
+        if let content = parts(messages[index]) {
+            let text: [String: any Sendable] = ["type": "text", "text": marker]
+            messages[index]["content"] = [text] + content.filter { !isVideo($0) }
+        } else if let text = messages[index]["content"] as? String {
+            messages[index]["content"] = marker + text
+        }
+        return messages
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         let messages = Qwen2VLMessageGenerator().generate(from: input)  // TODO: Create SmolVLM2MessageGenerator
 
@@ -348,9 +368,12 @@ public struct SmolVLMProcessor: UserInputProcessor {
                 return messagesWithSystem
             }
 
+            // The checkpoint's template writes nothing for a video, so a marker keeps its place.
+            let marker = "<video \(UUID().uuidString)>"
             // Unfortunately we don't have a "render" option in Tokenizers yet, so decoding
             let promptTokens = try tokenizer.applyChatTemplate(
-                messages: messagesWithSystem(messages))
+                messages: mark(messagesWithSystem(messages), with: marker), tools: input.tools,
+                additionalContext: input.additionalContext)
             let decoded = tokenizer.decode(tokenIds: promptTokens, skipSpecialTokens: false)
 
             let video = input.videos[0]
@@ -388,15 +411,10 @@ public struct SmolVLMProcessor: UserInputProcessor {
                 fakeToken: fakeImageToken, imageToken: imageToken,
                 globalImageToken: globalImageToken)
 
-            let prompt: String
-            if let range = decoded.range(of: "User: ") {
-                let before = decoded[..<range.upperBound]
-                let after = decoded[range.upperBound...]
-                prompt = String(before) + videoPromptString + String(after)
-            } else {
-                // Fallback if the expected marker is not present
-                prompt = decoded + "\n" + videoPromptString
+            guard let range = decoded.range(of: marker) else {
+                throw VLMError.processing("The prompt has no place for the video")
             }
+            let prompt = decoded.replacingCharacters(in: range, with: videoPromptString)
             let finalPromptTokens = tokenizer.encode(text: prompt)
 
             let promptArray = MLXArray(finalPromptTokens).expandedDimensions(axis: 0)
