@@ -12,20 +12,14 @@ func prepareMLXTestMetalLibrary() {
     _ = explicitMLXTestMetalLibrary
 }
 
-let mlxTestSerializationQueue = DispatchQueue(label: "mlx.metal.test.serializer")
-
+/// Holds the MLX test lock until `unlock()` or deinit.
 final class MLXTestSerializationToken {
-    private let done: DispatchSemaphore
     private var unlocked = false
-
-    init(done: DispatchSemaphore) {
-        self.done = done
-    }
 
     func unlock() {
         guard !unlocked else { return }
         unlocked = true
-        done.signal()
+        MLXMetalTestLock.releaseForToken()
     }
 
     deinit {
@@ -33,14 +27,11 @@ final class MLXTestSerializationToken {
     }
 }
 
+/// Takes the same process-wide lock as `MLXMetalTestLock.withLock`, so tests
+/// that use either entry point never run MLX work at the same time. It blocks
+/// the calling thread until the lock is free.
 func lockSerializedMLXTest() -> MLXTestSerializationToken {
     prepareMLXTestMetalLibrary()
-    let started = DispatchSemaphore(value: 0)
-    let done = DispatchSemaphore(value: 0)
-    mlxTestSerializationQueue.async {
-        started.signal()
-        done.wait()
-    }
-    started.wait()
-    return MLXTestSerializationToken(done: done)
+    MLXMetalTestLock.takeForToken()
+    return MLXTestSerializationToken()
 }
