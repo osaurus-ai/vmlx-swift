@@ -1235,6 +1235,10 @@ struct ToolTests {
         #expect(ToolCallFormat.infer(from: "QWEN4_EXP_TEXT") == nil)
         #expect(ToolCallFormat.fromCapabilityName("hermes") == nil)
 
+        // Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) keeps the Qwen family's XML-function envelope.
+        #expect(ToolCallFormat.infer(from: "qwen4_moe") == .xmlFunction)
+        #expect(ToolCallFormat.infer(from: "qwen4_moe_text") == .xmlFunction)
+
         // Mistral3 models (prefix matching)
         #expect(ToolCallFormat.infer(from: "mistral3") == .mistral)
         #expect(ToolCallFormat.infer(from: "Mistral3") == .mistral)
