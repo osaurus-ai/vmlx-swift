@@ -1197,13 +1197,15 @@ public struct Mistral3MessageGenerator: MessageGenerator {
     public init() {}
 
     public func generate(message: Chat.Message) -> Message {
+        var result = defaultMessageDict(for: message)
+        // The template prints the content of a tool result as it is, so a list would show as one.
+        guard message.role != .tool || !message.images.isEmpty else { return result }
         // For Mistral3 VLM, images come before text in the content
-        [
-            "role": message.role.rawValue,
-            "content": message.images.map { _ in
+        result["content"] =
+            message.images.map { _ in
                 ["type": "image"]
-            } + [["type": "text", "text": message.content]],
-        ]
+            } + [["type": "text", "text": message.content]]
+        return result
     }
 }
 

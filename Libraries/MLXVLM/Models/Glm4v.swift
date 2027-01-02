@@ -1222,14 +1222,16 @@ public struct Glm4vMessageGenerator: MessageGenerator {
     public init() {}
 
     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
-        [
-            "role": message.role.rawValue,
-            "content": [
+        var result = defaultMessageDict(for: message)
+        // GLM-4.5V prints the items of a tool result as they are, so a list would show as one.
+        guard message.role != .tool || !message.images.isEmpty else { return result }
+        result["content"] =
+            [
                 ["type": "text", "text": message.content]
             ]
-                + message.images.map { _ in
-                    ["type": "image"]
-                },
-        ]
+            + message.images.map { _ in
+                ["type": "image"]
+            }
+        return result
     }
 }

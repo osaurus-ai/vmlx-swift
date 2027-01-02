@@ -171,12 +171,7 @@ public class UserInputTests: XCTestCase {
         let expected: [[String: any Sendable]] = [
             [
                 "role": "tool",
-                "content": [
-                    [
-                        "type": "text",
-                        "text": "The weather is sunny, 14°C.",
-                    ]
-                ],
+                "content": "The weather is sunny, 14°C.",
             ]
         ]
 
