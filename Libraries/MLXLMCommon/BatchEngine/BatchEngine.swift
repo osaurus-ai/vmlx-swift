@@ -671,6 +671,15 @@ public actor BatchEngine {
                     generationFailure: GenerationFailure(
                         stage: .preparation, cause: error.localizedDescription))
             }
+        } else if let constraint = parameters.toolChoiceConstraint,
+            ToolChoiceGrammar.canConstrain(
+                constraint: constraint,
+                format: context.configuration.toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: context.tokenizer,
+                stopTokenIDs: stopTokenIDs)
+        {
+            parameters.draftStrategy = nil
         }
         do {
             _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
@@ -796,6 +805,15 @@ public actor BatchEngine {
                     generationFailure: GenerationFailure(
                         stage: .preparation, cause: error.localizedDescription))
             }
+        } else if let constraint = parameters.toolChoiceConstraint,
+            ToolChoiceGrammar.canConstrain(
+                constraint: constraint,
+                format: context.configuration.toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: context.tokenizer,
+                stopTokenIDs: stopTokenIDs)
+        {
+            parameters.draftStrategy = nil
         }
         do {
             _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
@@ -877,16 +895,21 @@ public actor BatchEngine {
             parameters.reasoningBudgetOpenTokenIDs = budget.openTokenIDs
         }
         if parameters.draftStrategy?.usesNativeMTP == true {
-            guard canStartExclusiveSoloPath else {
-                Self.logger.error(
-                    "Rejected BatchEngine.generate native MTP request: native MTP is an exclusive solo path until batched/paged native-MTP scheduling lands."
-                )
-                return cancelledGenerationStream(promptTokenCount: input.text.tokens.size)
+            if canStartExclusiveSoloPath {
+                return startSoloFastPath(
+                    input: input,
+                    parameters: parameters,
+                    promptTail: promptTail)
             }
-            return startSoloFastPath(
-                input: input,
-                parameters: parameters,
-                promptTail: promptTail)
+            // Another request owns the engine. Native MTP is an exclusive solo
+            // path (its draft/verify cycle owns the target cache), so serve this
+            // request on the ordinary batched AR path instead of cancelling it.
+            // Callers wanting native MTP on every concurrent request serialize
+            // through a host-side solo lease (matching DFlash 2 and dSpark).
+            Self.logger.notice(
+                "BatchEngine.generate native MTP request decodes autoregressively: the engine is serving another request and native MTP is an exclusive solo path."
+            )
+            parameters.draftStrategy = nil
         }
         // DFlash 2 is exclusive for the same reason native MTP is: it owns
         // the target's cache across a draft/verify/rollback cycle, which a
@@ -1636,6 +1659,9 @@ public actor BatchEngine {
                 let deferredContinuation = continuation
                 let schemaTokenizer = context.tokenizer
                 let schemaStopIDs = stopTokenIDs
+                let deferredToolCallFormat = context.configuration.toolCallFormat
+                let deferredReasoningParserName = context.configuration.reasoningParserName
+                let deferredPromptTail = promptTail
                 let makeIterator: @Sendable () throws -> any TokenIteratorProtocol = {
                     let (deferredInput, deferredModel, deferredCoordinator) =
                         deferredInputs.consume()
@@ -1649,7 +1675,12 @@ public actor BatchEngine {
                         skipDiskBackedToolPromptSeedBoundary: deferredSkipSeedBoundary,
                         prefillProgressHandler: { progress in
                             deferredContinuation.yield(.prefillProgress(prefillGate.clamp(progress)))
-                        }, tokenizer: schemaTokenizer, stopTokenIDs: schemaStopIDs)
+                        },
+                        tokenizer: schemaTokenizer,
+                        stopTokenIDs: schemaStopIDs,
+                        toolCallFormat: deferredToolCallFormat,
+                        reasoningParserName: deferredReasoningParserName,
+                        promptTail: deferredPromptTail)
                 }
                 (sourceStream, generationTask) = generateTaskDeferred(
                     promptTokenCount: promptTokenCount,
@@ -2267,6 +2298,23 @@ public actor BatchEngine {
                             GenerationFailure(
                                 stage: .preparation, cause: error.localizedDescription))
                     continue
+                }
+            } else if let constraint = request.parameters.toolChoiceConstraint,
+                request.input.toolSchemas?.isEmpty == false
+            {
+                let promptTail = _decodePromptTail(
+                    input: request.input, tokenizer: context.tokenizer, tokens: 64) ?? ""
+                if let toolProcessor = ToolChoiceLogitProcessor.makeIfSupported(
+                    constraint: constraint,
+                    format: context.configuration.toolCallFormat ?? .json,
+                    toolSchemas: request.input.toolSchemas,
+                    tokenizer: context.tokenizer,
+                    stopTokenIDs: stopTokenIDs,
+                    reasoningParserName: context.configuration.reasoningParserName,
+                    promptTail: promptTail,
+                    base: slot.processor)
+                {
+                    slot.processor = toolProcessor
                 }
             }
             if NaNLogitsTrace.isEnabled {
@@ -3859,6 +3907,7 @@ public actor BatchEngine {
     private func slotSupportsDoubleBuffer(_ slot: BatchSlot) -> Bool {
         Self.batchDoubleBufferEnabled
             && slot.parameters.jsonSchema == nil
+            && slot.parameters.toolChoiceConstraint == nil
             && slot.nanTrace == nil
             && slot.compiledForward == nil
     }
