@@ -359,7 +359,7 @@ public class DeepseekOCRLanguageModel: Module, KVCacheDimensionProvider {
         inputsEmbeds: MLXArray? = nil
     ) -> MLXArray {
         let out = model(inputs, cache: cache, inputsEmbeds: inputsEmbeds)
-        return lmHead(out)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {

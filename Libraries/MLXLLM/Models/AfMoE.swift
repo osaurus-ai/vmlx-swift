@@ -546,9 +546,9 @@ public class AfMoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         var out = model(inputs, cache: cache)
         if let lmHead = lmHead {
-            out = lmHead(out)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
         return out
     }

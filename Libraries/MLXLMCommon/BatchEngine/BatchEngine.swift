@@ -3213,17 +3213,19 @@ public actor BatchEngine {
                     }
                     do {
                         try withError { innerError in
-                            let prepared = try context.model.prepare(
-                                head,
-                                cache: slot.cache,
-                                windowSize: chunkLen)
-                            try innerError.check()
-                            if case .tokens(let remainingChunk) = prepared {
-                                _ = context.model(
-                                    remainingChunk[text: .newAxis],
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let prepared = try context.model.prepare(
+                                    head,
                                     cache: slot.cache,
-                                    state: nil)
+                                    windowSize: chunkLen)
                                 try innerError.check()
+                                if case .tokens(let remainingChunk) = prepared {
+                                    _ = context.model(
+                                        remainingChunk[text: .newAxis],
+                                        cache: slot.cache,
+                                        state: nil)
+                                    try innerError.check()
+                                }
                             }
                             MLX.eval(slot.cache)
                             try innerError.check()
@@ -3316,17 +3318,19 @@ public actor BatchEngine {
                         let split = splitPrefillInputBeforeFinalToken(inputForPrepare)
                     {
                         if let head = split.head {
-                            let headResult = try context.model.prepare(
-                                head,
-                                cache: slot.cache,
-                                windowSize: slot.prefillStepSize)
-                            try error.check()
-                            if case .tokens(let remainingHead) = headResult {
-                                _ = context.model(
-                                    remainingHead[text: .newAxis],
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let headResult = try context.model.prepare(
+                                    head,
                                     cache: slot.cache,
-                                    state: nil)
+                                    windowSize: slot.prefillStepSize)
                                 try error.check()
+                                if case .tokens(let remainingHead) = headResult {
+                                    _ = context.model(
+                                        remainingHead[text: .newAxis],
+                                        cache: slot.cache,
+                                        state: nil)
+                                    try error.check()
+                                }
                             }
                         }
                         MLX.eval(slot.cache)
@@ -3359,13 +3363,15 @@ public actor BatchEngine {
                             guard let split = splitPrefillInput(remaining, at: cut - consumed),
                                 let head = split.head
                             else { continue }
-                            let result = try context.model.prepare(
-                                head, cache: slot.cache, windowSize: slot.prefillStepSize)
-                            try error.check()
-                            if case .tokens(let remainingHead) = result {
-                                _ = context.model(
-                                    remainingHead[text: .newAxis], cache: slot.cache, state: nil)
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let result = try context.model.prepare(
+                                    head, cache: slot.cache, windowSize: slot.prefillStepSize)
                                 try error.check()
+                                if case .tokens(let remainingHead) = result {
+                                    _ = context.model(
+                                        remainingHead[text: .newAxis], cache: slot.cache, state: nil)
+                                    try error.check()
+                                }
                             }
                             MLX.eval(slot.cache)
                             try error.check()
@@ -3447,8 +3453,10 @@ public actor BatchEngine {
                 // LLM path: prepare() consumed all but the last chunk, returned remaining tokens.
                 // Run the last chunk through the model to get logits for the first decode token.
                 let result = try withError { error in
-                    let output = context.model(
-                        remainingText[text: .newAxis], cache: slot.cache, state: nil)
+                    let output = PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                        context.model(
+                            remainingText[text: .newAxis], cache: slot.cache, state: nil)
+                    }
                     try error.check()
                     try validatePreparedLogitsForSampling(output.logits)
                     MLX.eval(slot.cache)
@@ -4761,10 +4769,12 @@ public actor BatchEngine {
                         // ZAYA CCA reads B/T from activation rank and traps
                         // on a 1D token tensor during coordinator-only
                         // history-boundary cache rederive.
-                        _ = context.model(
-                            remaining[text: .newAxis],
-                            cache: cache,
-                            state: nil)
+                        PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                            _ = context.model(
+                                remaining[text: .newAxis],
+                                cache: cache,
+                                state: nil)
+                        }
                     case .logits:
                         break
                     }

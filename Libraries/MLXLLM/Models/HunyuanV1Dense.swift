@@ -220,9 +220,9 @@ public class HunyuanV1DenseModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
         if let lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            return model.embedTokens.asLinear(out)
+            return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
     }
 

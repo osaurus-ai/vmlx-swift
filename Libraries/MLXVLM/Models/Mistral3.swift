@@ -692,9 +692,9 @@ private enum Language {
             var out = model(inputs, cache: cache, inputsEmbeds: inputsEmbeds)
 
             if config.tieWordEmbeddings {
-                out = embedTokens.asLinear(out)
+                out = embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             } else if let lmHead {
-                out = lmHead(out)
+                out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             }
             return out
         }

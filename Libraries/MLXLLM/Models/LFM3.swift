@@ -479,8 +479,8 @@ public final class LFM3Model: Module, LLMModel, KVCacheDimensionProvider {
     ) -> MLXArray {
         var out = model(inputs, cache: cache, inputEmbeddings: inputEmbeddings)
         if lastPositionOnly { out = out[0..., (out.dim(1) - 1)..., 0...] }
-        if let lmHead { return lmHead(out) }
-        return model.embedTokens.asLinear(out)
+        if let lmHead { return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out)) }
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     /// Accepts both the transformers layout (`model.*`) and the MLX-VLM layout

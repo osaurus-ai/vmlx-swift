@@ -175,7 +175,7 @@ public class CohereModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = model(inputs, cache: cache)
-        out = model.embedTokens.asLinear(out)
+        out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         out = out * self.logitScale
         return out
     }

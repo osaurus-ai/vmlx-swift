@@ -53,7 +53,7 @@ struct SpeculativeTopKAcceptance {
 
         init?(temperature: Float, topP: Float, topK: Int, minP: Float) {
             guard temperature > 0 else { return nil }
-            if ProcessInfo.processInfo.environment["VMLX_SPEC_TOPK_ACCEPT"] == "0" { return nil }
+            if RuntimeEnvironment.value("VMLX_SPEC_TOPK_ACCEPT") == "0" { return nil }
             if topK >= 1, topK <= 256 {
                 self.temperature = temperature
                 self.topP = topP
@@ -61,7 +61,7 @@ struct SpeculativeTopKAcceptance {
                 self.minP = minP
                 self.isUnboundedTopK = false
             } else if topK == 0, (topP > 0 && topP < 1) || minP > 0 {
-                if ProcessInfo.processInfo.environment["VMLX_SPEC_TOPK0_ACCEPT"] == "0" { return nil }
+                if RuntimeEnvironment.value("VMLX_SPEC_TOPK0_ACCEPT") == "0" { return nil }
                 self.temperature = temperature
                 self.topP = topP
                 self.topK = Self.unboundedProbeTopK

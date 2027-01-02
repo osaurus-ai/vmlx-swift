@@ -192,7 +192,7 @@ public class PhiModel: Module, LLMModel, KVCacheDimensionProvider {
         let mask = createAttentionMask(h: x, cache: cache?.first)
 
         let y = model(x, mask: mask, cache: cache)
-        return lmHead(y)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(y))
     }
 }
 

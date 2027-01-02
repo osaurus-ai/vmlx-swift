@@ -895,7 +895,7 @@ final class DSparkV41Session: DSparkDraftSession {
         philoxSeed: UInt64, firstPosition: UInt64, inverseTemperature: Float
     ) -> [Int]? {
         guard Device.defaultDevice().deviceType == .gpu,
-            ProcessInfo.processInfo.environment["VMLX_DSPARK_FUSED_MARKOV"] != "0"
+            RuntimeEnvironment.value("VMLX_DSPARK_FUSED_MARKOV") != "0"
         else { return nil }
         let holder = Self.tailHolder(cache)
         let end = holder?.offset ?? (cache.first?.offset ?? 0)

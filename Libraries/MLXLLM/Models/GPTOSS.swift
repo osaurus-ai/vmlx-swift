@@ -484,7 +484,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         let hidden = model(inputs, cache: cache)
-        return lmHead(hidden)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(hidden))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

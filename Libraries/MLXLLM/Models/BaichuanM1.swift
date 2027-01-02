@@ -269,7 +269,7 @@ public class BaichuanM1Model: Module, LLMModel, KVCacheDimensionProvider {
         var outputs = model(inputs, cache: cache)
 
         if let lmHead {
-            outputs = lmHead(outputs)
+            outputs = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(outputs))
         }
 
         return outputs

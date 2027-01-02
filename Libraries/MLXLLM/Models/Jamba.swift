@@ -535,9 +535,9 @@ public class JambaModel: Module, LLMModel, KVCacheDimensionProvider {
         var out = model(inputs, cache: cache)
 
         if config.tieWordEmbeddings {
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = lmHead!(out)
+            out = lmHead!(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
 
         return out

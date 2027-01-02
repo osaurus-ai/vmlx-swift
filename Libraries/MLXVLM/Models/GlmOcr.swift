@@ -412,9 +412,9 @@ private enum Language {
                 inputs, cache: cache, inputEmbedding: inputEmbedding,
                 positionIds: positionIds)
             if let lmHead {
-                out = lmHead(out)
+                out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             } else {
-                out = model.embedTokens.asLinear(out)
+                out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             }
             return LMOutput(logits: out)
         }

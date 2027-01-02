@@ -590,7 +590,7 @@ private enum Language {
         ) -> LMOutput {
             var out = model(
                 inputs ?? MLXArray([0]), cache: cache, inputEmbeddings: inputsEmbeds)
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             return LMOutput(logits: out)
         }
 

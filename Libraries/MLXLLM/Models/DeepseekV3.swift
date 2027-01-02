@@ -480,7 +480,7 @@ public class DeepseekV3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         let out = model(inputs, cache: cache)
-        return lmHead(out)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {

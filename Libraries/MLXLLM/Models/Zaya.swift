@@ -1010,9 +1010,9 @@ public final class ZayaModel: Module, LLMModel, KVCacheDimensionProvider {
     ) -> MLXArray {
         let h = model(inputs, cache: cache, inputEmbedding: inputEmbedding)
         if let lmHead {
-            return lmHead(h)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
         }
-        return model.embedTokens.asLinear(h)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

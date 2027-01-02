@@ -1202,7 +1202,7 @@ public final class DiskCache: @unchecked Sendable {
             arrays: arrays, tokenCount: tokenCount, bytes: bytes, file: file, lastUse: residentClock)
         residentBytes += bytes
         _trimResidentLocked(protecting: hash, toBytes: retentionTarget)
-        if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+        if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/resident] keep count=\(tokenCount) hash=\(hash.prefix(12)) bytes=\(bytes) "
                     + "entries=\(resident.count) residentBytes=\(residentBytes) budget=\(_residentByteBudget)\n").utf8))
@@ -1513,7 +1513,7 @@ public final class DiskCache: @unchecked Sendable {
         inflightChanged.lock()
         inflightChanged.broadcast()
         inflightChanged.unlock()
-        if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+        if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/disk-write-behind] settled count=\(tokenCount) hash=\(hash.prefix(12)) "
                     + "outcome=\(outcome) queuedMs=\(Int(start.timeIntervalSince(enqueued) * 1000)) "
@@ -1915,7 +1915,7 @@ public final class DiskCache: @unchecked Sendable {
         var payloadReservation: DiskWriterPayloadBudget.Reservation?
         let rowKind = Self.rowKind(
             stableRoot: isStableRoot, resumeBoundary: isResumeBoundary, postAnswer: isPostAnswer)
-        if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+        if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/disk-store] count=\(tokenCount) hash=\(hash.prefix(12)) "
                     + "modelKey=\(modelKey ?? "nil") salt=\(mediaSalt.map { String($0.prefix(12)) } ?? "nil") "
@@ -1985,7 +1985,7 @@ public final class DiskCache: @unchecked Sendable {
             storeSkips += 1
             return
         }
-        if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+        if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
             traceLastStoredTokens = tokens
             traceLastStoredHash = hash
         }
@@ -2025,7 +2025,7 @@ public final class DiskCache: @unchecked Sendable {
                 _runLocked("UPDATE cache_entries SET replay_chunk_size = ? WHERE hash = ? AND kind = 0",
                            [.int(Int64(replayChunkSize)), .text(hash)])
             }
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 RuntimeDiagnostics.write(Data(
                     "[vmlx][cache/disk-store] SKIP validated hash=\(hash) count=\(tokenCount) bytes=\(current.size)\n".utf8))
             }
@@ -2042,7 +2042,7 @@ public final class DiskCache: @unchecked Sendable {
         // can trip Metal's `_status < MTLCommandBufferStatusCommitted`
         // assertion. Sync before materializing, then again before/after save.
         let phaseTrace =
-            ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1"
+            RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1"
         let tStart = Date()
         synchronizeComputeStream()
         MLX.eval(Array(arrays.values))
@@ -2148,7 +2148,7 @@ public final class DiskCache: @unchecked Sendable {
             } else {
                 bytes = tensors.reduce(0) { $0 + $1.byteCount }
             }
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 // Payload shape of the handoff: strided = non-contiguous views written in place.
                 var strided = 0
                 var stridedBytes = 0
@@ -2174,7 +2174,7 @@ public final class DiskCache: @unchecked Sendable {
             inflightBytes += bytes
             inflightStoreCount += 1
             writeBehindStores += 1
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 traceLastStoredTokens = tokens
                 traceLastStoredHash = hash
             }
@@ -2415,7 +2415,7 @@ public final class DiskCache: @unchecked Sendable {
         defer { lock.unlock() }
         return _fetchLocked(
             hash: hash, url: url, tokens: tokens[...], mediaSalt: mediaSalt,
-            touchRecency: touchRecency, countHit: countHit)
+            touchRecency: touchRecency, countHit: countHit, countMiss: true)
     }
 
     /// Where a fetched payload came from.
@@ -2487,7 +2487,7 @@ public final class DiskCache: @unchecked Sendable {
         let before = _fileFingerprint(url: url)
         let arrays = _fetchLocked(
             hash: hash, url: url, tokens: tokens, mediaSalt: mediaSalt,
-            touchRecency: false, countHit: false)
+            touchRecency: false, countHit: false, countMiss: false)
         let source = lastFetchSource
         // Remember what was served only when the file was the same one on
         // both sides of the read (`_fetchLocked` fingerprints what it loaded).
@@ -2555,10 +2555,17 @@ public final class DiskCache: @unchecked Sendable {
     /// Where the last `_fetchLocked` read its arrays from. Under `lock`.
     private var lastFetchSource: FetchSource = .file
 
+    /// Record a single lookup-level miss after a full coordinator candidate ladder resolves to `.miss`.
+    func recordLookupMiss() {
+        lock.lock()
+        misses += 1
+        lock.unlock()
+    }
+
     /// Caller holds ``MLXDiskCacheIOLock`` and `lock`.
     private func _fetchLocked(
         hash: String, url: URL, tokens: ArraySlice<Int>, mediaSalt: String?,
-        touchRecency: Bool, countHit: Bool
+        touchRecency: Bool, countHit: Bool, countMiss: Bool = true
     ) -> [String: MLXArray]? {
         lastFetchSource = .file
         // Still being written: serve the payload the store validated and materialized. Same
@@ -2571,7 +2578,7 @@ public final class DiskCache: @unchecked Sendable {
                     lastFetchSource = .inflight
                     inflightFetches += 1
                     if countHit { hits += 1 }
-                    if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+                    if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                         RuntimeDiagnostics.write(Data(
                             "[vmlx][cache/disk-fetch] inflight count=\(tokens.count) hash=\(hash.prefix(12))\n".utf8))
                     }
@@ -2589,7 +2596,7 @@ public final class DiskCache: @unchecked Sendable {
             residentHits += 1
             if touchRecency { _touchEntryLocked(hash: hash) }
             if countHit { hits += 1 }
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 RuntimeDiagnostics.write(Data(
                     "[vmlx][cache/disk-fetch] resident count=\(tokens.count) hash=\(hash.prefix(12))\n".utf8))
             }
@@ -2598,7 +2605,7 @@ public final class DiskCache: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            misses += 1
+            if countMiss { misses += 1 }
             // A row that outlives its payload keeps counting toward the quota
             // and keeps being offered as a candidate boundary. Most misses
             // have no row at all; look first (a read never waits on another
@@ -2611,7 +2618,7 @@ public final class DiskCache: @unchecked Sendable {
             if Self.pathState(at: url) == .missing, _entryMetadataLocked(hash: hash) != nil {
                 _deleteEntryLocked(hash: hash)
             }
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 // A miss with a row/file present under a DIFFERENT hash is a
                 // key-input mismatch (modelKey or salt), invisible without
                 // printing what this lookup actually hashed.
@@ -2651,8 +2658,8 @@ public final class DiskCache: @unchecked Sendable {
         if db != nil, _entryMetadataLocked(hash: hash) == nil {
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            misses += 1
-            if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+            if countMiss { misses += 1 }
+            if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/disk-fetch] noRow count=\(tokens.count) "
                         + "hash=\(hash.prefix(12)) — payload present, not indexed\n").utf8))
@@ -2674,12 +2681,12 @@ public final class DiskCache: @unchecked Sendable {
         case .unreadable(let code):
             return _unreadablePayloadMissLocked(
                 hash: hash, url: url, tokenCount: tokens.count,
-                reason: String(cString: strerror(code)))
+                reason: String(cString: strerror(code)), countMiss: countMiss)
         case .missing:
             // Gone since `fileExists`: the next fetch settles the row.
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            misses += 1
+            if countMiss { misses += 1 }
             return nil
         }
 
@@ -2829,9 +2836,10 @@ public final class DiskCache: @unchecked Sendable {
             // for it would be reading "could not look" as "corrupt".
             if !Self.isPositiveCorruption(error, url: url) {
                 return _unreadablePayloadMissLocked(
-                    hash: hash, url: url, tokenCount: tokens.count, reason: "\(error)")
+                    hash: hash, url: url, tokenCount: tokens.count, reason: "\(error)",
+                    countMiss: countMiss)
             }
-            misses += 1
+            if countMiss { misses += 1 }
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
             // A failed deserialize is almost always a corrupt safetensors
@@ -2902,9 +2910,9 @@ public final class DiskCache: @unchecked Sendable {
     /// A payload that could not be read is a miss and nothing else: the file
     /// and its row stay exactly as they are. Caller holds `lock`.
     private func _unreadablePayloadMissLocked(
-        hash: String, url: URL, tokenCount: Int, reason: String
+        hash: String, url: URL, tokenCount: Int, reason: String, countMiss: Bool = true
     ) -> [String: MLXArray]? {
-        misses += 1
+        if countMiss { misses += 1 }
         unreadablePayloadFetches += 1
         validatedFiles.removeValue(forKey: hash)
         _dropResidentLocked(hash)
@@ -5897,7 +5905,7 @@ public final class DiskCache: @unchecked Sendable {
             hitKind = sqlite3_column_int64(stmt, 0)
         }
         if hitKind == 3 { _learnPostAnswerResumesLocked() }
-        if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
+        if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/chain] hit count=\(tokens.count) kind=\(hitKind) "
                     + "postAnswerRowsResume=\(postAnswerRowsResume)\n").utf8))

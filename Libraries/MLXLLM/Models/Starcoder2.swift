@@ -184,9 +184,9 @@ public class Starcoder2Model: Module, LLMModel, KVCacheDimensionProvider {
         var out = model(inputs, cache: cache)
 
         if !tieWordEmbeddings {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             return out
         }
     }

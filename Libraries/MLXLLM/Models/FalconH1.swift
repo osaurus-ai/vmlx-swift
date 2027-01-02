@@ -748,7 +748,7 @@ public class FalconH1Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         let out = model(inputs, cache: cache as? [CacheList])
-        return lmHead(out)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func makeCache() -> [CacheList] {
