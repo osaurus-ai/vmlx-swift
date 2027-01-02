@@ -172,11 +172,11 @@ struct Qwen35MediaPrefillTests {
             MLX.eval(warm(prefix, cache: warmCache))
             let expected = try cold.dflash2MediaPrefill(
                 input, cache: coldCache, captureLayerIDs: taps, stepSize: 4,
-                restoredPrefix: 0, boundary: nil, onBoundary: {}, onChunk: { _ in })
+                restoredPrefix: 0, cuts: [], onCut: { _ in }, onChunk: { _ in })
             var forwarded = 0
             let actual = try warm.dflash2MediaPrefill(
                 input, cache: warmCache, captureLayerIDs: taps, stepSize: 4,
-                restoredPrefix: 2, boundary: nil, onBoundary: {},
+                restoredPrefix: 2, cuts: [], onCut: { _ in },
                 onChunk: { captured in forwarded += captured[0]!.dim(1) })
             MLX.eval(expected, actual, coldCache, warmCache)
             equal(actual, expected)

@@ -100,10 +100,12 @@ public class Apertus1p5: Module, VLMModel, KVCacheDimensionProvider {
     {
         var imageIds: [Int] = []
         if let image = input.image {
-            imageIds = visionTokenizer.encode(image.pixels).asArray(Int32.self)
-                .map { Int($0) + config.imageTokenOffset }
+            for picture in Self.pictures(in: image) {
+                imageIds += visionTokenizer.encode(picture).asArray(Int32.self)
+                    .map { Int($0) + config.imageTokenOffset }
+            }
         }
-        var audioIds: [Int] = []
+        var clips: [[Int]] = []
         if let audio = input.audio {
             guard let audioTokenizer, let audioOffset = config.audioTokenOffset else {
                 throw VLMError.processing(
@@ -118,10 +120,16 @@ public class Apertus1p5: Module, VLMModel, KVCacheDimensionProvider {
                     "Apertus1p5: audio is \(audio.sampleRate) Hz but the tokenizer expects "
                         + "\(audioTokenizer.config.sampleRate) Hz; resample before submitting")
             }
-            audioIds = audioTokenizer.encode(audio.waveform).asArray(Int32.self)
-                .map { Int($0) + audioOffset }
+            let samples = audio.waveform.reshaped(-1)
+            var start = 0
+            for count in audio.clipSampleCounts ?? [samples.size] {
+                clips.append(
+                    audioTokenizer.encode(samples[start ..< start + count]).asArray(Int32.self)
+                        .map { Int($0) + audioOffset })
+                start += count
+            }
         }
-        guard !imageIds.isEmpty || !audioIds.isEmpty else {
+        guard !imageIds.isEmpty || !clips.isEmpty else {
             return try languageModel.prepare(input, cache: cache, windowSize: windowSize)
         }
 
@@ -135,21 +143,20 @@ public class Apertus1p5: Module, VLMModel, KVCacheDimensionProvider {
         for token in input.text.tokens.asArray(Int32.self).map(Int.init) {
             if token == config.imageTokenId, imageCursor < imageIds.count {
                 out.append(imageIds[imageCursor]); imageCursor += 1
-            } else if token == config.audioTokenId, !audioIds.isEmpty, audioCursor == 0 {
+            } else if token == config.audioTokenId, audioCursor < clips.count {
                 // The reference wraps audio as `<|audio_start|>` + one `<|audio|>` per code +
                 // `<|audio_end|>`, with NO row structure and no text — so unlike the image path
                 // this can be built entirely from ids, and the chat template's single placeholder
                 // is replaced by the whole run. Doing it here also avoids having to predict the
                 // code count in the processor before the encoder has run.
                 out.append(config.audioStartTokenId)
-                out.append(contentsOf: audioIds)
+                out.append(contentsOf: clips[audioCursor])
                 out.append(config.audioEndTokenId)
-                audioCursor = audioIds.count
+                audioCursor += 1
             } else {
                 out.append(token)
             }
         }
-        let replacedImage = imageCursor, replacedAudio = audioCursor
         // A count mismatch means the encoder's grid and the prompt's grid disagree — the model
         // would read a shifted image. Fail rather than emit a subtly wrong prompt.
         if imageCursor != imageIds.count {
@@ -157,21 +164,12 @@ public class Apertus1p5: Module, VLMModel, KVCacheDimensionProvider {
                 "Apertus1p5: \(imageIds.count) image codes but only \(imageCursor) placeholders; "
                     + "the processor grid and the encoder output disagree")
         }
-        if !audioIds.isEmpty, audioCursor != audioIds.count {
+        // Fewer placeholders than clips — the template and the config disagree. Failing loudly beats
+        // answering about something never inserted.
+        if audioCursor != clips.count {
             throw VLMError.processing(
-                "Apertus1p5: audio supplied but the prompt has no \(config.audioTokenId.map(String.init) ?? "audio") placeholder")
-        }
-        // Media arrived but the rendered prompt carries no placeholder for it — the template and
-        // the config disagree. Failing loudly beats answering about something never inserted.
-        if !imageIds.isEmpty, replacedImage == 0 {
-            throw VLMError.processing(
-                "Apertus1p5: image supplied but the prompt contains no image token "
-                    + "(\(config.imageTokenId)); check the chat template")
-        }
-        if !audioIds.isEmpty, replacedAudio == 0 {
-            throw VLMError.processing(
-                "Apertus1p5: audio supplied but the prompt contains no audio token "
-                    + "(\(config.audioTokenId.map(String.init) ?? "unset")); check the chat template")
+                "Apertus1p5: \(clips.count) audio clips but only \(audioCursor) audio tokens "
+                    + "(\(config.audioTokenId.map(String.init) ?? "unset")) in the prompt; check the chat template")
         }
         let spliced = LMInput.Text(
             tokens: MLXArray(out.map { Int32($0) }).expandedDimensions(axis: 0))
@@ -189,6 +187,17 @@ public class Apertus1p5: Module, VLMModel, KVCacheDimensionProvider {
         -> LMOutput
     {
         languageModel(input, cache: cache, state: state)
+    }
+
+    /// The pictures one by one, as `[1, height, width, 3]`: they may differ in size, so the processor
+    /// packs them as one row per pixel.
+    private static func pictures(in image: LMInput.ProcessedImage) -> [MLXArray] {
+        guard let frames = image.frames else { return [image.pixels] }
+        var start = 0
+        return frames.map { frame in
+            defer { start += frame.product }
+            return image.pixels[start ..< start + frame.product].reshaped(1, frame.h, frame.w, 3)
+        }
     }
 
     /// LoRA targets the TEXT transformer only. Adapting the VQ encoder would change the codebook
@@ -325,43 +334,52 @@ public struct Apertus1p5Processor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
-        // Build the user message as STRUCTURED PARTS rather than via a MessageGenerator. The
-        // template renders `<|image|>` / `<|audio|>` from `part.type`, and the stock generators
-        // (Qwen2VL is vision-only; Default passes content through as a plain string) never emit an
-        // audio part — so audio silently never reached the prompt.
-        var parts: [[String: any Sendable]] = []
-        parts += Array(repeating: ["type": "image"], count: input.images.count)
-        parts += Array(repeating: ["type": "audio"], count: input.audios.count)
-        parts.append(["type": "text", "text": Self.promptText(from: input)])
-        let messages: [[String: any Sendable]] = [["role": "user", "content": parts]]
+        let messages = Self.messages(from: input)
         var promptTokens = try tokenizer.applyChatTemplate(
-            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+            messages: messages, tools: input.tools,
+            additionalContext: input.additionalContext)
+        // The model writes one code per picture token, but any number of codes per clip. With a clip, no position after
+        // it is known here.
+        var boundaries = input.audios.isEmpty
+            ? canonicalChatCacheBoundaries(
+                tokenizer: tokenizer, messages: messages, tools: input.tools,
+                additionalContext: input.additionalContext, promptTokens: promptTokens,
+                staticSystemPrefix: input.cacheStableSystemPrefix)
+            : CanonicalChatCacheBoundaries(all: [], stable: [])
 
         var processedAudio: LMInput.ProcessedAudio? = nil
         if !input.audios.isEmpty {
-            var pcm: [Float] = []
-            for audio in input.audios { pcm += try Self.waveform(audio, targetRate: audioSampleRate) }
-            // Peak-normalise to -3 dBFS, as the reference pipeline does before the codec. The
-            // feature extractor deliberately does NOT normalise, so skipping this feeds the encoder
-            // a different loudness than it was trained on.
-            let peak = pcm.map { Swift.abs($0) }.max() ?? 0
-            if peak > 1e-10 {
+            _ = try placeholders(of: Self.audioToken, in: promptTokens, count: input.audios.count)
+            let clips = try input.audios.map { audio in
+                let pcm = try Self.waveform(audio, targetRate: audioSampleRate)
+                // Peak-normalise to -3 dBFS, as the reference pipeline does before the codec. The
+                // feature extractor deliberately does NOT normalise, so skipping this feeds the
+                // encoder a different loudness than it was trained on.
+                let peak = pcm.map { Swift.abs($0) }.max() ?? 0
+                guard peak > 1e-10 else { return pcm }
                 let target = Float(pow(10.0, -3.0 / 20.0))
-                pcm = pcm.map { $0 * (target / peak) }
+                return pcm.map { $0 * (target / peak) }
             }
-            processedAudio = .init(waveform: MLXArray(pcm), sampleRate: audioSampleRate)
+            processedAudio = .init(
+                waveform: MLXArray(clips.flatMap { $0 }), sampleRate: audioSampleRate,
+                clipSampleCounts: clips.map(\.count))
         }
 
         guard !input.images.isEmpty else {
             return LMInput(
-                text: .init(tokens: MLXArray(promptTokens).expandedDimensions(axis: 0)),
+                text: .init(
+                    tokens: MLXArray(promptTokens).expandedDimensions(axis: 0), tokenIds: promptTokens),
                 audio: processedAudio,
                 mediaTokenIds: Self.mediaTokenIds(tokenizer),
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+                cachePrefixTokenCounts: boundaries.all,
+                cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
         }
 
-        var frames: [MLXArray] = []
-        var expansion: [Int] = []
+        var pixels: [MLXArray] = []
+        var frames: [THW] = []
+        var expansions: [[Int]] = []
         for image in input.images {
             let ci = try image.asCIImage().toSRGB()
             let (h, w) = Self.smartResize(
@@ -371,7 +389,9 @@ public struct Apertus1p5Processor: UserInputProcessor {
             // `asMLXArray` renders CIFormat.RGBAf — float32 ALREADY in [0,1] — and returns NCHW.
             // The bundle asks for rescale 1/255 then mean/std 0.5, which on [0,1] data is x*2-1.
             let chw = resized.asMLXArray().asType(.float32)      // [1, 3, h, w]
-            frames.append(chw.transposed(0, 2, 3, 1) * 2 - 1)     // [1, h, w, 3] in [-1, 1]
+            // One row per pixel, in [-1, 1]: pictures of different sizes fit into one array.
+            pixels.append(chw.transposed(0, 2, 3, 1).reshaped(-1, 3) * 2 - 1)
+            frames.append(THW(1, h, w))
 
             // THE FRAMED SEQUENCE, ported from the reference `replace_image_token`:
             //   <|img_start|> "{H}*{W}" <|img_token_start|> row ⏎ row ⏎ … <|img_end|>
@@ -383,33 +403,55 @@ public struct Apertus1p5Processor: UserInputProcessor {
             let row = Array(repeating: Self.imageToken, count: gw).joined()
             let rows = Array(repeating: row, count: gh).joined(separator: Self.eolToken)
             let framed = "\(Self.boiToken)\(gh)*\(gw)\(Self.wrapperToken)\(rows)\(Self.eoiToken)"
-            expansion += tokenizer.encode(text: framed, addSpecialTokens: false)
+            expansions.append(tokenizer.encode(text: framed, addSpecialTokens: false))
         }
 
-        // Replace the single `<|image|>` the chat template emitted with the full framed run.
-        guard let placeholder = tokenizer.convertTokenToId(Self.imageToken),
-            let at = promptTokens.firstIndex(of: placeholder)
-        else {
-            throw VLMError.processing(
-                "Apertus1p5: image supplied but the rendered prompt has no \(Self.imageToken)")
-        }
-        promptTokens.replaceSubrange(at ... at, with: expansion)
+        // Replace each `<|image|>` the chat template emitted with the full framed run of its picture.
+        let positions = try placeholders(of: Self.imageToken, in: promptTokens, count: expansions.count)
+        (promptTokens, boundaries) = boundaries.replacing(
+            positions.map { $0 ..< $0 + 1 }, in: promptTokens, with: expansions)
 
         let tokensArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: tokensArray, mask: ones(like: tokensArray)),
-            image: .init(pixels: concatenated(frames, axis: 0)), audio: processedAudio,
+            text: .init(tokens: tokensArray, mask: ones(like: tokensArray), tokenIds: promptTokens),
+            image: .init(pixels: concatenated(pixels, axis: 0), frames: frames), audio: processedAudio,
             mediaTokenIds: Self.mediaTokenIds(tokenizer),
-            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
+            cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
+            cachePrefixTokenCounts: boundaries.all,
+            cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary)
     }
 
-    /// The user's text, however the caller supplied it.
-    private static func promptText(from input: UserInput) -> String {
-        switch input.prompt {
-        case .text(let text): return text
-        case .messages(let messages): return messages.last?["content"] as? String ?? ""
-        case .chat(let messages): return messages.last?.content ?? ""
+    /// The whole conversation. Only a chat says which message its media belong to; with a plain text
+    /// or ready-made messages they go into the last one, unless the messages have media parts already.
+    private static func messages(from input: UserInput) -> [Message] {
+        var messages = Apertus1p5MessageGenerator().generate(from: input)
+        if case .chat = input.prompt { return messages }
+        if let last = messages.indices.last, let text = messages[last]["content"] as? String,
+            !messages.contains(where: { $0["content"] is [Any] })
+        {
+            messages[last]["content"] =
+                placeholders(images: input.images.count, audios: input.audios.count) + text
         }
+        return messages
+    }
+
+    /// Where the prompt has `token`. One too many, as in a text about the token, would shift the codes
+    /// of every later item into the wrong place.
+    private func placeholders(of token: String, in prompt: [Int], count: Int) throws -> [Int] {
+        let id = tokenizer.convertTokenToId(token)
+        let positions = prompt.indices.filter { prompt[$0] == id }
+        guard positions.count == count else {
+            throw VLMError.processing(
+                "Apertus1p5: \(positions.count) \(token) in the rendered prompt for \(count) media items")
+        }
+        return positions
+    }
+
+    /// The template takes media as parts of a user message or as their tokens in its text, and renders
+    /// both alike. The tokens also work in an answer or a tool result, whose content must be a string.
+    fileprivate static func placeholders(images: Int, audios: Int) -> String {
+        String(repeating: imageToken, count: images) + String(repeating: audioToken, count: audios)
     }
 
     /// Decode any `UserInput.Audio` form to mono Float32 at `targetRate`, mirroring what the other
@@ -431,6 +473,35 @@ public struct Apertus1p5Processor: UserInputProcessor {
             return rate == targetRate
                 ? pcm : linearResamplePCM(pcm, fromRate: rate, toRate: targetRate)
         }
+    }
+}
+
+struct Apertus1p5MessageGenerator: MessageGenerator {
+    /// The template takes one system message, the first, and refuses any other. After a refusal the
+    /// tokenizer falls back to the template of another model.
+    func generate(messages: [Chat.Message]) -> [Message] {
+        let isSystem = { (message: Chat.Message) in message.role == .system || message.role == .developer }
+        let system = messages.filter(isSystem).map(\.content)
+        let head: [Chat.Message] = system.isEmpty ? [] : [.system(system.joined(separator: "\n\n"))]
+        return (head + messages.filter { !isSystem($0) }).map(generate(message:))
+    }
+
+    func generate(message: Chat.Message) -> Message {
+        var result = defaultMessageDict(for: message)
+        result["content"] =
+            Apertus1p5Processor.placeholders(images: message.images.count, audios: message.audios.count)
+            + message.content
+        // The template refuses a call with empty arguments, unless they are a string.
+        if let calls = result["tool_calls"] as? [[String: any Sendable]] {
+            result["tool_calls"] = calls.map { call in
+                guard var function = call["function"] as? [String: any Sendable],
+                    let arguments = function["arguments"] as? [String: any Sendable], arguments.isEmpty
+                else { return call }
+                function["arguments"] = "{}"
+                return call.merging(["function": function]) { $1 }
+            }
+        }
+        return result
     }
 }
 #endif

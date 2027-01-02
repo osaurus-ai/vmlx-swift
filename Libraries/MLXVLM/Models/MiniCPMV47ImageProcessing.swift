@@ -396,11 +396,7 @@ enum MiniCPMV47ImageProcessing {
             }
             return mapped
         }
-        return (
-            result,
-            CanonicalChatCacheBoundaries(
-                all: boundaries.all.compactMap(remap), stable: boundaries.stable.compactMap(remap))
-        )
+        return (result, boundaries.mapped(remap))
     }
 }
 #endif

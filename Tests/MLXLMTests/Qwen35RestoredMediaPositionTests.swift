@@ -297,6 +297,39 @@ struct Qwen35RestoredMediaPositionTests {
         }
     }
 
+    /// The cut before the last user message, when both that message and an earlier one carry an image.
+    @Test("a cold prompt cut between two images matches a cold prefill")
+    func coldCutBetweenTwoImages() throws {
+        try MLXMetalTestLock.withLock {
+            let full = twoImages(secondTurn)
+            let expected = try cold(full)
+            let m = try model()
+            let spans = try #require(m.mediaItemSpans(in: full, tokenIds: secondTurn.map(Int.init)))
+            let head = LMInput(
+                text: .init(tokens: MLXArray(firstTurn, [1, firstTurn.count])),
+                image: .init(pixels: pixels, frames: [THW(1, 4, 4)]), mediaTokenIds: [98, 97])
+            let rest = mediaCarryingSuffixInput(
+                from: full, remainingTokens: Array(secondTurn[firstTurn.count...]).map(Int.init),
+                matchedTokens: firstTurn.count, itemSpans: spans)
+            func run(_ fullPromptPositions: Bool) throws -> [MLXArray] {
+                let m = try model()
+                let cache = m.newCache(parameters: nil)
+                if fullPromptPositions { m.prepareRestoredPrefixPositions(fullInput: full, restoredTokenCount: 0) }
+                MLX.eval(try logits(m.prepare(head, cache: cache, windowSize: 0)), cache)
+                var out = [try logits(m.prepare(rest, cache: cache, windowSize: 0))]
+                for token: Int32 in [31, 32] {
+                    out.append(m(MLXArray([token], [1, 1]), cache: cache)[0..., -1, 0...])
+                }
+                out.append(attentionKeys(cache))
+                MLX.eval(out)
+                return out
+            }
+            assertMatchesCold(try run(true), expected)
+            // Control: placed from the rest alone, the second image starts over at position 0.
+            #expect(maxError(try run(false).last!, expected.last!) > 1e-2)
+        }
+    }
+
     @Test("cold media split-prefill (head with image + text tail) preserves M-RoPE delta", arguments: [0, 3])
     func coldSplitMediaThenTextTail(window: Int) throws {
         try MLXMetalTestLock.withLock {

@@ -439,13 +439,9 @@ public class Mistral4VLM: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
                 + "Load with .vision requested, or send text only.")
         }
 
-        let (_, _, hiddenStates) = visionTower(pixelValues.transposed(0, 2, 3, 1), outputHiddenStates: true)
-        guard let hiddenStates else {
-            throw VLMError.processing("Mistral4VLM vision tower returned nil hidden states; bundle may be missing vision_tower weights.")
-        }
-
-        let layerIndex = config.visionFeatureLayer < 0 ? hiddenStates.count + config.visionFeatureLayer : config.visionFeatureLayer
-        let imageFeatures = multiModalProjector(hiddenStates[layerIndex], imageSizes: imageSizes)
+        let imageFeatures = try mistral3ImageFeatures(
+            pixelValues, sizes: imageSizes, tower: visionTower, projector: multiModalProjector,
+            layer: config.visionFeatureLayer)
 
         return try mergeImageFeatures(imageFeatures: imageFeatures, inputsEmbeds: inputsEmbeds, inputIds: inputIds)
     }

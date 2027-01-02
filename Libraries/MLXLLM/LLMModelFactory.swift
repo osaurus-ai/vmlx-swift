@@ -1695,6 +1695,8 @@ struct LLMUserInputProcessor: UserInputProcessor {
                 boundaries.all, rawToExpanded: expansion.rawToExpanded),
             cacheStablePrefixTokenCounts: Inkling2VisionPrompt.remapBoundaries(
                 boundaries.stable, rawToExpanded: expansion.rawToExpanded),
+            cachePreFinalUserBoundary: Inkling2VisionPrompt.remapBoundaries(
+                boundaries.preFinalUserBoundary.map { [$0] } ?? [], rawToExpanded: expansion.rawToExpanded).first,
             toolSchemas: input.tools)
     }
 
@@ -1741,6 +1743,8 @@ struct LLMUserInputProcessor: UserInputProcessor {
                 boundaries.all, rawToExpanded: expansion.rawToExpanded),
             cacheStablePrefixTokenCounts: MiniMaxM3VisionPrompt.remapBoundaries(
                 boundaries.stable, rawToExpanded: expansion.rawToExpanded),
+            cachePreFinalUserBoundary: MiniMaxM3VisionPrompt.remapBoundaries(
+                boundaries.preFinalUserBoundary.map { [$0] } ?? [], rawToExpanded: expansion.rawToExpanded).first,
             toolSchemas: input.tools)
     }
 

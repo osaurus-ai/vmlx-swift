@@ -2249,16 +2249,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 input: originalInput, cache: cache)
         }
 
-        // A media payload goes with the one segment that holds its placeholder
-        // tokens, and a cut with placeholders on both sides of it is not made:
-        // the payload cannot be partitioned (TokenIterator.boundarySplit).
-        // `mediaPending` is true until that segment has been prefilled.
+        // A media payload goes with the segment that holds its placeholder tokens; with placeholders on both sides of
+        // a cut each side takes its own items, or the cut is not made (`PrefillMediaSplit`, as TokenIterator).
         let flat = input.text.tokens.reshaped([-1])
-        var mediaPending = input.hasMediaContent
+        let mediaItems = cacheSaltPlan?.itemSpans ?? []
+        var mediaIds: [Int] = []
         var placeholderAt: [Bool] = []
-        if mediaPending {
+        if input.hasMediaContent {
             let ids = input.text.tokenIds ?? flat.asArray(Int.self)
             let media = Set(input.mediaTokenIds ?? [])
+            mediaIds = ids
             placeholderAt = ids.map(media.contains)
             // Without locatable placeholders no cut can be proven safe, and
             // TokenIterator prefills such a prompt in one piece.
@@ -2267,8 +2267,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
         }
         func canCut(at end: Int, after start: Int) -> Bool {
-            guard mediaPending else { return true }
-            return placeholderAt[start..<end].contains(true) != placeholderAt[end...].contains(true)
+            // Without a placeholder left the rest is text.
+            guard placeholderAt.dropFirst(start).contains(true) else { return true }
+            return PrefillMediaSplit(
+                ids: mediaIds[start...], start: restored + start, boundary: restored + end,
+                mediaTokenIds: input.mediaTokenIds ?? [], items: mediaItems) != nil
         }
         // `hybridStripBoundaryIndex` keeps every placeholder before the strip
         // boundary, so the rule never refuses that cut.
@@ -2302,13 +2305,19 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 let sliced = values[start..<end]
                 return batchedMask ? sliced[.newAxis, 0...] : sliced
             }
-            let carriesMedia = mediaPending && placeholderAt[start..<end].contains(true)
-            if carriesMedia { mediaPending = false }
+            let text = LMInput.Text(
+                tokens: flat[start..<end][.newAxis, 0...],
+                mask: segmentMask,
+                tokenIds: input.text.tokenIds.map { Array($0[start..<end]) })
+            let carriesMedia = input.hasMediaContent && placeholderAt[start..<end].contains(true)
+            if carriesMedia, placeholderAt[..<start].contains(true) || placeholderAt[end...].contains(true) {
+                let own = mediaItems.filter {
+                    $0.tokenRange.lowerBound >= restored + start && $0.tokenRange.upperBound <= restored + end
+                }
+                return mediaSubsetInput(originalInput, items: own[...], text: text)
+            }
             return LMInput(
-                text: .init(
-                    tokens: flat[start..<end][.newAxis, 0...],
-                    mask: segmentMask,
-                    tokenIds: input.text.tokenIds.map { Array($0[start..<end]) }),
+                text: text,
                 image: carriesMedia ? input.image : nil,
                 video: carriesMedia ? input.video : nil,
                 audio: carriesMedia ? input.audio : nil,
@@ -2420,7 +2429,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             return captured
         }
         guard let boundaryInput = originalInput.inputForCacheBoundary(
-            tokens: tokens, fullPromptTokenIds: promptTokenIds) else { return nil }
+            tokens: tokens, fullPromptTokenIds: promptTokenIds, items: cacheSaltPlan?.itemSpans ?? []) else { return nil }
         // A boundary before the image drops the image from its input, but its rows are still this cache's rows when
         // the model declares them media-independent, as in `TokenIterator`.
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent

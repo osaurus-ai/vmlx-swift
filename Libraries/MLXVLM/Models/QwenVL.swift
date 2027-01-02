@@ -238,34 +238,7 @@ public struct QwenVL {
                     "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>",
                 addSpecialTokens: false)
         }
-        // Build the final array
-        var result: [Int] = []
-        var currentIndex = promptTokens.startIndex
-        for (range, replacement) in zip(placeholderRanges, replacementSequences) {
-            // Add tokens before the placeholder
-            result.append(contentsOf: promptTokens[currentIndex ..< range.lowerBound])
-            // Add replacement sequence
-            result.append(contentsOf: replacement)
-            currentIndex = range.upperBound
-        }
-        // Add any remaining tokens after the last replacement
-        if currentIndex < promptTokens.endIndex {
-            result.append(contentsOf: promptTokens[currentIndex...])
-        }
-        func remap(_ boundary: Int) -> Int? {
-            guard boundary > 0, boundary < promptTokens.count else { return nil }
-            var mapped = boundary
-            for (range, replacement) in zip(placeholderRanges, replacementSequences) {
-                if boundary > range.lowerBound, boundary < range.upperBound { return nil }
-                if range.upperBound <= boundary {
-                    mapped += replacement.count - range.count
-                }
-            }
-            return mapped
-        }
-        return (result, CanonicalChatCacheBoundaries(
-            all: boundaries.all.compactMap(remap),
-            stable: boundaries.stable.compactMap(remap)))
+        return boundaries.replacing(placeholderRanges, in: promptTokens, with: replacementSequences)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:

@@ -788,15 +788,16 @@ public protocol DFlash2MediaPrefillModel {
     /// Full-prompt prefill of `input` (vision tower → merged embeddings → full-prompt M-RoPE
     /// positions) in chunks of `stepSize`; `onChunk` receives each chunk's captured hiddens.
     /// Returns the last row's logits `[1, 1, V]`.
-    /// `boundary`: absolute prompt index where a chunk must end so the caller can snapshot the
-    /// cache (`onBoundary`, after that chunk is evaluated) — the cross-turn checkpoint.
+    /// `cuts`: absolute prompt indices, ascending, where a chunk must end (``dflash2ChunkEnd(from:step:total:cuts:)``)
+    /// as in plain decoding. `onCut` is called at each one after that chunk is evaluated, so that the
+    /// caller can keep the state there.
     /// `restoredPrefix` > 0: the cache already holds that many prompt tokens (a restored entry)
     /// and only the suffix is prefilled at the full prompt's M-RoPE positions. By default the
     /// suffix must be text-only; `dflash2SupportsRestoredMediaSuffix` opts into encoding new
     /// media after a restored independent prefix.
     func dflash2MediaPrefill(
         _ input: LMInput, cache: [KVCache], captureLayerIDs: Set<Int>, stepSize: Int,
-        restoredPrefix: Int, boundary: Int?, onBoundary: () -> Void,
+        restoredPrefix: Int, cuts: [Int], onCut: (Int) -> Void,
         onChunk: ([Int: MLXArray]) -> Void
     ) throws -> MLXArray
 
@@ -811,4 +812,11 @@ public protocol DFlash2MediaPrefillModel {
 
 public extension DFlash2MediaPrefillModel {
     var dflash2SupportsRestoredMediaSuffix: Bool { false }
+
+    /// Where the chunk that starts at `offset` ends: after `step` tokens, or at the first cut or the prompt's end
+    /// before that.
+    func dflash2ChunkEnd(from offset: Int, step: Int, total: Int, cuts: [Int]) -> Int {
+        let end = Swift.min(total, offset + Swift.max(1, step))
+        return cuts.first { $0 > offset && $0 < end } ?? end
+    }
 }

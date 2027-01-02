@@ -82,9 +82,10 @@ struct LFM3VLTests {
         // [bos, start, IMG, end, text, start, IMG, end, text]
         let tokens = [1, 8, 5, 9, 2, 8, 5, 9, 3]
         let out = try LFM3VLProcessor.expand(
-            tokens, placeholder: 5, replacements: [[5, 5, 5], [5, 5]], boundaries: [1, 5, 9])
+            tokens, placeholder: 5, replacements: [[5, 5, 5], [5, 5]],
+            boundaries: .init(all: [1, 5, 9], stable: [1], preFinalUserBoundary: 5))
         #expect(out.tokens == [1, 8, 5, 5, 5, 9, 2, 8, 5, 5, 9, 3])
-        #expect(out.boundaries == [1, 7, 12])
+        #expect(out.boundaries == .init(all: [1, 7, 12], stable: [1], preFinalUserBoundary: 7))
         #expect(throws: (any Error).self) {
             try LFM3VLProcessor.expand(tokens, placeholder: 5, replacements: [[5]])
         }

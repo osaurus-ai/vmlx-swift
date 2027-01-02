@@ -290,6 +290,7 @@ struct MiMoV26Processor: UserInputProcessor {
             return LMInput(text: .init(tokens: MLXArray(tokens), tokenIds: tokens),
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
                 cachePrefixTokenCounts: boundaries.all, cacheStablePrefixTokenCounts: boundaries.stable,
+                cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
                 toolSchemas: input.tools)
         }
         let images = try input.images.map { try image($0, processing: input.processing) }
@@ -312,6 +313,7 @@ struct MiMoV26Processor: UserInputProcessor {
         let firstMedia = tokens.indices.first { index in
             index + 2 < tokens.count && triples.contains { tokens[index..<(index + 3)].elementsEqual($0) }
         } ?? tokens.count
+        let beforeMedia = boundaries.mapped { $0 <= firstMedia ? $0 : nil }
         return LMInput(text: .init(tokens: MLXArray(expanded), tokenIds: expanded),
             image: images.isEmpty ? nil : .init(pixels: concatenated(images.map(\.pixels)), frames: images.map(\.grid)),
             video: videos.isEmpty ? nil : .init(pixels: concatenated(videos.map(\.pixels)), frames: videos.map(\.grid)),
@@ -319,8 +321,8 @@ struct MiMoV26Processor: UserInputProcessor {
                                               clipSampleCounts: audio.map(\.count)),
             mediaTokenIds: [p.image_token_id, p.video_token_id, p.audio_token_id],
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
-            cachePrefixTokenCounts: boundaries.all.filter { $0 <= firstMedia },
-            cacheStablePrefixTokenCounts: boundaries.stable.filter { $0 <= firstMedia }, toolSchemas: input.tools)
+            cachePrefixTokenCounts: beforeMedia.all, cacheStablePrefixTokenCounts: beforeMedia.stable,
+            cachePreFinalUserBoundary: beforeMedia.preFinalUserBoundary, toolSchemas: input.tools)
     }
 }
 #endif

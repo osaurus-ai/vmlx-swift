@@ -529,22 +529,9 @@ public class Mistral3VLMJANGTQ: Module, VLMModel, KVCacheDimensionProvider, Moda
                 + "Load with .vision requested, or send text only.")
         }
 
-        let (_, _, hiddenStates) = visionTower(
-            pixelValues.transposed(0, 2, 3, 1),
-            outputHiddenStates: true
-        )
-
-        guard let hiddenStates else {
-            throw VLMError.processing("Mistral3JANGTQ vision tower returned nil hidden states; bundle may be missing vision_tower weights.")
-        }
-
-        let layerIndex =
-            visionFeatureLayer < 0
-            ? hiddenStates.count + visionFeatureLayer
-            : visionFeatureLayer
-        let selectedFeatures = hiddenStates[layerIndex]
-
-        let imageFeatures = multiModalProjector(selectedFeatures, imageSizes: imageSizes)
+        let imageFeatures = try mistral3ImageFeatures(
+            pixelValues, sizes: imageSizes, tower: visionTower, projector: multiModalProjector,
+            layer: visionFeatureLayer)
 
         return try mergeInputIdsWithImageFeatures(
             imageTokenIndex: config.imageTokenIndex,

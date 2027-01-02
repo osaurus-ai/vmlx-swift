@@ -3496,27 +3496,16 @@ public struct TokenIterator: TokenIteratorProtocol {
             guard let mediaTokenIds = input.mediaTokenIds, !mediaTokenIds.isEmpty else { return nil }
             let ids = input.text.tokenIds ?? input.text.tokens.reshaped(-1).asArray(Int.self)
             guard ids.count == size else { return nil }
-            let media = Set(mediaTokenIds)
-            mediaInHead = ids[..<split].contains(where: media.contains)
-            mediaInTail = ids[split...].contains(where: media.contains)
-            if mediaInHead && mediaInTail {
-                let spans = cacheSaltPlan.itemSpans
-                let absStart = inputStart ?? (promptTokenIds.count - size)
-                let absEnd = absStart + size
-                guard !spans.isEmpty,
-                      spans.allSatisfy({
-                          boundary <= $0.tokenRange.lowerBound || boundary >= $0.tokenRange.upperBound
-                      })
-                else { return nil }
-                let headItems = spans.filter {
-                    $0.tokenRange.lowerBound >= absStart && $0.tokenRange.upperBound <= boundary
-                }
-                let tailItems = spans.filter {
-                    $0.tokenRange.lowerBound >= boundary && $0.tokenRange.upperBound <= absEnd
-                }
-                guard !headItems.isEmpty, !tailItems.isEmpty else { return nil }
-                splitHeadItems = headItems[...]
-                splitTailItems = tailItems[...]
+            guard let sides = PrefillMediaSplit(
+                ids: ids, start: inputStart ?? (promptTokenIds.count - size), boundary: boundary,
+                mediaTokenIds: mediaTokenIds, items: cacheSaltPlan.itemSpans)
+            else { return nil }
+            switch sides {
+            case .allInHead: mediaInHead = true
+            case .allInTail: mediaInTail = true
+            case .items(let head, let tail):
+                splitHeadItems = head
+                splitTailItems = tail
             }
         }
 
@@ -5092,7 +5081,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             return storageSnapshot.map { $0.copy() }
         }
         guard let boundaryInput = originalInput.inputForCacheBoundary(
-            tokens: tokens, fullPromptTokenIds: promptTokenIds) else { return nil }
+            tokens: tokens, fullPromptTokenIds: promptTokenIds, items: cacheSaltPlan.itemSpans) else { return nil }
         // A pre-media boundary of a media request drops the media from its input, but its rows
         // are still this cache's rows when the model declares them media-independent.
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
