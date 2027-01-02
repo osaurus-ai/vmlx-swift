@@ -121,8 +121,6 @@ final class NativeMTPPromptPrimingTests: XCTestCase {
             while let token = cold.next() { coldTokens.append(token) }
             XCTAssertEqual(warmTokens.count, 12)
             XCTAssertEqual(warmTokens, coldTokens)
-            XCTAssertFalse(real.statesBeforeFirstMediaTokenAreMediaIndependent,
-                           "Required-tool reuse must not enable cross-media prefix reuse")
         }
     }
 

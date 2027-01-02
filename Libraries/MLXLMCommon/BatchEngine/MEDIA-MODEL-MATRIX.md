@@ -129,6 +129,9 @@ JANGTQ-aware via the same merge.
   `size.longest_edge` as the model's temporal pixel budget.
 - Frame extraction loops `input.videos`, samples frames before resizing so the
   target H/W can use the real frame count.
+- Prompt: each pair of frames is written as `<1.2 seconds><|vision_start|>`, its
+  padding tokens and `<|vision_end|>`, without the template's own start and end
+  around the video, and gets the positions of a picture.
 - Padding token: `<|video_pad|>`
 - Video token defaults: id=151_656
 

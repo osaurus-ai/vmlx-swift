@@ -1434,3 +1434,9 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
     }
 }
 #endif
+
+extension Mistral3VLM: PrefixCacheInvariantModel {
+    /// Causal attention, positions counted in tokens; the picture's features replace only its placeholders.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+}

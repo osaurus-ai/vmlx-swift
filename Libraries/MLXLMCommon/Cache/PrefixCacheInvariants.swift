@@ -127,12 +127,18 @@ public struct MediaItemSpan: Sendable, Equatable {
     public let tokenRange: Range<Int>
     public let pixelRows: Range<Int>
     public let frameIndex: Int
+    /// The rotary positions the item takes, minus its placeholders: how far it moves the positions of everything behind
+    /// it. 0 for a model that counts one position per token.
+    public let rotaryOffset: Int
 
-    public init(kind: Kind, tokenRange: Range<Int>, pixelRows: Range<Int>, frameIndex: Int) {
+    public init(
+        kind: Kind, tokenRange: Range<Int>, pixelRows: Range<Int>, frameIndex: Int, rotaryOffset: Int = 0
+    ) {
         self.kind = kind
         self.tokenRange = tokenRange
         self.pixelRows = pixelRows
         self.frameIndex = frameIndex
+        self.rotaryOffset = rotaryOffset
     }
 }
 
@@ -145,6 +151,53 @@ public protocol MediaItemPrefixCacheModel: PrefixCacheInvariantModel {
     /// Every media item of `input` in prompt order (indices into `tokenIds`), or nil when the items
     /// cannot be matched to the placeholders exactly; nil keeps the pre-media-only behaviour.
     func mediaItemSpans(in input: LMInput, tokenIds: [Int]) -> [MediaItemSpan]?
+}
+
+/// Which images and videos go with which side when a prompt piece that carries them is cut. Every engine cuts by this
+/// one rule: a prompt cut elsewhere is another computation, and its greedy text could then depend on the engine.
+enum PrefillMediaSplit {
+    /// Every placeholder lies on this side, and the payload goes with it, whole.
+    case allInHead, allInTail
+    /// Placeholders on both sides, and the model keys the cache per item: each side takes its own items.
+    case items(head: ArraySlice<MediaItemSpan>, tail: ArraySlice<MediaItemSpan>)
+
+    /// The split of the piece `ids`, which starts at the absolute prompt position `start`, at `boundary`. Nil when it
+    /// must not be cut there: an opaque payload or a single item would have to be divided, or the piece holds no
+    /// placeholder and neither side would get the payload.
+    init?(ids: some BidirectionalCollection<Int>, start: Int, boundary: Int, mediaTokenIds: [Int], items: [MediaItemSpan]) {
+        let media = Set(mediaTokenIds)
+        switch (ids.prefix(boundary - start).contains(where: media.contains),
+                ids.dropFirst(boundary - start).contains(where: media.contains)) {
+        case (false, false): return nil
+        case (true, false): self = .allInHead
+        case (false, true): self = .allInTail
+        case (true, true):
+            let end = start + ids.count
+            guard items.allSatisfy({ boundary <= $0.tokenRange.lowerBound || boundary >= $0.tokenRange.upperBound })
+            else { return nil }
+            let head = items.filter { $0.tokenRange.lowerBound >= start && $0.tokenRange.upperBound <= boundary }
+            let tail = items.filter { $0.tokenRange.lowerBound >= boundary && $0.tokenRange.upperBound <= end }
+            guard !head.isEmpty, !tail.isEmpty else { return nil }
+            self = .items(head: head[...], tail: tail[...])
+        }
+    }
+
+    /// The cuts of `cuts` (ascending, absolute) that a prompt with media takes when it is prefilled from `restored` on.
+    static func allowedCuts(
+        _ cuts: [Int], tokenIds: [Int], restored: Int, mediaTokenIds: [Int], items: [MediaItemSpan]
+    ) -> [Int] {
+        guard let lastPlaceholder = tokenIds.lastIndex(where: Set(mediaTokenIds).contains) else { return [] }
+        var start = restored
+        return cuts.filter { cut in
+            // After the last placeholder the rest is text.
+            guard start > lastPlaceholder
+                || PrefillMediaSplit(
+                    ids: tokenIds[start...], start: start, boundary: cut, mediaTokenIds: mediaTokenIds, items: items) != nil
+            else { return false }
+            start = cut
+            return true
+        }
+    }
 }
 
 /// `input` restricted to the media `items` (contiguous in prompt order) with `text`; image and video
@@ -316,6 +369,17 @@ extension CacheBoundarySaltPlan {
     /// finished cache instead of replaying the prefix through the model.
     public func prefixRowsAreMediaIndependent(boundary: Int) -> Bool {
         mediaIndependentTokenCount > 0 && boundary <= mediaIndependentTokenCount
+    }
+
+    /// To be called for a cache that was cut from a longer one of this request to its first `boundary` tokens. Its
+    /// rotary offset still counts every image and video of the longer one. This sets it to those before `boundary`, so
+    /// that a request with other media, or with none, can continue from the cache.
+    func setMediaPositionOffset(of cache: [KVCache], cutAt boundary: Int) {
+        guard resumeBeforeMediaIsSafe(matchedTokens: boundary) else { return }
+        let offset = itemSpans.prefix { $0.tokenRange.upperBound <= boundary }.reduce(0) { $0 + $1.rotaryOffset }
+        for case let layer as QSAKVCache in cache where (layer.mediaPositionOffset ?? 0) != 0 {
+            layer.mediaPositionOffset = offset
+        }
     }
 }
 

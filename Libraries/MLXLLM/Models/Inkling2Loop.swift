@@ -2816,3 +2816,10 @@ extension Inkling2LoopModel: DFlash2WidthLadderPolicy {
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
 }
+
+extension Inkling2LoopModel: PrefixCacheInvariantModel {
+    /// Causal attention and causal short convolutions, relative positions counted in tokens; the picture's features
+    /// replace only its placeholders.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+}

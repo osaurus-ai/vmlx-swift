@@ -2929,25 +2929,34 @@ public actor BatchEngine {
     /// Split the still-unprocessed prompt at an arbitrary index. Same metadata
     /// contract as ``splitPrefillInputBeforeFinalToken``: the head keeps
     /// request metadata, the tail is text-only. A media payload goes with the
-    /// side that holds its placeholder tokens, and a split with placeholders on
-    /// both sides is refused (as `TokenIterator.boundarySplit`): the payload
-    /// cannot be partitioned.
+    /// side that holds its placeholder tokens; with placeholders on both sides
+    /// each takes its own items of `slot`'s request, or the split is refused
+    /// (`PrefillMediaSplit`, as `TokenIterator.boundarySplit`).
     private func splitPrefillInput(
-        _ input: LMInput, at split: Int
+        _ input: LMInput, at split: Int, of slot: BatchSlot? = nil
     ) -> (head: LMInput?, tail: LMInput)? {
         let size = input.text.tokens.size
         guard size > 0, split >= 0, split < size else { return nil }
 
-        var mediaInHead = false
         var mediaInTail = false
+        var itemsInHead: ArraySlice<MediaItemSpan>?
+        var itemsInTail: ArraySlice<MediaItemSpan>?
         if input.hasMediaContent {
             guard let mediaTokenIds = input.mediaTokenIds, !mediaTokenIds.isEmpty else { return nil }
             let ids = input.text.tokenIds ?? input.text.tokens.reshaped(-1).asArray(Int.self)
             guard ids.count == size else { return nil }
-            let media = Set(mediaTokenIds)
-            mediaInHead = ids[..<split].contains(where: media.contains)
-            mediaInTail = ids[split...].contains(where: media.contains)
-            guard mediaInHead != mediaInTail else { return nil }
+            let start = (slot?.cachePromptTokenIds.count ?? size) - size
+            guard let sides = PrefillMediaSplit(
+                ids: ids, start: start, boundary: start + split, mediaTokenIds: mediaTokenIds,
+                items: slot?.cacheSaltPlan?.itemSpans ?? [])
+            else { return nil }
+            switch sides {
+            case .allInHead: break
+            case .allInTail: mediaInTail = true
+            case .items(let head, let tail):
+                itemsInHead = head
+                itemsInTail = tail
+            }
         }
 
         var flatMask: MLXArray? = nil
@@ -2963,12 +2972,23 @@ public actor BatchEngine {
         let flat = input.text.tokens.reshaped([-1])
         let headTokenIds = input.text.tokenIds.map { Array($0[..<split]) }
         let tailTokenIds = input.text.tokenIds.map { Array($0[split...]) }
+        let headText = LMInput.Text(
+            tokens: flat[..<split][.newAxis, 0...],
+            mask: flatMask.map { maskSlice($0[..<split]) },
+            tokenIds: headTokenIds)
+        let tailText = LMInput.Text(
+            tokens: flat[split...][.newAxis, 0...],
+            mask: flatMask.map { maskSlice($0[split...]) },
+            tokenIds: tailTokenIds)
+        if let slot, let itemsInHead, let itemsInTail {
+            return (
+                mediaSubsetInput(slot.originalInput, items: itemsInHead, text: headText),
+                mediaSubsetInput(slot.originalInput, items: itemsInTail, text: tailText)
+            )
+        }
         let head = split > 0
             ? LMInput(
-                text: LMInput.Text(
-                    tokens: flat[..<split][.newAxis, 0...],
-                    mask: flatMask.map { maskSlice($0[..<split]) },
-                    tokenIds: headTokenIds),
+                text: headText,
                 image: mediaInTail ? nil : input.image,
                 video: mediaInTail ? nil : input.video,
                 audio: mediaInTail ? nil : input.audio,
@@ -2981,10 +3001,7 @@ public actor BatchEngine {
                 toolSchemas: input.toolSchemas)
             : nil
         let tail = LMInput(
-            text: LMInput.Text(
-                tokens: flat[split...][.newAxis, 0...],
-                mask: flatMask.map { maskSlice($0[split...]) },
-                tokenIds: tailTokenIds),
+            text: tailText,
             image: mediaInTail ? input.image : nil,
             video: mediaInTail ? input.video : nil,
             audio: mediaInTail ? input.audio : nil,
@@ -3360,7 +3377,7 @@ public actor BatchEngine {
                         var remaining = inputForPrepare
                         var consumed = 0
                         for cut in prefillCuts {
-                            guard let split = splitPrefillInput(remaining, at: cut - consumed),
+                            guard let split = splitPrefillInput(remaining, at: cut - consumed, of: slot),
                                 let head = split.head
                             else { continue }
                             try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
@@ -4596,7 +4613,8 @@ public actor BatchEngine {
                     return makePromptBoundaryCacheSnapshot(from: seed.cache)
                 }
                 guard let mediaBoundaryInput = slot.originalInput.inputForCacheBoundary(
-                    tokens: tokens, fullPromptTokenIds: promptTokens) else { return nil }
+                    tokens: tokens, fullPromptTokenIds: promptTokens, items: slot.cacheSaltPlan?.itemSpans ?? [])
+                else { return nil }
                 // A pre-media boundary of a media request drops the media from its input, but
                 // its rows are still this cache's rows when the model declares them media-independent.
                 let keepsMedia = !slot.originalInput.hasMediaContent || mediaBoundaryInput.hasMediaContent
@@ -4604,6 +4622,7 @@ public actor BatchEngine {
                 let trimCount = storageSnapshotTokenCount - tokens.count
                 if keepsMedia, canTrimPromptCache(storageTopologySnapshot) {
                     if let trimmed = compactPromptPrefix(storageTopologySnapshot, count: tokens.count) {
+                        slot.cacheSaltPlan?.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                         return trimmed
                     }
                 }
@@ -4641,6 +4660,7 @@ public actor BatchEngine {
                             }
                         }
                         if trimmedAll {
+                            slot.cacheSaltPlan?.setMediaPositionOffset(of: rebuilt, cutAt: tokens.count)
                             restoreSSMStates(
                                 states, into: rebuilt, boundary: tokens.count)
                             MLX.eval(rebuilt)
@@ -4731,7 +4751,8 @@ public actor BatchEngine {
                     let reusedCount = reusableSeed?.tokens.count ?? 0
                     let remainingTokens = Array(tokens.dropFirst(reusedCount))
                     guard let boundaryInput = slot.originalInput.inputForCacheBoundary(
-                        tokens: remainingTokens, fullPromptTokenIds: promptTokens) else { return nil }
+                        tokens: remainingTokens, fullPromptTokenIds: promptTokens,
+                        items: slot.cacheSaltPlan?.itemSpans ?? []) else { return nil }
                     let cache = reusableSeed.map {
                         // Full chunked prefill clears freed allocator blocks
                         // between chunks. Reuse skips those chunks, so preserve

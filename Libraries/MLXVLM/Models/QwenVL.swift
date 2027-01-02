@@ -217,9 +217,10 @@ public struct QwenVL {
 
     /// Carry already-proven template boundaries through placeholder expansion.
     /// A boundary inside an opaque media span is unusable and is discarded.
+    /// `replacements` are the tokens for each placeholder, with its start and end; without them it is one block of padding.
     static func expandPaddingTokens(
         in promptTokens: [Int], frames: [THW], paddingToken: String, mergeSize: Int,
-        tokenizer: any Tokenizer, boundaries: CanonicalChatCacheBoundaries
+        tokenizer: any Tokenizer, boundaries: CanonicalChatCacheBoundaries, replacements: [[Int]]? = nil
     ) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         // Replace single padding token with correct number for each image or video frame
         let placeholderRanges = paddingPlaceholderRanges(
@@ -231,7 +232,7 @@ public struct QwenVL {
                 "Number of placeholder tokens (\(placeholderRanges.count)) does not match number of frames (\(frames.count))")
         }
         let mergeLength = mergeSize * mergeSize
-        let replacementSequences = frames.map { frame in
+        let replacementSequences = replacements ?? frames.map { frame in
             let paddingCount = frame.product / mergeLength
             return tokenizer.encode(
                 text:
