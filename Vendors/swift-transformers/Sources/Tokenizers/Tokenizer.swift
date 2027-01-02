@@ -710,7 +710,6 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
         normalizer = NormalizerFactory.fromConfig(config: tokenizerData["normalizer"])
         postProcessor = PostProcessorFactory.fromConfig(config: tokenizerData["postProcessor"])
         decoder = DecoderFactory.fromConfig(config: tokenizerData["decoder"], addedTokens: self.addedTokens)
-        cleanUpTokenizationSpaces = tokenizerConfig.cleanUpTokenizationSpaces.boolean(or: true)
         self.tokenizerConfig = tokenizerConfig
         self.postProcessorIsIdentityWithoutSpecialTokens = Self.isIdentityPostProcessorWithoutSpecialTokens(postProcessor)
         self.sectionCacheEnabled = !["1", "true", "yes"].contains(
@@ -736,6 +735,13 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
         self.specialTokenContextValues = precomputedSpecials
 
         model = try TokenizerModel.from(tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData, addedTokens: addedTokens, strict: strict)
+
+        // As transformers does: off unless the file asks for it, and never for a BPE model, whose text it would
+        // damage (`git add .` became `git add.`), unless the file insists.
+        cleanUpTokenizationSpaces =
+            tokenizerConfig.cleanUpTokenizationSpaces.boolean(or: false)
+            && (!(model is BPETokenizer)
+                || tokenizerConfig.cleanUpTokenizationSpacesForBpeEvenThoughItWillCorruptOutput.boolean(or: false))
     }
 
     private static func isIdentityPostProcessorWithoutSpecialTokens(_ processor: PostProcessor?) -> Bool {
