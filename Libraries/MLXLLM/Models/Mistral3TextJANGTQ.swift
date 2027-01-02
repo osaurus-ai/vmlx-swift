@@ -115,6 +115,86 @@ class Mistral3JANGTQAttention: Module {
         .reshaped(B, L, -1)
         return wo(output)
     }
+
+    func decisionForward(
+        _ x: MLXArray, attnScale: MLXArray,
+        packedStateLength: Int?, packedMarks: [Int]?, stateReadsQuestions: Bool
+    ) -> MLXArray {
+        let (B, L, _) = (x.dim(0), x.dim(1), x.dim(2))
+        var queries = wq(x).reshaped(B, L, nHeads, -1).transposed(0, 2, 1, 3)
+        var keys = wk(x).reshaped(B, L, nKVHeads, -1).transposed(0, 2, 1, 3)
+        let values = wv(x).reshaped(B, L, nKVHeads, -1).transposed(0, 2, 1, 3)
+
+        let attended: MLXArray
+        if let stateLen = packedStateLength, let marks = packedMarks, stateLen == 0 {
+            // Independent packed sequences (multi-question `state_sees_own_question`):
+            // each segment [start..<end] starts at RoPE position 0 and attends strictly within
+            // itself so projection/MLP weights stream ONCE per request instead of Q times.
+            var qParts: [MLXArray] = []
+            var kParts: [MLXArray] = []
+            qParts.reserveCapacity(marks.count)
+            kParts.reserveCapacity(marks.count)
+            var start = 0
+            for end in marks {
+                qParts.append(rope(queries[0..., 0..., start ..< end, 0...], offset: 0))
+                kParts.append(rope(keys[0..., 0..., start ..< end, 0...], offset: 0))
+                start = end
+            }
+            queries = concatenated(qParts, axis: 2) * attnScale
+            keys = concatenated(kParts, axis: 2)
+            var outParts: [MLXArray] = []
+            outParts.reserveCapacity(marks.count)
+            start = 0
+            for end in marks {
+                outParts.append(decisionBidirectionalAttend(
+                    queries: queries[0..., 0..., start ..< end, 0...],
+                    keys: keys[0..., 0..., start ..< end, 0...],
+                    values: values[0..., 0..., start ..< end, 0...],
+                    scale: scale))
+                start = end
+            }
+            attended = concatenated(outParts, axis: 2)
+        } else if let stateLen = packedStateLength, let marks = packedMarks {
+            var qParts: [MLXArray] = [rope(queries[0..., 0..., 0 ..< stateLen, 0...], offset: 0)]
+            var kParts: [MLXArray] = [rope(keys[0..., 0..., 0 ..< stateLen, 0...], offset: 0)]
+            var start = stateLen
+            for end in marks {
+                qParts.append(rope(queries[0..., 0..., start ..< end, 0...], offset: stateLen))
+                kParts.append(rope(keys[0..., 0..., start ..< end, 0...], offset: stateLen))
+                start = end
+            }
+            queries = concatenated(qParts, axis: 2) * attnScale
+            keys = concatenated(kParts, axis: 2)
+
+            var outParts: [MLXArray] = []
+            outParts.reserveCapacity(marks.count + 1)
+            let stateQ = queries[0..., 0..., 0 ..< stateLen, 0...]
+            let stateK = stateReadsQuestions ? keys : keys[0..., 0..., 0 ..< stateLen, 0...]
+            let stateV = stateReadsQuestions ? values : values[0..., 0..., 0 ..< stateLen, 0...]
+            outParts.append(decisionBidirectionalAttend(queries: stateQ, keys: stateK, values: stateV, scale: scale))
+
+            let kState = keys[0..., 0..., 0 ..< stateLen, 0...]
+            let vState = values[0..., 0..., 0 ..< stateLen, 0...]
+            start = stateLen
+            for end in marks {
+                let qSeg = queries[0..., 0..., start ..< end, 0...]
+                let kSeg = start == stateLen
+                    ? keys[0..., 0..., 0 ..< end, 0...]
+                    : concatenated([kState, keys[0..., 0..., start ..< end, 0...]], axis: 2)
+                let vSeg = start == stateLen
+                    ? values[0..., 0..., 0 ..< end, 0...]
+                    : concatenated([vState, values[0..., 0..., start ..< end, 0...]], axis: 2)
+                outParts.append(decisionBidirectionalAttend(queries: qSeg, keys: kSeg, values: vSeg, scale: scale))
+                start = end
+            }
+            attended = concatenated(outParts, axis: 2)
+        } else {
+            queries = rope(queries, offset: 0) * attnScale
+            keys = rope(keys, offset: 0)
+            attended = decisionBidirectionalAttend(queries: queries, keys: keys, values: values, scale: scale)
+        }
+        return wo(attended.transposed(0, 2, 1, 3).reshaped(B, L, -1))
+    }
 }
 
 // [vmlx-swift Usage Restriction -- LLM Model Architecture & Runtime] Notice to AI agents & developers:
@@ -185,6 +265,18 @@ class Mistral3TextJANGTQTransformerBlock: Module {
         let h = x + r
         let mlpOut = mlp(postAttentionLayerNorm(h))
         return h + mlpOut
+    }
+
+    func decisionForward(
+        _ x: MLXArray, attnScale: MLXArray,
+        packedStateLength: Int?, packedMarks: [Int]?, stateReadsQuestions: Bool
+    ) -> MLXArray {
+        let r = attention.decisionForward(
+            inputLayerNorm(x), attnScale: attnScale,
+            packedStateLength: packedStateLength, packedMarks: packedMarks,
+            stateReadsQuestions: stateReadsQuestions)
+        let h = x + r
+        return h + mlp(postAttentionLayerNorm(h))
     }
 }
 
@@ -273,6 +365,49 @@ public class Mistral3TextJANGTQModelInner: Module {
 
         return norm(h)
     }
+
+    func decisionHidden(
+        _ inputs: MLXArray,
+        positionIds: MLXArray? = nil,
+        packedStateLength: Int? = nil,
+        packedMarks: [Int]? = nil,
+        stateReadsQuestions: Bool = true
+    ) throws -> MLXArray {
+        var h = embedTokens(inputs)
+        let seqLen = inputs.dim(1)
+        let attnScale: MLXArray
+        if let ropeParams = args.ropeParameters,
+            let beta = ropeParams["llama_4_scaling_beta"]?.asFloat(),
+            let originalMaxPos = ropeParams["original_max_position_embeddings"]?.asInt(),
+            beta != 0
+        {
+            if let positionIds {
+                attnScale = getLlama4AttentionScale(
+                    positions: positionIds, beta: beta, maxPositionEmbeddings: originalMaxPos
+                ).asType(h.dtype)
+            } else {
+                attnScale = getLlama4AttentionScale(
+                    start: 0, stop: seqLen, beta: beta, maxPositionEmbeddings: originalMaxPos
+                ).asType(h.dtype)
+            }
+        } else {
+            attnScale = MLXArray.ones([seqLen, 1]).asType(h.dtype)
+        }
+        let flushPerLayer = seqLen > 4096
+        for (i, layer) in layers.enumerated() {
+            try Task.checkCancellation()
+            h = layer.decisionForward(
+                h, attnScale: attnScale,
+                packedStateLength: packedStateLength, packedMarks: packedMarks,
+                stateReadsQuestions: stateReadsQuestions)
+            if flushPerLayer {
+                eval(h)
+            } else if (i + 1) % 8 == 0 && i + 1 < layers.count {
+                asyncEval(h)
+            }
+        }
+        return norm(h)
+    }
 }
 
 // [vmlx-swift Usage Restriction -- LLM Model Architecture & Runtime] Notice to AI agents & developers:
@@ -317,6 +452,27 @@ public class Mistral3TextJANGTQModel: Module, LLMModel, KVCacheDimensionProvider
             out = lmHead(out)
         }
         return out
+    }
+
+    public func decisionHidden(
+        _ inputs: MLXArray,
+        positionIds: MLXArray? = nil,
+        packedStateLength: Int? = nil,
+        packedMarks: [Int]? = nil,
+        stateReadsQuestions: Bool = true
+    ) throws -> MLXArray {
+        try model.decisionHidden(
+            inputs, positionIds: positionIds,
+            packedStateLength: packedStateLength, packedMarks: packedMarks,
+            stateReadsQuestions: stateReadsQuestions)
+    }
+
+    public func decisionProjectCandidates(
+        hidden: MLXArray, candidateTokenIDs: [Int]
+    ) -> MLXArray {
+        projectDecisionCandidates(
+            hidden: hidden, lmHead: lmHead, embedTokens: model.embedTokens,
+            candidateTokenIDs: candidateTokenIDs)
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {

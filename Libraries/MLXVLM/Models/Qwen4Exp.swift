@@ -5593,7 +5593,7 @@ private final class Qwen4ExpAttention: Module {
 
     /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
     /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
-    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// The packed 8-bit kernel rounds attention and sigmoid separately before multiplying: `output` is then `[1, 1, Hq * D]`
     /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
     private func attendDecodeRow(
         query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
@@ -6627,6 +6627,20 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         self.init(config, plan: try Self.resolveConstruction(config, requesting: requesting))
     }
 
+    /// Clef-2 decision backbone: omits unused MTP layers while keeping vision, PLE, QSA, and `lm_head`.
+    convenience init(
+        clefConfiguration config: Qwen4ExpConfiguration,
+        routedExperts: [Int: any WeightedRoutedExpertLayer] = [:],
+        customRoutedTensorNames: Set<String> = []
+    ) throws {
+        self.init(
+            config,
+            plan: try Self.resolveConstruction(config, requesting: nil),
+            routedExperts: routedExperts,
+            customRoutedTensorNames: customRoutedTensorNames,
+            skipMTP: true)
+    }
+
     /// What was actually built.
     public let plan: ResolvedConstructionPlan
 
@@ -6683,7 +6697,8 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         _ config: Qwen4ExpConfiguration,
         plan: ResolvedConstructionPlan,
         routedExperts: [Int: any WeightedRoutedExpertLayer] = [:],
-        customRoutedTensorNames: Set<String> = []
+        customRoutedTensorNames: Set<String> = [],
+        skipMTP: Bool = false
     ) {
         self.modalities = plan.served
         self.plan = plan
@@ -6695,7 +6710,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         _head.wrappedValue = Linear(
             config.base.textConfiguration.hiddenSize,
             config.base.textConfiguration.vocabularySize, bias: false)
-        if config.extras.mtpNumHiddenLayers > 0 {
+        if !skipMTP && config.extras.mtpNumHiddenLayers > 0 {
             _mtp.wrappedValue = Qwen4ExpMTPModule(config)
         }
         if let vision = config.base.visionConfiguration, plan.builds(.visionTower) {
@@ -6926,7 +6941,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
             var chunker = step > 0
-                ? AdaptivePrefillChunker(requestedStep: step, cache: cache)
+                ? AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
                 : nil
             var currentStep = chunker?.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
@@ -7142,7 +7157,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let defaultStep = HostPhysicalMemory.bytes <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
-        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
         var currentMediaStep = mediaChunker.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
         if total <= currentMediaStep {
@@ -7406,7 +7421,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let mediaIds: Set<Int> = [config.base.imageTokenIndex, config.base.videoTokenIndex]
 
         MLX.eval(embeddings, positions)
-        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache, model: self)
         var offset = start
         var segmentEnd = start
         var textOffset: Int?
@@ -7598,6 +7613,68 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             return raw
         }
         return projectToLogits(headInput)
+    }
+
+    /// Causal decision forward for Clef-2 returning final mixed hidden states `[1, L, hiddenSize]`.
+    func decisionCausalHidden(input: LMInput) throws -> MLXArray {
+        let inputIds = input.text.tokens
+        let total = inputIds.dim(1)
+        let useTransientSparseCache = total > config.extras.indexerBudget
+        let transientCache: [KVCache]? = useTransientSparseCache ? newCache(parameters: nil) : nil
+
+        if input.image == nil && input.video == nil {
+            return textModel(inputIds, cache: transientCache, positionOffset: 0)
+        }
+
+        let imageFrames = input.image?.frames
+        let videoFrames = input.video?.frames
+        var frames: [THW] = []
+        if let imageFrames { frames.append(contentsOf: imageFrames) }
+        if let videoFrames { frames.append(contentsOf: videoFrames) }
+        guard !frames.isEmpty else {
+            throw VLMError.processing("qwen4_exp decision media input carried no pixels/frames")
+        }
+        let textEmbeds = textModel.embedding(inputIds)
+        let features: MLXArray = try withVisionTower { activeVisionModel in
+            let visionDType = activeVisionModel.patchEmbed.proj.weight.dtype
+            var pixelParts: [MLXArray] = []
+            if let image = input.image { pixelParts.append(image.pixels.asType(visionDType)) }
+            if let video = input.video { pixelParts.append(video.pixels.asType(visionDType)) }
+            let (visionHidden, _) = activeVisionModel(concatenated(pixelParts), gridTHW: frames)
+            return visionHidden.asType(textEmbeds.dtype)
+        }
+        let mergeSize = config.base.visionConfiguration?.spatialMergeSize ?? 1
+        let divisor = max(1, mergeSize * mergeSize)
+        let imageRowCount = (imageFrames ?? []).reduce(0) { $0 + $1.product / divisor }
+        let mergedEmbeddings = try Self.scatterMediaFeatures(
+            features: features,
+            imageRowCount: imageRowCount,
+            inputEmbeds: textEmbeds,
+            inputIds: inputIds,
+            imageTokenId: config.base.imageTokenIndex,
+            videoTokenId: config.base.videoTokenIndex)
+        let (positionIds, _) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: inputIds,
+            imageGridTHW: imageFrames,
+            videoGridTHW: videoFrames,
+            spatialMergeSize: mergeSize,
+            imageTokenId: config.base.imageTokenIndex,
+            videoTokenId: config.base.videoTokenIndex,
+            visionStartTokenId: config.base.visionStartTokenId,
+            attentionMask: nil)
+        return textModel(
+            inputIds, embeddings: mergedEmbeddings, cache: transientCache, positionIds: positionIds)
+    }
+
+    /// Extract rows `tokenIds` (`[N]`) from `lm_head`, dequantizing ONLY the requested rows.
+    func outputEmbeddingRows(tokenIds: MLXArray) -> MLXArray {
+        if let q = head as? QuantizedLinear {
+            return dequantized(
+                q.weight[tokenIds], scales: q.scales[tokenIds],
+                biases: q.biases.map { $0[tokenIds] },
+                groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        }
+        return head.weight[tokenIds]
     }
 
     public func projectToLogits(_ headInput: MLXArray) -> MLXArray {
@@ -7811,7 +7888,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
 
     public func excludeFromGenericSafetensorsLoad(key: String) -> Bool {
         customRoutedTensorNames.contains(key)
+            || (mtp == nil && (key.hasPrefix("mtp.") || key.hasPrefix("model.mtp.") || key.hasPrefix("language_model.mtp.")))
             || key.contains("ngram_embedding.shards")
+            || key.contains("ngram_embedding.shard_")
             || key.contains("ngram_embedding.weight_scale")
             || key.contains("ngram_heads_")
             || key.contains("layer_multipliers")
@@ -7956,6 +8035,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             if (key.hasPrefix("mtp.") && mtp == nil)
                 || key.contains("ngram_embedding.shards")
+                || key.contains("ngram_embedding.shard_")
                 || key.contains("ngram_embedding.weight_scale")
                 || key.contains("ngram_heads_") || key.contains("layer_multipliers")
             { continue }
@@ -7978,6 +8058,38 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 continue
             }
             if key.hasPrefix("mtp."), key.contains(".mlp.experts.down_proj.") {
+                key = key.replacingOccurrences(
+                    of: ".mlp.experts.down_proj.",
+                    with: ".mlp.switch_mlp.down_proj.")
+            }
+            // Upstream HF BF16 Qwen4MoE (e.g. Cloudflare/clef-2) stores routed experts as fused
+            // `*.mlp.experts.gate_up_proj` `[E, 2*inter, hidden]` and `*.mlp.experts.down_proj`
+            // `[E, hidden, inter]` without a trailing `.weight`.
+            if key.hasSuffix(".mlp.experts.gate_up_proj") {
+                let parts = MLX.split(value, parts: 2, axis: 1)
+                let stem = key.replacingOccurrences(
+                    of: ".mlp.experts.gate_up_proj",
+                    with: ".mlp.switch_mlp")
+                output[stem + ".gate_proj.weight"] = parts[0]
+                output[stem + ".up_proj.weight"] = parts[1]
+                continue
+            }
+            if key.hasSuffix(".mlp.experts.down_proj") {
+                key = key.replacingOccurrences(
+                    of: ".mlp.experts.down_proj",
+                    with: ".mlp.switch_mlp.down_proj.weight")
+            }
+            if !key.hasPrefix("mtp."), key.contains(".mlp.experts.gate_up_proj.") {
+                let parts = MLX.split(value, parts: 2, axis: 1)
+                let suffix = String(key.split(separator: ".").last!)
+                let stem = key.replacingOccurrences(
+                    of: ".mlp.experts.gate_up_proj.\(suffix)",
+                    with: ".mlp.switch_mlp")
+                output[stem + ".gate_proj.\(suffix)"] = parts[0]
+                output[stem + ".up_proj.\(suffix)"] = parts[1]
+                continue
+            }
+            if !key.hasPrefix("mtp."), key.contains(".mlp.experts.down_proj.") {
                 key = key.replacingOccurrences(
                     of: ".mlp.experts.down_proj.",
                     with: ".mlp.switch_mlp.down_proj.")

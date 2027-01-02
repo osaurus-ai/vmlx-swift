@@ -185,19 +185,27 @@ extension CacheCoordinatorConfig {
     ///
     /// Explicit request values ALWAYS win. This function only fills gaps.
     ///
+    /// dSpark drafts on the native KV cache only, so a `.dspark` request does not take an affine default: that is
+    /// what the server settings use when nobody chose a mode. TurboQuant and FP8 are always somebody's choice and
+    /// still apply.
+    ///
     /// - Parameters:
     ///   - kvMode: the request's ``GenerateParameters.kvMode``.
     ///   - maxKVSize: the request's ``GenerateParameters.maxKVSize``.
     ///   - promptTokenCount: number of tokens in the request's prompt.
+    ///   - draftStrategy: the request's ``GenerateParameters.draftStrategy``.
     /// - Returns: the effective `(kvMode, maxKVSize)` after applying defaults.
     public func resolveKVPolicy(
         kvMode: KVQuantizationMode,
         maxKVSize: Int?,
-        promptTokenCount: Int
+        promptTokenCount: Int,
+        draftStrategy: DraftStrategy? = nil
     ) -> (kvMode: KVQuantizationMode, maxKVSize: Int?) {
         var effectiveMode = kvMode
         if case .none = kvMode, case .none = defaultKVMode {
             // Both request and default are .none — nothing to fill in.
+        } else if case .none = kvMode, case .affine = defaultKVMode, draftStrategy?.usesDSpark == true {
+            // Keep the native cache: dSpark refuses any other.
         } else if case .none = kvMode {
             effectiveMode = defaultKVMode
         }

@@ -16,6 +16,7 @@ import Foundation
 import XCTest
 
 @testable import MLXLMCommon
+@testable import VMLXTokenizers
 
 final class TokenizerClassSubstitutionTests: XCTestCase {
 
@@ -72,7 +73,7 @@ final class TokenizerClassSubstitutionTests: XCTestCase {
 
     /// Already-supported classes return the input URL unchanged (no shim).
     func testSupportedClassReturnsInputUnchanged() throws {
-        for knownClass in ["Qwen2Tokenizer", "LlamaTokenizer", "GemmaTokenizer"] {
+        for knownClass in ["Qwen2Tokenizer", "Qwen3_5Tokenizer", "LlamaTokenizer", "GemmaTokenizer"] {
             let dir = try writeFakeTokenizerDir(class: knownClass)
             let resolved = JangLoader.resolveTokenizerClassSubstitution(for: dir)
             XCTAssertEqual(
@@ -120,15 +121,12 @@ final class TokenizerClassSubstitutionTests: XCTestCase {
         XCTAssertEqual(readClass(from: shim), "Qwen2Tokenizer")
     }
 
-    func testQwen3_5TokenizerRewriteToQwen2Tokenizer() throws {
-        let dir = try writeFakeTokenizerDir(class: "Qwen3_5Tokenizer")
-        let shim = JangLoader.resolveTokenizerClassSubstitution(for: dir)
-
-        XCTAssertNotEqual(
-            shim.standardizedFileURL.path,
-            dir.standardizedFileURL.path,
-            "Qwen3_5Tokenizer should produce a shim for swift-transformers.")
-        XCTAssertEqual(readClass(from: shim), "Qwen2Tokenizer")
+    /// A class that passes without a shim must be one that swift-transformers knows;
+    /// otherwise the load throws `unsupportedTokenizer`.
+    func testSupportedClassesAreKnownToTheTokenizerLibrary() {
+        for name in JangLoader.knownSupportedTokenizerClasses.sorted() {
+            XCTAssertNotNil(TokenizerModel.knownTokenizers[name], name)
+        }
     }
 
     /// Every other file in the original dir must be reachable via the

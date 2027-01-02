@@ -2666,6 +2666,10 @@ public final class CacheCoordinator: @unchecked Sendable {
         diskCache?.releaseResidentEntries()
         memoryBoundaryStore?.releaseAll()
         nativeMTPHeadRows.removeAll()
+        lock.withLock {
+            postPrepareAliases.removeAll()
+            postPrepareAliasCountsBySalt.removeAll()
+        }
     }
 
     /// Release volatile RAM caches that are safely lock-protected even while a generation

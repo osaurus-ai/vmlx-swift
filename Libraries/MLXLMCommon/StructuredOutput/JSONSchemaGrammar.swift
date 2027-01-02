@@ -92,30 +92,142 @@ public struct JSONSchemaTokenMask: Sendable {
     public let needsApply: Bool
 }
 
-private final class JSONSchemaCompiledOwner: @unchecked Sendable {
+private final class GrammarCompilerHandle: @unchecked Sendable {
     let tokenizer: JSONSchemaGrammarTokenizer
     let compiler: OpaquePointer
-    let compiled: OpaquePointer
+    private let compileLock = NSLock()
 
-    init(tokenizer: JSONSchemaGrammarTokenizer, schema: String) throws {
+    init(tokenizer: JSONSchemaGrammarTokenizer) throws {
         var c: OpaquePointer?
         guard xg_grammar_compiler_new(tokenizer.handle, &c) == XG_OK, let c else {
             throw grammarError("compiler creation")
         }
-        var g: OpaquePointer?
-        let status = schema.withCString { xg_compile_json_schema(c, $0, &g) }
-        guard status == XG_OK, let g else {
-            let error = grammarError("schema compilation")
-            xg_grammar_compiler_free(c)
-            throw error
-        }
         self.tokenizer = tokenizer
-        compiler = c
-        compiled = g
+        self.compiler = c
     }
+
+    func compileJSONSchema(_ schema: String) throws -> OpaquePointer {
+        compileLock.lock()
+        defer { compileLock.unlock() }
+        var g: OpaquePointer?
+        let status = schema.withCString { xg_compile_json_schema(compiler, $0, &g) }
+        guard status == XG_OK, let g else {
+            throw grammarError("schema compilation")
+        }
+        return g
+    }
+
+    func compileEBNF(_ ebnf: String, rootRuleName: String = "root") throws -> OpaquePointer {
+        compileLock.lock()
+        defer { compileLock.unlock() }
+        var g: OpaquePointer?
+        let status = ebnf.withCString { ebnfPtr in
+            rootRuleName.withCString { rootPtr in
+                xg_compile_grammar_from_ebnf(compiler, ebnfPtr, rootPtr, &g)
+            }
+        }
+        guard status == XG_OK, let g else {
+            throw grammarError("ebnf compilation")
+        }
+        return g
+    }
+
+    deinit {
+        xg_grammar_compiler_free(compiler)
+    }
+}
+
+private final class GrammarCompilerCache: @unchecked Sendable {
+    static let shared = GrammarCompilerCache()
+
+    private struct Key: Hashable {
+        let vocabCount: Int
+        let vocabularyType: JSONSchemaVocabularyType
+        let stopTokenIDs: [Int]
+        let vocabFingerprint: UInt64
+    }
+
+    private struct Entry {
+        let key: Key
+        let vocabulary: [String]
+        let compiler: GrammarCompilerHandle
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private let maxEntries = 4
+
+    private static func fingerprint(_ vocabulary: [String]) -> UInt64 {
+        var hash: UInt64 = 14695981039346656037
+        for piece in vocabulary {
+            for byte in piece.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            hash ^= 0xFF
+            hash &*= 1099511628211
+        }
+        return hash
+    }
+
+    func compiler(
+        vocabulary: [String],
+        vocabularyType: JSONSchemaVocabularyType,
+        stopTokenIDs: [Int]
+    ) throws -> GrammarCompilerHandle {
+        let normalizedStops = Array(Set(stopTokenIDs)).sorted()
+        let key = Key(
+            vocabCount: vocabulary.count,
+            vocabularyType: vocabularyType,
+            stopTokenIDs: normalizedStops,
+            vocabFingerprint: Self.fingerprint(vocabulary))
+        lock.lock()
+        if let idx = entries.firstIndex(where: { $0.key == key && $0.vocabulary == vocabulary }) {
+            let entry = entries.remove(at: idx)
+            entries.append(entry)
+            lock.unlock()
+            return entry.compiler
+        }
+        lock.unlock()
+
+        let tokenizer = try JSONSchemaGrammarTokenizer(
+            vocabulary: vocabulary, vocabularyType: vocabularyType, stopTokenIDs: normalizedStops)
+        let handle = try GrammarCompilerHandle(tokenizer: tokenizer)
+
+        lock.lock()
+        if let idx = entries.firstIndex(where: { $0.key == key && $0.vocabulary == vocabulary }) {
+            let entry = entries.remove(at: idx)
+            entries.append(entry)
+            lock.unlock()
+            return entry.compiler
+        }
+        entries.append(Entry(key: key, vocabulary: vocabulary, compiler: handle))
+        if entries.count > maxEntries {
+            entries.removeFirst(entries.count - maxEntries)
+        }
+        lock.unlock()
+        return handle
+    }
+}
+
+private final class JSONSchemaCompiledOwner: @unchecked Sendable {
+    let compilerHandle: GrammarCompilerHandle
+    let compiled: OpaquePointer
+    var tokenizer: JSONSchemaGrammarTokenizer { compilerHandle.tokenizer }
+
+    init(tokenizer: JSONSchemaGrammarTokenizer, schema: String) throws {
+        let handle = try GrammarCompilerHandle(tokenizer: tokenizer)
+        self.compilerHandle = handle
+        self.compiled = try handle.compileJSONSchema(schema)
+    }
+
+    init(compilerHandle: GrammarCompilerHandle, ebnf: String, rootRuleName: String = "root") throws {
+        self.compilerHandle = compilerHandle
+        self.compiled = try compilerHandle.compileEBNF(ebnf, rootRuleName: rootRuleName)
+    }
+
     deinit {
         xg_compiled_grammar_free(compiled)
-        xg_grammar_compiler_free(compiler)
     }
 }
 
@@ -136,6 +248,35 @@ public final class JSONSchemaGrammar: @unchecked Sendable {
         try Self.validateSupportedSchema(schema)
         let owner = try JSONSchemaCompiledOwner(tokenizer: tokenizer, schema: schema)
         try self.init(owner: owner, history: [])
+    }
+
+    public convenience init(
+        tokenizer: JSONSchemaGrammarTokenizer, ebnf: String, rootRuleName: String = "root"
+    ) throws {
+        guard !ebnf.isEmpty, !ebnf.utf8.contains(0), !rootRuleName.utf8.contains(0) else {
+            throw JSONSchemaGrammarError.invalidSchema("EBNF grammar must be non-empty UTF-8 without NUL")
+        }
+        let handle = try GrammarCompilerHandle(tokenizer: tokenizer)
+        let owner = try JSONSchemaCompiledOwner(
+            compilerHandle: handle, ebnf: ebnf, rootRuleName: rootRuleName)
+        try self.init(owner: owner, history: [])
+    }
+
+    internal static func cachedEBNF(
+        vocabulary: [String],
+        vocabularyType: JSONSchemaVocabularyType,
+        stopTokenIDs: [Int],
+        ebnf: String,
+        rootRuleName: String = "root"
+    ) throws -> JSONSchemaGrammar {
+        guard !ebnf.isEmpty, !ebnf.utf8.contains(0), !rootRuleName.utf8.contains(0) else {
+            throw JSONSchemaGrammarError.invalidSchema("EBNF grammar must be non-empty UTF-8 without NUL")
+        }
+        let handle = try GrammarCompilerCache.shared.compiler(
+            vocabulary: vocabulary, vocabularyType: vocabularyType, stopTokenIDs: stopTokenIDs)
+        let owner = try JSONSchemaCompiledOwner(
+            compilerHandle: handle, ebnf: ebnf, rootRuleName: rootRuleName)
+        return try JSONSchemaGrammar(owner: owner, history: [])
     }
 
     private init(owner: JSONSchemaCompiledOwner, history: [Int32]) throws {

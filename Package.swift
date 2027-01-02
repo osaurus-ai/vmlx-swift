@@ -50,6 +50,7 @@ let mlxLMCommonSwiftSettings: [SwiftSetting] = {
         "mlx/mlx/backend/metal/hadamard.cpp",
         "mlx/mlx/backend/metal/indexing.cpp",
         "mlx/mlx/backend/metal/jit_kernels.cpp",
+        "mlx/mlx/backend/metal/linalg.cpp",
         "mlx/mlx/backend/metal/logsumexp.cpp",
         "mlx/mlx/backend/metal/matmul.cpp",
         "mlx/mlx/backend/metal/metal.cpp",
