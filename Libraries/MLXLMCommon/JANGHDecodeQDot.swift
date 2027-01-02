@@ -39,9 +39,28 @@ enum JANGHDecodeQDot {
         return "constant float4 \(name)[256] = {\n" + entries.joined(separator: ",\n") + "\n};\n"
     }
 
+    /// Emit a 64-entry `constant float2` 6-bit pair-unpack LUT for 3-bit odd-cubic weights
+    /// (512 B constant cache, 1-cycle 2-weight decode, bitwise identical IEEE-754 levels).
+    static func q3PairLUTHeader(name: String, alpha: Float, beta: Float) -> String {
+        let l0 = Float(0.5) * alpha.addingProduct(beta, 0.25)
+        let l1 = Float(1.5) * alpha.addingProduct(beta, 2.25)
+        let l2 = Float(2.5) * alpha.addingProduct(beta, 6.25)
+        let l3 = Float(3.5) * alpha.addingProduct(beta, 12.25)
+        let vals: [Float] = [-l3, -l2, -l1, -l0, l0, l1, l2, l3]
+        func hex(_ f: Float) -> String { String(format: "%af", Double(f)) }
+        var entries: [String] = []
+        entries.reserveCapacity(64)
+        for p in 0 ..< 64 {
+            let v0 = hex(vals[p & 7])
+            let v1 = hex(vals[(p >> 3) & 7])
+            entries.append("float2(\(v0), \(v1))")
+        }
+        return "constant float2 \(name)[64] = {\n" + entries.joined(separator: ",\n") + "\n};\n"
+    }
+
     static func source(bits: Int, packed: String, rowBase: String, columnBase: String,
                        values: String, accumulator: String, alpha: Float, beta: Float,
-                       q2LUTName: String? = nil) -> String {
+                       q2LUTName: String? = nil, q3LUTName: String? = nil) -> String {
         precondition([2, 3, 4, 6, 8].contains(bits))
         // `packed` may be constant or device storage in an MLX custom kernel.
         // Infer its address space instead of casting it to a device pointer.
@@ -60,6 +79,30 @@ enum JANGHDecodeQDot {
                         + " \(accumulator) = fma(\(values)[\(i0 + 1)], lv_.y, \(accumulator));"
                         + " \(accumulator) = fma(\(values)[\(i0 + 2)], lv_.z, \(accumulator));"
                         + " \(accumulator) = fma(\(values)[\(i0 + 3)], lv_.w, \(accumulator)); }")
+            }
+            lines.append("}")
+            return lines.joined(separator: "\n")
+        }
+        if bits == 3, let lut = q3LUTName {
+            lines.append("uint qstart = ((\(columnBase)) * 3u) & 31u;")
+            lines.append("uint a0 = qstart == 0u ? qw0 : ((qw0 >> 16u) | (qw1 << 16u));")
+            lines.append("uint a1 = qstart == 0u ? qw1 : (qw1 >> 16u);")
+            let pairExprs: [String] = [
+                "(a0 & 63u)",
+                "((a0 >> 6u) & 63u)",
+                "((a0 >> 12u) & 63u)",
+                "((a0 >> 18u) & 63u)",
+                "((a0 >> 24u) & 63u)",
+                "((a0 >> 30u) | ((a1 & 15u) << 2u))",
+                "((a1 >> 4u) & 63u)",
+                "((a1 >> 10u) & 63u)",
+            ]
+            for (p, expr) in pairExprs.enumerated() {
+                let i0 = p * 2
+                lines.append(
+                    "{ const float2 lv_ = \(lut)[\(expr)];"
+                        + " \(accumulator) = fma(\(values)[\(i0)], lv_.x, \(accumulator));"
+                        + " \(accumulator) = fma(\(values)[\(i0 + 1)], lv_.y, \(accumulator)); }")
             }
             lines.append("}")
             return lines.joined(separator: "\n")

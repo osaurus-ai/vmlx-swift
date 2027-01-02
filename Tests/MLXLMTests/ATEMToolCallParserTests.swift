@@ -196,5 +196,6 @@ struct ATEMToolCallParserTests {
         }
         #expect(ToolCallFormat.atem.createParser() is ATEMToolCallParser)
         #expect(ToolCallFormat.atem.hasTaggedToolMarkers)
+        #expect(!ToolCallFormat.atem.parsesToolCallsFromReasoningChannel)
     }
 }

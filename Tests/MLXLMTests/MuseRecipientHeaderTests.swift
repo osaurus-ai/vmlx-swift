@@ -46,18 +46,20 @@ struct MuseRecipientHeaderTests {
         return (reasoning, content)
     }
 
-    @Test("a tool recipient header never reaches the rail")
+    @Test("a tool recipient header never reaches the rail and closes reasoning")
     func toolHeaderIsConsumed() throws {
         var p = try parser()
         let out = run(&p, [
             "<|start|>assistant to=self<|message|>Let's do that.",
             "<|start|>assistant to=underwriting_underwriter_daily_summary<|message|>",
-            "{\"since\":\"yesterday\"}<|eom|>",
+            "<atem:function_calls><atem:invoke name=\"underwriting_underwriter_daily_summary\"><atem:parameter name=\"since\">yesterday</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
         ])
         #expect(!out.reasoning.contains("to=underwriting_underwriter_daily_summary"))
         #expect(!out.reasoning.contains("<|message|>"))
+        #expect(!out.reasoning.contains("<atem:function_calls>"))
         #expect(out.reasoning.contains("Let's do that."))
-        #expect(out.content.isEmpty)
+        #expect(out.content.contains("<atem:function_calls>"))
+        #expect(!out.content.contains("to=underwriting_underwriter_daily_summary"))
     }
 
     @Test("the header still goes when split across chunks")
@@ -102,15 +104,16 @@ struct MuseRecipientHeaderTests {
         var p = try parser()
         let out = run(&p, [
             "<|start|>assistant to=self<|message|>I need yesterday's summary.<|eom|>",
-            "<|start|>assistant to=daily_summary<|message|>{\"since\":\"yesterday\"}<|eom|>",
+            "<|start|>assistant to=daily_summary<|message|><atem:function_calls><atem:invoke name=\"daily_summary\"><atem:parameter name=\"since\">yesterday</atem:parameter></atem:invoke></atem:function_calls><|eom|>",
             "<|start|>assistant to=user<|message|>Yesterday had 14 items.<|eot|>",
         ])
         #expect(out.reasoning.contains("I need yesterday's summary."))
-        // `<|eot|>` stripping is a separate, pre-existing gap; assert on the
-        // answer text rather than exact equality.
+        #expect(!out.reasoning.contains("<atem:function_calls>"))
+        #expect(!out.reasoning.contains("since"))
+        #expect(out.content.contains("<atem:function_calls>"))
         #expect(out.content.contains("Yesterday had 14 items."))
-        #expect(!out.content.contains("since"), "the tool-call body leaked into the answer")
         #expect(!out.reasoning.contains("to=daily_summary"))
+        #expect(!out.content.contains("to=daily_summary"))
         #expect(!out.content.contains("<|message|>"))
     }
 
@@ -179,7 +182,7 @@ struct MuseRecipientHeaderTests {
         #expect(out.content.isEmpty)
     }
 
-    @Test("the closing `>` is swallowed when it does arrive")
+    @Test("the closing `>` is swallowed when it does arrive and body routes to content")
     func closingBracketIsSwallowed() throws {
         var p = try parser()
         let out = run(&p, [
@@ -187,7 +190,185 @@ struct MuseRecipientHeaderTests {
             "to=tool_x<|message|>body<|eom|>",
         ])
         #expect(!out.reasoning.contains(">body"), "leaked the closing bracket")
-        #expect(out.reasoning.contains("body"))
+        #expect(!out.content.contains(">body"), "leaked the closing bracket into content")
+        #expect(out.content.contains("body"))
+        #expect(!out.reasoning.contains("body"))
+    }
+
+    // MARK: - Terminal reasoning state & ATEM channel isolation across chunk sizes
+
+    private func runChunked(_ text: String, chunkSize: Int) throws
+        -> (reasoning: String, content: String, insideBeforeFlush: Bool)
+    {
+        var p = try parser()
+        var reasoning = ""
+        var content = ""
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let end = text.index(idx, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+            for seg in p.feed(String(text[idx ..< end])) {
+                switch seg {
+                case .reasoning(let t): reasoning += t
+                case .content(let t): content += t
+                }
+            }
+            idx = end
+        }
+        let insideBeforeFlush = p.isInsideReasoning
+        for seg in p.flush() {
+            switch seg {
+            case .reasoning(let t): reasoning += t
+            case .content(let t): content += t
+            }
+        }
+        return (reasoning, content, insideBeforeFlush)
+    }
+
+    @Test(
+        "tool-call and commentary channels close reasoning across chunk sizes 1, 7, and 1000",
+        arguments: [1, 7, 1000]
+    )
+    func toolCallClosesReasoningAcrossChunkSizes(_ chunkSize: Int) throws {
+        let atem =
+            "<atem:function_calls>\n<atem:invoke name=\"file_edit\">\n"
+            + "<atem:parameter name=\"path\">a.swift</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+
+        // 1. to=user answer -> isInsideReasoning false
+        let userOut = try runChunked(
+            "<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>done",
+            chunkSize: chunkSize
+        )
+        #expect(!userOut.insideBeforeFlush)
+        #expect(userOut.reasoning == "plan")
+        #expect(userOut.content == "done")
+
+        // 2. tool call, no terminator -> isInsideReasoning false, ATEM on .content
+        let noTerm = try runChunked(
+            "<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=file_edit<|message|>\(atem)",
+            chunkSize: chunkSize
+        )
+        #expect(!noTerm.insideBeforeFlush)
+        #expect(noTerm.reasoning == "plan")
+        #expect(noTerm.content == atem)
+        #expect(!noTerm.content.hasPrefix(">"))
+
+        // 3. tool call + <|eot|> -> isInsideReasoning false, ATEM on .content
+        let withEot = try runChunked(
+            "<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=file_edit<|message|>\(atem)<|eot|>",
+            chunkSize: chunkSize
+        )
+        #expect(!withEot.insideBeforeFlush)
+        #expect(withEot.reasoning == "plan")
+        #expect(withEot.content == "\(atem)<|eot|>")
+
+        // 4. tool call + <|eom|> -> isInsideReasoning false, ATEM on .content
+        let withEom = try runChunked(
+            "<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=file_edit<|message|>\(atem)<|eom|>",
+            chunkSize: chunkSize
+        )
+        #expect(!withEom.insideBeforeFlush)
+        #expect(withEom.reasoning == "plan")
+        #expect(withEom.content == atem)
+
+        // 5. to=commentary -> visible content, isInsideReasoning false
+        let commentary = try runChunked(
+            "<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Editing now.<|eom|><|start|>assistant to=file_edit<|message|>\(atem)",
+            chunkSize: chunkSize
+        )
+        #expect(!commentary.insideBeforeFlush)
+        #expect(commentary.reasoning == "plan")
+        #expect(commentary.content == "Editing now.\(atem)")
+
+        // 6. genuine unclosed to=self still reports isInsideReasoning true
+        let unclosed = try runChunked(
+            "<|start|>assistant to=self<|message|>still deliberating",
+            chunkSize: chunkSize
+        )
+        #expect(unclosed.insideBeforeFlush)
+        #expect(unclosed.reasoning == "still deliberating")
+        #expect(unclosed.content.isEmpty)
+
+        // 7. prose containing "to=" followed by a real tool header in the same buffer
+        let proseThenTool = try runChunked(
+            "<|start|>assistant to=self<|message|>compare to=1 then act to=file_edit<|message|>\(atem)",
+            chunkSize: chunkSize
+        )
+        #expect(!proseThenTool.insideBeforeFlush)
+        #expect(proseThenTool.reasoning == "compare to=1 then act")
+        #expect(proseThenTool.content == atem)
+    }
+
+    @Test(
+        "full ReasoningParser + ATEMToolCallParser routing keeps XML out of reasoning and ignores quoted examples inside to=self",
+        arguments: [1, 7, 1000]
+    )
+    func endToEndReasoningAndAtemToolRouting(_ chunkSize: Int) throws {
+        let raw =
+            "<|start|>assistant to=self<|message|>I should not run <atem:function_calls>"
+            + "<atem:invoke name=\"wrong_tool\"><atem:parameter name=\"x\">1</atem:parameter>"
+            + "</atem:invoke></atem:function_calls> inside thinking.<|eom|>"
+            + "<|start|>assistant to=file_edit<|message|><atem:function_calls>\n"
+            + "<atem:invoke name=\"file_edit\">\n"
+            + "<atem:parameter name=\"path\">main.swift</atem:parameter>\n"
+            + "<atem:parameter name=\"edits\">[{\"old_string\":\"a\",\"new_string\":\"b\"}]</atem:parameter>\n"
+            + "</atem:invoke>\n"
+            + "</atem:function_calls>"
+
+        var rp = try parser()
+        let tp = ToolCallProcessor(format: .atem, tools: nil)
+        var reasoning = ""
+        var visible = ""
+        var calls: [ToolCall] = []
+
+        func handle(_ segment: ReasoningSegment) {
+            let channel: GenerationTextChannel
+            let text: String
+            switch segment {
+            case .reasoning(let r):
+                channel = .reasoning
+                text = r
+            case .content(let c):
+                channel = .content
+                text = c
+            }
+            for event in routeGenerationText(text, channel: channel, through: tp) {
+                switch event {
+                case .reasoning(let r): reasoning += r
+                case .chunk(let c): visible += c
+                case .toolCall(let call): calls.append(call)
+                case .toolCallProgress, .prefillProgress, .info: break
+                }
+            }
+        }
+
+        var idx = raw.startIndex
+        while idx < raw.endIndex {
+            let end = raw.index(idx, offsetBy: chunkSize, limitedBy: raw.endIndex) ?? raw.endIndex
+            for seg in rp.feed(String(raw[idx ..< end])) { handle(seg) }
+            idx = end
+        }
+        let terminalUnclosed = rp.isInsideReasoning
+        for seg in rp.flush() { handle(seg) }
+        for event in flushGenerationText(
+            channel: rp.isInsideReasoning ? .reasoning : .content,
+            through: tp
+        ) {
+            switch event {
+            case .reasoning(let r): reasoning += r
+            case .chunk(let c): visible += c
+            case .toolCall(let call): calls.append(call)
+            case .toolCallProgress, .prefillProgress, .info: break
+            }
+        }
+
+        #expect(!terminalUnclosed)
+        #expect(calls.count == 1)
+        #expect(calls.first?.function.name == "file_edit")
+        #expect(calls.first?.function.arguments["path"] == .string("main.swift"))
+        #expect(visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(reasoning.contains("wrong_tool"))
+        #expect(!reasoning.contains("file_edit"))
     }
 }
 

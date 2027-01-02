@@ -595,6 +595,11 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                     "language_model.model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
                     "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shards.\(shardIndex)",
                     "model.language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)",
+                    "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shard_\(shardIndex)",
+                    "model.language_model.layers.\(layerIndex).ple.ngram_embedding.shard_\(shardIndex)",
+                    "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shard_\(shardIndex)",
+                    "language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding.shard_\(shardIndex)",
+                    "language_model.layers.\(layerIndex).ple.ngram_embedding.shard_\(shardIndex)",
                 ]
                 base = candidates.first { index.weightMap[$0 + ".weight"] != nil } ?? candidates[0]
             } else {

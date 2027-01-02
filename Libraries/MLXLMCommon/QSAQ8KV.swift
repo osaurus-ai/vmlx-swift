@@ -392,8 +392,12 @@ public enum QSAQ8KV {
             const float val = (g_den > 0.0f) ? (g_acc / g_den) : 0.0f;
             const size_t out_idx = size_t(h) * size_t(D) + d;
             if constexpr (FUSE_GATE == 1) {
-                const float g = float(gate[out_idx]);
-                out[out_idx] = static_cast<T>(val / (1.0f + metal::exp(-g)));
+                // Match MLX's separate attention, sigmoid and multiply, including
+                // the two rounding points before multiplication.
+                const T g = gate[out_idx];
+                const auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+                const T weight = (g < 0) ? y : 1 - y;
+                out[out_idx] = static_cast<T>(val) * weight;
             } else {
                 out[out_idx] = static_cast<T>(val);
             }

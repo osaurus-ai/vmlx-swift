@@ -231,12 +231,16 @@ enum MiniCPMV47ImageProcessing {
 
     // MARK: CoreImage -> 8-bit RGB
 
+    private static let rgb8Context = CIContext(options: [
+        .workingColorSpace: NSNull(), .outputColorSpace: NSNull(),
+    ])
+
     /// Render a `CIImage` to 8-bit RGB without colour conversion when the source declares a colour space
     /// (PIL reads stored bytes as-is), assuming sRGB for untagged sources.
     static func rgb8(from image: CIImage) throws -> RGB8 {
         let (height, width) = try QwenVL.intExtent(image.extent.size)
         let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        let context = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+        let context = Self.rgb8Context
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         rgba.withUnsafeMutableBytes { ptr in
             context.render(
@@ -244,6 +248,7 @@ enum MiniCPMV47ImageProcessing {
                 bounds: CGRect(x: image.extent.origin.x, y: image.extent.origin.y, width: CGFloat(width), height: CGFloat(height)),
                 format: .RGBA8, colorSpace: colorSpace)
         }
+        context.clearCaches()
         var rgb = [UInt8](repeating: 0, count: width * height * 3)
         for p in 0 ..< width * height {
             rgb[p * 3] = rgba[p * 4]

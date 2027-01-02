@@ -525,7 +525,7 @@ public final class LFM3VL: Module, VLMModel, KVCacheDimensionProvider, ModalityB
     {
         let embeddings = try inputEmbeddings(for: input)
         let logits = try chunkedPrefillEmbedding(
-            inputEmbedding: embeddings, cache: cache, prefillStepSize: windowSize ?? 512
+            inputEmbedding: embeddings, cache: cache, model: self, prefillStepSize: windowSize ?? 512
         ) { chunk in
             languageModel.logits(nil, cache: cache, inputEmbeddings: chunk, lastPositionOnly: true)
         }

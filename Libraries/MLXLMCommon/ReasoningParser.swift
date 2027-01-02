@@ -892,11 +892,22 @@ public struct ReasoningParser: Sendable {
     /// trailing `>` when it is there.
     private static let recipientHeaderTerminator = "<|message|"
 
-    private func recipientHeaderAction() -> RecipientHeaderAction {
+    private func recipientHeaderAction(allowPartialTagAtEnd: Bool) -> RecipientHeaderAction {
         let marker = "to="
         let terminator = Self.recipientHeaderTerminator
         var search = buffer.startIndex ..< buffer.endIndex
         while let start = buffer.range(of: marker, range: search) {
+            // Absorb an optional single leading space right before `to=`,
+            // matching `" to=self<|message|>"` and `" to=user<|message|>"` so
+            // header stripping is chunk-size invariant across 1-, 7-, and
+            // 1000-char streaming and never leaks a stray `" "` into reasoning.
+            let effectiveStart: String.Index
+            if start.lowerBound > buffer.startIndex {
+                let prev = buffer.index(before: start.lowerBound)
+                effectiveStart = buffer[prev] == " " ? prev : start.lowerBound
+            } else {
+                effectiveStart = start.lowerBound
+            }
             guard let end = buffer.range(
                 of: terminator, range: start.upperBound ..< buffer.endIndex)
             else {
@@ -913,21 +924,32 @@ public struct ReasoningParser: Sendable {
                 let rest = String(sofar.dropFirst(name.count))
                 let restIsPartialTerminator = terminator.hasPrefix(rest)
                 let nameOK = name.isEmpty || Self.isRecipientName(String(name))
-                return nameOK && restIsPartialTerminator
-                    ? .holdFrom(start.lowerBound) : .none
+                if nameOK && restIsPartialTerminator {
+                    return .holdFrom(effectiveStart)
+                }
+                search = start.upperBound ..< buffer.endIndex
+                continue
             }
             let recipient = String(buffer[start.upperBound ..< end.lowerBound])
             if Self.isRecipientName(recipient),
                 !Self.reservedRecipients.contains(recipient.lowercased())
             {
                 // Swallow the closing `>` when the full spelling did arrive.
+                // While streaming, if `<|message|` sits at buffer.endIndex,
+                // hold until the next chunk so a trailing `>` is never leaked
+                // as content under 1-character streaming; at flush consume the
+                // open `<|message|` form immediately.
                 var stop = end.upperBound
-                if stop < buffer.endIndex, buffer[stop] == ">" {
-                    stop = buffer.index(after: stop)
+                if stop < buffer.endIndex {
+                    if buffer[stop] == ">" {
+                        stop = buffer.index(after: stop)
+                    }
+                } else if allowPartialTagAtEnd {
+                    return .holdFrom(effectiveStart)
                 }
-                return .consume(start.lowerBound ..< stop)
+                return .consume(effectiveStart ..< stop)
             }
-            search = end.upperBound ..< buffer.endIndex
+            search = start.upperBound ..< buffer.endIndex
         }
         return .none
     }
@@ -1073,7 +1095,7 @@ public struct ReasoningParser: Sendable {
             // because that tag precedes the header it introduces.
             if consumesRecipientHeaders {
                 let tagStart = pendingLongerSpelling ? nil : firstTagRange?.lowerBound
-                switch recipientHeaderAction() {
+                switch recipientHeaderAction(allowPartialTagAtEnd: allowPartialTagAtEnd) {
                 case .consume(let range)
                 where tagStart.map({ range.lowerBound < $0 }) ?? true:
                     let before = String(buffer[..<range.lowerBound])
@@ -1081,6 +1103,14 @@ public struct ReasoningParser: Sendable {
                         out.append(insideReasoning ? .reasoning(before) : .content(before))
                     }
                     buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                    // Non-`self` recipient headers (`to=<tool><|message|>`,
+                    // `to=commentary<|message|>`, etc.) leave the `to=self`
+                    // reasoning channel (or close the inter-channel header
+                    // state opened by `<|start|>assistant`). Keeping
+                    // `insideReasoning = true` routed ATEM tool XML and
+                    // commentary to `.reasoning` and raised false
+                    // `unclosedReasoning` on tool calls ending with `<|eot|>`.
+                    insideReasoning = false
                     continue
                 case .holdFrom(let index)
                 where tagStart.map({ index < $0 }) ?? true:

@@ -82,6 +82,46 @@ public struct BailingMoeConfiguration: Codable, Sendable {
         case topkGroup = "topk_group"
         case moeSharedExpertIntermediateSize = "moe_shared_expert_intermediate_size"
     }
+
+    /// The synthesized decoder would demand the optional features too; Ling 1.5 leaves most of them out.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        modelType = try values.decode(String.self, forKey: .modelType)
+        hiddenSize = try values.decode(Int.self, forKey: .hiddenSize)
+        intermediateSize = try values.decode(Int.self, forKey: .intermediateSize)
+        maxPositionEmbeddings = try values.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings)
+        moeIntermediateSize = try values.decode(Int.self, forKey: .moeIntermediateSize)
+        numExperts = try values.decode(Int.self, forKey: .numExperts)
+        numSharedExperts = try values.decode(Int.self, forKey: .numSharedExperts)
+        normTopkProb = try values.decode(Bool.self, forKey: .normTopkProb)
+        attentionHeads = try values.decode(Int.self, forKey: .attentionHeads)
+        numExpertsPerToken = try values.decode(Int.self, forKey: .numExpertsPerToken)
+        hiddenLayers = try values.decode(Int.self, forKey: .hiddenLayers)
+        kvHeads = try values.decode(Int.self, forKey: .kvHeads)
+        rmsNormEps = try values.decode(Float.self, forKey: .rmsNormEps)
+        ropeTheta = try values.decode(Float.self, forKey: .ropeTheta)
+        vocabularySize = try values.decode(Int.self, forKey: .vocabularySize)
+        firstKDenseReplace = try values.decode(Int.self, forKey: .firstKDenseReplace)
+
+        ropeScaling = try values.decodeIfPresent([String: StringOrNumber].self, forKey: .ropeScaling)
+        useBias = try values.decodeIfPresent(Bool.self, forKey: .useBias) ?? useBias
+        useQKVBias = try values.decodeIfPresent(Bool.self, forKey: .useQKVBias) ?? useQKVBias
+        useQKNorm = try values.decodeIfPresent(Bool.self, forKey: .useQKNorm) ?? useQKNorm
+        tieWordEmbeddings =
+            try values.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? tieWordEmbeddings
+        partialRotaryFactor =
+            try values.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? partialRotaryFactor
+        moeRouterEnableExpertBias =
+            try values.decodeIfPresent(Bool.self, forKey: .moeRouterEnableExpertBias)
+            ?? moeRouterEnableExpertBias
+        routedScalingFactor =
+            try values.decodeIfPresent(Float.self, forKey: .routedScalingFactor) ?? routedScalingFactor
+        scoreFunction = try values.decodeIfPresent(String.self, forKey: .scoreFunction) ?? scoreFunction
+        nGroup = try values.decodeIfPresent(Int.self, forKey: .nGroup) ?? nGroup
+        topkGroup = try values.decodeIfPresent(Int.self, forKey: .topkGroup) ?? topkGroup
+        moeSharedExpertIntermediateSize =
+            try values.decodeIfPresent(Int.self, forKey: .moeSharedExpertIntermediateSize)
+    }
 }
 
 class BailingMoeAttention: Module {
@@ -232,28 +272,29 @@ class BailingMoeGate: Module, UnaryLayer {
     }
 
     func groupSelect(_ x: MLXArray) -> (inds: MLXArray, scores: MLXArray) {
-        let (bsz, seqLen, _) = (x.dim(0), x.dim(1), x.dim(2))
-
         let logits = gate(x)
-        var scores = sigmoid(logits)
-        let scoresForChoice = scores + expertBias
-        let groupScores = scoresForChoice.reshaped(bsz, seqLen, self.nGroup, -1)
+        // In bf16 nearly equal scores become ties.
+        let precise = logits.asType(.float32)
+        let scores = scoreFunction == "sigmoid" ? sigmoid(precise) : softmax(precise, axis: -1)
 
-        let topKGroup = top(groupScores, k: 2, axis: -1).sum(axis: -1, keepDims: true)
-        var k = nGroup - topkGroup
-        let groupIdx = argPartition(topKGroup, kth: k - 1, axis: -2)[.ellipsis, ..<k, 0...]
-        scores = putAlong(groupScores, groupIdx, values: MLXArray(0.0, dtype: groupScores.dtype), axis: -2)
-        scores = flattened(scores, start: -2, end: -1)
-
-        k = topK
-        let inds = argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
-        scores = takeAlong(scores, inds, axis: -1)
-        if topK > 1, normTopkProb {
-            let denominator = scores.sum(axis: -1, keepDims: true) + MLXArray(1e-20, dtype: scores.dtype)
-            scores = scores / denominator
+        // The bias only decides which experts are taken.
+        var choice = scores + expertBias
+        let dropped = nGroup - topkGroup
+        if nGroup > 1, dropped > 0 {
+            let groups = unflatten(choice, axis: -1, shape: [nGroup, -1])
+            let groupScores = top(groups, k: 2, axis: -1).sum(axis: -1, keepDims: true)
+            let worst = argPartition(groupScores, kth: dropped - 1, axis: -2)[.ellipsis, ..<dropped, 0...]
+            choice = flattened(
+                putAlong(groups, worst, values: MLXArray(-Float.infinity, dtype: groups.dtype), axis: -2),
+                start: -2, end: -1)
         }
-        scores = scores * routedScalingFactor
-        return (inds, scores.asType(logits.dtype))
+
+        let inds = argPartition(-choice, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        var weights = takeAlong(scores, inds, axis: -1)
+        if topK > 1, normTopkProb {
+            weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
+        }
+        return (inds, (weights * routedScalingFactor).asType(logits.dtype))
     }
 }
 
