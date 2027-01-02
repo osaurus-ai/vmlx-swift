@@ -939,22 +939,41 @@ public func canonicalChatCacheBoundaries(
         return boundary > floor ? boundary : nil
     }
 
+    /// Where the last user message starts. The chat without it is a prefix of the prompt in most templates, but not
+    /// where an answer is rendered differently at the end of a chat: Qwen 3.6, gpt-oss and Olmo 3 show its thinking
+    /// block only there. Then render another message in its place, one that starts with an unusual character, and keep
+    /// what both prompts share. That may include the role header, but none of the message.
+    func lastUserMessageBoundary() -> Int? {
+        if let boundary = exactPrefixBoundary(prefixCount: messages.count - 1) { return boundary }
+        guard let probe = try? controllable.applyChatTemplate(
+            messages: messages.dropLast() + [["role": "user", "content": "¤"]],
+            tools: tools,
+            additionalContext: additionalContext,
+            addGenerationPrompt: false)
+        else { return nil }
+        let shared = zip(probe, promptTokens).prefix { $0 == $1 }.count
+        return shared < min(probe.count, promptTokens.count) ? shared : nil
+    }
+
     let historyTop = provenContinuationBoundary()
         ?? exactPrefixBoundary(prefixCount: messages.count)
         ?? trailingContinuationBoundary()
-    let history = historyTop.map { [$0] + historyLadder(below: $0) } ?? []
-    let all = Array(Set(stable + history)).sorted()
+    let historyEnd = historyTop ?? promptTokens.count
     let preFinalUser: Int? = {
         guard lastRole == "user",
               messages.count - 1 > stableMessages.count,
-              let boundary = exactPrefixBoundary(prefixCount: messages.count - 1),
-              let top = historyTop,
-              boundary < top
+              let boundary = lastUserMessageBoundary(),
+              boundary < historyEnd
         else { return nil }
         let floor = stable.last ?? 0
         guard boundary - floor >= 256 else { return nil }
         return boundary
     }()
+    // A template without a generation prompt adds nothing after the last message (Inkling 2, Mistral 3), so there is no
+    // boundary between it and the end of the prompt. The newest one is then the start of that message. It must be in
+    // `all`: a cache that cannot be rolled back is kept at the last of them.
+    let history = [historyTop ?? preFinalUser].compactMap { $0 } + historyLadder(below: historyEnd)
+    let all = Array(Set(stable + history)).sorted()
     let result = CanonicalChatCacheBoundaries(
         all: all, stable: stable, preFinalUserBoundary: preFinalUser)
     if boundaryCacheEnabled, let tokenizerKey {
