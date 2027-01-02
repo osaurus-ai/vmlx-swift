@@ -128,6 +128,14 @@ public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
         self.stable = stable
         self.preFinalUserBoundary = preFinalUserBoundary
     }
+
+    /// The same boundaries in a rewritten prompt, for instance one with expanded image placeholders. `position` gives
+    /// the new place of a boundary, or nil if it has none there.
+    public func mapped(_ position: (Int) -> Int?) -> Self {
+        Self(
+            all: all.compactMap(position), stable: stable.compactMap(position),
+            preFinalUserBoundary: preFinalUserBoundary.flatMap(position))
+    }
 }
 
 /// Optional stable identity for value-type tokenizer wrappers (such as

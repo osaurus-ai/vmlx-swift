@@ -980,7 +980,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         }
         // Cut the prompt where `TokenIterator` cuts it: a prompt cut elsewhere is another computation, and greedy
         // text would then depend on whether a drafter is loaded.
-        let prefillCuts = TokenIterator.prefillCutBoundaries(
+        let wantedCuts = TokenIterator.prefillCutBoundaries(
             promptTokenCount: self.promptTokenIds.count,
             restored: restoredCount,
             stablePrefixTokenCounts: input.cacheStablePrefixTokenCounts,
@@ -992,6 +992,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                     tokens: Array(promptTokenIds.prefix(count)),
                     mediaSalt: cacheSaltPlan.salt(forBoundary: count)) ?? false
             })
+        // An image or video is never divided by a cut (`PrefillMediaSplit`).
+        let prefillCuts = input.hasMediaContent
+            ? PrefillMediaSplit.allowedCuts(
+                wantedCuts, tokenIds: self.promptTokenIds, restored: restoredCount,
+                mediaTokenIds: input.mediaTokenIds ?? [], items: cacheSaltPlan.itemSpans)
+            : wantedCuts
         // The cuts before the canonical boundary are kept for the store: a new chat with the same system prompt or
         // an edited last message restores them instead of prefilling the whole conversation.
         let extraHybridCaptureAbsolutes = self.hybridStripBoundary.map { stripAt in
@@ -1030,9 +1036,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             var conditioning = restoredConditioningContext
             var retained = conditioning?.hidden
             var completedMediaRows = 0
-            var boundarySnapshot: [KVCache]?
-            var boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
-            var boundaryContext: DFlash2PrefixContext?
+            var capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
+            var capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
             let ordered = self.orderedLayerIDs
             let restored = self.promptTokenIds.count - tokensToPrefill.count
             let cacheRef = self.cache
@@ -1042,18 +1047,17 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
                 input, cache: self.cache, captureLayerIDs: self.captureLayerIDs,
                 stepSize: effectiveParameters.prefillStepSize,
                 restoredPrefix: restored,
-                boundary: captureAt.map { $0 + restored },
-                onBoundary: {
-                    let absBoundary = captureAt.map { $0 + restored } ?? (cacheRef.first?.offset ?? 0)
+                cuts: prefillCuts,
+                onCut: { cut in
+                    let relative = cut - restored
+                    guard allCaptureRelatives.contains(relative) else { return }
                     if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
-                        cache: cacheRef, tokenCount: absBoundary)
+                        cache: cacheRef, tokenCount: cut)
                     {
-                        boundaryDeferred = deferred
-                        boundarySnapshot = nil
+                        capturedDeferred[relative] = (deferred, conditioning)
                     } else {
-                        boundarySnapshot = cacheRef.map { $0.copy() }
+                        capturedBoundaries[relative] = (cacheRef.map { $0.copy() }, conditioning)
                     }
-                    boundaryContext = conditioning
                 }
             ) { captured in
                 let rawChunk = extractContextFeature(captured: captured, targetLayerIDs: ordered)
@@ -1075,10 +1079,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             guard let retained else { throw DFlash2RuntimeError.emptyPrompt }
             MLX.eval(lastLogits, retained)
             prefill = PrefillResult(
-                lastLogits: lastLogits, hidden: retained, boundarySnapshot: boundarySnapshot,
-                boundaryDeferred: boundaryDeferred,
-                boundaryContext: boundaryContext, capturedBoundaries: [:],
-                capturedDeferred: [:])
+                lastLogits: lastLogits, hidden: retained, capturedBoundaries: capturedBoundaries,
+                capturedDeferred: capturedDeferred)
         } else {
             let compact = self.compactConditioning
             let ctxDType = self.contextDType
@@ -1115,10 +1117,6 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             self.hybridStripSnapshot = captured.0
             self.hybridStripDeferredCheckpoint = nil
             self.hybridStripConditioningContext = captured.1
-        } else {
-            self.hybridStripDeferredCheckpoint = prefill.boundaryDeferred
-            self.hybridStripSnapshot = prefill.boundarySnapshot
-            self.hybridStripConditioningContext = prefill.boundaryContext
         }
         var extraSnaps: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
         var extraDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
@@ -1346,12 +1344,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     private struct PrefillResult {
         let lastLogits: MLXArray
         let hidden: MLXArray
-        /// Cache state exactly at the primary capture boundary (media path), or `nil`
-        /// when no capture was requested or the boundary was never crossed.
-        let boundarySnapshot: [KVCache]?
-        let boundaryDeferred: HybridAppendOnlyBoundaryCheckpoint?
-        let boundaryContext: DFlash2PrefixContext?
-        /// All relative capture offsets captured during text prefill, keyed by relative offset.
+        /// The states captured during prefill, keyed by the offset within the prefilled tokens.
         let capturedBoundaries: [Int: ([KVCache], DFlash2PrefixContext?)]
         let capturedDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)]
     }
@@ -1533,13 +1526,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             MLX.eval(lastLogits, retained)
             try error.check()
             progressHandler?(tokens.count)
-            let primary = sortedBoundaries.last.flatMap { capturedBoundaries[$0] }
-            let primaryDeferred = sortedBoundaries.last.flatMap { capturedDeferred[$0] }
             return PrefillResult(
                 lastLogits: lastLogits, hidden: retained,
-                boundarySnapshot: primary?.0,
-                boundaryDeferred: primaryDeferred?.0,
-                boundaryContext: primaryDeferred?.1 ?? primary?.1,
                 capturedBoundaries: capturedBoundaries,
                 capturedDeferred: capturedDeferred)
         }

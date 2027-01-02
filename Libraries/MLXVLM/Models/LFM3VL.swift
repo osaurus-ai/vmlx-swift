@@ -695,8 +695,9 @@ public struct LFM3VLProcessor: UserInputProcessor {
     /// Replaces each occurrence of `placeholder`, in order, with the next replacement, and
     /// carries prefix boundaries (token counts) across the length change.
     static func expand(
-        _ tokens: [Int], placeholder: Int, replacements: [[Int]], boundaries: [Int] = []
-    ) throws -> (tokens: [Int], boundaries: [Int]) {
+        _ tokens: [Int], placeholder: Int, replacements: [[Int]],
+        boundaries: CanonicalChatCacheBoundaries = .init(all: [], stable: [])
+    ) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         var result: [Int] = []
         result.reserveCapacity(tokens.count + replacements.reduce(0) { $0 + $1.count })
         var shiftAt: [(position: Int, delta: Int)] = []
@@ -718,7 +719,7 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 "LFM3-VL: \(replacements.count) media items but \(next) placeholders")
         }
         // A boundary b counts tokens [0, b); every placeholder before it grew by `delta`.
-        let mapped = boundaries.map { b in
+        let mapped = boundaries.mapped { b in
             b + shiftAt.filter { $0.position < b }.reduce(0) { $0 + $1.delta }
         }
         return (result, mapped)
@@ -754,13 +755,8 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 pixels: concatenated(items.map(\.0)), frames: items.map(\.1))
             let id = try tokenId(Self.imageToken)
             let replacements = items.map { Array(repeating: id, count: $0.1.product / mergeArea) }
-            let all = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.all)
-            let stable = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.stable)
-            tokens = all.tokens
-            boundaries = CanonicalChatCacheBoundaries(
-                all: all.boundaries, stable: stable.boundaries)
+            (tokens, boundaries) = try Self.expand(
+                tokens, placeholder: id, replacements: replacements, boundaries: boundaries)
         }
 
         var processedVideo: LMInput.ProcessedVideo?
@@ -827,13 +823,8 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 replacements.append(replacement)
             }
             processedVideo = .init(pixels: concatenated(pixelParts), frames: grids)
-            let all = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.all)
-            let stable = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.stable)
-            tokens = all.tokens
-            boundaries = CanonicalChatCacheBoundaries(
-                all: all.boundaries, stable: stable.boundaries)
+            (tokens, boundaries) = try Self.expand(
+                tokens, placeholder: id, replacements: replacements, boundaries: boundaries)
         }
 
         return VisualMedia(
@@ -865,6 +856,7 @@ public struct LFM3VLProcessor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: boundaries.all,
             cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
             toolSchemas: input.tools)
     }
 }

@@ -834,8 +834,8 @@ struct DeepseekV41VisionFocusedTests {
             #expect(v40Plan.salt(forBoundary: 1) == sRed1 && v40Plan.salt(forBoundary: turn1.count) == sRed1)
             // A boundary after the image keeps the image with the head (stored with its pixels); a
             // boundary inside the span is refused; a suffix past the span needs no media.
-            #expect(red2.inputForCacheBoundary(tokens: turn1, fullPromptTokenIds: turn2)?.image != nil)
-            #expect(red2.inputForCacheBoundary(tokens: Array(turn1.prefix(50)), fullPromptTokenIds: turn2) == nil)
+            #expect(red2.inputForCacheBoundary(tokens: turn1, fullPromptTokenIds: turn2, items: [])?.image != nil)
+            #expect(red2.inputForCacheBoundary(tokens: Array(turn1.prefix(50)), fullPromptTokenIds: turn2, items: []) == nil)
             #expect(!red2.cacheHitSuffixContainsMediaPlaceholder(Array(turn2.dropFirst(turn1.count))))
             #expect(red2.cacheHitSuffixContainsMediaPlaceholder(Array(turn2.dropFirst(10))))
         }

@@ -14,6 +14,7 @@ private class RecordingHybridModel: Module, LanguageModel, @unchecked Sendable {
     private(set) var forwardChunkSizes: [Int] = []
     private(set) var prepareCalls = 0
     private(set) var prepareMediaFlags: [Bool] = []
+    private(set) var prepareImages: [[Int]] = []
     private(set) var prepareTokenSegments: [[Int]] = []
     private(set) var prepareMaskSegments: [[Int]] = []
 
@@ -26,6 +27,7 @@ private class RecordingHybridModel: Module, LanguageModel, @unchecked Sendable {
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
         prepareCalls += 1
         prepareMediaFlags.append(input.hasMediaContent)
+        prepareImages.append(TwoImagePrompt.images(input))
         prepareTokenSegments.append(input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init))
         prepareMaskSegments.append(input.text.mask?.reshaped(-1).asArray(Int32.self).map(Int.init) ?? [])
         let step = max(1, windowSize ?? 512)
@@ -82,6 +84,13 @@ private final class RecordingPromptProcessor: LogitProcessor {
     func prompt(_ prompt: MLXArray) { prompts.append(prompt.reshaped(-1).asArray(Int32.self).map(Int.init)) }
     func process(logits: MLXArray) -> MLXArray { logits }
     func didSample(token: MLXArray) {}
+}
+
+/// Same recorder; keys the cache per image, as Qwen3.5 and MuseGlimmer do.
+private final class RecordingTwoImageModel: RecordingHybridModel, MediaItemPrefixCacheModel, @unchecked Sendable {
+    var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+    func mediaItemSpans(in input: LMInput, tokenIds: [Int]) -> [MediaItemSpan]? { TwoImagePrompt.spans(tokenIds) }
 }
 
 /// Same recorder, dense cache topology.
@@ -645,6 +654,31 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
         XCTAssertEqual(batched.mediaFlags, solo.mediaFlags)
     }
 
+    /// An image in an earlier turn and another in the last message: the solo path also cuts between them, before the
+    /// last user message, and each image goes with its own piece.
+    func testContinuousBatchingCutsBetweenTwoImagesWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let history = system + [99, 99, 21, 22]
+        let prompt = history + [31, 99, 99, 32] + genPromptSuffix
+        let strip = prompt.count - genPromptSuffix.count
+        for step in [512, 4] {
+            let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: history.count,
+                twoImages: true)
+            let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: history.count,
+                twoImages: true)
+            XCTAssertEqual(solo.cuts, [system.count - 1, history.count, strip], "window \(step): the solo path's cuts")
+            XCTAssertEqual(solo.images, [[], [1], [2], []], "window \(step): the solo path's images")
+            XCTAssertEqual(batched.schedule, solo.schedule, "window \(step): the batch scheduler's pieces")
+            XCTAssertEqual(batched.cuts, solo.cuts, "window \(step): the batch scheduler's cuts")
+            XCTAssertEqual(batched.images, solo.images, "window \(step): the batch scheduler's images")
+            // The state between the images is what an edited last message resumes from.
+            XCTAssertTrue(solo.stored.contains(history.count), "window \(step): solo stored \(solo.stored.sorted())")
+            XCTAssertTrue(batched.stored.contains(history.count), "window \(step): batched stored \(batched.stored.sorted())")
+        }
+    }
+
     /// With another slot decoding, the scheduler prefills a long prompt one window per step so that
     /// slot keeps streaming. A cut inside the first window (a short system prompt's seed) must not
     /// turn that off: the step ends its chunk on the cut instead.
@@ -763,15 +797,19 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
     private func prefillSchedule(
         prompt: [Int], maxBatchSize: Int, step: Int,
         prefixCounts: [Int] = [], stableCounts: [Int] = [], preFinalUser: Int? = nil, cached: Bool = true,
-        companionLimit: Int = 50, media: [Int]? = nil, slidingWindow: Bool = false,
+        companionLimit: Int = 50, media: [Int]? = nil, twoImages: Bool = false, slidingWindow: Bool = false,
         earlier: (prompt: [Int], prefixCounts: [Int])? = nil
-    ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool], stored: Set<Int>) {
+    ) async throws -> (
+        schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool], images: [[Int]], stored: Set<Int>
+    ) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
         tempDirs.append(directory)
         let suffix = genPromptSuffix
         return try await MLXMetalTestLock.withLock {
-            let model = slidingWindow ? RecordingSlidingWindowModel() : RecordingHybridModel()
+            let model: RecordingHybridModel = twoImages
+                ? RecordingTwoImageModel()
+                : slidingWindow ? RecordingSlidingWindowModel() : RecordingHybridModel()
             let coordinator: CacheCoordinator? =
                 cached
                 ? CacheCoordinator(config: CacheCoordinatorConfig(
@@ -796,24 +834,32 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             }
             let (served, chunksBefore, callsBefore) =
                 (model.forwarded.count, model.forwardChunkSizes.count, model.prepareTokenSegments.count)
-            let input = media.map { placeholders in
-                LMInput(
-                    text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
-                        tokenIds: prompt),
-                    image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
-                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
-            } ?? LMInput(
-                tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
-                cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
-                cachePreFinalUserBoundary: preFinalUser)
+            func makeInput() -> LMInput {
+                twoImages
+                    ? TwoImagePrompt.input(prompt, stable: stableCounts[0], preFinalUser: preFinalUser, strip: prefixCounts[1])
+                    : media.map { placeholders in
+                    LMInput(
+                        text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
+                            tokenIds: prompt),
+                        image: .init(pixels: MLXArray.zeros([1, 3, 2, 2])), mediaTokenIds: placeholders,
+                        cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts)
+                } ?? LMInput(
+                    tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
+                    cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
+                    cachePreFinalUserBoundary: preFinalUser)
+            }
+            let input = makeInput()
             let salt = computeCacheSalt(for: input, parameters: parameters)
             let stream = await engine.generate(
                 input: input, parameters: parameters)
             for await _ in stream {}
             await engine.shutdown()
             _ = coordinator?.waitForPendingDiskWrites()
+            let salts = CacheBoundarySaltPlan.make(
+                requestSalt: salt, input: makeInput(), lookupTokenIds: prompt, model: model, parameters: parameters)
             let stored = Set((1..<prompt.count).filter {
-                coordinator?.hasDurableDiskEntry(tokens: Array(prompt.prefix($0)), mediaSalt: salt) ?? false
+                coordinator?.hasDurableDiskEntry(
+                    tokens: Array(prompt.prefix($0)), mediaSalt: salts.salt(forBoundary: $0)) ?? false
             })
             // The chunks that cover the prompt; decode steps and store-time work follow them.
             var total = 0
@@ -829,7 +875,8 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             })
             let cuts = Array(segments.dropLast().reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.count) })
             return (schedule, Array(model.forwarded.dropFirst(served)), cuts,
-                Array(model.prepareMediaFlags.dropFirst(callsBefore).prefix(segments.count)), stored)
+                Array(model.prepareMediaFlags.dropFirst(callsBefore).prefix(segments.count)),
+                Array(model.prepareImages.dropFirst(callsBefore).prefix(segments.count)), stored)
         }
     }
 

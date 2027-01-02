@@ -1253,7 +1253,8 @@ public struct NemotronHOmniProcessor: UserInputProcessor {
                 : [Self.imageContextTokenId, Self.soundContextTokenId],
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: cacheBoundaries.all,
-            cacheStablePrefixTokenCounts: cacheBoundaries.stable)
+            cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+            cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -1323,7 +1324,7 @@ public struct NemotronHOmniProcessor: UserInputProcessor {
 
         // Boundaries are found on the unexpanded rendering, then shifted by
         // the expansion that precedes each one.
-        let raw = canonicalChatCacheBoundaries(
+        let unexpanded = canonicalChatCacheBoundaries(
             tokenizer: tokenizer, messages: messages, tools: input.tools,
             additionalContext: input.additionalContext, promptTokens: rendered,
             staticSystemPrefix: input.cacheStableSystemPrefix)
@@ -1336,6 +1337,7 @@ public struct NemotronHOmniProcessor: UserInputProcessor {
             }
             return boundary + shift
         }
+        let cacheBoundaries = unexpanded.mapped(expanded)
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         return LMInput(
             text: .init(
@@ -1344,8 +1346,9 @@ public struct NemotronHOmniProcessor: UserInputProcessor {
             image: processedImage,
             mediaTokenIds: tokenCounts.isEmpty ? nil : [imageId],
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
-            cachePrefixTokenCounts: raw.all.map(expanded),
-            cacheStablePrefixTokenCounts: raw.stable.map(expanded))
+            cachePrefixTokenCounts: cacheBoundaries.all,
+            cacheStablePrefixTokenCounts: cacheBoundaries.stable,
+            cachePreFinalUserBoundary: cacheBoundaries.preFinalUserBoundary)
     }
 
     /// Messages with image content parts in place, so the bundle template
