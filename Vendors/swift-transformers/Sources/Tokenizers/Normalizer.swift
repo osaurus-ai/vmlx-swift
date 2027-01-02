@@ -29,7 +29,7 @@ public protocol Normalizer {
     /// Initializes the normalizer from configuration.
     ///
     /// - Parameter config: The configuration for this normalizer
-    init(config: Config)
+    init(config: Config) throws
 }
 
 extension Normalizer {
@@ -56,12 +56,12 @@ enum NormalizerType: String {
 }
 
 struct NormalizerFactory {
-    static func fromConfig(config: Config?) -> Normalizer? {
+    static func fromConfig(config: Config?) throws -> Normalizer? {
         guard let config else { return nil }
         guard let typeName = config.type.string() else { return nil }
         let type = NormalizerType(rawValue: typeName)
         switch type {
-        case .Sequence: return NormalizerSequence(config: config)
+        case .Sequence: return try NormalizerSequence(config: config)
         case .Prepend: return PrependNormalizer(config: config)
         case .Replace: return ReplaceNormalizer(config: config)
         case .Lowercase: return LowercaseNormalizer(config: config)
@@ -70,7 +70,7 @@ struct NormalizerFactory {
         case .NFKD: return NFKDNormalizer(config: config)
         case .NFKC: return NFKCNormalizer(config: config)
         case .Bert, .BertNormalizer: return BertNormalizer(config: config)
-        case .Precompiled: return PrecompiledNormalizer(config: config)
+        case .Precompiled: return try PrecompiledNormalizer(config: config)
         case .StripAccents: return StripAccentsNormalizer(config: config)
         case .Strip: return StripNormalizer(config: config)
         default: fatalError("Unsupported Normalizer type: \(typeName)")
@@ -81,11 +81,11 @@ struct NormalizerFactory {
 class NormalizerSequence: Normalizer {
     let normalizers: [Normalizer]
 
-    required init(config: Config) {
+    required init(config: Config) throws {
         guard let configs = config.normalizers.array() else {
             fatalError("No normalizers in Sequence")
         }
-        normalizers = configs.compactMap { NormalizerFactory.fromConfig(config: $0) }
+        normalizers = try configs.compactMap { try NormalizerFactory.fromConfig(config: $0) }
     }
 
     func normalize(text: String) -> String {
@@ -258,16 +258,76 @@ extension UnicodeScalar {
     }
 }
 
-class PrecompiledNormalizer: Normalizer {
-    // TODO: use `precompiledCharsmap` (base64-encoded string) from the configuration
-    required init(config: Config) {}
+/// SentencePiece's `precompiled_charsmap`: the size of a tree in bytes, the tree, and replacements that each end with a
+/// zero byte. The tree is a Darts double array over UTF-8 bytes whose leaves are offsets into the replacements.
+/// Port of https://github.com/huggingface/spm_precompiled
+private struct PrecompiledCharsmap {
+    private let tree: [UInt32]
+    private let replacements: [UInt8]
 
+    init(_ base64: String) throws {
+        func damaged(_ reason: String) -> TokenizerError { .mismatchedConfig("precompiled_charsmap: \(reason)") }
+        guard let bytes = Data(base64Encoded: base64).map({ [UInt8]($0) }) else { throw damaged("not Base64") }
+        func number(at offset: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(bytes[offset + $1]) << (8 * $1) } }
+        guard bytes.count >= 4 else { throw damaged("no tree") }
+        let count = Int(number(at: 0)) / 4
+        guard count > 0, 4 + 4 * count <= bytes.count else { throw damaged("the tree has \(count) nodes in \(bytes.count) bytes") }
+        tree = (0..<count).map { number(at: 4 + 4 * $0) }
+        replacements = Array(bytes[(4 + 4 * count)...])
+        guard String(bytes: replacements, encoding: .utf8) != nil else { throw damaged("the replacements are not UTF-8") }
+    }
+
+    /// The replacement of the shortest prefix of the text that the table has.
+    func replacement(for text: some Sequence<UInt8>) -> String? {
+        func children(_ node: UInt32) -> Int { Int((node >> 10) << ((node & 0x200) >> 6)) }
+        var position = children(tree[0])
+        for byte in text where byte != 0 {
+            position ^= Int(byte)
+            guard position < tree.count, tree[position] & 0x8000_00FF == UInt32(byte) else { return nil }
+            let node = tree[position]
+            position ^= children(node)
+            guard node & 0x100 != 0 else { continue }
+            guard position < tree.count else { return nil }
+            let start = Int(tree[position] & 0x7FFF_FFFF)
+            guard start <= replacements.count else { return nil }
+            return String(decoding: replacements[start...].prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return nil
+    }
+}
+
+class PrecompiledNormalizer: Normalizer {
+    private let charsmap: PrecompiledCharsmap?
+
+    /// - Throws: `TokenizerError.mismatchedConfig` if the configuration has a character table that cannot be read.
+    required init(config: Config) throws {
+        charsmap = try config.precompiledCharsmap.string().map(PrecompiledCharsmap.init)
+    }
+
+    /// https://github.com/huggingface/tokenizers/blob/v0.23.2/tokenizers/src/normalizers/precompiled.rs
+    /// A grapheme cluster of less than 6 bytes is replaced as a whole if the table has a prefix of it.
     func normalize(text: String) -> String {
-        // TODO: This is a simplified implementation.
-        // - The following comments also apply here:
-        // https://github.com/xenova/transformers.js/blob/main/src/tokenizers.js#L2237-L2247
-        // - For a proper implementation, see:
-        // https://github.com/huggingface/tokenizers/blob/b58227c7f1ccf8b73ee2268354336da56d91e492/tokenizers/src/normalizers/precompiled.rs#L36
+        guard let charsmap else { return approximation(text: text) }
+        var output = String.UnicodeScalarView()
+        for cluster in text {
+            if cluster.utf8.count < 6, let replacement = charsmap.replacement(for: cluster.utf8) {
+                output += replacement.unicodeScalars
+                continue
+            }
+            for scalar in cluster.unicodeScalars {
+                if let replacement = charsmap.replacement(for: scalar.utf8) {
+                    output += replacement.unicodeScalars
+                } else {
+                    output.append(scalar)
+                }
+            }
+        }
+        return String(output)
+    }
+
+    /// For a configuration without a table.
+    /// https://github.com/xenova/transformers.js/blob/main/src/tokenizers.js#L2237-L2247
+    private func approximation(text: String) -> String {
         var output = ""
         var hasFullwidthTilde = false
 
@@ -303,8 +363,13 @@ class PrecompiledNormalizer: Normalizer {
 class StripAccentsNormalizer: Normalizer {
     required init(config: Config) {}
 
+    /// Removes combining marks. A composed character stays, so an `NFD` normalizer usually comes first.
     func normalize(text: String) -> String {
-        text.precomposedStringWithCompatibilityMapping
+        String(
+            String.UnicodeScalarView(
+                text.unicodeScalars.filter {
+                    ![.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+                }))
     }
 }
 
@@ -318,17 +383,16 @@ class StripNormalizer: Normalizer {
     }
 
     func normalize(text: String) -> String {
-        var result = text
-
+        // By code point: a space with a combining mark after it is one whitespace `Character`.
+        var result = Substring(text).unicodeScalars
         if leftStrip {
-            result = String(result.drop(while: { $0.isWhitespace }))
+            result = result.drop { $0.properties.isWhitespace }
         }
-
         if rightStrip {
-            result = String(result.reversed().drop(while: { $0.isWhitespace }).reversed())
+            let last = result.lastIndex { !$0.properties.isWhitespace }
+            result = result[..<(last.map(result.index(after:)) ?? result.startIndex)]
         }
-
-        return result
+        return String(result)
     }
 }
 
