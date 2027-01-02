@@ -678,6 +678,25 @@ public func canonicalChatCacheBoundaries(
         return boundary
     }
 
+    /// Whether the template writes the instructions when no user message follows. Gemma 3 and Mistral 7B write them into
+    /// the first user turn: alone they render to the start token, whatever they say. That is a prefix of the prompt, but
+    /// not the end of the instructions.
+    func showsInstructionsAlone(boundary: Int) -> Bool {
+        guard !stableMessages.isEmpty else { return true }
+        let others = stableMessages.map { message in
+            var other = message
+            other["content"] = message["content"] as? String == "0" ? "1" : "0"
+            return other
+        }
+        guard let tokens = try? controllable.applyChatTemplate(
+            messages: others,
+            tools: tools,
+            additionalContext: additionalContext,
+            addGenerationPrompt: false)
+        else { return true }
+        return !promptTokens.prefix(boundary).elementsEqual(tokens)
+    }
+
     // Only the leading instruction rail is stable across unrelated chats.
     // Tool schemas remain present because they are a separate template input;
     // this also permits a tool-only stable prefix when a template emits one for
@@ -699,10 +718,15 @@ public func canonicalChatCacheBoundaries(
     {
         stable = cachedStable
     } else {
-        let stableBoundary = hasStableMaterial
-            ? exactPrefixBoundary(prefixCount: stableMessages.count)
-                ?? probeDerivedStableBoundary(messages: stableMessages)
-            : nil
+        var stableBoundary: Int?
+        if hasStableMaterial {
+            let alone = exactPrefixBoundary(prefixCount: stableMessages.count)
+            if let alone, showsInstructionsAlone(boundary: alone) {
+                stableBoundary = alone
+            } else {
+                stableBoundary = probeDerivedStableBoundary(messages: stableMessages) ?? alone
+            }
+        }
         let computedStable = Array(
             Set(
                 [stableBoundary, hintedStaticSystemBoundary(staticSystemPrefix)]
