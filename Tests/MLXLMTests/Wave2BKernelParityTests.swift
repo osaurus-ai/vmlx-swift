@@ -198,6 +198,27 @@ struct Wave2BKernelParityTests {
         #expect(loaded["visual.patch.weight"]!.asArray(Float.self) == [1, 2, 3, 4])
     }
 
+    @Test("Packed QSA decode rounds the fused gate like separate MLX operations",
+          arguments: [DType.bfloat16, .float16])
+    func qsaQ8KVGateParity(dtype: DType) {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        MLXRandom.seed(394)
+        let keys = MLXRandom.normal([1, 2, 128, 256]).asType(dtype)
+        let values = MLXRandom.normal([1, 2, 128, 256]).asType(dtype)
+        let (k, v) = QSAQ8KV.quantizeKV(keys: keys, values: values)
+        let query = MLXRandom.normal([1, 4, 1, 256]).asType(dtype)
+        let gate = MLXRandom.normal([1, 1, 1024]).asType(dtype)
+        let sparse = MLXArray((0 ..< 40).map { Int32(3 * $0) })
+        for indices in [nil, sparse] {
+            let plain = QSAQ8KV.attendDecode(
+                queries: query, keys: k, values: v, scale: 1.0 / 16, selectedIndices: indices)
+            let expected = plain.reshaped(1, 1, 1024) * sigmoid(gate)
+            let fused = QSAQ8KV.attendDecode(
+                queries: query, keys: k, values: v, scale: 1.0 / 16, selectedIndices: indices, gate: gate)
+            #expect(abs(fused - expected).max().item(Float.self) == 0)
+        }
+    }
+
     @Test("QSAQ8KV quantize/dequantize, Split-K decode (dense+sparse+gate), multi-row verify, and sparse prefill (NAX+M3+gate) match BF16 reference")
     func qsaQ8KVEndToEndParity() {
         guard Device.defaultDevice().deviceType == .gpu else { return }
