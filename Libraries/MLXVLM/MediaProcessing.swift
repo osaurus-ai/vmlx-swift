@@ -98,6 +98,24 @@ public enum MediaProcessing {
         return Float(1 / inputAspectRatio * desiredAspectRatio)
     }
 
+    /// The picture at the origin, continued past its edges with the color it has there. A scale filter reads beyond the
+    /// edges, and without this it would mix the transparent outside into them.
+    private static func continuedPastEdges(_ image: CIImage) -> CIImage {
+        image
+            .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+            .clampedToExtent()
+    }
+
+    /// The scaled picture in its exact size. Beside a sharp edge the filters go beyond black and white; Pillow and
+    /// torchvision, which the reference processors use, clip that.
+    private static func finished(_ scaledImage: CIImage, size: CGSize) -> CIImage {
+        let clip = CIFilter.colorClamp()
+        clip.inputImage = scaledImage.cropped(to: CGRect(origin: .zero, size: size))
+        clip.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+        clip.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+        return clip.outputImage!
+    }
+
     /// Resample the image using Lanczos interpolation.
     static public func resampleLanczos(_ image: CIImage, to size: CGSize) -> CIImage {
         // Create a bicubic scale filter
@@ -106,21 +124,10 @@ public enum MediaProcessing {
         let xScale = size.width / image.extent.width
 
         let filter = CIFilter.lanczosScaleTransform()
-        filter.inputImage = image
+        filter.inputImage = continuedPastEdges(image)
         filter.scale = Float(yScale)
         filter.aspectRatio = Float(xScale / yScale)
-        let scaledImage = filter.outputImage!
-
-        // Create a rect with the exact dimensions we want
-        let exactRect = CGRect(
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height
-        )
-
-        // Crop to ensure exact dimensions
-        return scaledImage.cropped(to: exactRect)
+        return finished(filter.outputImage!, size: size)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -140,21 +147,10 @@ public enum MediaProcessing {
         let xScale = size.width / image.extent.width
 
         let filter = CIFilter.bicubicScaleTransform()
-        filter.inputImage = image
+        filter.inputImage = continuedPastEdges(image)
         filter.scale = Float(yScale)
         filter.aspectRatio = Float(xScale / yScale)
-        let scaledImage = filter.outputImage!
-
-        // Create a rect with the exact dimensions we want
-        let exactRect = CGRect(
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height
-        )
-
-        // Crop to ensure exact dimensions
-        return scaledImage.cropped(to: exactRect)
+        return finished(filter.outputImage!, size: size)
     }
 
     /// Normalize the image using the given mean and standard deviation parameters.
@@ -315,8 +311,8 @@ public enum MediaProcessing {
             size.width <= size.height ? (size.width, size.height) : (size.height, size.width)
 
         if newLong > floatLongestEdge {
-            newLong = floatLongestEdge
             newShort = floatLongestEdge * newShort / newLong
+            newLong = floatLongestEdge
         }
 
         return size.width <= size.height
