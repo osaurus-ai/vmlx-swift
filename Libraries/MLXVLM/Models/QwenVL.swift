@@ -178,23 +178,21 @@ public struct QwenVL {
 
         // A side below factor / 2 rounds to 0 here, as in the reference, so that the product is
         // below min_pixels and the branch below scales both sides up together.
-        var hBar = Int(round(Float(height) / Float(factor))) * factor
-        var wBar = Int(round(Float(width) / Float(factor))) * factor
+        // Python's round() takes a half to the even neighbour: 720 / 32 = 22.5 becomes 22.
+        let (h, w, unit) = (Double(height), Double(width), Double(factor))
+        var hBar = Int((h / unit).rounded(.toNearestOrEven)) * factor
+        var wBar = Int((w / unit).rounded(.toNearestOrEven)) * factor
 
         // Scale based on total pixel count
         if hBar * wBar > maxPixels {
-            let beta = sqrt(Float(height * width) / Float(maxPixels))
-            hBar = Int(floor(Float(height) / beta / Float(factor))) * factor
-            wBar = Int(floor(Float(width) / beta / Float(factor))) * factor
+            let beta = sqrt(h * w / Double(maxPixels))
+            hBar = max(factor, Int(floor(h / beta / unit)) * factor)
+            wBar = max(factor, Int(floor(w / beta / unit)) * factor)
         } else if hBar * wBar < minPixels {
-            let beta = sqrt(Float(minPixels) / Float(height * width))
-            hBar = Int(ceil(Float(height) * beta / Float(factor))) * factor
-            wBar = Int(ceil(Float(width) * beta / Float(factor))) * factor
+            let beta = sqrt(Double(minPixels) / (h * w))
+            hBar = Int(ceil(h * beta / unit)) * factor
+            wBar = Int(ceil(w * beta / unit)) * factor
         }
-
-        // Ensure dimensions are divisible by the factor
-        hBar = (hBar / factor) * factor
-        wBar = (wBar / factor) * factor
 
         // Final sanity check
         if hBar <= 0 || wBar <= 0 {

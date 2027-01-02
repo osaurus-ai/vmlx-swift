@@ -100,18 +100,18 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         let heightD = Double(height)
         let widthD = Double(width)
 
-        var hBar = max(factor, Int((heightD / factorD).rounded()) * factor)
-        var wBar = max(factor, Int((widthD / factorD).rounded()) * factor)
+        var hBar = max(factor, Int((heightD / factorD).rounded(.toNearestOrEven)) * factor)
+        var wBar = max(factor, Int((widthD / factorD).rounded(.toNearestOrEven)) * factor)
         let tBar =
             ((frameCount + temporalFactor - 1) / temporalFactor) * temporalFactor
 
         let roundedPixels = Double(tBar) * Double(hBar) * Double(wBar)
         if roundedPixels > Double(maxPixels) {
-            let beta = sqrt(Double(frameCount) * heightD * widthD / Double(maxPixels))
+            let beta = sqrt(Double(tBar) * heightD * widthD / Double(maxPixels))
             hBar = max(factor, Int(floor(heightD / beta / factorD)) * factor)
             wBar = max(factor, Int(floor(widthD / beta / factorD)) * factor)
         } else if roundedPixels < Double(minPixels) {
-            let beta = sqrt(Double(minPixels) / (Double(frameCount) * heightD * widthD))
+            let beta = sqrt(Double(minPixels) / (Double(tBar) * heightD * widthD))
             hBar = Int(ceil(heightD * beta / factorD)) * factor
             wBar = Int(ceil(widthD * beta / factorD)) * factor
         }
