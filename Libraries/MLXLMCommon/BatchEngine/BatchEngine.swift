@@ -1466,7 +1466,8 @@ public actor BatchEngine {
             let (effMode, effMax) = coordinator.config.resolveKVPolicy(
                 kvMode: soloParameters.kvMode,
                 maxKVSize: soloParameters.maxKVSize,
-                promptTokenCount: promptTokenCount
+                promptTokenCount: promptTokenCount,
+                draftStrategy: soloParameters.draftStrategy
             )
             soloParameters.kvMode = effMode
             soloParameters.maxKVSize = effMax
