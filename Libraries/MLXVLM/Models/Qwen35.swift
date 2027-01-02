@@ -1759,20 +1759,22 @@ private enum VLMGatedDeltaChunk64 {
             const uint j = thread_position_in_threadgroup.x;
             const device float* a_in = A + size_t(tile) * 4096u;
             device float* t_out = T + size_t(tile) * 4096u;
-            threadgroup float A_sh[4096];
+            // Strictly lower-triangular A_sh[2016] + T_sh[2016] = 16,128 B (<= 16 KiB GOLD on Apple7-10,
+            // doubling TG occupancy on M1/M2 and halving global device memory reads).
+            threadgroup float A_sh[2016];
             threadgroup float T_sh[2016];
-            for (uint r = 0u; r < 64u; ++r) {
-              A_sh[r * 64u + j] = a_in[r * 64u + j];
+            for (uint r = j + 1u; r < 64u; ++r) {
+              A_sh[(r * (r - 1u)) / 2u + j] = a_in[r * 64u + j];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // Thread j solves column j of (I + A) T = I independently with zero inter-thread barriers.
             for (uint i = j + 1u; i < 64u; ++i) {
-              float acc = -A_sh[i * 64u + j];
-              const uint row_off = i * 64u;
+              const uint row_tri = (i * (i - 1u)) / 2u;
+              float acc = -A_sh[row_tri + j];
               for (uint k = j + 1u; k < i; ++k) {
-                acc = fma(-A_sh[row_off + k], T_sh[(k * (k - 1u)) / 2u + j], acc);
+                acc = fma(-A_sh[row_tri + k], T_sh[(k * (k - 1u)) / 2u + j], acc);
               }
-              T_sh[(i * (i - 1u)) / 2u + j] = acc;
+              T_sh[row_tri + j] = acc;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // Coalesced 256-byte bursts back to device memory.
@@ -4897,7 +4899,7 @@ enum Qwen35Language {
             if acceptedInputs == blockLength { return true }
 
             let n = acceptedInputs
-            let audit = ProcessInfo.processInfo.environment["VMLX_DFLASH2_ROLLBACK_AUDIT"] == "1"
+            let audit = RuntimeEnvironment.value("VMLX_DFLASH2_ROLLBACK_AUDIT") == "1"
             let (_, prefixState) = gatedDeltaUpdate(
                 q: q[0..., ..<n, 0..., 0...],
                 k: k[0..., ..<n, 0..., 0...],
@@ -6116,7 +6118,7 @@ enum Qwen35Language {
             captured.reserveCapacity(captureLayerIDs.count)
             let pipelineTreeVerify = DFlash2TreeScope.current != nil
                 && !CompiledDecodeTrace.isActive
-                && ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE_PIPELINE"] != "0"
+                && RuntimeEnvironment.value("VMLX_DFLASH2_TREE_PIPELINE") != "0"
             // Flush every 8 layers for deep (>= 48-layer) multi-row forwards (prefill /
             // MTP / DFlash2 verify) on BOTH M5+ NAX and M1–M4 Metal 3 so a 64-layer 27B
             // dense step overlaps CPU graph construction with GPU execution (eliminating
@@ -6606,7 +6608,7 @@ enum Qwen35Language {
 
         private var mtpUsesPostNormHidden: Bool {
             if let cached = _cachedMTPUsesPostNormHidden { return cached }
-            let env = ProcessInfo.processInfo.environment["VMLX_QWEN35_MTP_HIDDEN"]?.lowercased()
+            let env = RuntimeEnvironment.value("VMLX_QWEN35_MTP_HIDDEN")?.lowercased()
             let resolved: Bool
             if env == "post" {
                 resolved = true
@@ -8204,7 +8206,7 @@ extension Qwen35: DFlash2TreeVerifyModel, DFlash2WidthLadderPolicy, LaneQMMTarge
         // empty so DSpark falls through to `DFlash2WidthChooser.dsparkLadder(trained:)` (`[3, 5, 8, trained]`)
         // and never drafts out-of-distribution beyond `block_size` (e.g. MiniCPM-o-5.5 `block_size = 15`).
         if config.textConfiguration.numExperts > 0 { return [] }
-        if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" { return [5, 8] }
+        if RuntimeEnvironment.value("VMLX_DFLASH2_TREE") == "0" { return [5, 8] }
         return LaneQMM.available() ? [4, 8, 12, 16] : [4, 8, 12]
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }

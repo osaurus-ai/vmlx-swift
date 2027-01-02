@@ -946,7 +946,7 @@ public class Gemma3nLanguageModel: Module {
         h = mean(h, axis: 0)
         var out = norm(h)
 
-        out = embedTokens.asLinear(out)
+        out = embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
 
         if let softcap = finalLogitSoftcapping {
             out = tanh(out / softcap) * softcap

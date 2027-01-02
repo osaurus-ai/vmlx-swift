@@ -213,9 +213,9 @@ public class OpenELMModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = transformer(inputs, cache: cache)
         if let lmHead {
-            out = lmHead(out)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = transformer.embedTokens.asLinear(out)
+            out = transformer.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
 
         return out

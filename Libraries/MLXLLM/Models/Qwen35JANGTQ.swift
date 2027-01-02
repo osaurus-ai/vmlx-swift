@@ -726,9 +726,9 @@ public class Qwen35JANGTQTextModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = model(inputs, cache: cache)
         if let lmHead {
-            out = lmHead(out)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
         return out
     }

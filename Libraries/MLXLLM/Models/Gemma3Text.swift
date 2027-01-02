@@ -381,7 +381,7 @@ public class Gemma3TextModel: Module, LLMModel {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         var out = model(inputs, mask: nil, cache: cache)
-        out = lmHead(out)
+        out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         return out
     }
 

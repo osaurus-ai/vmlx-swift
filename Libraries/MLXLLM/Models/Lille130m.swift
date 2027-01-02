@@ -189,7 +189,7 @@ public final class Lille130mModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = transformer(inputs, cache: cache)
-        return transformer.embedTokens.asLinear(out)
+        return transformer.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

@@ -172,20 +172,23 @@ public enum KDAChunkedPrefill {
   uint lane = thread_index_in_simdgroup;
   uint sg = simdgroup_index_in_threadgroup;
   size_t group = threadgroup_position_in_grid.x;
+  // Register-cached oldrow (o0/o1 + simd_shuffle) keeps TG SRAM at exactly 16,384 B (GOLD on M1-M5)
+  // with bit-identical fp32 accumulation order.
   threadgroup float mat[4096];
-  threadgroup float oldrow[64];
   for (uint x = tid; x < 4096u; x += 256u) mat[x] = a[group * 4096u + x];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = 1u; i < 64u; ++i) {
-    if (tid < 64u) oldrow[tid] = mat[i * 64u + tid];
+    const float o0 = mat[i * 64u + lane];
+    const float o1 = mat[i * 64u + lane + 32u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint col = sg; col < i; col += 8u) {
-      float p0 = oldrow[lane] * mat[lane * 64u + col];
+      float p0 = o0 * mat[lane * 64u + col];
       float acc = p0 + 0.0f;
-      float p1 = oldrow[lane + 32u] * mat[(lane + 32u) * 64u + col];
+      float p1 = o1 * mat[(lane + 32u) * 64u + col];
       acc = p1 + acc;
       float sum = metal::simd_sum(acc);
-      if (lane == 0u) mat[i * 64u + col] = oldrow[col] + sum;
+      const float old_col = metal::simd_shuffle(col < 32u ? o0 : o1, col & 31u);
+      if (lane == 0u) mat[i * 64u + col] = old_col + sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

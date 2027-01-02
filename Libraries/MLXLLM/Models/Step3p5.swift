@@ -499,9 +499,9 @@ public final class Step3p5Model: Module, LLMModel, KVCacheDimensionProvider {
         }
         let out = norm(h)
         if cfg.tieWordEmbeddings {
-            return embedTokens.asLinear(out)
+            return embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
-        return lmHead!(out)
+        return lmHead!(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {

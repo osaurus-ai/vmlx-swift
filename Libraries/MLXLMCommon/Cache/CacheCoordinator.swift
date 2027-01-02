@@ -1428,7 +1428,10 @@ public final class CacheCoordinator: @unchecked Sendable {
             }
         }
 
-        // All tiers missed
+        // All tiers missed: count one lookup-level disk miss instead of one per ladder probe (#389).
+        if let diskCache {
+            diskCache.recordLookupMiss()
+        }
         ftrace("MISS all tiers")
         return .miss
     }

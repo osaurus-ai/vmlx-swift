@@ -24,6 +24,15 @@ import MLXNN
 /// `model(tokens)` callers 100% untouched.
 public enum PrefillLastRowLogitsScope {
     @TaskLocal public static var isActive = false
+
+    /// Slices a 3D `[B, S, D]` hidden tensor to its final sequence row `[B, 1, D]` when last-row
+    /// prefill logit slicing is active and full-sequence teacher-forced logits are not requested.
+    @inline(__always)
+    public static func sliceHiddenForLogits(_ hidden: MLXArray) -> MLXArray {
+        guard isActive, !PrefillEveryRowLogitsScope.isActive, hidden.ndim == 3, hidden.dim(1) > 1
+        else { return hidden }
+        return hidden[0..., (hidden.dim(1) - 1)..., 0...]
+    }
 }
 
 /// The opposite of ``PrefillLastRowLogitsScope``: for a caller of ``LanguageModel/prepare(_:cache:windowSize:)`` that reads
@@ -3945,7 +3954,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         // preserve their first synchronous error before inspecting that array.
         let prepared = try withError { error in
             let result = try MLXPressGenerationProfile.time("prompt.model_prepare") {
-                try PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
                     try model.prepare(input, cache: cache, windowSize: windowSize)
                 }
             }
@@ -3962,7 +3971,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
             // evaluate the remainder of the prompt -- this primes the pump
             let result = try withError { error in
-                let result = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                let result = PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
                     forwardUncompiled(previous: y)
                 }
                 // The remainder projection is part of preparation too. Check

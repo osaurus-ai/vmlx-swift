@@ -294,9 +294,9 @@ public final class LagunaM1Model: Module, LLMModel, KVCacheDimensionProvider {
         }
         h = norm(h)
         if let lmHead {
-            return lmHead(h)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
         }
-        return embedTokens.asLinear(h)
+        return embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
     }
 
     /// All-full-attention → plain `KVCacheSimple` ×N (no sliding/sparse lanes).

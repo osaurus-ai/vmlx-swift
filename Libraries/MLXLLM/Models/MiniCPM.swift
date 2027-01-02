@@ -194,9 +194,9 @@ public final class MiniCPMModel: Module, LLMModel, KVCacheDimensionProvider {
             out = out / denom
         }
         if let lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
-        return model.embedTokens.asLinear(out)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

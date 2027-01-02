@@ -332,8 +332,8 @@ private class M4LanguageModel: Module, KVCacheDimensionProvider {
 
     func callAsFunction(_ inputs: MLXArray?, cache: [KVCache]?, inputsEmbeds: MLXArray? = nil) -> MLXArray {
         var out = model(inputs, inputsEmbeds: inputsEmbeds, cache: cache)
-        if config.textConfig.tieWordEmbeddings { out = embedTokens.asLinear(out) }
-        else if let lh = lmHead { out = lh(out) }
+        if config.textConfig.tieWordEmbeddings { out = embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out)) }
+        else if let lh = lmHead { out = lh(PrefillLastRowLogitsScope.sliceHiddenForLogits(out)) }
         return out
     }
 

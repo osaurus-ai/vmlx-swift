@@ -205,7 +205,7 @@ public class Gemma2Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = model(inputs, cache: cache)
-        out = model.embedTokens.asLinear(out)
+        out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         out = tanh(out / logitSoftCap) * logitSoftCap
         return out
     }

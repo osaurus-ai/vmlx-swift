@@ -768,9 +768,9 @@ public class LagunaModel: Module, LLMModel, KVCacheDimensionProvider {
 
         var out = norm(h)
         if cfg.tieWordEmbeddings {
-            out = embedTokens.asLinear(out)
+            out = embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else if let lmHead {
-            out = lmHead(out)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
         return out
     }

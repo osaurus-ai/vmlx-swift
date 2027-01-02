@@ -479,8 +479,8 @@ public final class RicursiveModel: Module, LLMModel, KVCacheDimensionProvider,
     }
 
     public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
-        if let lmHead { return lmHead(hidden) }
-        return model.embedTokens.asLinear(hidden)
+        if let lmHead { return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(hidden)) }
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(hidden))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

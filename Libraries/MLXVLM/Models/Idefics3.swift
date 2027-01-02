@@ -386,7 +386,7 @@ private enum Language {
             }
 
             x = norm(x)
-            let out = lmHead != nil ? lmHead!(x) : embedTokens.asLinear(x)
+            let out = lmHead != nil ? lmHead!(PrefillLastRowLogitsScope.sliceHiddenForLogits(x)) : embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(x))
             return LMOutput(logits: out)
         }
 

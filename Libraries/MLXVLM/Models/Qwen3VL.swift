@@ -1749,9 +1749,9 @@ enum Qwen3VLLanguage {
                 deepstackEmbeds: deepstackEmbeds)
 
             if let lmHead {
-                output = lmHead(output)
+                output = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(output))
             } else {
-                output = model.embedTokens.asLinear(output)
+                output = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(output))
             }
 
             return LMOutput(logits: output)

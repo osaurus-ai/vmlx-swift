@@ -539,7 +539,7 @@ public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
-        return model.embedTokens.asLinear(out)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

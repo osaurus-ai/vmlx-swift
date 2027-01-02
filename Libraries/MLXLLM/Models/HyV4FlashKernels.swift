@@ -1613,6 +1613,7 @@ enum HyV4FlashKernels {
                 op_pv.run(a_p0, b_k1, ct_o1);
             }
 
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 16u) {
                 alpha_sh[tid] = (l_cur[tid] > 0.0f) ? (1.0f / l_cur[tid]) : 0.0f;
             }
@@ -1818,6 +1819,7 @@ enum HyV4FlashKernels {
                 }
             }
 
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 16u) {
                 alpha_sh[tid] = (l_cur[tid] > 0.0f) ? (1.0f / l_cur[tid]) : 0.0f;
             }

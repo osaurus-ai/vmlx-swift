@@ -1627,9 +1627,9 @@ private final class Zaya1VLLanguageModel: Module {
             inputEmbedding: inputEmbedding,
             imageMask: imageMask)
         if let lmHead {
-            return lmHead(h)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
         }
-        return model.embedTokens.asLinear(h)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(h))
     }
 }
 

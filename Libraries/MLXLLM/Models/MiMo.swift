@@ -192,9 +192,9 @@ public class MiMoModel: Module, LLMModel, KVCacheDimensionProvider {
         let out = model(inputs, cache: cache)
 
         if let lmHead = lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            return model.embedTokens.asLinear(out)
+            return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
     }
 

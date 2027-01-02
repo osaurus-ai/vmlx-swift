@@ -1965,7 +1965,7 @@ open class BailingMoeV3LanguageModel: Module {
         if args.hasCSAIndexer && seqLen >= 256 {
             flushStride = 8
         } else if args.hasCSAIndexer && layers.count >= 48 && seqLen <= 16 {
-            flushStride = Int(ProcessInfo.processInfo.environment["VMLX_LING3_DECODE_FLUSH"] ?? "24") ?? 24
+            flushStride = Int(RuntimeEnvironment.value("VMLX_LING3_DECODE_FLUSH") ?? "24") ?? 24
         } else {
             flushStride = 0
         }
