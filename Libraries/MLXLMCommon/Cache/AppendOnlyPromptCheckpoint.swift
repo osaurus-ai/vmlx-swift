@@ -17,9 +17,12 @@ struct AppendOnlyPromptCheckpoint {
     let tokenCount: Int
     private let layers: [KVCache?]
 
+    static func canCapture(_ cache: [KVCache]) -> Bool {
+        !cache.isEmpty && cache.allSatisfy { isAppendOnly($0) || type(of: $0) == RotatingKVCache.self }
+    }
+
     static func capture(cache: [KVCache], tokenCount: Int) -> Self? {
-        guard tokenCount > 0, !cache.isEmpty,
-              cache.allSatisfy({ isAppendOnly($0) || type(of: $0) == RotatingKVCache.self }),
+        guard tokenCount > 0, canCapture(cache),
               cacheBoundaryLeafOffsets(cache).allSatisfy({ $0 == tokenCount }) else { return nil }
         let layers: [KVCache?] = cache.map { isAppendOnly($0) ? nil : $0.copy() }
         MLX.eval(layers.compactMap { $0 })

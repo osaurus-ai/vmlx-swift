@@ -44,17 +44,17 @@ struct RotatingBoundaryReplayTests {
     }
 
     @Test
-    func maskedInputKeepsIndependentReplay() async throws {
+    func maskedInputIsNotReplayed() async throws {
         try await verify(length: 39, masked: true)
     }
 
     @Test
-    func distantStablePrefixKeepsHistorySeed() async throws {
+    func distantStablePrefixIsNotReplayed() async throws {
         try await verify(length: 99, masked: false, stableBoundaries: [35])
     }
 
     @Test
-    func severalStablePrefixesDoNotIncreaseReplayWork() async throws {
+    func severalStablePrefixesAreNotReplayed() async throws {
         try await verify(length: 99, masked: false, stableBoundaries: [35, 36, 37, 38, 39])
     }
 
@@ -88,7 +88,7 @@ struct RotatingBoundaryReplayTests {
     }
 
     @Test
-    func freshEngineReplaysOnlyRemainingCanonicalChunks() async throws {
+    func freshEngineForwardsOnlyTheTokensAfterTheStoredState() async throws {
         try await MLXMetalTestLock.withLock {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("canonical-restart-test-\(UUID().uuidString)")
@@ -118,14 +118,10 @@ struct RotatingBoundaryReplayTests {
                 }
                 await engine.shutdown()
                 #expect(stop == .stop)
-                let contract = try #require(CanonicalPrefillCheckpoint(chunkSize: 16))
-                let checkpoint = try #require(coordinator.diskCache?.fetchCanonicalCheckpoint(
-                    targetTokens: Array(1...length), contract: contract, requestSalt: salt))
-                #expect(checkpoint.tokens.count == (length - 2) / 16 * 16)
+                // The first engine reads its prompt once and stores the state before its last token. The second
+                // engine continues from there, and neither replays anything after the answer.
+                #expect(model.forwardedCount == (length == 99 ? 99 : 166 - 98))
                 if length == 166 {
-                    // A cold boundary reconstruction alone would forward165.
-                    // This includes both the normal warm prefill AND replay.
-                    #expect(model.forwardedCount < 165)
                     let boundary = Array(1..<length)
                     let arrays = try #require(coordinator.diskCache?.fetch(tokens: boundary, mediaSalt: salt))
                     var restored = model.newCache(parameters: parameters)
@@ -137,6 +133,12 @@ struct RotatingBoundaryReplayTests {
                         _ = model(remaining[text: .newAxis], cache: reference, state: nil)
                     }
                     MLX.eval(reference, restored)
+                    #expect(cachedTokens(restored[0], count: boundary.count) == boundary)
+                    #expect(cachedTokens(restored[1], count: boundary.count) == Array(boundary.suffix(16)))
+                    let suffix = MLXArray([Int32(7), Int32(9)])[.newAxis]
+                    _ = model(suffix, cache: reference)
+                    _ = model(suffix, cache: restored)
+                    MLX.eval(reference, restored)
                     for (a, b) in zip(reference, restored) {
                         #expect(a.metaState == b.metaState)
                         for (x, y) in zip(a.state, b.state) {
@@ -147,6 +149,18 @@ struct RotatingBoundaryReplayTests {
                 }
             }
         }
+    }
+
+    /// The tokens a cache holds, oldest first, read from its keys and checked against its values (twice the key).
+    /// A sliding window is unrolled at its write position, the last entry of `metaState`, and cut to its 16 rows.
+    private func cachedTokens(_ cache: KVCache, count: Int) -> [Int] {
+        let keys = cache.state[0].asType(.float32).asArray(Float.self)
+        let values = cache.state[1].asType(.float32).asArray(Float.self)
+        #expect(values == keys.map { $0 * 2 })
+        let rows = keys.map { Int($0) }
+        guard cache is RotatingKVCache else { return rows }
+        let next = cache.metaState.last.flatMap { Int($0) } ?? rows.count
+        return Array((rows[next...] + rows[..<next]).suffix(min(count, 16)))
     }
 
     private func verify(length: Int, masked: Bool, stableBoundaries: [Int]? = nil) async throws {
@@ -189,27 +203,10 @@ struct RotatingBoundaryReplayTests {
             }
             await engine.shutdown()
             #expect(stop == .stop)
-            // The first replay reuses the chunk already computed by prefill.
-            // Shorter subsequent prefixes keep their own original replay policy;
-            // retaining a long seed across them previously increased work.
-            if length == 39 { #expect(model.forwardedCount == (masked ? 148 : 52)) }
-            if length == 35 { #expect(model.forwardedCount == 84) }
-            // Later shorter boundaries must still replace the initial seed.
-            if length == 34 { #expect(model.forwardedCount == 80) }
-            if length == 67 { #expect(model.forwardedCount == 148) }
-            if length == 15 { #expect(model.forwardedCount == 15) }
-            // A distant system/tool prefix must not regress the replay order.
-            // Skip the initial96-token replay, then reuse the canonical32-token
-            // chunk captured while rebuilding the shorter system prefix.
-            if length == 99 {
-                if stable.count == 1 {
-                    #expect(model.forwardedCount == 327 - 96 - 32)
-                } else {
-                    #expect(model.forwardedCount == 345 - 96 - 32)
-                }
-            }
+            // Prefill keeps the state at each boundary it crosses, so nothing is replayed after the answer.
+            #expect(model.forwardedCount == length)
 
-            for count in [length - 1] + stable.map({ $0 - 1 }) + [boundary] {
+            for count in stable.map({ $0 - 1 }) + [boundary] {
                 let prefix = Array(ids.prefix(count))
                 let arrays = try #require(coordinator.diskCache?.fetch(tokens: prefix, mediaSalt: salt))
                 var restored = model.newCache(parameters: parameters)
@@ -222,15 +219,14 @@ struct RotatingBoundaryReplayTests {
                     _ = model(remaining[text: .newAxis], cache: reference, state: nil)
                 }
                 MLX.eval(reference, restored)
+                // Where the window's rows sit in its buffer depends on the last piece's length, so compare the tokens it
+                // holds. The continuation below compares the whole state.
                 for (expected, actual) in zip(reference, restored) {
                     #expect(actual.offset == expected.offset)
-                    #expect(actual.metaState == expected.metaState)
                     #expect(actual.state.count == expected.state.count)
-                    for (a, b) in zip(expected.state, actual.state) {
-                        #expect(a.shape == b.shape)
-                        #expect(a.asType(.float32).asArray(Float.self) == b.asType(.float32).asArray(Float.self))
-                    }
                 }
+                #expect(cachedTokens(restored[0], count: count) == prefix)
+                #expect(cachedTokens(restored[1], count: count) == Array(prefix.suffix(16)))
                 // Advancing one restored boundary must not mutate another seed
                 // or change the next cache state compared with a cold prefix.
                 let suffix = MLXArray([Int32(7), Int32(9)])[.newAxis]

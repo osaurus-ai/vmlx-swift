@@ -693,7 +693,10 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(evaluate.contains(
             "guard coordinator.isHybrid else { return nil }"))
         #expect(batch.contains(
-            "guard cacheCoordinator?.isHybrid == true,"))
+            "let cutCaptureCoordinator = cacheCoordinator.flatMap {\n"
+                + "            $0.isHybrid && $0.canPersistBoundaries"))
+        #expect(batch.contains(
+            "guard let strip = hybridStripBoundary, cacheCoordinator?.isHybrid == false,"))
         #expect(batch.contains(
             "guard coordinator.isHybrid else { return nil }"))
         #expect(evaluate.contains("input.canCaptureHybridStripBoundary("))
