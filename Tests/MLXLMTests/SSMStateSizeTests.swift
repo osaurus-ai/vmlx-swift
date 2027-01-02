@@ -57,9 +57,13 @@ struct SSMStateSizeTests {
                     var sum = input * ds[head]
                     for index in 0 ..< stateSize {
                         let position = (head * width + channel) * stateSize + index
-                        let value = decay * old[position] + step * input * bs[group * stateSize + index]
+                        let added = step * input * bs[group * stateSize + index]
+                        let value = decay * old[position] + added
                         sum += value * cs[group * stateSize + index]
-                        worstState = max(worstState, abs(value - gotState[position]))
+                        // From the M5 on, Metal multiplies FP32 matrices in TF32: each factor is cut to 11 significant
+                        // bits, so their product is off by up to 2^-9 of itself. What exceeds that is an error.
+                        let rounding = abs(added) / 512
+                        worstState = max(worstState, abs(value - gotState[position]) - rounding)
                     }
                     worstY = max(worstY, abs(sum - gotY[head * width + channel]))
                 }
@@ -67,7 +71,7 @@ struct SSMStateSizeTests {
             // NaN must fail, too, so the comparison asks for "small" and not for "not large".
             #expect(gotY.allSatisfy { $0.isFinite } && gotState.allSatisfy { $0.isFinite })
             #expect(worstY < 1e-3, "largest error of the output: \(worstY)")
-            #expect(worstState < 1e-4, "largest error of the state: \(worstState)")
+            #expect(worstState < 1e-4, "largest error of the state beyond TF32 rounding: \(worstState)")
         }
     }
 }
