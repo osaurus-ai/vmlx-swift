@@ -1548,6 +1548,7 @@ public func loadWeights(
     if materialiseBFloat16 {
         let protectedFP32Keys = upstreamFPSummary.protectedFloat32Keys
             .union(UpstreamFPQuantization.protectedFloat32ParameterKeys(in: model))
+        let float32Prefixes = model.float32ParameterPrefixes
         convertToBFloat16(
             model: model,
             shouldSkip: { key in
@@ -1557,6 +1558,7 @@ public func loadWeights(
                 if key.contains(".attn_hc.") || key.contains(".ffn_hc.") || key.contains(".hc_head.") {
                     return true
                 }
+                if float32Prefixes.contains(where: key.hasPrefix) { return true }
                 // Preserve exact FP32 KDA decay parameters and MoE router biases
                 // (tiny ~2 MB total; matches HF `_keep_in_fp32_modules_strict`).
                 if key.hasSuffix(".A_log") || key.hasSuffix(".dt_bias") || key.hasSuffix(".expert_bias") {

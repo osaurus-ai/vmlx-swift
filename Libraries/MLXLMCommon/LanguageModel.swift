@@ -578,6 +578,10 @@ public protocol LanguageModel: Module {
     /// casts and must not receive the loader's blanket BF16 materialization.
     var preservesCheckpointParameterDTypes: Bool { get }
 
+    /// Prefixes of the parameters that this materialization leaves as they are, like the reference's
+    /// `_keep_in_fp32_modules_strict`.
+    var float32ParameterPrefixes: [String] { get }
+
     /// Versioned cache namespace for models whose floating KV storage must
     /// survive disk/paged restore without the legacy FP16-to-BF16 conversion.
     /// This preserves the stored dtype, not a forced activation precision.
@@ -663,6 +667,7 @@ public protocol LanguageModel: Module {
 
 extension LanguageModel {
     public var preservesCheckpointParameterDTypes: Bool { false }
+    public var float32ParameterPrefixes: [String] { [] }
     public var cacheStorageDTypeIdentity: String? { nil }
     public var cacheComputationIdentity: String? { nil }
     public var supportsWholeForwardCompilation: Bool { true }
