@@ -354,13 +354,15 @@ func runSpeedProbe(modelPath: String) async throws {
 
     // BENCH_SPEED_IMAGES=a.png,b.png: media smoke — one turn per image ("color and digit"), the
     // speculative strategy of the arm, decode rate + strategy stats per turn (development check
-    // only; the live app is the proof).
+    // only; the live app is the proof). BENCH_SPEED_IMAGE_PROMPT replaces the question (e.g.
+    // "<doclang>" for Granite Docling's page conversion) and skips the two-turn chat smoke.
     if let images = env["BENCH_SPEED_IMAGES"] {
+        let imagePrompt = env["BENCH_SPEED_IMAGE_PROMPT"]
         for path in images.split(separator: ",").map(String.init) {
             guard let image = CIImage(contentsOf: URL(fileURLWithPath: path)) else { continue }
             var input = UserInput(
-                prompt:
-                    "What is the background color of this image and which digit is shown? Then write two sentences about that color.",
+                prompt: imagePrompt
+                    ?? "What is the background color of this image and which digit is shown? Then write two sentences about that color.",
                 images: [.ciImage(image)])
             input.additionalContext = ["enable_thinking": false]
             // BENCH_SPEED_IMAGE_EFFORT: a declared reasoning-effort level (e.g. `none` for Inkling-2,
@@ -378,6 +380,7 @@ func runSpeedProbe(modelPath: String) async throws {
             var tokens = 0
             var genTime = 0.0
             var first: Double?
+            var mtp = ""
             for await ev in stream {
                 switch ev {
                 case .reasoning(let r):
@@ -388,16 +391,23 @@ func runSpeedProbe(modelPath: String) async throws {
                 case .info(let info):
                     tokens = info.generationTokenCount
                     genTime = info.generateTime
+                    if let m = info.nativeMTPStats {
+                        mtp = String(
+                            format: " mtp_verify=%d commit_per_verify=%.2f ar_fallback=%d accepted_by_depth=%@",
+                            m.verifyCalls, m.avgCommittedPerVerify, m.arFallbackTokens,
+                            m.acceptedByDepth.description)
+                    }
                 default: break
                 }
             }
             print(
                 String(
-                    format: "[BENCH_SPEED_IMAGE] %@ tokens=%d decode_tok_s=%.2f ttft=%.2f reasoning_chars=%d text=%@",
+                    format: "[BENCH_SPEED_IMAGE] %@ tokens=%d decode_tok_s=%.2f ttft=%.2f reasoning_chars=%d%@ text=%@",
                     URL(fileURLWithPath: path).lastPathComponent, tokens,
-                    genTime > 0 ? Double(tokens) / genTime : 0, (first ?? t0) - t0, reasoning.count,
+                    genTime > 0 ? Double(tokens) / genTime : 0, (first ?? t0) - t0, reasoning.count, mtp,
                     String(reflecting: String(text.prefix(160)))))
         }
+        if imagePrompt != nil { return }
         // Two-turn conversation: image turn, then a text follow-up with the image in history.
         if let first = images.split(separator: ",").first,
             let image = CIImage(contentsOf: URL(fileURLWithPath: String(first)))
