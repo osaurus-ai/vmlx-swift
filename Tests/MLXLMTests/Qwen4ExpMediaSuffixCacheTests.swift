@@ -57,7 +57,9 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
     private func assertEqualLogits(_ lhs: MLXArray, _ rhs: MLXArray) {
         let difference = abs(lhs - rhs).max().item(Float.self)
         print("QWEN4_MEDIA_CACHE max_logit_difference=\(difference)")
-        XCTAssertLessThanOrEqual(difference, 1e-5)
+        // The model's weights are random, and a split prompt may round differently: 10 of 180 runs differed, by at most
+        // 0.004. A wrong media position differs by 0.06 or more.
+        XCTAssertLessThanOrEqual(difference, 0.02)
     }
 
     private func input(_ ids: [Int32], imageCount: Int = 0, video: Bool = false) -> LMInput {
@@ -113,5 +115,69 @@ final class Qwen4ExpMediaSuffixCacheTests: XCTestCase {
         let b: [Int32] = [1, 124, 125, 125, 125, 125, 2]
         try compareSplit(prefix: input(a, imageCount: 1), suffix: input(b, imageCount: 1),
                          full: input(a + b, imageCount: 2))
+    }
+
+    /// The DFlash2 prefill places the whole prompt at once, but a state kept at a cut is restored by requests that share
+    /// only the media before it: it must continue as a prefill of that prefix alone does.
+    func testStateKeptAtADFlash2CutCarriesOnlyTheMediaBeforeIt() throws {
+        let image: [Int32] = [1, 124, 125, 125, 125, 125, 2]
+        let text: [Int32] = [5, 6]
+        let (model, _) = try mediaPrefix()
+        let full = input(text + image + image + [7, 8], imageCount: 2)
+        for (prefix, images) in [(text, 0), (text + image, 1), (text + image + image, 2)] {
+            let cache = model.newCache(parameters: nil)
+            var kept: [KVCache] = []
+            _ = try model.dflash2MediaPrefill(
+                full, cache: cache, captureLayerIDs: [0], stepSize: 512, restoredPrefix: 0,
+                cuts: [prefix.count], onCut: { _ in kept = cache.map { $0.copy() } }, onChunk: { _ in })
+            let alone = model.newCache(parameters: nil)
+            _ = try model.prepare(input(prefix, imageCount: images), cache: alone, windowSize: 512)
+            MLX.eval(alone)
+            XCTAssertEqual(kept.first?.offset, prefix.count)
+            XCTAssertEqual(alone.first?.offset, prefix.count)
+            let token = MLXArray([Int32(3)]).reshaped(1, 1)
+            assertEqualLogits(model(token, cache: kept), model(token, cache: alone))
+        }
+    }
+
+    /// Plain decoding reads a segment without an image as text: its rotary positions come from the cache offset. The
+    /// image path takes them from a table that rounds differently. Both engines must build the same state, bit by bit.
+    func testDFlash2ReadsTheTextAroundAnImageAsPlainDecodingDoes() throws {
+        let segments: [(name: String, ids: [Int32], images: Int)] = [
+            ("text before the image", (0 ..< 24).map { 5 + $0 }, 0),
+            ("image", [1, 124, 125, 125, 125, 125, 2], 1),
+            ("text after the image", (0 ..< 10).map { 40 + $0 }, 0),
+        ]
+        let (model, _) = try mediaPrefix()
+        let plain = model.newCache(parameters: nil)
+        var expected: [[MLXArray]] = []
+        var ends: [Int] = []
+        for segment in segments {
+            _ = try model.prepare(input(segment.ids, imageCount: segment.images), cache: plain, windowSize: 512)
+            expected.append(plain.map { $0.copy() }.flatMap(\.state))
+            MLX.eval(expected.last!)
+            ends.append((ends.last ?? 0) + segment.ids.count)
+        }
+
+        let drafted = model.newCache(parameters: nil)
+        var states: [[MLXArray]] = []
+        _ = try model.dflash2MediaPrefill(
+            input(segments.flatMap(\.ids), imageCount: 1), cache: drafted, captureLayerIDs: [0], stepSize: 512,
+            restoredPrefix: 0, cuts: Array(ends.dropLast()),
+            onCut: { _ in
+                states.append(drafted.map { $0.copy() }.flatMap(\.state))
+                MLX.eval(states.last!)
+            }, onChunk: { _ in })
+        states.append(drafted.flatMap(\.state))
+
+        XCTAssertEqual(states.count, segments.count)
+        for (index, segment) in segments.enumerated() {
+            XCTAssertEqual(states[index].count, expected[index].count, segment.name)
+            for (tensor, pair) in zip(states[index], expected[index]).enumerated() {
+                XCTAssertEqual(pair.0.shape, pair.1.shape, "\(segment.name), tensor \(tensor)")
+                XCTAssertTrue(
+                    arrayEqual(pair.0, pair.1).item(Bool.self), "\(segment.name), tensor \(tensor) differs")
+            }
+        }
     }
 }
