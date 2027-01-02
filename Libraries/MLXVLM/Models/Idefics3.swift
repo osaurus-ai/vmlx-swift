@@ -682,7 +682,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
         self._connector.wrappedValue = Idefics3Connector(config)
     }
 
-    private func getInputEmbeddings(inputIds: MLXArray?, pixelValues: MLXArray?) -> MLXArray {
+    private func getInputEmbeddings(inputIds: MLXArray?, pixelValues: MLXArray?) throws -> MLXArray {
         if pixelValues == nil {
             guard let inputIds = inputIds else {
                 fatalError("inputIds required if no pixelValues")
@@ -705,7 +705,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
             pooler_output.asType(inputs_embeds.dtype)
         )
 
-        let final = prepareInputsForMultimodal(
+        let final = try prepareInputsForMultimodal(
             imageFeatures: image_features,
             inputs_embeds: inputs_embeds,
             inputIds: inputIds
@@ -716,7 +716,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
     // inputs_merger
     private func prepareInputsForMultimodal(
         imageFeatures: MLXArray, inputs_embeds: MLXArray, inputIds: MLXArray
-    ) -> MLXArray {
+    ) throws -> MLXArray {
         // Assumes bs == 1
         // inputIds shape: (1, seq_len)
         // asArray(Int.self) -> [[Int]], take [0] to get [Int]
@@ -733,7 +733,11 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
         var start_idx = 0
 
         let chunkSize = imageFeatures.shape[1]  // 64
-        let chunkCount = imagePositions.count / chunkSize  // Should be imageFeatures.shape[0]
+        let chunkCount = imageFeatures.shape[0]
+        guard imagePositions.count == chunkCount * chunkSize else {
+            throw VLMError.processing(
+                "The prompt has \(imagePositions.count) image tokens for \(chunkCount * chunkSize) image features")
+        }
         let chunks = (0 ..< chunkCount).map { startIndex in
             let start = startIndex * chunkSize
             let end = start + chunkSize
@@ -765,7 +769,7 @@ public class Idefics3: Module, VLMModel, KVCacheDimensionProvider {
     {
         let inputIds = input.text.tokens
         let pixelValues = input.image?.pixels
-        let embeddings = getInputEmbeddings(
+        let embeddings = try getInputEmbeddings(
             inputIds: inputIds,
             pixelValues: pixelValues
         )
@@ -828,6 +832,8 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
     public let imageStd: [CGFloat]
     public let size: Size
     public let imageSequenceLength: Int?
+    public let maxImageSize: Size?
+    public let doImageSplitting: Bool?
 
     public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
         (imageMean[0], imageMean[1], imageMean[2])
@@ -841,6 +847,8 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
         case imageStd = "image_std"
         case size
         case imageSequenceLength = "image_seq_len"
+        case maxImageSize = "max_image_size"
+        case doImageSplitting = "do_image_splitting"
     }
 }
 
@@ -848,99 +856,58 @@ public struct Idefics3ProcessorConfiguration: Codable, Sendable {
 
 #if canImport(CoreImage) && canImport(AVFoundation)
 public struct Idefics3Processor: UserInputProcessor {
-    private let config: Idefics3ProcessorConfiguration
     private let tokenizer: any Tokenizer
-    private let fixedImageSize = 384
-
-    // From the Python code and default config, we know image_token_id is usually 49153.
-    // Hardcode this since we can't pass it in or rely on it from the processor config.
-    private let imageTokenId = 49153
+    /// SmolVLM prepares pictures the same way.
+    private let pictures: SmolVLMProcessor
 
     public init(
         _ config: Idefics3ProcessorConfiguration,
         tokenizer: any Tokenizer
     ) {
-        self.config = config
         self.tokenizer = tokenizer
-    }
-
-    private func prompt(from userInput: UserInput) -> String {
-        switch userInput.prompt {
-        case .text(let text):
-            text
-        case .messages(let messages):
-            messages.last?["content"] as? String ?? ""
-        case .chat(let messages):
-            messages.last?.content ?? ""
-        }
+        // The reference's defaults: tiles of 364 pixels, which give 169 features each.
+        self.pictures = SmolVLMProcessor(
+            SmolVLMProcessorConfiguration(
+                imageMean: config.imageMean, imageStd: config.imageStd,
+                size: .init(longestEdge: config.size.longestEdge),
+                maxImageSize: .init(longestEdge: config.maxImageSize?.longestEdge ?? 364),
+                videoSampling: .init(fps: 1, maxFrames: 1),  // not used: the model takes no videos
+                imageSequenceLength: config.imageSequenceLength ?? 169,
+                doImageSplitting: config.doImageSplitting),
+            tokenizer: tokenizer)
     }
 
     public func prepare(input: UserInput) throws -> LMInput {
-        let prompt = prompt(from: input)
-        if input.images.isEmpty {
-            // No image scenario
-            let tokens = tokenizer.encode(text: prompt)
-            let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(
-                text: .init(tokens: tokensArray, mask: mask),
-                image: nil,
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
-        } else {
-            // Single image scenario
-            guard input.images.count == 1 else {
-                throw VLMError.singleImageAllowed
-            }
-
-            // Encode only the text part of the prompt, without <image>
-            var promptTokens = tokenizer.encode(text: prompt)
-
-            let imageTokenIndex = promptTokens.count / 2
-            promptTokens.insert(imageTokenId, at: imageTokenIndex)
-
-            let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: promptArray)
-
-            var image = try input.images[0].asCIImage()
-            image = MediaProcessing.inSRGBToneCurveSpace(image)
-            let targetSize = CGSize(
-                width: fixedImageSize,
-                height: fixedImageSize
-            )
-            image = MediaProcessing.apply(image, processing: input.processing)
-            image = MediaProcessing.resampleBicubic(image, to: targetSize)
-            image = MediaProcessing.normalize(
-                image,
-                mean: config.imageMeanTuple,
-                std: config.imageStdTuple
-            )
-            var pixels = MediaProcessing.asMLXArray(image)
-
-            if pixels.ndim == 2 {
-                pixels = pixels.expandedDimensions(axis: -1)
-            }
-
-            if pixels.ndim == 3 {
-                pixels = pixels.expandedDimensions(axis: 0)
-            }
-
-            // If shape is (B,C,H,W), transpose to (B,H,W,C)
-            if pixels
-                .dim(1) == 3
-                && pixels
-                    .dim(2) == fixedImageSize
-                && pixels
-                    .dim(3) == fixedImageSize
-            {
-                pixels = pixels.transposed(0, 2, 3, 1)
-            }
-
-            return LMInput(
-                text: .init(tokens: promptArray, mask: mask),
-                image: .init(pixels: pixels),
-                cacheScopeSalt: cacheScopeSalt(from: input.additionalContext)
-            )
+        guard input.videos.isEmpty else {
+            throw VLMError.processing("Idefics3 takes no videos")
         }
+
+        let generator = Idefics3MessageGenerator()
+        let messages =
+            switch input.prompt {
+            case .text(let text): generator.generate(messages: [.user(text, images: input.images)])
+            case .messages, .chat: generator.generate(from: input)
+            }
+        let promptTokens = try tokenizer.applyChatTemplate(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+        return try pictures.input(
+            promptTokens: promptTokens,
+            images: input.images.map { MediaProcessing.apply(try $0.asCIImage(), processing: input.processing) },
+            additionalContext: input.additionalContext)
+    }
+}
+
+/// The content as a list of parts, pictures first. The templates look at the type of the first part, so a message
+/// without pictures always has a text.
+private struct Idefics3MessageGenerator: MessageGenerator {
+    func generate(message: Chat.Message) -> MLXLMCommon.Message {
+        var content = message.images.map { _ in ["type": "image"] }
+        if content.isEmpty || !message.content.isEmpty {
+            content.append(["type": "text", "text": message.content])
+        }
+        var dict = defaultMessageDict(for: message)
+        dict["content"] = content
+        return dict
     }
 }
 #endif

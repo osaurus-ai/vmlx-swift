@@ -1240,6 +1240,17 @@ func loadProcessorConfig(from modelDirectory: URL) async throws -> (
                     underlying: error)
             }
         }
+        // Idefics3 and SmolVLM bundles keep the length of a picture in processor_config.json only.
+        if url == preprocessorConfigURL,
+            let processorData = try? Data(contentsOf: processorConfigURL),
+            let processor = try? JSONSerialization.jsonObject(with: processorData) as? [String: Any],
+            let length = processor["image_seq_len"] as? Int,
+            var processorObject = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            processorObject["image_seq_len"] == nil
+        {
+            processorObject["image_seq_len"] = length
+            data = try JSONSerialization.data(withJSONObject: processorObject)
+        }
         // Image-only Nemotron Omni bundles (3.5 Bolt / Super-VL: no sound
         // tower) expand the chat template's own `<image>` markers.
         let omniURL = modelDirectory.appending(component: "config_omni.json")
