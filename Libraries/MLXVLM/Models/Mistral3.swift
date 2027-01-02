@@ -318,6 +318,26 @@ class Mistral3MultiModalProjector: Module {
     }
 }
 
+/// One row per image token of all pictures, in their order: (1, tokens, features). Each picture goes through the vision
+/// tower alone and up to its own size, so that no patch attends to another picture or to what fills up a smaller one.
+func mistral3ImageFeatures(
+    _ pixels: MLXArray, sizes: [(Int, Int)],
+    tower: PixtralVision.VisionModel, projector: Mistral3MultiModalProjector, layer: Int
+) throws -> MLXArray {
+    guard pixels.dim(0) == sizes.count else {
+        throw VLMError.processing("Mistral3: \(pixels.dim(0)) pictures, but \(sizes.count) sizes")
+    }
+    let features = try sizes.enumerated().map { index, size in
+        let picture = pixels[index ..< index + 1, 0..., 0 ..< size.0, 0 ..< size.1]
+        guard let states = tower(picture.transposed(0, 2, 3, 1), outputHiddenStates: true).2 else {
+            throw VLMError.processing(
+                "Mistral3 vision tower returned nil hidden states; bundle may be missing vision_tower weights.")
+        }
+        return projector(states[layer < 0 ? states.count + layer : layer], imageSizes: [size])
+    }
+    return concatenated(features, axis: 1)
+}
+
 // MARK: - Language Model Components
 
 private enum Language {
@@ -821,25 +841,9 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
                 + "Load with .vision requested, or send text only.")
         }
 
-        // Process through vision tower (reuses Pixtral vision model)
-        let (_, _, hiddenStates) = visionTower(
-            pixelValues.transposed(0, 2, 3, 1),
-            outputHiddenStates: true
-        )
-
-        // Select features from specified layer
-        guard let hiddenStates else {
-            throw VLMError.processing("Mistral3 vision tower returned nil hidden states; bundle may be missing vision_tower weights.")
-        }
-
-        let layerIndex =
-            visionFeatureLayer < 0
-            ? hiddenStates.count + visionFeatureLayer
-            : visionFeatureLayer
-        let selectedFeatures = hiddenStates[layerIndex]
-
-        // Project to text space using Mistral3's patch merger projector
-        let imageFeatures = multiModalProjector(selectedFeatures, imageSizes: imageSizes)
+        let imageFeatures = try mistral3ImageFeatures(
+            pixelValues, sizes: imageSizes, tower: visionTower, projector: multiModalProjector,
+            layer: visionFeatureLayer)
 
         // Merge embeddings
         return try mergeInputIdsWithImageFeatures(
@@ -1219,7 +1223,9 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
     private struct PreprocessResult {
         let pixels: MLXArray  // BCHW
         let frames: [THW]
-        let numImageTokens: Int
+        /// What the image has in the prompt: rows of image tokens.
+        let rows: Int
+        let columns: Int
     }
 
     public init(_ config: Mistral3VLMProcessorConfiguration, tokenizer: any Tokenizer) {
@@ -1259,30 +1265,17 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
         // only when the bundle declares no size.
         let targetEdge = longestEdge ?? (patchSize * 73)
 
-        let originalSize = image.extent.size
-        let scale = min(CGFloat(targetEdge) / max(originalSize.width, originalSize.height), 1.0)
-        let newWidth = max(1, Int((originalSize.width * scale).rounded()))
-        let newHeight = max(1, Int((originalSize.height * scale).rounded()))
+        // As the reference does (transformers, `get_resize_output_image_size`): down to the longest edge,
+        // rounded down, then up to whole tokens, each `patchSize * spatialMergeSize` pixels wide.
+        let unit = patchSize * spatialMergeSize
+        let ratio = max(max(image.extent.width, image.extent.height) / CGFloat(targetEdge), 1)
+        let columns = max(1, (Int(image.extent.width / ratio) + unit - 1) / unit)
+        let rows = max(1, (Int(image.extent.height / ratio) + unit - 1) / unit)
 
-        // Round to patch size multiples for padding
-        let paddedWidth = ((newWidth + patchSize - 1) / patchSize) * patchSize
-        let paddedHeight = ((newHeight + patchSize - 1) / patchSize) * patchSize
-
-        // Resize
         image = MediaProcessing.resampleBicubic(
             image,
-            to: CGSize(width: newWidth, height: newHeight)
+            to: CGSize(width: columns * unit, height: rows * unit)
         )
-
-        // Pad to patch boundaries (bottom-right padding)
-        if newWidth != paddedWidth || newHeight != paddedHeight {
-            let background = CIImage(color: .black).cropped(
-                to: CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight))
-            let tx = 0.0
-            let ty = CGFloat(paddedHeight - newHeight)
-            let transformed = image.transformed(by: CGAffineTransform(translationX: tx, y: ty))
-            image = transformed.composited(over: background)
-        }
 
         image = MediaProcessing.normalize(
             image,
@@ -1303,18 +1296,23 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             pixels = pixels.transposed(0, 3, 1, 2)
         }
 
-        // Calculate number of image tokens needed after spatial merging
-        let numPatchesH = paddedHeight / patchSize
-        let numPatchesW = paddedWidth / patchSize
-        let mergedPatchesH = numPatchesH / spatialMergeSize
-        let mergedPatchesW = numPatchesW / spatialMergeSize
-        let numImageTokens = mergedPatchesH * mergedPatchesW
-
         return PreprocessResult(
             pixels: pixels,
-            frames: [THW(1, paddedHeight, paddedWidth)],
-            numImageTokens: numImageTokens
+            frames: [THW(1, rows * unit, columns * unit)],
+            rows: rows, columns: columns
         )
+    }
+
+    /// `[IMG]` for each token of the image, `[IMG_BREAK]` after each row but the last, `[IMG_END]` after
+    /// the last. The model reads the shape of the image from them.
+    private func imageTokens(rows: Int, columns: Int) -> [Int] {
+        func id(_ token: String?) -> [Int] {
+            token.flatMap { MediaTokenIds.resolve(tokenizer: tokenizer, tokens: [$0]) } ?? []
+        }
+        let row = Array(repeating: imageTokenId, count: columns)
+        return Array(
+            Array(repeating: row, count: rows).joined(separator: id(config.imageBreakToken)))
+            + id(config.imageEndToken)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:
@@ -1341,9 +1339,6 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
                 cacheScopeSalt: cacheScopeSalt(from: input.additionalContext))
         }
 
-        guard input.images.count == 1 else {
-            throw VLMError.singleImageAllowed
-        }
         let spatialMergeSize = config.spatialMergeSize ?? 2
         let patchSize = config.imageProcessor.patchSize
 
@@ -1354,78 +1349,48 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
             additionalContext: input.additionalContext
         )
 
-        // Decode to find and replace image placeholder token
-        let decoded = tokenizer.decode(tokenIds: promptTokens, skipSpecialTokens: false)
-
-        // Process image to get dimensions
-        let preprocessResult = try preprocessImage(
-            input.images[0].asCIImage(),
-            processing: input.processing,
-            patchSize: patchSize,
-            spatialMergeSize: spatialMergeSize,
-            longestEdge: config.imageProcessor.size.longestEdge
-        )
-
-        // Replace the image placeholder token with the correct number of image tokens
-        // The chat template should have inserted the imageToken (e.g., "[IMG]") which we need to expand
-        if decoded.contains(imageToken) {
-            // Split by image token and re-encode with expanded image tokens
-            let pieces = decoded.components(separatedBy: imageToken)
-            var expandedTokens: [Int] = []
-
-            for (index, piece) in pieces.enumerated() {
-                if !piece.isEmpty {
-                    let pieceTokens = tokenizer.encode(text: piece)
-                    expandedTokens.append(contentsOf: pieceTokens)
-                }
-                // Add image tokens between pieces (not after the last one)
-                if index < pieces.count - 1 {
-                    expandedTokens.append(
-                        contentsOf: Array(
-                            repeating: imageTokenId, count: preprocessResult.numImageTokens))
-                }
-            }
-            promptTokens = expandedTokens
-        } else {
-            // Fallback: If no image token placeholder found, try to find and replace the single image token ID
-            // or insert at the beginning after BOS
-            var foundImageToken = false
-            var expandedTokens: [Int] = []
-
-            for token in promptTokens {
-                if token == imageTokenId && !foundImageToken {
-                    // Replace single image token with expanded tokens
-                    expandedTokens.append(
-                        contentsOf: Array(
-                            repeating: imageTokenId, count: preprocessResult.numImageTokens))
-                    foundImageToken = true
-                } else {
-                    expandedTokens.append(token)
-                }
-            }
-
-            if foundImageToken {
-                promptTokens = expandedTokens
-            } else {
-                // Last resort: insert image tokens after BOS (if present) or at start
-                var insertIndex = 0
-                if !promptTokens.isEmpty && promptTokens[0] == 1 {
-                    insertIndex = 1  // After BOS token
-                }
-                promptTokens.insert(
-                    contentsOf: Array(
-                        repeating: imageTokenId, count: preprocessResult.numImageTokens),
-                    at: insertIndex
-                )
-            }
+        // Process images to get dimensions
+        let pictures = try input.images.map {
+            try preprocessImage(
+                $0.asCIImage(),
+                processing: input.processing,
+                patchSize: patchSize,
+                spatialMergeSize: spatialMergeSize,
+                longestEdge: config.imageProcessor.size.longestEdge
+            )
         }
+
+        // Replace each placeholder of the chat template with the rows of its image
+        let imageTokens = pictures.map { self.imageTokens(rows: $0.rows, columns: $0.columns) }
+        let positions = promptTokens.indices.filter { promptTokens[$0] == imageTokenId }
+        guard positions.isEmpty || positions.count == pictures.count else {
+            // One of them comes from the text, and would take image features.
+            throw VLMError.processing(
+                "Mistral3: \(positions.count) \(imageToken) in the rendered prompt for \(pictures.count) image(s)")
+        }
+        for (position, tokens) in zip(positions, imageTokens).reversed() {
+            promptTokens.replaceSubrange(position ... position, with: tokens)
+        }
+        if positions.isEmpty {
+            // Last resort: insert image tokens after BOS (if present) or at start
+            promptTokens.insert(contentsOf: imageTokens.joined(), at: promptTokens.first == 1 ? 1 : 0)
+        }
+
+        // Images of different sizes share one array: the smaller ones are filled up on the right and at the bottom, and
+        // `frames` tells the model where they end.
+        let height = pictures.map { $0.pixels.dim(2) }.max() ?? 0
+        let width = pictures.map { $0.pixels.dim(3) }.max() ?? 0
+        let pixels = concatenated(
+            pictures.map {
+                padded($0.pixels, widths: [0, 0, [0, height - $0.pixels.dim(2)], [0, width - $0.pixels.dim(3)]])
+            }, axis: 0)
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         let mask = ones(like: promptArray)
 
         return LMInput(
             text: .init(tokens: promptArray, mask: mask),
-            image: .init(pixels: preprocessResult.pixels, frames: preprocessResult.frames),
+            image: .init(pixels: pixels, frames: pictures.flatMap(\.frames)),
             mediaTokenIds: MediaTokenIds.resolve(
                 tokenizer: tokenizer, tokens: ["[IMG]", "[IMG_BREAK]", "[IMG_END]"]),
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext)
