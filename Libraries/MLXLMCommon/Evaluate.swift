@@ -172,6 +172,10 @@ public struct GenerateParameters: Sendable {
     /// Constrained requests use autoregressive decoding until speculative matcher state is qualified.
     public var jsonSchema: String? = nil
 
+    /// Decoding-time tool-choice constraint (`required` or named function tool) for this request.
+    /// `nil` (default) leaves ordinary `auto` / `none` generation untouched.
+    public var toolChoiceConstraint: ToolChoiceConstraint? = nil
+
 
     /// Step size for processing the prompt
     public var prefillStepSize: Int {
@@ -1948,8 +1952,11 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// storage can hand off the finished cache directly without a full-KV GPU copy.
     private let ownsCache: Bool
     public private(set) var generationFailure: GenerationFailure? = nil
+    private var enforcesSchemaCompletion = false
     public var structuredOutputComplete: Bool? {
-        (processor as? any ConstraintFailureReporting)?.constraintIsComplete
+        enforcesSchemaCompletion
+            ? (processor as? any ConstraintFailureReporting)?.constraintIsComplete
+            : nil
     }
 
     var processor: LogitProcessor?
@@ -2201,7 +2208,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil,
         tokenizer: (any Tokenizer)? = nil,
         stopTokenIDs: Set<Int> = [],
-        extraLogitProcessor: (any LogitProcessor)? = nil
+        extraLogitProcessor: (any LogitProcessor)? = nil,
+        toolCallFormat: ToolCallFormat? = nil,
+        reasoningParserName: String? = nil,
+        promptTail: String? = nil
     ) throws {
         _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
 
@@ -2231,7 +2241,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             let resolvedPolicy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
                 maxKVSize: parameters.maxKVSize,
-                promptTokenCount: promptTokenCount)
+                promptTokenCount: promptTokenCount,
+                draftStrategy: parameters.draftStrategy)
             effectiveParameters.kvMode = resolvedPolicy.kvMode
             effectiveParameters.maxKVSize = resolvedPolicy.maxKVSize
         }
@@ -2269,6 +2280,24 @@ public struct TokenIterator: TokenIteratorProtocol {
             self.processor = try JSONSchemaLogitProcessor(
                 schema: schema, tokenizer: tokenizer, stopTokenIDs: stopTokenIDs,
                 base: self.processor)
+            self.enforcesSchemaCompletion = true
+        } else if let toolChoiceConstraint = effectiveParameters.toolChoiceConstraint,
+            let tokenizer,
+            input.toolSchemas?.isEmpty == false
+        {
+            let resolvedTail = promptTail ?? _decodePromptTail(input: input, tokenizer: tokenizer, tokens: 64) ?? ""
+            if let toolProcessor = ToolChoiceLogitProcessor.makeIfSupported(
+                constraint: toolChoiceConstraint,
+                format: toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: tokenizer,
+                stopTokenIDs: stopTokenIDs,
+                reasoningParserName: reasoningParserName,
+                promptTail: resolvedTail,
+                base: self.processor)
+            {
+                self.processor = toolProcessor
+            }
         }
         self.sampler = effectiveParameters.sampler()
         MetalLiveBufferGuard.reportProjectedBufferPressure(
@@ -4253,7 +4282,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
 
         let previousY = y
-        if (processor as? JSONSchemaLogitProcessor)?.isTerminated == true {
+        if (processor as? any ConstraintFailureReporting)?.constraintIsComplete == true {
             // EOS has already been sampled. Do not run the usual one-token lookahead
             // against a terminated grammar; return EOS to the standard stop handler.
             tokenCount += 1
@@ -5868,7 +5897,20 @@ public func generate(
 ) throws -> AsyncStream<Generation> {
     try validateStructuredOutputRequest(input: input, parameters: parameters, context: context)
     var parameters = parameters
-    if parameters.jsonSchema != nil { parameters.draftStrategy = nil }
+    let stopTokenIDs = buildStopTokenIds(
+        modelConfiguration: context.configuration, tokenizer: context.tokenizer)
+    if parameters.jsonSchema != nil {
+        parameters.draftStrategy = nil
+    } else if let constraint = parameters.toolChoiceConstraint,
+        ToolChoiceGrammar.canConstrain(
+            constraint: constraint,
+            format: context.configuration.toolCallFormat ?? .json,
+            toolSchemas: input.toolSchemas,
+            tokenizer: context.tokenizer,
+            stopTokenIDs: stopTokenIDs)
+    {
+        parameters.draftStrategy = nil
+    }
     _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
 
 
@@ -5996,8 +6038,10 @@ public func generate(
     let iterator = try TokenIterator(
         input: input, model: context.model, cache: cache, parameters: parameters,
         cacheCoordinator: cacheCoordinator, tokenizer: context.tokenizer,
-        stopTokenIDs: buildStopTokenIds(
-            modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+        stopTokenIDs: stopTokenIDs,
+        toolCallFormat: context.configuration.toolCallFormat,
+        reasoningParserName: context.configuration.reasoningParserName,
+        promptTail: promptTail)
     let (stream, _) = generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -6289,7 +6333,9 @@ public func generateTokens(
         input: input, model: context.model, cache: cache, parameters: parameters,
         cacheCoordinator: cacheCoordinator, tokenizer: context.tokenizer,
         stopTokenIDs: buildStopTokenIds(
-            modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+            modelConfiguration: context.configuration, tokenizer: context.tokenizer),
+        toolCallFormat: context.configuration.toolCallFormat,
+        reasoningParserName: context.configuration.reasoningParserName)
     let (stream, _) = generateTokenTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -6384,7 +6430,19 @@ public func generateTokensTask(
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
     try validateStructuredOutputRequest(input: input, parameters: parameters, context: context)
     var parameters = parameters
-    if parameters.jsonSchema != nil { parameters.draftStrategy = nil }
+    if parameters.jsonSchema != nil {
+        parameters.draftStrategy = nil
+    } else if let constraint = parameters.toolChoiceConstraint,
+        ToolChoiceGrammar.canConstrain(
+            constraint: constraint,
+            format: context.configuration.toolCallFormat ?? .json,
+            toolSchemas: input.toolSchemas,
+            tokenizer: context.tokenizer,
+            stopTokenIDs: buildStopTokenIds(
+                modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+    {
+        parameters.draftStrategy = nil
+    }
 
     // Same ordering rule as `generate`: a selected DFlash 2 drafter
     // replaces native MTP rather than stacking with it.

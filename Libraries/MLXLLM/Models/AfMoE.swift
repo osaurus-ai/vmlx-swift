@@ -315,7 +315,8 @@ class AfMoEMoE: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Get routing scores
-        let gates = router(x)
+        // In bf16 nearly equal scores become ties.
+        let gates = router(x).asType(.float32)
 
         var scores: MLXArray
         if scoreFunc == "sigmoid" {

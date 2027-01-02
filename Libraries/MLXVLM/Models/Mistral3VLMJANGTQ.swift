@@ -602,6 +602,7 @@ public class Mistral3VLMJANGTQ: Module, VLMModel, KVCacheDimensionProvider, Moda
         let logits = try chunkedPrefillEmbedding(
             inputEmbedding: embeddings,
             cache: cache,
+            model: self,
             prefillStepSize: windowSize ?? 512
         ) { chunk in
             languageModel(inputIds, cache: cache, inputsEmbeds: chunk)

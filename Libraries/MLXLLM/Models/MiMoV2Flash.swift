@@ -76,7 +76,8 @@ private func groupExpertSelect(
     routedScalingFactor: Float,
     normTopkProb: Bool
 ) -> (MLXArray, MLXArray) {
-    var scores = sigmoid(gates)
+    // In bf16 nearly equal scores become ties.
+    var scores = sigmoid(gates.asType(.float32))
     let originalScores = scores
     scores = scores + eScoreCorrectionBias
 

@@ -366,7 +366,8 @@ class GLM4MoELiteGate: Module {
 
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
         let hiddenStates = x.matmul(weight.T)
-        let originalScores = sigmoid(hiddenStates)
+        // In bf16 nearly equal scores become ties.
+        let originalScores = sigmoid(hiddenStates.asType(.float32))
         var selectionScores = originalScores + eScoreCorrectionBias
 
         if nGroup > 1 {

@@ -503,6 +503,90 @@ struct CanonicalChatCacheBoundariesTests {
             == [1, 10, 20, 30])
     }
 
+    /// Gemma 3 and Mistral 7B have no system turn: the template writes the instructions into the first user turn, so
+    /// without a user message it writes the start token alone.
+    private struct InstructionsInUserTurnTokenizer: GenerationPromptControllableTokenizer {
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.unicodeScalars.map { Int($0.value) + 1000 } }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            try applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: additionalContext, addGenerationPrompt: true)
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?,
+            addGenerationPrompt: Bool
+        ) throws -> [Int] {
+            func content(_ message: [String: any Sendable]) -> [Int] {
+                encode(text: message["content"] as? String ?? "", addSpecialTokens: false)
+            }
+            var result = [1]
+            let instructions = messages.prefix { $0["role"] as? String == "system" }
+            for (index, message) in messages.dropFirst(instructions.count).enumerated() {
+                result.append(message["role"] as? String == "user" ? 30 : 40)
+                if index == 0 { instructions.forEach { result += content($0) + [2] } }
+                result += content(message) + [31]
+            }
+            return result + (addGenerationPrompt ? [40] : [])
+        }
+    }
+
+    @Test("instructions that a template writes into the first user turn are a stable prefix",
+          arguments: [["You are the archive."], ["0"], ["You are the archive.", "Answer briefly."]])
+    func instructionsInTheUserTurnAreStable(instructions: [String]) throws {
+        let tokenizer = InstructionsInUserTurnTokenizer()
+        let system: [[String: any Sendable]] = instructions.map { ["role": "system", "content": $0] }
+        func chat(_ question: String) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
+            let messages = system + [["role": "user", "content": question]]
+            let tokens = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+            return (
+                tokens,
+                canonicalChatCacheBoundaries(
+                    tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil,
+                    promptTokens: tokens)
+            )
+        }
+
+        // The start token, the user turn's token, and each instruction with its separator.
+        let expected = 2 + instructions.reduce(0) { $0 + $1.count + 1 }
+        let first = try chat("What does rule 3 say?")
+        let second = try chat("Name a crate.")
+
+        #expect(first.boundaries.stable == [expected])
+        #expect(second.boundaries.stable == [expected])
+        #expect(first.tokens.prefix(expected) == second.tokens.prefix(expected))
+        #expect(first.boundaries.all.contains(expected))
+    }
+
+    @Test("instructions with a turn of their own keep the boundary at their end", arguments: ["archive", "0"])
+    func instructionsWithTheirOwnTurnKeepTheirBoundary(instructions: String) throws {
+        let tokenizer = ContentBoundaryTokenizer()
+        let messages: [[String: any Sendable]] = [
+            ["role": "system", "content": instructions], ["role": "user", "content": "question"],
+        ]
+        let alone = try tokenizer.applyChatTemplate(
+            messages: [messages[0]], tools: nil, additionalContext: nil, addGenerationPrompt: false)
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+
+        let boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt)
+
+        #expect(boundaries.stable == [alone.count])
+    }
+
     @Test("static system hint preserves an earlier reusable boundary inside a mutable system message")
     func staticSystemHintAddsEarlierBoundaryInsideMutableSystemMessage() throws {
         let tokenizer = ContentBoundaryTokenizer()
@@ -680,6 +764,112 @@ struct CanonicalChatCacheBoundariesTests {
             promptTokens: promptTokens)
     }
 
+    /// Two shapes of real templates in which the start of the last user message was not found. One token per scalar;
+    /// the other tokens are below 40.
+    enum TemplateShape: CaseIterable, Sendable {
+        /// Nothing follows the last message, so the prompt ends where the history ends: Inkling 2, Mistral 3, K2-Think.
+        case noGenerationPrompt
+        /// An answer shows its thinking block only while no user message follows it: Qwen 3.6, gpt-oss, Olmo 3. The
+        /// chat without its last message is then not a prefix of the prompt.
+        case thinkingInLastAnswer
+    }
+
+    private struct ShapedTokenizer: GenerationPromptControllableTokenizer {
+        let shape: TemplateShape
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.unicodeScalars.map { Int($0.value) } }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            try applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: additionalContext, addGenerationPrompt: true)
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?, addGenerationPrompt: Bool
+        ) throws -> [Int] {
+            let lastUser = messages.lastIndex { $0["role"] as? String == "user" } ?? -1
+            var tokens: [Int] = []
+            for (index, message) in messages.enumerated() {
+                let role = message["role"] as? String
+                tokens.append(role == "system" ? 1 : role == "user" ? 2 : 3)
+                if shape == .thinkingInLastAnswer, role == "assistant", index > lastUser { tokens += [30, 31] }
+                for part in message["content"] as? [[String: any Sendable]] ?? [["text": message["content"] ?? ""]] {
+                    tokens += (part["text"] as? String).map { encode(text: $0, addSpecialTokens: false) } ?? [7]
+                }
+                tokens.append(9)
+            }
+            return addGenerationPrompt && shape == .thinkingInLastAnswer ? tokens + [3, 30] : tokens
+        }
+    }
+
+    private func boundaries(
+        _ messages: [[String: any Sendable]], _ shape: TemplateShape
+    ) throws -> (prompt: [Int], boundaries: CanonicalChatCacheBoundaries) {
+        let tokenizer = ShapedTokenizer(shape: shape)
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+        return (
+            prompt,
+            canonicalChatCacheBoundaries(
+                tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt)
+        )
+    }
+
+    @Test(
+        "The start of the last user message is found, whatever the message is",
+        arguments: TemplateShape.allCases, ["Which pier?", "0 crates?", "z"])
+    func lastUserMessageStart(shape: TemplateShape, text: String) throws {
+        let earlier = longTranscript(turns: 2)
+        let (prompt, found) = try boundaries(earlier + [["role": "user", "content": text]], shape)
+        let boundary = try #require(found.preFinalUserBoundary)
+        // One token for the role, 600 + 1 for the text, one for the end; the first message has no number.
+        let start = 602 + 603 + 603
+        #expect((start ... start + 1).contains(boundary), "found \(boundary), the message starts at \(start)")
+
+        let (edited, again) = try boundaries(earlier + [["role": "user", "content": "Name the crate."]], shape)
+        #expect(again.preFinalUserBoundary == boundary)
+        #expect(edited.prefix(boundary).elementsEqual(prompt.prefix(boundary)))
+    }
+
+    @Test("A picture in the last user message stays behind the boundary", arguments: TemplateShape.allCases)
+    func lastUserMessageWithPicture(shape: TemplateShape) throws {
+        let parts: [[String: any Sendable]] = [["type": "image"], ["type": "text", "text": "Which pier?"]]
+        let (prompt, found) = try boundaries(longTranscript(turns: 2) + [["role": "user", "content": parts]], shape)
+        let boundary = try #require(found.preFinalUserBoundary)
+        #expect(boundary <= (try #require(prompt.firstIndex(of: 7))))
+        #expect(boundary >= 602 + 603 + 603)
+    }
+
+    /// Caches that cannot be rolled back (sliding windows, recurrent state) are kept only at the last entry of `all`.
+    @Test("Without a generation prompt, the history ends where the last user message starts")
+    func lastUserMessageStartEndsTheHistory() throws {
+        let messages = longTranscript(turns: 2) + [["role": "user", "content": "Which pier?"]]
+        let (_, found) = try boundaries(messages, .noGenerationPrompt)
+        #expect(found.all.last == (try #require(found.preFinalUserBoundary)))
+
+        // With one, the boundary before it is further on.
+        let (_, usual) = try boundaries(messages, .thinkingInLastAnswer)
+        #expect(try #require(usual.all.last) > (try #require(usual.preFinalUserBoundary)))
+    }
+
+    @Test("A template without a generation prompt has history rungs, too")
+    func rungsWithoutGenerationPrompt() throws {
+        let messages = longTranscript(turns: 11)
+        let (prompt, found) = try boundaries(messages, .noGenerationPrompt)
+        let rungs = found.all.filter { !found.stable.contains($0) }
+        #expect((1 ... 3).contains(rungs.count), "\(rungs)")
+        assertEveryBoundaryIsAnExactMessagePrefix(
+            found, tokenizer: ShapedTokenizer(shape: .noGenerationPrompt), messages: messages, promptTokens: prompt)
+    }
+
     /// K2 Horizon shape: the template requires a thinking field on assistant messages and, under
     /// swift-jinja, renders error text (here 900…) for one without it instead of throwing. Real history
     /// carries `reasoning_content` (K2HorizonTemplateContract.prepare); the continuation probe's bare
@@ -828,7 +1018,105 @@ struct CanonicalChatCacheBoundariesTests {
         ]
         let prompt2 = try tokenizer.applyChatTemplate(
             messages: turn2, tools: nil, additionalContext: nil)
-        #expect(top == 7, "expected boundary right after <|im_start|>assistant\\n (7), got \(top)")
+        // Not 7 (after <|im_start|>assistant\n) either: that would miss when the reply itself is dropped.
+        #expect(top == 5, "expected boundary at the end of the user message (5), got \(top)")
         #expect(Array(prompt2.prefix(top)) == Array(prompt1.prefix(top)))
+    }
+
+    /// Qwen3.8-shaped with thinking on: the generation rail opens `<think>\n`, and history renders a reply without
+    /// reasoning as `<think>\n\n</think>\n\n`, so the rail's `<think>` is shared with a reply that comes back.
+    private struct ThinkingRailTokenizer: GenerationPromptControllableTokenizer {
+        enum ConsecutiveUsers { case rendered, thrown, renderedAsError }
+        struct RolesMustAlternate: Error {}
+
+        var consecutiveUsers = ConsecutiveUsers.rendered
+
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+        func convertTokenToId(_ token: String) -> Int? { nil }
+        func convertIdToToken(_ id: Int) -> String? { nil }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            try applyChatTemplate(
+                messages: messages, tools: tools, additionalContext: additionalContext,
+                addGenerationPrompt: true)
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?,
+            addGenerationPrompt: Bool
+        ) throws -> [Int] {
+            let (start, end, newline, blankLine, think, endThink) = (1, 2, 3, 4, 5, 6)
+            let roles = ["system": 10, "user": 11, "assistant": 12, "tool": 13]
+            var result: [Int] = []
+            var previous: String?
+            for message in messages {
+                let role = message["role"] as? String ?? ""
+                if role == "user", previous == "user" {
+                    switch consecutiveUsers {
+                    case .rendered: break
+                    case .thrown: throw RolesMustAlternate()
+                    case .renderedAsError: return [start, 99]
+                    }
+                }
+                previous = role
+                result += [start, roles[role] ?? 14, newline]
+                if role == "assistant" { result += [think, blankLine, endThink, blankLine] }
+                result += (message["content"] as? String ?? "").unicodeScalars.map { 1_000 + Int($0.value) }
+                result += [end, newline]
+            }
+            if addGenerationPrompt { result += [start, roles["assistant"]!, newline, think, newline] }
+            return result
+        }
+    }
+
+    /// A reply that is all reasoning, cut off before any visible text, comes back from an OpenAI-style client as an
+    /// empty assistant message, and a host may drop that. The next user turn then follows this one directly.
+    @Test("the history boundary survives a reply that is dropped from the next prompt", arguments: ["user", "tool"])
+    func historyBoundarySurvivesDroppedReply(lastRole: String) throws {
+        let tokenizer = ThinkingRailTokenizer()
+        var messages: [[String: any Sendable]] = [
+            ["role": "system", "content": "s"], ["role": "user", "content": "q1"],
+        ]
+        if lastRole == "tool" {
+            messages += [["role": "assistant", "content": "call"], ["role": "tool", "content": "result"]]
+        }
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+        let history = try tokenizer.applyChatTemplate(
+            messages: messages, tools: nil, additionalContext: nil, addGenerationPrompt: false)
+        let top = try #require(
+            canonicalChatCacheBoundaries(
+                tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt
+            ).all.max())
+
+        #expect(top == history.count + 1, "the newest message, and the turn opener that every role shares")
+        let nextUser: [String: any Sendable] = ["role": "user", "content": "q2"]
+        for reply in [[], [["role": "assistant", "content": "a"]]] as [[[String: any Sendable]]] {
+            let next = try tokenizer.applyChatTemplate(
+                messages: messages + reply + [nextUser], tools: nil, additionalContext: nil)
+            #expect(next.prefix(top) == prompt.prefix(top), "\(reply.isEmpty ? "dropped" : "kept") reply")
+        }
+    }
+
+    @Test("a template that rejects two user turns in a row keeps its continuation boundary", arguments: [false, true])
+    func rejectedDroppedReplyProbeKeepsContinuationBoundary(rendersError: Bool) throws {
+        let tokenizer = ThinkingRailTokenizer(consecutiveUsers: rendersError ? .renderedAsError : .thrown)
+        let messages: [[String: any Sendable]] = [
+            ["role": "system", "content": "s"], ["role": "user", "content": "q1"],
+        ]
+        let prompt = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+        let boundaries = canonicalChatCacheBoundaries(
+            tokenizer: tokenizer, messages: messages, tools: nil, additionalContext: nil, promptTokens: prompt)
+        #expect(boundaries.all.max() == prompt.count - 1, "through the rail's <think>: \(boundaries.all)")
     }
 }

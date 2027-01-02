@@ -5593,7 +5593,7 @@ private final class Qwen4ExpAttention: Module {
 
     /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
     /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
-    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// The packed 8-bit kernel rounds attention and sigmoid separately before multiplying: `output` is then `[1, 1, Hq * D]`
     /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
     private func attendDecodeRow(
         query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
@@ -6941,7 +6941,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
             var chunker = step > 0
-                ? AdaptivePrefillChunker(requestedStep: step, cache: cache)
+                ? AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
                 : nil
             var currentStep = chunker?.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
@@ -7157,7 +7157,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let defaultStep = HostPhysicalMemory.bytes <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
-        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
         var currentMediaStep = mediaChunker.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
         if total <= currentMediaStep {
@@ -7414,10 +7414,17 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let delta = deltas.reshaped(-1)[0].item(Int.self)
         setRopeDelta(delta, for: cache)
         lastDFlash2MediaRopeDelta = delta
+        /// The position offset of the images and videos before `end`.
+        func mediaOffset(before end: Int) -> Int {
+            end == 0 ? 0 : positions[0..., 0..., ..<end].max().item(Int.self) + 1 - end
+        }
+        let mediaIds: Set<Int> = [config.base.imageTokenIndex, config.base.videoTokenIndex]
 
         MLX.eval(embeddings, positions)
-        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache, model: self)
         var offset = start
+        var segmentEnd = start
+        var textOffset: Int?
         var lastLogits: MLXArray?
         try withError { error in
             while offset < total {
@@ -7426,11 +7433,19 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 let step = chunker.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
                 let end = dflash2ChunkEnd(from: offset, step: step, total: total, cuts: cuts)
+                if offset == segmentEnd {
+                    // Plain decoding reads a segment (from one cut to the next) without an image as text. Its rotary
+                    // positions come from the cache offset then; the table of explicit positions rounds differently.
+                    segmentEnd = cuts.first { $0 > offset } ?? total
+                    let segment = suffixTokens[(offset - start) ..< (segmentEnd - start)]
+                    textOffset = segment.contains(where: mediaIds.contains) ? nil : mediaOffset(before: offset)
+                }
                 let forward = textModel.forward(
                     inputIds[0..., offset ..< end],
                     embeddings: embeddings[0..., offset ..< end, 0...],
                     cache: cache,
-                    positionIds: positions[0..., 0..., offset ..< end],
+                    positionIds: textOffset == nil ? positions[0..., 0..., offset ..< end] : nil,
+                    positionOffset: textOffset ?? 0,
                     captureLayerIDs: captureLayerIDs)
                 onChunk(forward.capturedHiddenStates)
                 if cuts.contains(end) {
@@ -7438,7 +7453,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                     try error.check()
                     // `delta` counts every image of the prompt. A request that restores the state kept here may share
                     // only the media before it, and continues from the offset in this cache.
-                    setRopeDelta(positions[0..., 0..., ..<end].max().item(Int.self) + 1 - end, for: cache)
+                    setRopeDelta(mediaOffset(before: end), for: cache)
                     onCut(end)
                     setRopeDelta(delta, for: cache)
                 }

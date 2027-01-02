@@ -710,6 +710,25 @@ public func canonicalChatCacheBoundaries(
         return boundary
     }
 
+    /// Whether the template writes the instructions when no user message follows. Gemma 3 and Mistral 7B write them into
+    /// the first user turn: alone they render to the start token, whatever they say. That is a prefix of the prompt, but
+    /// not the end of the instructions.
+    func showsInstructionsAlone(boundary: Int) -> Bool {
+        guard !stableMessages.isEmpty else { return true }
+        let others = stableMessages.map { message in
+            var other = message
+            other["content"] = message["content"] as? String == "0" ? "1" : "0"
+            return other
+        }
+        guard let tokens = try? controllable.applyChatTemplate(
+            messages: others,
+            tools: tools,
+            additionalContext: additionalContext,
+            addGenerationPrompt: false)
+        else { return true }
+        return !promptTokens.prefix(boundary).elementsEqual(tokens)
+    }
+
     // Only the leading instruction rail is stable across unrelated chats.
     // Tool schemas remain present because they are a separate template input;
     // this also permits a tool-only stable prefix when a template emits one for
@@ -731,10 +750,15 @@ public func canonicalChatCacheBoundaries(
     {
         stable = cachedStable
     } else {
-        let stableBoundary = hasStableMaterial
-            ? exactPrefixBoundary(prefixCount: stableMessages.count)
-                ?? probeDerivedStableBoundary(messages: stableMessages)
-            : nil
+        var stableBoundary: Int?
+        if hasStableMaterial {
+            let alone = exactPrefixBoundary(prefixCount: stableMessages.count)
+            if let alone, showsInstructionsAlone(boundary: alone) {
+                stableBoundary = alone
+            } else {
+                stableBoundary = probeDerivedStableBoundary(messages: stableMessages) ?? alone
+            }
+        }
         let computedStable = Array(
             Set(
                 [stableBoundary, hintedStaticSystemBoundary(staticSystemPrefix)]
@@ -944,25 +968,63 @@ public func canonicalChatCacheBoundaries(
         let previous = messages.count > 1
             ? exactPrefixBoundary(prefixCount: messages.count - 1) : nil
         let floor = Swift.max(previous ?? 0, stable.last ?? 0, 1)
-        return boundary > floor ? boundary : nil
+        return boundary > floor ? survivingDroppedReply(boundary) : nil
+    }
+
+    /// Both continuation probes assume that the reply comes back. One that is all reasoning, cut off before any
+    /// visible text, does not have to: an OpenAI-style client returns it as an empty assistant message, and a host may
+    /// drop that, so the next user turn follows this one directly. A boundary inside the generation rail
+    /// (`<|im_start|>assistant\n<think>`) then misses, and a hybrid cache, which cannot be cut back to an earlier
+    /// position, re-prefills the whole history. End the boundary where that shorter history diverges, a few tokens
+    /// earlier, provided that this still holds every message rendered so far. A template that rejects or rewrites two
+    /// user turns in a row fails that condition and keeps `boundary`.
+    func survivingDroppedReply(_ boundary: Int) -> Int {
+        guard let historyEnd = exactPrefixBoundary(prefixCount: messages.count), historyEnd < boundary,
+              let probe = try? controllable.applyChatTemplate(
+                  messages: messages + [["role": "user", "content": "x"]],
+                  tools: tools,
+                  additionalContext: additionalContext,
+                  addGenerationPrompt: false)
+        else { return boundary }
+        let shared = zip(probe, promptTokens.prefix(boundary)).prefix { $0 == $1 }.count
+        return shared >= historyEnd ? shared : boundary
+    }
+
+    /// Where the last user message starts. The chat without it is a prefix of the prompt in most templates, but not
+    /// where an answer is rendered differently at the end of a chat: Qwen 3.6, gpt-oss and Olmo 3 show its thinking
+    /// block only there. Then render another message in its place, one that starts with an unusual character, and keep
+    /// what both prompts share. That may include the role header, but none of the message.
+    func lastUserMessageBoundary() -> Int? {
+        if let boundary = exactPrefixBoundary(prefixCount: messages.count - 1) { return boundary }
+        guard let probe = try? controllable.applyChatTemplate(
+            messages: messages.dropLast() + [["role": "user", "content": "¤"]],
+            tools: tools,
+            additionalContext: additionalContext,
+            addGenerationPrompt: false)
+        else { return nil }
+        let shared = zip(probe, promptTokens).prefix { $0 == $1 }.count
+        return shared < min(probe.count, promptTokens.count) ? shared : nil
     }
 
     let historyTop = provenContinuationBoundary()
         ?? exactPrefixBoundary(prefixCount: messages.count)
         ?? trailingContinuationBoundary()
-    let history = historyTop.map { [$0] + historyLadder(below: $0) } ?? []
-    let all = Array(Set(stable + history)).sorted()
+    let historyEnd = historyTop ?? promptTokens.count
     let preFinalUser: Int? = {
         guard lastRole == "user",
               messages.count - 1 > stableMessages.count,
-              let boundary = exactPrefixBoundary(prefixCount: messages.count - 1),
-              let top = historyTop,
-              boundary < top
+              let boundary = lastUserMessageBoundary(),
+              boundary < historyEnd
         else { return nil }
         let floor = stable.last ?? 0
         guard boundary - floor >= 256 else { return nil }
         return boundary
     }()
+    // A template without a generation prompt adds nothing after the last message (Inkling 2, Mistral 3), so there is no
+    // boundary between it and the end of the prompt. The newest one is then the start of that message. It must be in
+    // `all`: a cache that cannot be rolled back is kept at the last of them.
+    let history = [historyTop ?? preFinalUser].compactMap { $0 } + historyLadder(below: historyEnd)
+    let all = Array(Set(stable + history)).sorted()
     let result = CanonicalChatCacheBoundaries(
         all: all, stable: stable, preFinalUserBoundary: preFinalUser)
     if boundaryCacheEnabled, let tokenizerKey {

@@ -57,12 +57,11 @@ struct ExpertDownProjectionQuantOrderTests {
         guard let declaration = src.range(of: "} else if let dq = explicitForLayer,") else {
             Issue.record("the declared per-layer fallback is gone"); return
         }
-        for derived in [
-            "} else if isLanguageHiddenAnchor,",
-            "} else if isHiddenInputProjection,",
-            "} else if isExpertDownProjection,",
-        ] {
-            guard let r = src.range(of: derived) else {
+        // By flag, not by the whole condition: a branch may also ask for something else first.
+        for derived in ["isLanguageHiddenAnchor", "isHiddenInputProjection", "isExpertDownProjection"] {
+            guard let r = src.range(
+                of: "\\} else if ([^\\n]*, )?\(derived),", options: .regularExpression)
+            else {
                 Issue.record("missing branch: \(derived)"); continue
             }
             #expect(r.lowerBound < declaration.lowerBound, "\(derived)")
