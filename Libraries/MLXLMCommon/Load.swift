@@ -1526,6 +1526,11 @@ public func loadWeights(
             model: model,
             shouldSkip: { key in
                 if protectedFP32Keys.contains(key) { return true }
+                // Hyper-connections compute their mixing weights in FP32. DeepSeek V4 checkpoints store all
+                // three parameters in FP32, GLM-5.3 the bias and the scales. transformers keeps them so.
+                if key.contains(".attn_hc.") || key.contains(".ffn_hc.") || key.contains(".hc_head.") {
+                    return true
+                }
                 // Preserve exact FP32 KDA decay parameters and MoE router biases
                 // (tiny ~2 MB total; matches HF `_keep_in_fp32_modules_strict`).
                 if key.hasSuffix(".A_log") || key.hasSuffix(".dt_bias") || key.hasSuffix(".expert_bias") {
