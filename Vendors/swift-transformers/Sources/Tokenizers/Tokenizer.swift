@@ -590,8 +590,7 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
               pipeline.decoders[2] is FuseDecoder else { return nil }
 
         return { [self] id in
-            // A terminal <0xHH> run is invisible until a literal closes it.
-            // These ASCII endings are literals unaffected by replacement,
+            // A terminal <0xHH> run can end inside a character. These ASCII endings are literals unaffected by replacement,
             // and cannot participate in any cleanUp(text:) substitution.
             guard let byte = model.convertIdToToken(id)?.utf8.last else { return false }
             switch byte {
@@ -609,8 +608,7 @@ public class PreTrainedTokenizer: @unchecked Sendable, Tokenizer {
         return { [self] id in
             guard let token = model.convertIdToToken(id) else { return .ignored }
             if addedTokens.contains(token) { return .literal(token) }
-            // Same mapping and invalid-vocabulary contract as ByteLevelDecoder.
-            return .bytes(token.map { byteDecoder[String($0)]! })
+            return .bytes(byteLevelDecode(token))
         }
     }
 

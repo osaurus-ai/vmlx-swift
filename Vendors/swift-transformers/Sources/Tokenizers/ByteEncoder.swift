@@ -286,6 +286,16 @@ let byteEncoder: [UTF8.CodeUnit: String] = [
     173: "\u{0143}",
 ]
 
-let byteDecoder = byteEncoder.reduce(into: [String: UTF8.CodeUnit]()) { result, element in
-    result[element.value] = element.key
+private let byteLevelBytes = Dictionary(uniqueKeysWithValues: byteEncoderScalars.enumerated().map { ($1, UInt8($0)) })
+
+/// The bytes that a token of a byte-level vocabulary stands for. A token with a character outside the byte alphabet
+/// stands for its own text, as in Hugging Face tokenizers.
+func byteLevelDecode(_ token: String) -> [UInt8] {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(token.utf8.count)
+    for scalar in token.unicodeScalars {
+        guard let byte = byteLevelBytes[scalar] else { return Array(token.utf8) }
+        bytes.append(byte)
+    }
+    return bytes
 }
