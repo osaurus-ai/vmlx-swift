@@ -88,10 +88,6 @@ public protocol HiddenStateCaptureModel: LanguageModel {
     /// choices can require verification using ordinary one-token forwards.
     /// This preserves the decode numerical path at a throughput cost.
     var requiresSequentialDFlash2Verification: Bool { get }
-    /// Most DFlash targets follow the Python last-token prefill split.
-    /// Targets using LLMModel.prepare's whole final chunk can opt out so
-    /// their first logits and KV rows match ordinary Swift generation.
-    var dflash2PrefillSeparatesFinalToken: Bool { get }
 }
 
 /// Optional chunked text prefill protocol for `DFlash2TokenIterator`.
@@ -132,7 +128,6 @@ extension HiddenStateCaptureModel {
 
     public var supportsCapturingPrefixCommitRecording: Bool { false }
     public var requiresSequentialDFlash2Verification: Bool { false }
-    public var dflash2PrefillSeparatesFinalToken: Bool { true }
 
     /// Verify a proposed chain using the same forward shape as AR decode.
     /// Only trimmable dense caches are supported; rejected suffixes are

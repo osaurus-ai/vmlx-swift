@@ -436,7 +436,6 @@ public final class K2HorizonModel: Module, LLMModel, KVCacheDimensionProvider,
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var requiresSequentialDFlash2Verification: Bool { true }
-    public var dflash2PrefillSeparatesFinalToken: Bool { false }
     let configuration: K2HorizonConfiguration
     let excludedSafetensorsKeys: Set<String>
     /// Directory of the Uno adapter currently attached (``installUnoAdapter(_:)``).

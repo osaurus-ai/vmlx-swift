@@ -35,10 +35,13 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
     TokenEmbedderModel, @unchecked Sendable
 {
     private(set) var forwarded: [Int] = []
+    private(set) var forwardedCounts: [Int] = []
     private(set) var lastOffsets: [Int] = []
     private(set) var recurrentSum: Float = 0
     let hidden: Int
     let vocab: Int
+    /// Attention only, without the recurrent layer.
+    var dense = false
 
     init(hidden: Int, vocab: Int) {
         self.hidden = hidden
@@ -48,7 +51,10 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
 
     var vocabularySize: Int { vocab }
 
-    func resetRecording() { forwarded.removeAll() }
+    func resetRecording() {
+        forwarded.removeAll()
+        forwardedCounts.removeAll()
+    }
 
     // Hybrid like the real target family (Qwen3.8 = 48 GDN + 16 attention):
     // one recurrent layer plus one attention layer. A pure-Mamba fake is
@@ -56,7 +62,7 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
     // restore and the conservative rollback re-prefills everything, which
     // is TokenIterator's behaviour too, not a DFlash 2 defect.
     func newCache(parameters: GenerateParameters?) -> [KVCache] {
-        [MambaCache(), KVCacheSimple()]
+        dense ? [KVCacheSimple()] : [MambaCache(), KVCacheSimple()]
     }
 
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
@@ -89,6 +95,7 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
     ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
         let ids = inputs.reshaped([-1]).asArray(Int32.self).map(Int.init)
         forwarded.append(contentsOf: ids)
+        forwardedCounts.append(ids.count)
 
         if let mamba = cache?.first as? MambaCache {
             let base = mamba.state.first?.asArray(Float.self).first ?? 0
@@ -645,5 +652,97 @@ final class DFlash2PrefixCacheReuseTests: XCTestCase {
             input: input(turn2), target: target, drafter: drafter, blockSize: nil,
             parameters: sampled, cacheCoordinator: coordinator)
         XCTAssertNotNil(second.next(), "follow-on turn must produce a token")
+    }
+
+    // MARK: The prompt is cut where TokenIterator cuts it
+
+    private let system = [1, 2, 3, 4, 5, 6]
+    private var history: [Int] { system + [21, 22, 23, 24] }
+    private var chat: [Int] { history + turn1User + genPromptSuffix }
+
+    private func chatInput(_ ids: [Int], preFinalUser: Int?) -> LMInput {
+        LMInput(
+            tokens: MLXArray(ids.map { Int32($0) }).expandedDimensions(axis: 0), tokenIds: ids,
+            cachePrefixTokenCounts: [system.count, history.count, ids.count - genPromptSuffix.count],
+            cacheStablePrefixTokenCounts: [system.count], cachePreFinalUserBoundary: preFinalUser)
+    }
+
+    /// Where a prompt is cut changes the state it builds, so a greedy answer is the same with and without a drafter
+    /// only if both cut it at the same places.
+    func testPromptIsCutWhereTokenIteratorCutsIt() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        let strip = chat.count - genPromptSuffix.count
+        let partition = [system.count - 1, system.count]
+        let cases: [(name: String, dense: Bool, stores: Bool, preFinalUser: Int?, cuts: [Int])] = [
+            ("hybrid", false, true, history.count, [system.count - 1, history.count, strip]),
+            // The newest history boundary is no substitute: TokenIterator does not cut there.
+            ("hybrid, last user message not declared", false, true, nil, [system.count - 1, strip]),
+            ("hybrid, no prompt cache", false, false, history.count, partition),
+            ("dense", true, true, history.count, partition),
+            ("dense, no prompt cache", true, false, history.count, partition),
+        ]
+        for item in cases {
+            func run(_ start: (RecordingDFlash2Target, LMInput, GenerateParameters, CacheCoordinator?) throws -> [Int])
+                throws -> (cuts: [Int], retained: [Int])
+            {
+                let target = RecordingDFlash2Target(hidden: hiddenSize, vocab: vocabSize)
+                target.dense = item.dense
+                let coordinator = item.stores ? makeCoordinator(usePagedCache: false) : nil
+                coordinator?.setHybrid(!item.dense)
+                var settings = parameters()
+                settings.prefillStepSize = 512
+                let retained = try start(
+                    target, chatInput(chat, preFinalUser: item.preFinalUser), settings, coordinator)
+                var ends: [Int] = []
+                for count in target.forwardedCounts where (ends.last ?? 0) < chat.count {
+                    ends.append((ends.last ?? 0) + count)
+                }
+                XCTAssertEqual(Array(target.forwarded.prefix(chat.count)), chat, item.name)
+                return (Array(ends.dropLast()), retained)
+            }
+            let plain = try run { target, input, settings, coordinator in
+                _ = try TokenIterator(
+                    input: input, model: target, parameters: settings, cacheCoordinator: coordinator)
+                return []
+            }
+            XCTAssertEqual(plain.cuts, item.cuts, "\(item.name): TokenIterator")
+            let drafted = try run { target, input, settings, coordinator in
+                try DFlash2TokenIterator(
+                    input: input, target: target, drafter: makeDrafter(), blockSize: nil,
+                    parameters: settings, cacheCoordinator: coordinator
+                ).retainedCheckpointTokenCounts
+            }
+            XCTAssertEqual(drafted.cuts, item.cuts, "\(item.name): DFlash2")
+            XCTAssertEqual(drafted.retained, [], "\(item.name): a cut that is not stored must not keep a copy")
+        }
+    }
+
+    /// The states kept at those cuts serve an edited last message and a new chat with the same system prompt.
+    func testStatesAtTheCutsServeAnEditedMessageAndANewChat() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        let edited = history + [41, 42, 43] + genPromptSuffix
+        let newChat = system + [51, 52, 53, 54] + genPromptSuffix
+        for (name, next, restored) in [
+            ("edited message", edited, history.count), ("new chat", newChat, system.count - 1),
+        ] {
+            let target = RecordingDFlash2Target(hidden: hiddenSize, vocab: vocabSize)
+            let coordinator = makeCoordinator(usePagedCache: false)
+            var first = try DFlash2TokenIterator(
+                input: chatInput(chat, preFinalUser: history.count), target: target, drafter: makeDrafter(),
+                blockSize: nil, parameters: parameters(), cacheCoordinator: coordinator)
+            first.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+            XCTAssertTrue(coordinator.waitForPendingDiskWrites())
+            let rows = try XCTUnwrap(coordinator.diskCache).quotaEntries()
+            XCTAssertEqual(rows.filter(\.isStableRoot).map(\.tokenCount), [system.count - 1], name)
+
+            target.resetRecording()
+            _ = try DFlash2TokenIterator(
+                input: input(next), target: target, drafter: makeDrafter(), blockSize: nil,
+                parameters: parameters(), cacheCoordinator: coordinator)
+            XCTAssertEqual(target.forwarded, Array(next.dropFirst(restored)), name)
+            XCTAssertEqual(target.recurrentSum, Float(next.reduce(0, +)), name)
+        }
     }
 }

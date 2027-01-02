@@ -545,7 +545,6 @@ final class MuseGlimmer15RuntimeTests: XCTestCase {
         XCTAssertLessThan(draftDiff, 1e-3)
 
         // Runtime policy invariants across M5+ NAX and M1-M4 Metal 3
-        XCTAssertFalse(model.dflash2PrefillSeparatesFinalToken)
         XCTAssertFalse(model.laneQMMTiled)
         XCTAssertEqual(model.laneQMMEnabled, !LaneQMM.available())
         if LaneQMM.available() {
