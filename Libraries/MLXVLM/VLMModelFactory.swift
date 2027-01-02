@@ -364,9 +364,9 @@ public enum VLMProcessorTypeRegistry {
         "Apertus1p5Processor": create(
             Apertus1p5ProcessorConfiguration.self, Apertus1p5Processor.init),
         "Glm46VProcessor": create(
-            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+            GlmOcrProcessorConfiguration.self, { GlmOcrProcessor($0, tokenizer: $1, decimalSeconds: true) }),
         "Glm4vProcessor": create(   // GLM-4.5V (glm4v_moe) — same QwenVL-style preprocessing as glm_ocr
-            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+            GlmOcrProcessorConfiguration.self, { GlmOcrProcessor($0, tokenizer: $1) }),
         // DeepSeek-OCR ships `processor_class: "DeepseekVLV2Processor"`. The
         // processor reads only `imageTokenIndex` from the model config, and
         // every DeepseekOCRConfiguration field is decodeIfPresent-defaulted, so
