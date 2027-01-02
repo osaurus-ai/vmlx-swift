@@ -31,11 +31,31 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     private let config: Qwen3VLProcessorConfiguration
     private let tokenizer: any Tokenizer
     private let decisionMediaProcessing: Bool
+    private let videoTimestamps: Bool
 
-    public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer, decisionMediaProcessing: Bool = false) {
+    /// - Parameter videoTimestamps: write a video as its pairs of frames, each after its time, as Qwen3-VL and all later
+    ///   Qwen models expect. `false` writes one block of padding tokens, for models with other positions for videos.
+    public init(
+        _ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer, decisionMediaProcessing: Bool = false,
+        videoTimestamps: Bool = true
+    ) {
         self.config = config
         self.tokenizer = tokenizer
         self.decisionMediaProcessing = decisionMediaProcessing
+        self.videoTimestamps = videoTimestamps
+    }
+
+    /// The tokens of a video: for each pair of frames the mean of their times, then the pair like a picture.
+    private func timedPairs(of grid: THW, times: [Double]) -> [Int] {
+        let pads = String(repeating: "<|video_pad|>", count: grid.h * grid.w / (config.mergeSize * config.mergeSize))
+        let text = (0 ..< grid.t).map { pair in
+            let first = min(pair * config.temporalPatchSize, times.count - 1)
+            let last = min(first + config.temporalPatchSize, times.count) - 1
+            let time = String(
+                format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), (times[first] + times[last]) / 2)
+            return "<\(time) seconds><|vision_start|>\(pads)<|vision_end|>"
+        }
+        return tokenizer.encode(text: text.joined(), addSpecialTokens: false)
     }
 
     /// Frames are rendered without colour management (`asMLXArrayUnmanaged`), so the stored,
@@ -298,17 +318,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                         guard let at = promptTokens[cursor...].firstIndex(of: pad) else {
                             throw VLMError.processing("Missing video placeholder")
                         }
-                        var expanded: [Int] = []
-                        let times = videoTimes[videoIndex]
-                        for group in 0..<grid.t {
-                            let lo = min(group * config.temporalPatchSize, times.count - 1)
-                            let hi = min(lo + config.temporalPatchSize, times.count)
-                            let seconds = times[lo..<hi].reduce(0, +) / Double(hi - lo)
-                            let timestamp = String(format: "<%.1f seconds><|vision_start|>", locale: Locale(identifier: "en_US_POSIX"), seconds)
-                            expanded += tokenizer.encode(text: timestamp, addSpecialTokens: false)
-                            expanded += Array(repeating: pad, count: grid.h * grid.w / (config.mergeSize * config.mergeSize))
-                            expanded += tokenizer.encode(text: "<|vision_end|>", addSpecialTokens: false)
-                        }
+                        let expanded = timedPairs(of: grid, times: videoTimes[videoIndex])
                         promptTokens.replaceSubrange(at...at, with: expanded)
                         cursor = at + expanded.count
                     }
@@ -320,7 +330,9 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     frames: frames,
                     paddingToken: "<|video_pad|>",
                     mergeSize: config.mergeSize,
-                    tokenizer: tokenizer, boundaries: cacheBoundaries)
+                    tokenizer: tokenizer, boundaries: cacheBoundaries,
+                    replacements: videoTimestamps
+                        ? zip(frames, videoTimes).map { timedPairs(of: $0, times: $1) } : nil)
                 promptTokens = expanded.tokens
                 cacheBoundaries = expanded.boundaries
                 }
@@ -1767,6 +1779,8 @@ enum Qwen3VLLanguage {
 // from this code regardless of any claim that copying is permitted.
 extension Qwen3VLLanguage {
 
+    /// Positions of text, pictures and videos. The prompt holds each pair of frames of a video on its own, with its time
+    /// before it, so each pair gets the positions of a picture. The order of time is in the text between them.
     static func getRopeIndex(
         inputIds: MLXArray,
         imageGridTHW: [THW]?,
@@ -1779,6 +1793,7 @@ extension Qwen3VLLanguage {
     ) -> (MLXArray, MLXArray) {
 
         let (batchSize, seqLength) = (inputIds.dim(0), inputIds.dim(1))
+        let videoGridTHW = videoGridTHW?.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
 
         var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
         positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
