@@ -1331,3 +1331,10 @@ extension Gemma3: LoRAModel {
         languageModel.model.layers
     }
 }
+
+extension Gemma3: PrefixCacheInvariantModel {
+    /// Causal attention (full and sliding), positions counted in tokens; the picture's features replace only its
+    /// placeholders.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+}
