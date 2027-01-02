@@ -31,55 +31,70 @@ func foundationCompatibleTokenizerRegex(_ pattern: String) -> String {
     return result
 }
 
-enum StringSplitPattern {
-    case regexp(regexp: NSRegularExpression)
-    case string(pattern: String)
-
-    func split(_ text: String, invert: Bool = true) -> [String] {
-        switch self {
-        case let .regexp(regexp):
-            text.splitPreservingMatches(using: regexp)
-        case let .string(substring):
-            text.split(by: substring, options: [], includeSeparators: !invert)
-        }
-    }
-
-    static func from(config: Config) -> StringSplitPattern? {
-        if let pattern = config.pattern.String.string() {
-            return .string(pattern: pattern)
-        }
-        if let pattern = config.pattern.Regex.string() {
-            // ICU rejects an empty pattern; an empty noncapturing group has
-            // the same zero-width split semantics as the serialized regex.
-            let pattern = pattern.isEmpty ? "(?:)" : foundationCompatibleTokenizerRegex(pattern)
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return .regexp(regexp: regex)
-        }
+/// The `pattern` of a pre-tokenizer: a regex, or a string to find as it is. `nil` when there is none or it is invalid.
+func tokenizerSplitRegex(_ config: Config) -> NSRegularExpression? {
+    let pattern: String
+    if let literal = config.pattern.String.string() {
+        pattern = NSRegularExpression.escapedPattern(for: literal)
+    } else if let regex = config.pattern.Regex.string() {
+        pattern = foundationCompatibleTokenizerRegex(regex)
+    } else {
         return nil
     }
+    // ICU rejects an empty pattern; an empty noncapturing group has
+    // the same zero-width split semantics as the serialized regex.
+    return try? NSRegularExpression(pattern: pattern.isEmpty ? "(?:)" : pattern)
 }
 
-enum SplitDelimiterBehavior {
-    case removed
-    case isolated
-    case mergedWithPrevious
-    case mergedWithNext
+/// What happens to the matches when a text is split at them. The names are those of tokenizer.json.
+enum SplitDelimiterBehavior: String {
+    case removed = "Removed"
+    case isolated = "Isolated"
+    case mergedWithPrevious = "MergedWithPrevious"
+    case mergedWithNext = "MergedWithNext"
+    /// Neighbouring matches stay in one piece.
+    case contiguous = "Contiguous"
 }
 
 extension String {
-    /// Keep whole regex matches, including their original scalar boundaries.
-    /// `String.range(..., .regularExpression)` can use grapheme-cluster matching
-    /// on newer platforms, changing CR/LF, tab and combining-mark boundaries
-    /// compared with the tokenizer's serialized regex. Compile once per
-    /// pre-tokenizer and enumerate matches instead of recompiling for every piece.
-    /// Capture groups must not replace the whole match here.
-    func splitPreservingMatches(using regex: NSRegularExpression) -> [String] {
+    /// The text cut at the matches of `regex`, as `NormalizedString::split` of Hugging Face tokenizers does it. With
+    /// `invert`, the text between the matches is what the behavior applies to. There are no empty pieces.
+    ///
+    /// The matches are made of code points. `String.range(of:options: .regularExpression)` matches whole grapheme
+    /// clusters in a native string, which moves the cuts at CR LF, combining marks and Indic vowel signs, and its `\d`
+    /// takes characters such as 一. Compile the regex once per pre-tokenizer. Capture groups do not count.
+    func split(
+        at regex: NSRegularExpression, _ behavior: SplitDelimiterBehavior = .isolated, invert: Bool = false
+    ) -> [String] {
         guard !isEmpty else { return [] }
         let utf16View = self.utf16
         let scalars = self.unicodeScalars
         let totalUTF16 = utf16View.count
-        var result: [String] = []
-        result.reserveCapacity(max(8, totalUTF16 / 4))
+        var pieces: [Range<Index>] = []
+        pieces.reserveCapacity(max(8, totalUTF16 / 4))
+        // Of the last span. No span counts as one that is no match, as in the reference.
+        var previousIsMatch = false
+
+        func add(_ span: Range<Index>, isMatch: Bool) {
+            defer { previousIsMatch = isMatch }
+            let joins: Bool
+            switch behavior {
+            case .removed:
+                if !isMatch { pieces.append(span) }
+                return
+            case .isolated: joins = false
+            case .contiguous: joins = isMatch == previousIsMatch
+            case .mergedWithPrevious: joins = isMatch && !previousIsMatch
+            // Seen from the other end: a match joins the span after it unless that is a match as well.
+            case .mergedWithNext: joins = !isMatch && previousIsMatch
+            }
+            if joins, let last = pieces.last {
+                pieces[pieces.count - 1] = last.lowerBound..<span.upperBound
+            } else {
+                pieces.append(span)
+            }
+        }
+
         var utf16Cursor = utf16View.startIndex
         var utf16Offset = 0
         var lastEnd = scalars.startIndex
@@ -96,17 +111,15 @@ extension String {
                   let upper = matchEndUTF16.samePosition(in: scalars)
             else { return }
             if lastEnd < lower {
-                result.append(String(scalars[lastEnd..<lower]))
+                add(lastEnd..<lower, isMatch: invert)
             }
-            if lower < upper {
-                result.append(String(scalars[lower..<upper]))
-            }
+            add(lower..<upper, isMatch: !invert)
             lastEnd = upper
         }
         if lastEnd < scalars.endIndex {
-            result.append(String(scalars[lastEnd..<scalars.endIndex]))
+            add(lastEnd..<scalars.endIndex, isMatch: invert)
         }
-        return result
+        return pieces.compactMap { $0.isEmpty ? nil : String(scalars[$0]) }
     }
 
     func ranges(of string: String, options: CompareOptions = .regularExpression) -> [Range<Index>] {
@@ -179,55 +192,5 @@ extension String {
         }
 
         return result
-    }
-
-    func split(by string: String, options: CompareOptions = .regularExpression, behavior: SplitDelimiterBehavior) -> [String] {
-        func mergedWithNext(ranges: [Range<String.Index>]) -> [Range<String.Index>] {
-            var merged: [Range<String.Index>] = []
-            var currentStart = startIndex
-            for range in ranges {
-                if range.lowerBound == startIndex { continue }
-                let mergedRange = currentStart..<range.lowerBound
-                currentStart = range.lowerBound
-                merged.append(mergedRange)
-            }
-            if currentStart < endIndex {
-                merged.append(currentStart..<endIndex)
-            }
-            return merged
-        }
-
-        func mergedWithPrevious(ranges: [Range<String.Index>]) -> [Range<String.Index>] {
-            var merged: [Range<String.Index>] = []
-            var currentStart = startIndex
-            for range in ranges {
-                let mergedRange = currentStart..<range.upperBound
-                currentStart = range.upperBound
-                merged.append(mergedRange)
-            }
-            if currentStart < endIndex {
-                merged.append(currentStart..<endIndex)
-            }
-            return merged
-        }
-
-        switch behavior {
-        case .removed:
-            return split(by: string, options: options, includeSeparators: false)
-        case .isolated:
-            return split(by: string, options: options, includeSeparators: true)
-        case .mergedWithNext:
-            // Obtain ranges and merge them
-            // "the-final--countdown" -> (3, 4), (9, 10), (10, 11) -> (start, 2), (3, 8), (9, 9), (10, end)
-            let ranges = ranges(of: string, options: options)
-            let merged = mergedWithNext(ranges: ranges)
-            return merged.map { String(self[$0]) }
-        case .mergedWithPrevious:
-            // Obtain ranges and merge them
-            // "the-final--countdown" -> (3, 4), (9, 10), (10, 11) -> (start, 3), (4, 9), (10, 10), (11, end)
-            let ranges = ranges(of: string, options: options)
-            let merged = mergedWithPrevious(ranges: ranges)
-            return merged.map { String(self[$0]) }
-        }
     }
 }
