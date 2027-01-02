@@ -85,10 +85,11 @@ func storeCapturedHybridBoundary(
           !Task.isCancelled,
           coordinator.diskCache != nil || coordinator.usesExactBoundaryResidentRAMTier,
           !coordinator.usesPagedTier,
-          coordinator.isHybrid,
           !tokens.isEmpty,
           !snapshot.isEmpty,
-          !canTrimPromptCache(snapshot),
+          // A sliding window is reusable only at its exact position, like recurrent state, although it counts as
+          // trimmable until it is full.
+          (coordinator.isHybrid && !canTrimPromptCache(snapshot)) || cacheHasStandaloneRotatingWindowState(snapshot),
           cacheBoundaryLeafOffsets(snapshot).allSatisfy({ $0 == tokens.count }),
           CacheStoreBudget.canStore(snapshot)
     else { return false }

@@ -116,6 +116,11 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
             recurrentSum = running
         }
 
+        if let window = cache?.first as? RotatingKVCache {
+            _ = window.update(
+                keys: MLXArray.zeros([1, 1, ids.count, 2]), values: MLXArray.zeros([1, 1, ids.count, 2]))
+        }
+
         if let kv = cache?.last as? KVCacheSimple {
             let n = ids.count
             _ = kv.update(
@@ -131,6 +136,19 @@ private class RecordingDFlash2Target: Module, LanguageModel, HiddenStateCaptureM
     }
 
     var supportsCapturingPrefixCommitRecording: Bool { true }
+}
+
+/// A sliding-window layer and a full one, as in Muse-Glimmer. These tests stop before the first verify, so nothing is
+/// ever rolled back.
+private final class SlidingDFlash2Target: RecordingDFlash2Target, DFlash2StagedVerifyRollbackModel,
+    @unchecked Sendable
+{
+    var window = 0
+    override func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        [RotatingKVCache(maxSize: window), KVCacheSimple()]
+    }
+    func commitVerifiedBlock(cache: [KVCache], acceptedInputs: Int) -> Bool { false }
+    func commitStagedVerifiedBlock(cache: [KVCache], acceptedInputs: Int, blockLength: Int) -> Bool { false }
 }
 
 private final class RecordingMediaDFlash2Target: RecordingDFlash2Target,
@@ -715,6 +733,44 @@ final class DFlash2PrefixCacheReuseTests: XCTestCase {
             }
             XCTAssertEqual(drafted.cuts, item.cuts, "\(item.name): DFlash2")
             XCTAssertEqual(drafted.retained, [], "\(item.name): a cut that is not stored must not keep a copy")
+        }
+    }
+
+    /// A sliding window has no recurrent state, but it is reusable only at the exact position it was stored at, too.
+    /// The states at the cuts must reach the disk, whether or not the window is full.
+    func testStatesAtTheCutsOfASlidingWindowServeAnEditedMessageAndANewChat() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        let edited = history + [41, 42, 43] + genPromptSuffix
+        let newChat = system + [51, 52, 53, 54] + genPromptSuffix
+        for window in [4, 64] {
+            for (name, next, restored) in [
+                ("edited message", edited, history.count), ("new chat", newChat, system.count - 1),
+            ] {
+                let name = "\(name), window \(window)"
+                let target = SlidingDFlash2Target(hidden: hiddenSize, vocab: vocabSize)
+                target.window = window
+                let coordinator = makeCoordinator(usePagedCache: false)
+                coordinator.setHybrid(false)
+                var first = try DFlash2TokenIterator(
+                    input: chatInput(chat, preFinalUser: history.count), target: target, drafter: makeDrafter(),
+                    blockSize: nil, parameters: parameters(), cacheCoordinator: coordinator)
+                XCTAssertEqual(first.retainedCheckpointTokenCounts, [], "\(name): copies kept through decode")
+                first.storeCacheAfterGeneration(generatedTokenIds: [], includeGeneratedBoundary: false)
+                XCTAssertTrue(coordinator.waitForPendingDiskWrites())
+                let rows = try XCTUnwrap(coordinator.diskCache).quotaEntries()
+                XCTAssertEqual(
+                    rows.map(\.tokenCount).sorted(),
+                    [system.count - 1, history.count, chat.count - genPromptSuffix.count], name)
+                XCTAssertEqual(rows.filter(\.isStableRoot).map(\.tokenCount), [system.count - 1], name)
+
+                target.resetRecording()
+                _ = try DFlash2TokenIterator(
+                    input: input(next), target: target, drafter: makeDrafter(), blockSize: nil,
+                    parameters: parameters(), cacheCoordinator: coordinator)
+                XCTAssertEqual(target.forwarded, Array(next.dropFirst(restored)), name)
+                XCTAssertEqual(target.lastOffsets, [next.count, next.count], name)
+            }
         }
     }
 
