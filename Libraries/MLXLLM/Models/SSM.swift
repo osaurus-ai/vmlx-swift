@@ -266,8 +266,11 @@ public func ssmUpdate(
 ) -> (MLXArray, MLXArray) {
     let seqLen = hiddenStates.dim(1)
 
+    // Each of the kernel's 32 threads takes Ds / 32 state values. For a size that is no multiple of 32 it
+    // would leave values out (all of them below 32), so such a step takes the path of a prompt.
     if seqLen == 1,
         let state = state,
+        B.dim(-1) % 32 == 0,
         SSMKernelManager.shared.ssmKernel != nil
     {
         return ssmUpdateKernel(
