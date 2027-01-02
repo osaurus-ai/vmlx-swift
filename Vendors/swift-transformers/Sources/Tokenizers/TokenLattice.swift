@@ -11,7 +11,8 @@
 /// Based on https://github.com/huggingface/tokenizers/blob/b58227c7f1ccf8b73ee2268354336da56d91e492/tokenizers/src/models/unigram/lattice.rs#L137
 /// and https://github.com/xenova/transformers.js/blob/b07336d8f7ff57453cc164cc68aead2a79cbd57e/src/utils/data-structures.js#L269C28-L269C28
 struct TokenLattice {
-    let sentence: String
+    /// The text as code points. Offsets and lengths count them, as the vocabulary's tokens do.
+    let sentence: [Unicode.Scalar]
     let bosTokenId: Int
     let eosTokenId: Int
 
@@ -21,7 +22,7 @@ struct TokenLattice {
 
     var count: Int { sentence.count }
 
-    init(sentence: String, bosTokenId: Int, eosTokenId: Int) {
+    init(sentence: [Unicode.Scalar], bosTokenId: Int, eosTokenId: Int) {
         self.sentence = sentence
         self.bosTokenId = bosTokenId
         self.eosTokenId = eosTokenId
@@ -45,7 +46,7 @@ extension TokenLattice {
     ///
     ///  - Parameters:
     ///      - startOffset: Starting position of the token in the sentence.
-    ///      - length: Number of characters in the token.
+    ///      - length: Number of code points in the token.
     ///      - score: Token score.
     ///      - tokenId: Token id in the tokenizer.
     mutating func insert(startOffset: Int, length: Int, score: Float, tokenId: Int) {
@@ -100,17 +101,15 @@ extension TokenLattice {
     ///
     /// - Parameter node: The node defining the token to be extracted
     ///
-    /// - Returns: A **Substring** – i.e., a reference to the original positions, not a copy of the characters.
-    func piece(_ node: TokenLatticeNode) -> any StringProtocol {
-        let start = sentence.index(sentence.startIndex, offsetBy: node.startOffset)
-        let end = sentence.index(start, offsetBy: node.length)
-        return sentence[start..<end]
+    /// - Returns: The node's text.
+    func piece(_ node: TokenLatticeNode) -> String {
+        String(String.UnicodeScalarView(sentence[node.startOffset..<(node.startOffset + node.length)]))
     }
 }
 
 extension TokenLattice {
     var tokens: [String] {
-        viterbi().map { String(piece($0)) }
+        viterbi().map { piece($0) }
     }
 
     var tokenIds: [Int] {
