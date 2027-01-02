@@ -12,6 +12,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 
 /// Bounds per-chunk GPU execution time during prompt prefill so macOS IOGPU does not
 /// terminate long-context or deep-model prefills with `Impacting Interactivity`
@@ -61,10 +62,13 @@ public struct AdaptivePrefillChunker: Sendable {
     private let isHybridSparseGlobal: Bool
     private var durationBoundedStep: Int
 
+    /// - Parameter weightBytes: the size of the model that reads the prompt, for the cap of large models. Without it the
+    ///   GPU memory in use stands in, which also holds other models and stored chats.
     public init(
         requestedStep: Int,
         layerCount: Int,
         fullAttentionLayerCount: Int? = nil,
+        weightBytes: @autoclosure () -> Int? = nil,
         isMetal3: Bool? = nil,
         activeBytes: Int? = nil,
         enabled: Bool? = nil,
@@ -87,13 +91,15 @@ public struct AdaptivePrefillChunker: Sendable {
         // attention cost per chunk than all-global Transformers.
         self.isHybridSparseGlobal = layerCount >= 8 && fullCount > 0 && fullCount * 2 <= layerCount
 
-        if isEnabled && metal3 {
-            let fourteenGiB = 14 * 1024 * 1024 * 1024
-            if layerCount >= 48 && active >= fourteenGiB {
+        if isEnabled && metal3 && layerCount >= 40 {
+            // The model's own size, not the memory in use: a prompt cut into other pieces rounds differently, so its
+            // greedy text would depend on what else is loaded.
+            let isLarge = (weightBytes() ?? active) >= 14 * 1024 * 1024 * 1024
+            if layerCount >= 48 && isLarge {
                 // Deep dense/large models (e.g. 64-layer 27B) on M1–M4 Metal 3:
                 // 512 tokens in one chunk can exceed ~2s even at past = 0.
                 self.modelInitialCap = min(clampedRequested, 128)
-            } else if layerCount >= 40 && active >= fourteenGiB {
+            } else if isLarge {
                 // 40–47 layer large MoE models (e.g. 49-layer 40B MoE) on M1–M4 Metal 3.
                 self.modelInitialCap = min(clampedRequested, 256)
             } else {
@@ -111,9 +117,12 @@ public struct AdaptivePrefillChunker: Sendable {
 
     private let tightWorkingSetHeadroom: Bool
 
+    /// - Parameter model: the model that reads the prompt. Its own weights decide whether it counts as large; without it
+    ///   the GPU memory in use does.
     public init(
         requestedStep: Int,
         cache: [any KVCache],
+        model: Module? = nil,
         isMetal3: Bool? = nil,
         activeBytes: Int? = nil,
         enabled: Bool? = nil,
@@ -128,6 +137,7 @@ public struct AdaptivePrefillChunker: Sendable {
             requestedStep: requestedStep,
             layerCount: cache.count,
             fullAttentionLayerCount: fullCount,
+            weightBytes: model?.modelWeightAccounting().logicalWeightBytes,
             isMetal3: isMetal3,
             activeBytes: activeBytes,
             enabled: enabled,

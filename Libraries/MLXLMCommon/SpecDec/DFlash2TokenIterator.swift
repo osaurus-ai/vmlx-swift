@@ -40,6 +40,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import MLXRandom
 
 /// Target-model requirements for DFlash 2. A model that satisfies these
@@ -1387,7 +1388,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let sortedBoundaries = Array(Set(captureBoundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
             let boundarySet = Set(sortedBoundaries)
             let step = Swift.max(1, stepSize)
-            var chunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+            var chunker = AdaptivePrefillChunker(requestedStep: step, cache: cache, model: target as? Module)
             var logits: MLXArray?
             var conditioning = initialContext
             var retained = conditioning?.hidden

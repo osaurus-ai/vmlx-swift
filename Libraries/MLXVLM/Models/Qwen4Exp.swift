@@ -6941,7 +6941,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
             var chunker = step > 0
-                ? AdaptivePrefillChunker(requestedStep: step, cache: cache)
+                ? AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
                 : nil
             var currentStep = chunker?.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
@@ -7157,7 +7157,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let defaultStep = HostPhysicalMemory.bytes <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
-        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
         var currentMediaStep = mediaChunker.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
         if total <= currentMediaStep {
@@ -7418,7 +7418,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         lastDFlash2MediaRopeDelta = delta
 
         MLX.eval(embeddings, positions)
-        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache, model: self)
         var offset = start
         var lastLogits: MLXArray?
         try withError { error in
