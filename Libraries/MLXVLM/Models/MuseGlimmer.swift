@@ -250,6 +250,10 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
         if features.ndim == 2 {
             features = features[.newAxis, 0..., 0...]
         }
+        // `perception_emb_norm` of the reference: the language model gets normed embeddings only, see `embed`.
+        features = MLXFast.rmsNorm(
+            features, weight: MLXArray.ones([features.dim(-1)], dtype: features.dtype),
+            eps: config.textConfiguration.rmsNormEps)
 
         return QwenVL.mergeInputIdsWithImageFeatures(
             inputIds: inputIds, inputEmbeds: inputEmbeds, imageFeatures: features,
