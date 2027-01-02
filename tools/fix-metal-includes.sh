@@ -21,19 +21,25 @@ KERNELS_DIR="${CMLX_MLX_DIR}/${KERNELS_INCLUDE_PATH}"
 # see Source/Cmlx/mlx/mlx/backend/metal/kernels/CMakeLists.txt
 KERNEL_LIST=" \
 arg_reduce.metal \
+cholesky.metal \
 gather_mm_offsets.metal \
 gated_delta_update.metal \
 gated_delta_update_vjp.metal \
 conv.metal \
 dot.metal \
 layer_norm.metal \
+lu.metal \
+qr.metal \
 random.metal \
 rms_norm.metal \
 rope.metal \
 searchsorted.metal \
 scaled_dot_product_attention.metal \
 scaled_dot_product_attention_vjp.metal \
-steel/attn/kernels/steel_attention.metal"
+steel/attn/kernels/steel_attention.metal \
+svd.metal \
+svd_bidiagonal.metal \
+tri_inv.metal"
 
 # We fixup all the header files AND the listed kernel files
 # The optional MLX_METAL_FAST_SYNCH fence shader requires Metal 3.2; the

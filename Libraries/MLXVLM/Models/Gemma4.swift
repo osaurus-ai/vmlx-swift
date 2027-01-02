@@ -1501,7 +1501,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
         let tokenCount = emb.dim(1)
         let out: MLXArray
         var chunker = prefillStepSize > 0
-            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache, model: self)
             : nil
         var currentStep = chunker?.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize

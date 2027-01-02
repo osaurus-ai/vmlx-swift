@@ -158,7 +158,8 @@ class GLM4MoEGate: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        let hiddenStates = x.matmul(weight.T)
+        // In bf16 nearly equal scores become ties.
+        let hiddenStates = x.matmul(weight.T).asType(.float32)
         var scores: MLXArray
         if scoringFunc == "sigmoid" {
             scores = sigmoid(hiddenStates)

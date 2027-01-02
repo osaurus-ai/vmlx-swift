@@ -1494,7 +1494,9 @@ private func cacheLayerCanSafelyTrim(_ layer: any KVCache, extraTokens: Int) -> 
     }
     guard layer.isTrimmable else { return false }
     let t = type(of: layer)
-    if t == KVCacheSimple.self || t == QuantizedKVCache.self || t == ChunkedKVCache.self {
+    if t == KVCacheSimple.self || t == AttentionSinkKVCache.self || t == NonQuantizableKVCacheSimple.self
+        || t == QuantizedKVCache.self || t == ChunkedKVCache.self
+    {
         return true
     }
     if t == RotatingKVCache.self, let maxSize = layer.maxSize {
@@ -1503,7 +1505,7 @@ private func cacheLayerCanSafelyTrim(_ layer: any KVCache, extraTokens: Int) -> 
     return false
 }
 
-private func cacheCanSafelyTrim(_ cache: [KVCache], extraTokens: Int) -> Bool {
+func cacheCanSafelyTrim(_ cache: [KVCache], extraTokens: Int) -> Bool {
     guard !cache.isEmpty else { return true }
     return cache.allSatisfy { cacheLayerCanSafelyTrim($0, extraTokens: extraTokens) }
 }

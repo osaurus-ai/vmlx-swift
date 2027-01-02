@@ -693,7 +693,10 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(evaluate.contains(
             "guard coordinator.isHybrid else { return nil }"))
         #expect(batch.contains(
-            "guard cacheCoordinator?.isHybrid == true,"))
+            "let cutCaptureCoordinator = cacheCoordinator.flatMap {\n"
+                + "            $0.isHybrid && $0.canPersistBoundaries"))
+        #expect(batch.contains(
+            "guard let strip = hybridStripBoundary, cacheCoordinator?.isHybrid == false,"))
         #expect(batch.contains(
             "guard coordinator.isHybrid else { return nil }"))
         #expect(evaluate.contains("input.canCaptureHybridStripBoundary("))
@@ -913,7 +916,6 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(model.contains("RotatingKVCache(maxSize: configuration.slidingWindowSize)"))
         #expect(model.contains("KVCacheSimple()"))
         #expect(model.contains("if let quantizedKVCache = cache as? QuantizedKVCacheProtocol"))
-        #expect(model.contains("precondition(sinks == nil, \"Quantized SDPA does not support attention sinks.\")"))
         #expect(kvCache.contains("Only converts `KVCacheSimple` layers. `RotatingKVCache`, `DeepseekV4Cache`,"))
         #expect(kvCache.contains("if let simpleCache = cache[i] as? KVCacheSimple"))
         #expect(kvCache.contains("TurboQuantKVCache.fromSimpleCache("))

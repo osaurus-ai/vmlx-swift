@@ -547,8 +547,41 @@ struct DSparkSustainedAndPrefillTests {
         }
     }
 
-    @Test("Zero-copy DeepseekV4Cache prefix commit matches restore+reappend across cr=1/2 and slidingWindow boundaries")
-    func zeroCopyCommitVerifyPrefixParity() throws {
+    @Test("a verify rollback is refused when the window's oldest rows are already gone")
+    func rollbackNeedsTheWholeWindow() {
+        FocusedMLXTestSupport.withLock {
+            func rows(_ range: Range<Int>) -> MLXArray {
+                MLXArray(range.map(Float.init)).reshaped(1, 1, range.count, 1)
+            }
+            func newest(_ count: Int, _ cache: RotatingKVCache) -> [Float] {
+                Array(cache.temporallyOrderedKV()!.keys.reshaped(-1).asArray(Float.self).suffix(count))
+            }
+            // 20 rows in a window of 8, then a verify block of 4 rows of which 3 are rejected.
+            for compact in [false, true] {
+                let cache = RotatingKVCache(maxSize: 8)
+                _ = cache.updateSharedKV(rows(0 ..< 20))
+                _ = cache.updateSharedKV(rows(20 ..< 24))
+                if compact { cache.compactToWindow() }
+                #expect(cache.rollbackContiguousSharedVerify(drop: 3, expectedOffset: 24) == !compact)
+                #expect(cache.offset == (compact ? 24 : 21), "a refused rollback changes nothing")
+                #expect(newest(8, cache) == (compact ? 16 ..< 24 : 13 ..< 21).map(Float.init))
+            }
+            // A window that never filled up has lost nothing.
+            let short = RotatingKVCache(maxSize: 8)
+            _ = short.updateSharedKV(rows(0 ..< 3))
+            _ = short.updateSharedKV(rows(3 ..< 7))
+            short.compactToWindow()
+            #expect(short.rollbackContiguousSharedVerify(drop: 2, expectedOffset: 7))
+            #expect(newest(8, short) == (0 ..< 5).map(Float.init))
+        }
+    }
+
+    /// `compact`: the released model's caches keep only the window's rows after a multi-row update, so the verify
+    /// forward has already dropped the oldest rows its drafts pushed out.
+    @Test(
+        "Zero-copy DeepseekV4Cache prefix commit matches restore+reappend across cr=1/2 and slidingWindow boundaries",
+        arguments: [false, true])
+    func zeroCopyCommitVerifyPrefixParity(compact: Bool) throws {
         let d = 64
         let window = 12
         let verifyN = 6
@@ -577,7 +610,8 @@ struct DSparkSustainedAndPrefillTests {
                         slidingWindow: window, compressRatio: cr,
                         poolQuantizationEnabled: true,
                         poolQuantizationBits: 4,
-                        contiguousPools: true)
+                        contiguousPools: true,
+                        compactLocalWindow: compact)
                     let xPre = (MLXRandom.normal([1, prefillLen, d], key: MLXRandom.key(400)) * 0.3).asType(.bfloat16)
                     let kvPre = (MLXRandom.normal([1, 1, prefillLen, d], key: MLXRandom.key(401)) * 0.3).asType(.bfloat16)
                     _ = c.updateSharedKV(kvPre)
