@@ -280,7 +280,8 @@ private class MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(safeGeluApproximate(gateProj(x)) * upProj(x))
+        if let fused = LaneQMM.fusedGateUpGeGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
+        return downProj(safeGeluApproximate(gateProj(x)) * upProj(x))
     }
 }
 

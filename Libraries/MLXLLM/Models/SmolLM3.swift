@@ -117,6 +117,7 @@ class SmolLM3MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
         let activation = silu(gate(x))
         return down(activation * up(x))
     }

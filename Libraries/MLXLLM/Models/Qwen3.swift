@@ -81,13 +81,19 @@ class Qwen3Attention: Module {
         }
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = wq(x)
+        var queries: MLXArray
         var keys: MLXArray
         var values: MLXArray
-        if let (fk, fv) = LaneQMM.fusedDual(x, first: wk, second: wv) {
+        if L == 1, let (fq, fk, fv) = LaneQMM.fusedTripleQKV(x, q: wq, k: wk, v: wv) {
+            queries = fq
+            keys = fk
+            values = fv
+        } else if let (fk, fv) = LaneQMM.fusedDual(x, first: wk, second: wv) {
+            queries = wq(x)
             keys = fk
             values = fv
         } else {
+            queries = wq(x)
             keys = wk(x)
             values = wv(x)
         }

@@ -770,9 +770,10 @@ private class TextAttn: Module {
         sharedOffsetArray: MLXArray? = nil
     ) -> (output: MLXArray, keys: MLXArray, values: MLXArray, offset: Int) {
         let (B, L) = (x.dim(0), x.dim(1))
-        var q = qP(x).reshaped(B, L, nH, hD); q = qN(q); q = q.transposed(0, 2, 1, 3)
+        var q: MLXArray
         let cK: MLXArray; let cV: MLXArray; let off: Int
         if let sharedKV {
+            q = qP(x).reshaped(B, L, nH, hD); q = qN(q); q = q.transposed(0, 2, 1, 3)
             off = sharedOffset ?? 0
             if let sharedOffsetArray { q = rope(q, offset: sharedOffsetArray) }
             else { q = rope(q, offset: off) }
@@ -786,9 +787,19 @@ private class TextAttn: Module {
             // bookkeeping, where shared-KV consumers also prefer the
             // graph offset under trace.
             off = CompiledDecodeTrace.isActive ? 0 : (cache?.offset ?? 0)
-            var k = kP(x).reshaped(B, L, nKV, hD)
+            var k: MLXArray
             let v: MLXArray
-            if useKEqV { v = rmsNormNoScale(k, eps: eps) } else if let vP { v = rmsNormNoScale(vP(x).reshaped(B, L, nKV, hD), eps: eps) } else { v = rmsNormNoScale(k, eps: eps) }
+            if L == 1, !useKEqV, let vP,
+                let (fq, fk, fv) = LaneQMM.fusedTripleQKV(x, q: qP, k: kP, v: vP)
+            {
+                q = qN(fq.reshaped(B, L, nH, hD)).transposed(0, 2, 1, 3)
+                k = fk.reshaped(B, L, nKV, hD)
+                v = rmsNormNoScale(fv.reshaped(B, L, nKV, hD), eps: eps)
+            } else {
+                q = qN(qP(x).reshaped(B, L, nH, hD)).transposed(0, 2, 1, 3)
+                k = kP(x).reshaped(B, L, nKV, hD)
+                if useKEqV { v = rmsNormNoScale(k, eps: eps) } else if let vP { v = rmsNormNoScale(vP(x).reshaped(B, L, nKV, hD), eps: eps) } else { v = rmsNormNoScale(k, eps: eps) }
+            }
             k = kN(k)
             let vT = v.transposed(0, 2, 1, 3); var kT = k.transposed(0, 2, 1, 3)
             kT = applyRotaryPosition(rope, to: kT, cache: cache)
@@ -841,6 +852,9 @@ private class TextMLP: Module {
         _gP.wrappedValue = Linear(cfg.hiddenSize, iS, bias: false); _uP.wrappedValue = Linear(cfg.hiddenSize, iS, bias: false); _dP.wrappedValue = Linear(iS, cfg.hiddenSize, bias: false); super.init()
     }
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpGeGLU(x, gate: gP, up: uP) {
+            return dP(fused)
+        }
         let g = safeGeluApproximate(gP(x))
         let u = uP(x)
         let product: MLXArray
