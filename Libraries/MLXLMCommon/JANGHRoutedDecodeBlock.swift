@@ -192,7 +192,7 @@ final class JANGHRoutedDecodeBlock {
             [.float16, .bfloat16, .float32].contains(outputDType)
         else { throw JANGHFormatContract.ValidationError.invalid("invalid JANGH decode routing") }
         let prepared = try gateUpKernel.prepareInputForFusedDecode(input)
-        if gateBits == 2 && upBits == 2 && downBits == 2,
+        if gateBits == 2 && upBits == 2 && (downBits == 2 || downBits == 3),
             inputRotation == .hadamard32, downKernel.inputRotation == .hadamard32,
             let gBook = gateCodebook, let dBook = downCodebook,
             let dedupOut = JANGHDedupVerify.run(
@@ -200,6 +200,7 @@ final class JANGHRoutedDecodeBlock {
                 gatePacked: gate.packed, gateScales: gate.scales, gateBook: gBook,
                 upPacked: up.packed, upScales: up.scales, upBook: gBook,
                 downPacked: down.packed, downScales: down.scales, downBook: dBook,
+                downBits: downBits,
                 indices: indices, scores: scores,
                 limit: limit, activation: activation,
                 outputDType: outputDType)

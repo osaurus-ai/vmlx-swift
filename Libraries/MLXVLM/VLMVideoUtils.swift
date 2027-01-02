@@ -119,6 +119,7 @@ public func vlmResizeAndNormalize(
     ) {
         cgContext.draw(cg, in: CGRect(x: 0, y: 0, width: target, height: target))
     }
+    sharedVideoCIContext.clearCaches()
 
     var out = [Float](repeating: 0, count: 3 * target * target)
     let plane = target * target

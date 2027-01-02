@@ -2600,7 +2600,7 @@ public enum PrefillQMMNAX {
         guard k % 256 == 0 else { return false }
         let maxM: Int
         if q.scales.dtype == .bfloat16 {
-            maxM = 16
+            maxM = LaneQMM.available() ? 4 : 16
         } else {
             maxM = (k < 1024 || n <= 2048)
                 ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
@@ -2633,9 +2633,10 @@ public enum PrefillQMMNAX {
         let minM = q8SingleRowEnabled ? 1 : 2
         let maxM: Int
         if scales.dtype == .bfloat16 {
-            // BF16-scale Q8 bundles (e.g. Hy4.1 JANGH2 / JANG_4M) bypass the float16-scale
-            // LaneQMM path and beat stock MLX `quantizedMM` by ~1.65x across M=2..16 DFly2 verify.
-            maxM = 16
+            // On M5+ NAX (`LaneQMM.available()`), 1-launch Cmlx `qmm_t_nax` beats scalar
+            // `q8MultiRowMatmul` starting at `M >= 5` (measured -2 to -4 ms/verify on MiniCPM-o-5.5),
+            // while `q8MultiRowMatmul` wins +30% on `M = 1..4`. On M1-M4 Metal 3 keep `maxM = 16`.
+            maxM = LaneQMM.available() ? 4 : 16
         } else {
             maxM = (k < 1024 || n <= 2048)
                 ? Swift.min(8, Swift.max(q8MultiRowMaxRows, q8SmallShapeMaxRows))
@@ -2706,7 +2707,9 @@ public enum PrefillQMMNAX {
         let lead = Array(x.shape.dropLast())
         let m = x.size / k
         let minM = q8SingleRowEnabled ? 1 : 2
-        let maxM = Swift.min(8, Swift.max(q8MultiRowMaxRows, q8DualMaxRows))
+        let maxM = (a.scales.dtype == .bfloat16 && LaneQMM.available())
+            ? 4
+            : Swift.min(8, Swift.max(q8MultiRowMaxRows, q8DualMaxRows))
         guard m >= minM, m <= maxM else { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
@@ -2756,9 +2759,10 @@ public enum PrefillQMMNAX {
         let maxM = Swift.min(16, Swift.max(q8MultiRowMaxRows, q8GateUpMaxRows))
         guard m >= minM, m <= maxM else { return nil }
         // On M5+ NAX with native BF16 scales, Cmlx `qmm_t_nax` beats scalar multi-row GEMV
-        // by 2–4x on wide dense MLPs (`N >= 4096`, `M >= 5`). Keep scalar fused SwiGLU for
-        // M1–M4 Metal 3, mixed `float16` scales, small shared experts (`N < 4096`), and `M <= 4`.
-        if LaneQMM.available(), g.scales.dtype == .bfloat16, n >= 4096, m >= 5 { return nil }
+        // by 2–4x on wide dense MLPs (`N >= 4096`, `M >= 5`) and avoids 2-pass `gridY == 2`
+        // weight rereads on small shared experts (`M >= 9`). Keep 1-pass scalar fused SwiGLU
+        // for M1–M4 Metal 3, mixed `float16` scales, small shared experts (`M <= 8`), and `M <= 4`.
+        if LaneQMM.available(), g.scales.dtype == .bfloat16, (n >= 4096 ? m >= 5 : m >= 9) { return nil }
         if FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) { return nil }
         let x2 = x.reshaped(m, k)
         let gridX = ((n + 3) / 4) * 128

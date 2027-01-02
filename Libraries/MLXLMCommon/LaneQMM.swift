@@ -150,7 +150,9 @@ extension LaneQMM {
 
     /// Metal 4 tensor ops compile here and give the right answer (checked once per process).
     /// Set `VMLX_EMULATE_NO_NAX=1` to force the Metal 3 (`M1`–`M4`) non-NAX path on M5+ hardware
-    /// for emulation testing and regression verification.
+    /// for emulation testing and regression verification. False off the GPU, without probing: the probe
+    /// launches the lane kernel, and MLX launches a custom Metal kernel only on the GPU (elsewhere, Linux
+    /// included, the launch is a fatal error). Nothing is cached then, so a later GPU call still probes.
     public static func available() -> Bool {
         if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1"
             || RuntimeEnvironment.value("VMLX_LANE_QMM") == "0"
@@ -167,6 +169,7 @@ extension LaneQMM {
             lock.unlock()
             return false
         }
+        guard Device.defaultDevice().deviceType == .gpu else { return false }
         lock.lock()
         if let a = availability {
             lock.unlock()
@@ -439,7 +442,25 @@ extension LaneQMM {
         {
             return fused
         }
-        if let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
+        // On M5+ NAX (`LaneQMM.available()`), 1-pass NAX `guswiglu8` beats scalar `q8MultiRowGateUpSwiGLU`
+        // for `rows >= 5` on untiled BF16-scale Q8 `LaneQuantizedLinear` pairs (and avoids reading
+        // weights twice at `rows = 9..16`). Keep scalar fused SwiGLU for `rows <= 4` and M1-M4 Metal 3.
+        let useQ8MultiRowSwiGLU: Bool = {
+            if available(),
+                let g = gate as? LaneQuantizedLinear, let u = up as? LaneQuantizedLinear,
+                !g.laneTiled, !u.laneTiled, g.bits == 8, u.bits == 8,
+                g.scales.dtype == .bfloat16, u.scales.dtype == .bfloat16,
+                g.laneSBT != nil, u.laneSBT != nil
+            {
+                var rows = 1
+                for d in x.shape.dropLast() { rows *= d }
+                return rows <= 4
+            }
+            return true
+        }()
+        if useQ8MultiRowSwiGLU,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowGateUpSwiGLU(x, gate: gate, up: up)
+        {
             return fastQ8
         }
         if let fastQ6 = PrefillQMMNAX.q6MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
@@ -527,7 +548,25 @@ extension LaneQMM {
     public static func fusedDual(
         _ x: MLXArray, first: Linear, second: Linear
     ) -> (MLXArray, MLXArray)? {
-        if let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second) {
+        // On M5+ NAX (`LaneQMM.available()`), 1-pass NAX `dual8` beats scalar `q8MultiRowDual`
+        // for `rows >= 5` on untiled BF16-scale Q8 `LaneQuantizedLinear` pairs (2.7x faster on
+        // 30-layer GDN `in_proj_qkv + in_proj_z`). Keep scalar dual for `rows <= 4` and M1-M4 Metal 3.
+        let useQ8MultiRowDual: Bool = {
+            if available(),
+                let a = first as? LaneQuantizedLinear, let b = second as? LaneQuantizedLinear,
+                !a.laneTiled, !b.laneTiled, a.bits == 8, b.bits == 8,
+                a.scales.dtype == .bfloat16, b.scales.dtype == .bfloat16,
+                a.laneSBT != nil, b.laneSBT != nil
+            {
+                var rows = 1
+                for d in x.shape.dropLast() { rows *= d }
+                return rows <= 4
+            }
+            return true
+        }()
+        if useQ8MultiRowDual,
+            let fastQ8 = PrefillQMMNAX.q8MultiRowDual(x, first: first, second: second)
+        {
             return fastQ8
         }
         if let fastQ6 = PrefillQMMNAX.q6MultiRowDual(x, first: first, second: second) {
@@ -678,10 +717,12 @@ extension LaneQMM {
     /// Every draft forward is an 8-16-row block, where MLX's quantized matmul leaves its 1-row bandwidth
     /// behind (27B MLP shape, 4-bit g64, 925 MHz: 1 row 0.10 ms, 8 rows 0.27 ms, 16 rows 0.18-0.46 ms;
     /// lane 0.12-0.13 ms at 8-16 rows). The drafter's numerics never reach the target's tokens: only
-    /// how many proposals are accepted.
+    /// how many proposals are accepted. Off the GPU it installs nothing and leaves the drafter unmarked, as
+    /// ``installForDFlash2Target`` does.
     public static func installForDFlash2Drafter(_ drafter: Any) {
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
             ProcessInfo.processInfo.environment["VMLX_LANE_QMM_DRAFTER"] != "0",
+            Device.defaultDevice().deviceType == .gpu,
             let module = drafter as? Module
         else { return }
         lock.lock()
@@ -727,10 +768,13 @@ extension LaneQMM {
 
     /// Install once per live DFlash2 target (VMLX_LANE_QMM=0 opts out). A target conforming
     /// to ``LaneQMMTargetPolicy`` chooses tiling and the untiled row threshold from its own measured
-    /// row costs; other targets keep the defaults below.
+    /// row costs; other targets keep the defaults below. Off the GPU it installs nothing: both lane
+    /// matmuls are custom Metal kernels, which MLX launches only on the GPU (elsewhere, Linux included,
+    /// the launch is a fatal error). The target stays unmarked, so a later GPU start still installs.
     public static func installForDFlash2Target(_ target: Any) {
         PrefillQMMNAX.installQuantizedLinearHook()
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
+            Device.defaultDevice().deviceType == .gpu,
             let module = target as? Module,
             (target as? LaneQMMTargetPolicy)?.laneQMMEnabled ?? true
         else { return }
@@ -1079,7 +1123,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             ? Swift.min(LaneQMM.maxRows, Self.untiledF16MaxRows)
             : LaneQMM.maxRows
         var y: MLXArray
-        if !Self.propagatePromotedOutput, bits == 8, let bSlice,
+        // On M5+ NAX, 1-pass NAX `LaneQMM` (`main8`, BM=16) beats scalar `q8MultiRowMatmul`
+        // by 1.8-2.7x for `rows = 5..16` on BF16-scale Q8 projections (avoiding two 8-row QMV passes
+        // over 540 MB lm_head / GDN weights). Keep `q8MultiRowMatmul` for `rows <= 4` and M1-M4.
+        let allowQ8MultiRowSlice = !(scales.dtype == .bfloat16 && LaneQMM.available() && rows > 4)
+        if allowQ8MultiRowSlice, !Self.propagatePromotedOutput, bits == 8, let bSlice,
             let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
                 x, weight: wSlice, scales: sSlice, biases: bSlice, groupSize: groupSize)
         {
@@ -1171,7 +1219,11 @@ public final class LaneQuantizedLinear: QuantizedLinear {
             effectiveMaxRows = LaneQMM.maxRows
         }
         var y: MLXArray
-        if !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
+        // On M5+ NAX, 1-pass NAX `LaneQMM` (`main8`, BM=16) beats scalar `q8MultiRowMatmul`
+        // by 1.8-2.7x for `rows = 5..16` on BF16-scale Q8 projections (avoiding two 8-row QMV passes
+        // over 540 MB lm_head / GDN / Attn weights). Keep `q8MultiRowMatmul` for `rows <= 4` and M1-M4.
+        let allowQ8MultiRow = !(scales.dtype == .bfloat16 && LaneQMM.available() && rows > 4)
+        if allowQ8MultiRow, !laneTiled, !Self.propagatePromotedOutput, bits == 8, let biases,
             let fastQ8 = PrefillQMMNAX.q8MultiRowMatmul(
                 x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
         {

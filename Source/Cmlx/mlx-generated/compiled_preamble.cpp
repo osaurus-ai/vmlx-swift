@@ -287,7 +287,6 @@ template <typename T> Simd<T, 1> atanh(Simd<T, 1> in) { return std::atanh(in.val
 template <typename T> Simd<T, 1> ceil(Simd<T, 1> in) { return std::ceil(in.value); }
 template <typename T> Simd<T, 1> conj(Simd<T, 1> in) { return std::conj(in.value); }
 template <typename T> Simd<T, 1> cosh(Simd<T, 1> in) { return std::cosh(in.value); }
-template <typename T> Simd<T, 1> expm1(Simd<T, 1> in) { return std::expm1(in.value); }
 template <typename T> Simd<T, 1> floor(Simd<T, 1> in) { return std::floor(in.value); }
 template <typename T> Simd<T, 1> log(Simd<T, 1> in) { return std::log(in.value); }
 template <typename T> Simd<T, 1> log10(Simd<T, 1> in) { return std::log10(in.value); }
@@ -295,6 +294,22 @@ template <typename T> Simd<T, 1> sinh(Simd<T, 1> in) { return std::sinh(in.value
 template <typename T> Simd<T, 1> sqrt(Simd<T, 1> in) { return std::sqrt(in.value); }
 template <typename T> Simd<T, 1> tan(Simd<T, 1> in) { return std::tan(in.value); }
 template <typename T> Simd<T, 1> tanh(Simd<T, 1> in) { return std::tanh(in.value); }
+template <typename T>
+Simd<T, 1> expm1(Simd<T, 1> in) {
+  if constexpr (is_complex<T>) {
+    auto x = in.value.real();
+    auto y = in.value.imag();
+    using R = decltype(x);
+    if (y == 0) {
+      return Simd<T, 1>{T{std::expm1(x) + R(0), y}};
+    }
+    auto s = std::sin(y / 2);
+    return Simd<T, 1>{
+        T{std::expm1(x) * std::cos(y) - 2 * s * s, std::exp(x) * std::sin(y)}};
+  } else {
+    return Simd<T, 1>{std::expm1(in.value)};
+  }
+}
 template <typename T>
 Simd<T, 1> log1p(Simd<T, 1> in) {
   if constexpr (is_complex<T>) {
@@ -505,6 +520,14 @@ Simd<T, 1> pow(Simd<T, 1> a, Simd<T, 1> b) {
 template <typename T>
 Simd<T, 1> atan2(Simd<T, 1> a, Simd<T, 1> b) {
   return std::atan2(a.value, b.value);
+}
+template <typename T>
+Simd<T, 1> hypot(Simd<T, 1> a, Simd<T, 1> b) {
+  if constexpr (std::is_same_v<T, double>) {
+    return std::hypot(a.value, b.value);
+  } else {
+    return std::hypot(static_cast<float>(a.value), static_cast<float>(b.value));
+  }
 }
 template <typename T1, typename T2> Simd<bool, 1> operator >(Simd<T1, 1> a, Simd<T2, 1> b) { return a.value > b.value; } template <typename T1, typename T2> Simd<bool, 1> operator >(T1 a, Simd<T2, 1> b) { return a > b.value; } template <typename T1, typename T2> Simd<bool, 1> operator >(Simd<T1, 1> a, T2 b) { return a.value > b; }
 template <typename T1, typename T2> Simd<bool, 1> operator <(Simd<T1, 1> a, Simd<T2, 1> b) { return a.value < b.value; } template <typename T1, typename T2> Simd<bool, 1> operator <(T1 a, Simd<T2, 1> b) { return a < b.value; } template <typename T1, typename T2> Simd<bool, 1> operator <(Simd<T1, 1> a, T2 b) { return a.value < b; }
@@ -785,7 +808,8 @@ struct Sign {
     } else if constexpr (std::is_same_v<T, complex64_t>) {
       return simd::select(x == z, x, Simd<T, N>(x / simd::abs(x)));
     } else {
-      return simd::select(x < z, m, simd::select(x > z, o, z));
+      return simd::select(
+          x < z, m, simd::select(x > z, o, simd::select(x == z, z, x)));
     }
   }
   template <typename T> T operator()(T x) { return (*this)(Simd<T, 1>(x)).value; }
@@ -889,6 +913,7 @@ struct Add { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Si
 struct ArcTan2 { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return atan2(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Divide { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return divide(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct FloorDivide { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return floor_divide(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
+struct Hypot { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return hypot(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Multiply { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator*(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct Subtract { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator-(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };
 struct LogicalAnd { template <int N, typename T> Simd<T, N> operator()(Simd<T, N> x, Simd<T, N> y) { return operator&&(x, y); } template <typename T> T operator()(T x, T y) { return (*this)(Simd<T, 1>(x), Simd<T, 1>(y)).value; } };

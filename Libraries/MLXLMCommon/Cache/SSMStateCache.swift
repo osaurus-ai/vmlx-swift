@@ -192,19 +192,7 @@ public final class SSMStateCache: @unchecked Sendable {
 
         // Evict oldest if over entry count OR headroom-aware byte budget (always keeping
         // the newly inserted entry so the active turn's SSM state is never dropped).
-        while entries.count > maxEntries {
-            entries.removeFirst()
-        }
-        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
-        if entries.count > 1 {
-            var totalBytes = entries.reduce(0) { acc, entry in
-                acc + entry.states.reduce(0) { $0 + $1.nbytes }
-            }
-            while entries.count > 1 && totalBytes > byteBudget {
-                let evicted = entries.removeFirst()
-                totalBytes -= evicted.states.reduce(0) { $0 + $1.nbytes }
-            }
-        }
+        evictLockedToLimits()
         disk = diskStore
         lock.unlock()
 
@@ -298,7 +286,9 @@ public final class SSMStateCache: @unchecked Sendable {
                     key: key,
                     states: result.states,
                     isComplete: result.isComplete))
-                if entries.count > maxEntries { entries.removeFirst() }
+                // Enforce BOTH maxEntries AND headroom-aware byte budget on disk hydration
+                // so repeated SSD restores cannot pile up multi-layer SSM snapshots in RAM.
+                evictLockedToLimits()
                 // Return another deep copy so the caller can mutate
                 // freely — same contract as the in-memory hit path.
                 let safeCopies = result.states.map { $0 * 1 }
@@ -362,6 +352,31 @@ public final class SSMStateCache: @unchecked Sendable {
     }
 
     /// Remove all entries and reset hit/miss/re-derive statistics.
+    /// Caller must hold `lock`. Evicts oldest entries beyond `maxEntries` or the
+    /// headroom-aware `ssmStateCacheByteBudget()`, always retaining the newest entry.
+    private func evictLockedToLimits() {
+        while entries.count > maxEntries {
+            entries.removeFirst()
+        }
+        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
+        if entries.count > 1 {
+            var totalBytes = entries.reduce(0) { acc, entry in
+                acc + entry.states.reduce(0) { $0 + $1.nbytes }
+            }
+            while entries.count > 1 && totalBytes > byteBudget {
+                let evicted = entries.removeFirst()
+                totalBytes -= evicted.states.reduce(0) { $0 + $1.nbytes }
+            }
+        }
+    }
+
+    /// Number of entries currently resident in RAM (for testing/diagnostics).
+    var residentEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
     public func clear() {
         lock.lock()
         defer { lock.unlock() }

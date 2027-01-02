@@ -723,8 +723,7 @@ public enum ParserResolution {
         guard let cap = capabilities,
             let name = cap.draftStrategy?.lowercased(),
             name != "none",
-            let relativePath = cap.drafterPath,
-            let blockSize = cap.blockSize
+            let relativePath = cap.drafterPath
         else {
             return (nil, .none)
         }
@@ -733,17 +732,35 @@ public enum ParserResolution {
             .resolvingSymlinksInPath()
         switch name {
         case "dflash":
+            guard let blockSize = cap.blockSize else { return (nil, .none) }
             return (
                 .dflash(drafterPath: drafterURL, blockSize: blockSize),
                 .jangStamped
             )
         case "ddtree":
+            guard let blockSize = cap.blockSize else { return (nil, .none) }
             let budget = cap.branchingBudget ?? 32
             return (
                 .ddtree(
                     drafterPath: drafterURL,
                     branchingBudget: budget,
                     blockSize: blockSize),
+                .jangStamped
+            )
+        case "dflash2":
+            return (
+                .dflash2(drafterPath: drafterURL, blockSize: nil),
+                .jangStamped
+            )
+        case "dspark":
+            if DFlash2Loader.looksLikeDFlash2Drafter(at: drafterURL) {
+                return (
+                    .dflash2(drafterPath: drafterURL, blockSize: nil),
+                    .jangStamped
+                )
+            }
+            return (
+                .dspark(drafterPath: drafterURL),
                 .jangStamped
             )
         default:
@@ -1833,6 +1850,8 @@ public struct JangLoader: Sendable {
         "CodeGenTokenizer", "CodeLlamaTokenizer", "FalconTokenizer",
         "GemmaTokenizer", "GPT2Tokenizer", "LlamaTokenizer", "T5Tokenizer",
         "WhisperTokenizer", "CohereTokenizer", "Qwen2Tokenizer",
+        "Qwen3Tokenizer", "Qwen3_5Tokenizer", "Qwen4Tokenizer",
+        "MiniCPMOTokenizer", "MiniCPMVTokenizer",
         "PreTrainedTokenizer",
     ]
 
@@ -1853,6 +1872,10 @@ public struct JangLoader: Sendable {
         // tokenizer.json is the Qwen3.5 byte-level BPE that Qwen2Tokenizer
         // bundles of the same family ship.
         "Qwen3_5Tokenizer": "Qwen2Tokenizer",
+        "Qwen3Tokenizer": "Qwen2Tokenizer",
+        "Qwen4Tokenizer": "Qwen2Tokenizer",
+        "MiniCPMOTokenizer": "Qwen2Tokenizer",
+        "MiniCPMVTokenizer": "Qwen2Tokenizer",
     ]
 
     /// Like `resolveTokenizerDirectory(for:)` but also fixes
@@ -2073,16 +2096,29 @@ public struct JangLoader: Sendable {
 
         let capabilities: JangCapabilities?
         if let cDict = json["capabilities"] as? [String: Any] {
+            let modalitiesDict = cDict["modalities"] as? [String: Any]
+            let visionBlock = json["vision"] as? [String: Any]
+            let audioBlock = json["audio"] as? [String: Any]
             capabilities = JangCapabilities(
                 reasoningParser: cDict["reasoning_parser"] as? String,
                 toolParser: cDict["tool_parser"] as? String,
                 thinkInTemplate: cDict["think_in_template"] as? Bool,
                 supportsTools: cDict["supports_tools"] as? Bool,
                 supportsThinking: cDict["supports_thinking"] as? Bool,
-                supportsText: cDict["supports_text"] as? Bool,
-                supportsVision: cDict["supports_vision"] as? Bool,
-                supportsVideo: cDict["supports_video"] as? Bool,
-                supportsAudio: cDict["supports_audio"] as? Bool,
+                supportsText: (cDict["supports_text"] as? Bool)
+                    ?? (modalitiesDict?["text"] as? Bool),
+                supportsVision: (cDict["supports_vision"] as? Bool)
+                    ?? (cDict["has_vision"] as? Bool)
+                    ?? (modalitiesDict?["vision"] as? Bool)
+                    ?? (visionBlock?["supported"] as? Bool),
+                supportsVideo: (cDict["supports_video"] as? Bool)
+                    ?? (cDict["has_video"] as? Bool)
+                    ?? (modalitiesDict?["video"] as? Bool)
+                    ?? (visionBlock?["video_supported"] as? Bool),
+                supportsAudio: (cDict["supports_audio"] as? Bool)
+                    ?? (cDict["has_audio"] as? Bool)
+                    ?? (modalitiesDict?["audio"] as? Bool)
+                    ?? (audioBlock?["supported"] as? Bool),
                 family: cDict["family"] as? String,
                 modality: cDict["modality"] as? String,
                 cacheType: cDict["cache_type"] as? String,
@@ -3114,12 +3150,12 @@ public struct JangLoader: Sendable {
                 (bits, inferredGroupSize) = exact
             } else if let declared = declaredIfConsistent {
                 (bits, inferredGroupSize) = declared
-            } else if isLanguageHiddenAnchor,
+            } else if !hasOtherTower, isLanguageHiddenAnchor,
                       let hiddenSize = hiddenSizeHint,
                       let exact = inferExactQuantization(expectedInDim: hiddenSize)
             {
                 (bits, inferredGroupSize) = exact
-            } else if isHiddenInputProjection,
+            } else if !hasOtherTower, isHiddenInputProjection,
                       let hiddenSize = hiddenSizeHint,
                       let exact = inferExactQuantization(expectedInDim: hiddenSize)
             {
@@ -3174,7 +3210,7 @@ public struct JangLoader: Sendable {
                     knownGroupSize: moduleGroupSize,
                     bitWidthsUsed: bitWidthsUsed,
                     expectedInDim: valueDim)
-            } else if isAttentionOutputProjection,
+            } else if !hasOtherTower, isAttentionOutputProjection,
                       !attentionOutputDimHints.isEmpty
             {
                 let candidates = attentionOutputDimHints.sorted()

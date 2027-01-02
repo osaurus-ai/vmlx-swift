@@ -91,6 +91,21 @@ private final class RecordingDenseModel: RecordingHybridModel, @unchecked Sendab
     }
 }
 
+/// Same recorder with a full-attention layer and a sliding window of 8 tokens (Gemma 4 and similar). Both layers hold the
+/// token ids, so that a state stored for the wrong boundary is visible.
+private final class RecordingSlidingWindowModel: RecordingHybridModel, @unchecked Sendable {
+    override func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        [KVCacheSimple(), RotatingKVCache(maxSize: 8, keep: 0, step: 8)]
+    }
+
+    override func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let logits = super.callAsFunction(inputs, cache: cache)
+        let keys = inputs.asType(.float32).reshaped(1, 1, inputs.size, 1)
+        for layer in cache ?? [] { _ = layer.update(keys: keys, values: keys * 2) }
+        return logits
+    }
+}
+
 /// The gen-suffix-stripped boundary is the only prefix a hybrid model's next
 /// chat turn can reuse, and hybrid cache state is path-dependent, so it cannot
 /// be trimmed out of the finished prompt cache. It used to be reconstructed by
@@ -692,35 +707,95 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             "each prompt token is forwarded once; the store must not replay a prefix")
     }
 
+    /// A sliding window that has wrapped can't be trimmed back to an earlier boundary. The batch scheduler cut such a
+    /// prompt only before its last token and rebuilt the boundary before the reply marker from token 0 after every
+    /// answer: in Osaurus, 6113 to 6501 tokens on each turn of a Gemma 4 chat. It must cut where the solo path cuts and
+    /// store the states it has there.
+    func testContinuousBatchingCutsASlidingWindowPromptWhereTheSoloPathDoes() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let history = system + [21, 22, 23, 24]
+        for (head, preFinal) in [(system, nil), (history, history.count)] as [([Int], Int?)] {
+            let prompt = head + userTurn + genPromptSuffix
+            let strip = head.count + userTurn.count
+            for step in [512, 4] {
+                let chat = "\(preFinal == nil ? "first turn" : "later turn"), window \(step)"
+                let solo = try await prefillSchedule(prompt: prompt, maxBatchSize: 1, step: step,
+                    prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: preFinal,
+                    slidingWindow: true)
+                let batched = try await prefillSchedule(prompt: prompt, maxBatchSize: 2, step: step,
+                    prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: preFinal,
+                    slidingWindow: true)
+                XCTAssertTrue(solo.stored.isSuperset(of: [system.count - 1, strip]), "\(chat): the solo path's stores")
+                XCTAssertEqual(solo.forwarded.filter(prompt.contains).count, prompt.count, "\(chat): the solo path")
+                XCTAssertEqual(batched.cuts, solo.cuts, "\(chat): cuts")
+                XCTAssertEqual(batched.schedule, solo.schedule, "\(chat): chunks")
+                XCTAssertEqual(batched.stored, solo.stored, "\(chat): boundaries stored")
+                XCTAssertEqual(batched.forwarded.filter(prompt.contains).count, prompt.count,
+                    "\(chat): each prompt token is forwarded once; the store must not replay")
+            }
+        }
+    }
+
+    /// The next turn starts from the stored state, so its cuts are offsets into the rest of the prompt.
+    func testContinuousBatchingDoesNotReplayASlidingWindowChatOnItsNextTurn() async throws {
+        let system = [1, 2, 3, 4, 5]
+        let first = system + userTurn + genPromptSuffix
+        let history = system + userTurn + [31, 32, 33]
+        let prompt = history + [41, 42, 43, 44, 45] + genPromptSuffix
+        let strip = prompt.count - genPromptSuffix.count
+        for batch in [1, 2] {
+            let run = try await prefillSchedule(prompt: prompt, maxBatchSize: batch, step: 512,
+                prefixCounts: [system.count, strip], stableCounts: [system.count], preFinalUser: history.count,
+                slidingWindow: true, earlier: (first, [system.count, system.count + userTurn.count]))
+            XCTAssertEqual(run.forwarded.filter(prompt.contains), Array(prompt.dropFirst(system.count + userTurn.count)),
+                "\(batch) sequence(s): only the tokens after the restored history, each once")
+            XCTAssertTrue(run.stored.isSuperset(of: [history.count, strip]), "\(batch) sequence(s): \(run.stored)")
+        }
+    }
+
     /// The chunk sizes `BatchEngine.generate` forwards to cover `prompt` on a fresh hybrid disk
     /// coordinator (or none): the solo fast path at `maxBatchSize` 1, the batch scheduler above
     /// it (the app's continuous batching).
     /// `media`: placeholder token ids; the prompt then carries an image. `cuts` are the prompt offsets at which
     /// one `prepare` call ends and the next begins, and `mediaFlags` says which call carried the payload.
+    /// `slidingWindow`: a full-attention and a sliding-window layer instead of a recurrent one. `earlier`: a prompt with
+    /// its boundaries that the same engine serves first; the result covers only `prompt`.
     private func prefillSchedule(
         prompt: [Int], maxBatchSize: Int, step: Int,
         prefixCounts: [Int] = [], stableCounts: [Int] = [], preFinalUser: Int? = nil, cached: Bool = true,
-        companionLimit: Int = 50, media: [Int]? = nil
+        companionLimit: Int = 50, media: [Int]? = nil, slidingWindow: Bool = false,
+        earlier: (prompt: [Int], prefixCounts: [Int])? = nil
     ) async throws -> (schedule: [Int], forwarded: [Int], cuts: [Int], mediaFlags: [Bool], stored: Set<Int>) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hybrid-batch-cut-\(UUID().uuidString)")
         tempDirs.append(directory)
         let suffix = genPromptSuffix
         return try await MLXMetalTestLock.withLock {
-            let model = RecordingHybridModel()
+            let model = slidingWindow ? RecordingSlidingWindowModel() : RecordingHybridModel()
             let coordinator: CacheCoordinator? =
                 cached
                 ? CacheCoordinator(config: CacheCoordinatorConfig(
                     usePagedCache: false, enableDiskCache: true, diskCacheDir: directory,
                     ssmMaxEntries: companionLimit, modelKey: "hybrid-batch-cut"))
                 : nil
-            coordinator?.setHybrid(true)
+            coordinator?.setHybrid(!slidingWindow)
             coordinator?.setGenPromptSuffixTokens(suffix)
             let processor = TestInputProcessor()
             let context = ModelContext(configuration: processor.configuration, model: model,
                 processor: processor, tokenizer: processor.tokenizer)
             let engine = BatchEngine(
                 context: context, maxBatchSize: maxBatchSize, cacheCoordinator: coordinator)
+            let parameters = GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step)
+            if let earlier {
+                let stream = await engine.generate(input: LMInput(
+                    tokens: MLXArray(earlier.prompt.map(Int32.init)), tokenIds: earlier.prompt,
+                    cachePrefixTokenCounts: earlier.prefixCounts, cacheStablePrefixTokenCounts: stableCounts),
+                    parameters: parameters)
+                for await _ in stream {}
+                _ = coordinator?.waitForPendingDiskWrites()
+            }
+            let (served, chunksBefore, callsBefore) =
+                (model.forwarded.count, model.forwardChunkSizes.count, model.prepareTokenSegments.count)
             let input = media.map { placeholders in
                 LMInput(
                     text: .init(tokens: MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0),
@@ -731,7 +806,6 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
                 tokens: MLXArray(prompt.map(Int32.init)), tokenIds: prompt,
                 cachePrefixTokenCounts: prefixCounts, cacheStablePrefixTokenCounts: stableCounts,
                 cachePreFinalUserBoundary: preFinalUser)
-            let parameters = GenerateParameters(maxTokens: 1, temperature: 0, prefillStepSize: step)
             let salt = computeCacheSalt(for: input, parameters: parameters)
             let stream = await engine.generate(
                 input: input, parameters: parameters)
@@ -743,18 +817,19 @@ final class HybridStripBoundaryPrefillTests: XCTestCase {
             })
             // The chunks that cover the prompt; decode steps and store-time work follow them.
             var total = 0
-            let schedule = Array(model.forwardChunkSizes.prefix { size in
+            let schedule = Array(model.forwardChunkSizes.dropFirst(chunksBefore).prefix { size in
                 defer { total += size }
                 return total < prompt.count
             })
             // The prepare calls that cover the prompt (a store-time replay would add more).
             var covered = 0
-            let segments = Array(model.prepareTokenSegments.prefix { segment in
+            let segments = Array(model.prepareTokenSegments.dropFirst(callsBefore).prefix { segment in
                 defer { covered += segment.count }
                 return covered < prompt.count
             })
             let cuts = Array(segments.dropLast().reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.count) })
-            return (schedule, model.forwarded, cuts, Array(model.prepareMediaFlags.prefix(segments.count)), stored)
+            return (schedule, Array(model.forwarded.dropFirst(served)), cuts,
+                Array(model.prepareMediaFlags.dropFirst(callsBefore).prefix(segments.count)), stored)
         }
     }
 

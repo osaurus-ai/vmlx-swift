@@ -730,12 +730,14 @@ template <
 
   // Update batch offsets
   if (kDoNCBatch) {
-    in_vec += elem_to_loc(tid.z, batch_shape, vector_batch_stride, batch_ndim);
-    mat += elem_to_loc(tid.z, batch_shape, matrix_batch_stride, batch_ndim);
+    in_vec += elem_to_loc<int64_t>(
+        tid.z, batch_shape, vector_batch_stride, batch_ndim);
+    mat += elem_to_loc<int64_t>(
+        tid.z, batch_shape, matrix_batch_stride, batch_ndim);
 
     if (has_output_mask) {
-      out_mask +=
-          elem_to_loc(tid.z, batch_shape, mask_batch_strides, batch_ndim);
+      out_mask += elem_to_loc<int64_t>(
+          tid.z, batch_shape, mask_batch_strides, batch_ndim);
       mask_batch_strides += batch_ndim;
     }
 
@@ -830,12 +832,14 @@ template <
 
   // Update batch offsets
   if (kDoNCBatch) {
-    in_vec += elem_to_loc(tid.z, batch_shape, vector_batch_stride, batch_ndim);
-    mat += elem_to_loc(tid.z, batch_shape, matrix_batch_stride, batch_ndim);
+    in_vec += elem_to_loc<int64_t>(
+        tid.z, batch_shape, vector_batch_stride, batch_ndim);
+    mat += elem_to_loc<int64_t>(
+        tid.z, batch_shape, matrix_batch_stride, batch_ndim);
 
     if (has_output_mask) {
-      out_mask +=
-          elem_to_loc(tid.z, batch_shape, mask_batch_strides, batch_ndim);
+      out_mask += elem_to_loc<int64_t>(
+          tid.z, batch_shape, mask_batch_strides, batch_ndim);
       mask_batch_strides += batch_ndim;
     }
 
