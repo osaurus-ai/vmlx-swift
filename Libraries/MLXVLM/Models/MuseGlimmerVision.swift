@@ -39,6 +39,12 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
     public let videoCompressionRatio: Int
     public let inChannels: Int = 3
 
+    /// The side of the blocks of patches whose compression is `ratio`, or nil if there is none.
+    static func poolFactor(_ ratio: Int) -> Int? {
+        let side = Int(Double(max(ratio, 0)).squareRoot())
+        return side > 0 && side * side == ratio ? side : nil
+    }
+
     public func isWindowed(_ layer: Int) -> Bool {
         layerTypes.indices.contains(layer) ? layerTypes[layer] == "window_attention" : true
     }
@@ -122,6 +128,11 @@ public struct MuseGlimmerVisionConfiguration: Codable, Sendable {
         ropeTheta = params?.ropeTheta ?? flat ?? 10_000.0
         useIJPosEncoding = try c.decodeIfPresent(Bool.self, forKey: .useIJPosEncoding) ?? false
         videoCompressionRatio = try c.decodeIfPresent(Int.self, forKey: .videoCompressionRatio) ?? 1
+        guard Self.poolFactor(videoCompressionRatio) != nil else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .videoCompressionRatio, in: c,
+                debugDescription: "must be the square of a whole number, not \(videoCompressionRatio)")
+        }
     }
 }
 
@@ -442,9 +453,10 @@ public class MuseGlimmerVisionModel: Module {
 
     /// Returns `(L, hiddenSize * mergeSize²)` — the merged patch grid, ready
     /// for the adapter. Reordering back to raster order happens here so the
-    /// caller never sees window order.
-    public func callAsFunction(_ patches: MLXArray, frames: [THW]) -> MLXArray {
-        callAsFunction(patches, frames: frames, probe: nil)
+    /// caller never sees window order. The last `videos` of the frames are
+    /// videos, which 1.5 compresses (`video_compression_ratio`).
+    public func callAsFunction(_ patches: MLXArray, frames: [THW], videos: Int = 0) -> MLXArray {
+        callAsFunction(patches, frames: frames, videos: videos, probe: nil)
     }
 
     /// `probe` is called with the running activation after the embedder, after
@@ -452,7 +464,7 @@ public class MuseGlimmerVisionModel: Module {
     /// that carries no usable picture, and that failure is only localizable by
     /// watching the signal layer by layer — there is no other seam to measure.
     public func callAsFunction(
-        _ patches: MLXArray, frames: [THW], probe: ((String, MLXArray) -> Void)?
+        _ patches: MLXArray, frames: [THW], videos: Int = 0, probe: ((String, MLXArray) -> Void)?
     ) -> MLXArray {
         // `QwenVL.patchify` groups its rows by merge block; this tower is
         // defined over the raster grid, so the rows are ungrouped first and
@@ -492,7 +504,26 @@ public class MuseGlimmerVisionModel: Module {
         // run on raster-ordered patches.
         h = h[argSort(order, axis: 0), 0...]
         h = lnPost(h)
-        return pixelShuffle(h, frames: frames)
+        let (compressed, grids) = compressVideos(h, frames: frames, videos: videos)
+        return pixelShuffle(compressed, frames: grids)
+    }
+
+    /// The mean of each block of `poolFactor` x `poolFactor` patches of the videos, as vLLM and mlx-vlm take it.
+    private func compressVideos(_ h: MLXArray, frames: [THW], videos: Int) -> (MLXArray, [THW]) {
+        guard videos > 0, let pool = MuseGlimmerVisionConfiguration.poolFactor(config.videoCompressionRatio), pool > 1
+        else { return (h, frames) }
+        let images = frames.count - videos
+        var start = frames[..<images].map(\.product).reduce(0, +)
+        var parts = [h[0 ..< start]]
+        var grids = Array(frames[..<images])
+        for frame in frames[images...] {
+            let grid = THW(frame.t, frame.h / pool, frame.w / pool)
+            let blocks = h[start ..< start + frame.product].reshaped(grid.t, grid.h, pool, grid.w, pool, -1)
+            parts.append(blocks.asType(.float32).mean(axes: [2, 4]).asType(h.dtype).reshaped(grid.product, -1))
+            grids.append(grid)
+            start += frame.product
+        }
+        return (concatenated(parts, axis: 0), grids)
     }
 
     /// `QwenVL.patchify` emits rows grouped as `(hb, wb, di, dj)`; this returns
