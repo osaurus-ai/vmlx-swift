@@ -437,7 +437,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
                 return .tokens(input.text)
             }
             let requestedStep = max(1, windowSize ?? 512)
-            var chunker = AdaptivePrefillChunker(requestedStep: requestedStep, cache: cache)
+            var chunker = AdaptivePrefillChunker(requestedStep: requestedStep, cache: cache, model: self)
             var currentStep = chunker.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
 

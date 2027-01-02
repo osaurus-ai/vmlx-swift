@@ -27,6 +27,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 
 /// Run a VLM's language-model forward pass over an input embedding in
 /// `prefillStepSize`-sized chunks along the sequence dimension (axis 1).
@@ -48,6 +49,8 @@ import MLX
 ///     fusion). Only axis 1 (`T`) is sliced.
 ///   - cache: The model's per-layer KV cache. Passed to `MLX.eval` between
 ///     chunks so each pass materializes before the next slice is dispatched.
+///   - model: The model that reads the prompt. Its size decides the chunks of large
+///     models on M1–M4; without it the GPU memory in use does.
 ///   - prefillStepSize: The chunk size along the sequence dimension. Use
 ///     `windowSize ?? 512` in your VLM `prepare` to match `LLMModel.prepare`'s
 ///     default.
@@ -59,6 +62,7 @@ import MLX
 public func chunkedPrefillEmbedding<Result>(
     inputEmbedding: MLXArray,
     cache: [KVCache],
+    model: Module? = nil,
     prefillStepSize: Int,
     step: (MLXArray) -> Result
 ) throws -> Result {
@@ -66,7 +70,7 @@ public func chunkedPrefillEmbedding<Result>(
     guard prefillStepSize > 0 else {
         return step(inputEmbedding)
     }
-    var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+    var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache, model: model)
     var currentStep = chunker.nextChunkSize(
         pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
     guard T > currentStep else {

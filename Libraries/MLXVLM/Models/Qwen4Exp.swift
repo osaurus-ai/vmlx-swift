@@ -5593,7 +5593,7 @@ private final class Qwen4ExpAttention: Module {
 
     /// Attention for one row, as a decode step computes it. A row-exact verify window calls it once per row, so that the
     /// two cannot round apart. `length` counts the keys up to and including the row; `selectedIndices` narrows them.
-    /// The packed 8-bit kernel applies the sigmoid gate itself, before it rounds: `output` is then `[1, 1, Hq * D]`
+    /// The packed 8-bit kernel rounds attention and sigmoid separately before multiplying: `output` is then `[1, 1, Hq * D]`
     /// and `isGated` is true. Otherwise `output` is `[1, Hq, 1, D]` and the caller applies the gate.
     private func attendDecodeRow(
         query: MLXArray, keys: MLXArray, values: MLXArray, length: Int,
@@ -6941,7 +6941,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             let preferBFloat16PLE = config.declaredComputeDType == .bfloat16
             var chunker = step > 0
-                ? AdaptivePrefillChunker(requestedStep: step, cache: cache)
+                ? AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
                 : nil
             var currentStep = chunker?.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? step
@@ -7157,7 +7157,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         }
         let defaultStep = HostPhysicalMemory.bytes <= 17_179_869_184 ? 256 : 512
         let step = max(1, windowSize ?? defaultStep)
-        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+        var mediaChunker = AdaptivePrefillChunker(requestedStep: step, cache: cache, model: self)
         var currentMediaStep = mediaChunker.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
         if total <= currentMediaStep {
@@ -7421,7 +7421,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let mediaIds: Set<Int> = [config.base.imageTokenIndex, config.base.videoTokenIndex]
 
         MLX.eval(embeddings, positions)
-        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache, model: self)
         var offset = start
         var segmentEnd = start
         var textOffset: Int?

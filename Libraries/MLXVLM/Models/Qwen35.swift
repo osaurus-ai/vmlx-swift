@@ -7407,7 +7407,7 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
         let prefillStepSize = windowSize ?? 512
         let promptTokenCount = inputIds.dim(1)
         var prefillChunker = prefillStepSize > 0
-            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache, model: self)
             : nil
         var currentPrefillStep = prefillChunker?.nextChunkSize(
             pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache)) ?? prefillStepSize
@@ -8716,7 +8716,7 @@ extension Qwen35: DFlash2MediaPrefillModel {
         else { throw VLMError.processing("media prefill could not resolve M-RoPE positions") }
         let typedCache = castCache(cache)
         MLX.eval(embeddings, positions)
-        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: stepSize, cache: cache, model: self)
         var offset = start
         var lastLogits: MLXArray?
         try withError { error in

@@ -95,6 +95,25 @@ public struct TruncatedSafetensorsError: LocalizedError {
     public var errorDescription: String? { description }
 }
 
+/// The layers of the model for which `loaded` has no weight at all, although it has one for a later layer of the same
+/// list. A missing end is no such gap: some bundles leave out the last layers, which their model does not use.
+func layersMissing(from loaded: some Sequence<String>, in model: some Sequence<String>) -> [String] {
+    func layers(_ keys: some Sequence<String>) -> [String: Set<Int>] {
+        var result: [String: Set<Int>] = [:]
+        for key in keys {
+            let parts = key.split(separator: ".")
+            guard let at = parts.firstIndex(where: { Int($0) != nil }), let index = Int(parts[at]) else { continue }
+            result[parts[..<at].joined(separator: "."), default: []].insert(index)
+        }
+        return result
+    }
+    let found = layers(loaded)
+    return layers(model).sorted { $0.key < $1.key }.flatMap { list, indices -> [String] in
+        guard let present = found[list], let last = present.max() else { return [] }
+        return indices.subtracting(present).filter { $0 < last }.sorted().map { "\(list).\($0)" }
+    }
+}
+
 func safetensorsMissingByteCount(_ url: URL) -> Int64? {
     scanSafetensorsShardHeader(url).missingBytes
 }
@@ -1479,6 +1498,13 @@ public func loadWeights(
     // in the weight files, but QuantizedLinear's optional .biases property gets initialized
     // by the quantize step. Strict .all verification would fail on the missing keys.
     do {
+        let missing = layersMissing(from: weights.keys, in: model.parameters().flattened().map(\.0))
+        if !missing.isEmpty {
+            throw TruncatedSafetensorsError(
+                description: "\(modelDirectory.path) has no weights for \(missing.joined(separator: ", ")). They would "
+                    + "stay random and the model would answer nonsense. Was the bundle converted from an incomplete "
+                    + "download?")
+        }
         let parameters = ModuleParameters.unflattened(weights)
         try model.update(parameters: parameters, verify: [.noUnusedKeys])
     }
@@ -1526,9 +1552,20 @@ public func loadWeights(
             model: model,
             shouldSkip: { key in
                 if protectedFP32Keys.contains(key) { return true }
+                // Hyper-connections compute their mixing weights in FP32. DeepSeek V4 checkpoints store all
+                // three parameters in FP32, GLM-5.3 the bias and the scales. transformers keeps them so.
+                if key.contains(".attn_hc.") || key.contains(".ffn_hc.") || key.contains(".hc_head.") {
+                    return true
+                }
                 // Preserve exact FP32 KDA decay parameters and MoE router biases
                 // (tiny ~2 MB total; matches HF `_keep_in_fp32_modules_strict`).
                 if key.hasSuffix(".A_log") || key.hasSuffix(".dt_bias") || key.hasSuffix(".expert_bias") {
+                    return true
+                }
+                // The same bias under its usual name, and under DeepSeek V4's. Trained values can lie
+                // far from zero and close together: 35 to 55 in Nemotron 3.5, hundredths apart. BF16
+                // has steps of 0.25 there.
+                if key.hasSuffix(".e_score_correction_bias") || key.hasSuffix(".mlp.gate.bias") {
                     return true
                 }
                 return isJANGTQNative ? isJANGTQParameterKey(key) : false

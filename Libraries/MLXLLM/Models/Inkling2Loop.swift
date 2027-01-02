@@ -2037,11 +2037,11 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         let embeddings = try imageEmbeddings(ids: ids, image: input.image)
         let n = ids.dim(1)
         let requested = max(windowSize ?? 512, 1)
-        let probeChunker = AdaptivePrefillChunker(requestedStep: requested, cache: cache)
+        let probeChunker = AdaptivePrefillChunker(requestedStep: requested, cache: cache, model: self)
         // Preserve the 1024 fast path on Metal 4 NAX short prompts while bounding
         // Metal 3 (M1–M4) and long contexts via AdaptivePrefillChunker (APPLE-MACOS-3FJ).
         let idealStep = (!probeChunker.isMetal3 && requested == 512 && n > 512) ? 1024 : requested
-        var chunker = AdaptivePrefillChunker(requestedStep: idealStep, cache: cache)
+        var chunker = AdaptivePrefillChunker(requestedStep: idealStep, cache: cache, model: self)
         var offset = 0
         var chunksRun = 0
         try withError { error in

@@ -214,7 +214,7 @@ final class MiMoV26: Module, VLMModel, KVCacheDimensionProvider, SafetensorsLoad
         let embeddings = try inputEmbeddings(input)
         guard embeddings.dim(1) > 0 else { throw VLMError.processing("MiMo prompt is empty") }
         let logits = try chunkedPrefillEmbedding(
-            inputEmbedding: embeddings, cache: cache, prefillStepSize: windowSize ?? 512
+            inputEmbedding: embeddings, cache: cache, model: self, prefillStepSize: windowSize ?? 512
         ) { languageModel(embeddings: $0, cache: cache) }
         return .logits(LMOutput(logits: logits))
     }

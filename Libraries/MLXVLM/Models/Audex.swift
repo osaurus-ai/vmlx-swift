@@ -522,6 +522,7 @@ public final class Audex: Module, VLMModel, KVCacheDimensionProvider {
 
         let logits = try chunkedPrefillEmbedding(
             inputEmbedding: embeddings, cache: cache,
+            model: self,
             prefillStepSize: windowSize ?? 512
         ) { chunk in
             forward(embeddings: chunk, cache: cache)
@@ -636,6 +637,7 @@ public final class AudexH: Module, VLMModel, KVCacheDimensionProvider {
 
         let logits = try chunkedPrefillEmbedding(
             inputEmbedding: embeddings, cache: cache,
+            model: self,
             prefillStepSize: windowSize ?? 512
         ) { chunk in
             forward(embeddings: chunk, cache: cache)

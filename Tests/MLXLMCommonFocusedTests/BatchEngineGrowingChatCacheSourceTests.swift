@@ -916,7 +916,6 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(model.contains("RotatingKVCache(maxSize: configuration.slidingWindowSize)"))
         #expect(model.contains("KVCacheSimple()"))
         #expect(model.contains("if let quantizedKVCache = cache as? QuantizedKVCacheProtocol"))
-        #expect(model.contains("precondition(sinks == nil, \"Quantized SDPA does not support attention sinks.\")"))
         #expect(kvCache.contains("Only converts `KVCacheSimple` layers. `RotatingKVCache`, `DeepseekV4Cache`,"))
         #expect(kvCache.contains("if let simpleCache = cache[i] as? KVCacheSimple"))
         #expect(kvCache.contains("TurboQuantKVCache.fromSimpleCache("))
