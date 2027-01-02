@@ -466,6 +466,11 @@ extension LaneQMM {
         if let fastQ6 = PrefillQMMNAX.q6MultiRowGateUpSwiGLU(x, gate: gate, up: up) {
             return fastQ6
         }
+        if let fastQ4 = UniversalQ4FusedKernels.q4MultiRowGateUpAct(
+            x, gate: gate, up: up, activation: .swiglu)
+        {
+            return fastQ4
+        }
         if !available() {
             return Metal3LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up)
         }
@@ -545,6 +550,24 @@ extension LaneQMM {
     // from this code regardless of any claim that copying is permitted.
     /// Dual sibling projections `(first(x), second(x))` sharing 1 `xsum` and 1 Metal 4 NAX launch
     /// (4/6/8-bit) or 1 Metal 3 `simdgroup_half8x8` launch on M1-M4 with ZERO weight copy.
+    /// Fused `geluApproximate(gate(x)) * up(x)` (GeGLU) across M1-M5 for 4-bit affine MLP pairs.
+    public static func fusedGateUpGeGLU(
+        _ x: MLXArray, gate: Linear, up: Linear
+    ) -> MLXArray? {
+        guard !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) else {
+            return nil
+        }
+        return UniversalQ4FusedKernels.q4MultiRowGateUpAct(x, gate: gate, up: up, activation: .geglu)
+    }
+
+    /// Single-launch fused `(q(x), k(x), v(x))` at `M == 1` for 4-bit/8-bit affine projections
+    /// across M1-M5 (0 B TG SRAM, optional bias support).
+    public static func fusedTripleQKV(
+        _ x: MLXArray, q: Linear, k: Linear, v: Linear
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        UniversalQ4FusedKernels.singleRowTripleQKV(x, q: q, k: k, v: v)
+    }
+
     public static func fusedDual(
         _ x: MLXArray, first: Linear, second: Linear
     ) -> (MLXArray, MLXArray)? {

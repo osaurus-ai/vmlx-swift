@@ -112,7 +112,8 @@ class Exaone4MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
+        return down(silu(gate(x)) * up(x))
     }
 }
 

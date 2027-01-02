@@ -334,7 +334,8 @@ enum LFM3VLVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            w2(silu(w1(x)) * w3(x))
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: w1, up: w3) { return w2(fused) }
+        return w2(silu(w1(x)) * w3(x))
         }
     }
 

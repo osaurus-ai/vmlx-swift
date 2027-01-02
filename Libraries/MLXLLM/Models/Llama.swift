@@ -55,9 +55,18 @@ class LlamaAttention: Module {
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = wq(x)
-        var keys = wk(x)
-        var values = wv(x)
+        var queries: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
+        if L == 1, let (fq, fk, fv) = LaneQMM.fusedTripleQKV(x, q: wq, k: wk, v: wv) {
+            queries = fq
+            keys = fk
+            values = fv
+        } else {
+            queries = wq(x)
+            keys = wk(x)
+            values = wv(x)
+        }
 
         // Prepare the queries, keys and values for the attention computation.
         // Using `-1` for the heads axis lets the same code work both for the
@@ -103,6 +112,9 @@ class LlamaMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) {
+            return down(fused)
+        }
         let activation = silu(gate(x))
         return down(activation * up(x))
     }

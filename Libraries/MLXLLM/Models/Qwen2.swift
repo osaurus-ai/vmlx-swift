@@ -70,9 +70,18 @@ class Qwen2Attention: Module {
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = wq(x)
-        var keys = wk(x)
-        var values = wv(x)
+        var queries: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
+        if L == 1, let (fq, fk, fv) = LaneQMM.fusedTripleQKV(x, q: wq, k: wk, v: wv) {
+            queries = fq
+            keys = fk
+            values = fv
+        } else {
+            queries = wq(x)
+            keys = wk(x)
+            values = wv(x)
+        }
 
         // prepare the queries, keys and values for the attention computation
         queries = queries.reshaped(B, L, args.attentionHeads, -1).transposed(0, 2, 1, 3)
@@ -109,7 +118,10 @@ class Qwen2MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) {
+            return down(fused)
+        }
+        return down(silu(gate(x)) * up(x))
     }
 }
 

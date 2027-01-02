@@ -182,6 +182,7 @@ class BaichuanM1MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
         return downProj(silu(gateProj(x)) * upProj(x))
     }
 }

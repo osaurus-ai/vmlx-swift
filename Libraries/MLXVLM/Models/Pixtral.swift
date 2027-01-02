@@ -351,7 +351,8 @@ internal enum PixtralVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
+        return downProj(silu(gateProj(x)) * upProj(x))
         }
     }
 
