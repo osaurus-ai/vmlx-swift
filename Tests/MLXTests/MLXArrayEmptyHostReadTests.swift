@@ -87,6 +87,8 @@ struct MLXArrayEmptyHostReadTests {
         #expect(array.asMTLBuffer(device: device, noCopy: true) == nil)
     }
 
+    // MLXArray.withEvalLockForTesting exists only in DEBUG builds (MLXArray+Bytes.swift).
+    #if DEBUG
     @Test("evaluated host access holds the stream lock through the read")
     func hostAccessLockScope() {
         nonisolated(unsafe) let array = MLXArray([Int32(7)])
@@ -115,6 +117,7 @@ struct MLXArrayEmptyHostReadTests {
         #expect(readFinished.wait(timeout: .now() + 2) == .success)
         #expect(competingLockAcquired.wait(timeout: .now() + 2) == .success)
     }
+    #endif
 
     @Test("host reads stay valid during concurrent stream maintenance")
     func concurrentHostReads() async {
